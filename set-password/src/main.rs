@@ -186,18 +186,19 @@ fn read_code(admin: &str) -> Result<Zeroizing<String>> {
 
 const ADMIN_TOTP_CODE: &str = "LLDAP_ADMIN_TOTP_CODE";
 
-/// LLDAP_ADMIN_TOTP_CODE when it is set, six ASCII digits; else the line `ask` reads, as typed.
+/// LLDAP_ADMIN_TOTP_CODE when it is set, else the line `ask` reads: six ASCII digits either way.
 fn admin_code(
     set: Option<Zeroizing<String>>,
     ask: impl FnOnce() -> Result<Zeroizing<String>>,
 ) -> Result<Zeroizing<String>> {
-    let Some(value) = set else {
-        return Ok(Zeroizing::new(ask()?.trim().to_owned()));
+    let (value, source) = match set {
+        Some(value) => (value, ADMIN_TOTP_CODE),
+        None => (ask()?, "the code typed"),
     };
     let code = value.trim();
     ensure!(
         code.len() == 6 && code.bytes().all(|b| b.is_ascii_digit()),
-        "{ADMIN_TOTP_CODE} is not a six-digit code"
+        "{source} is not a six-digit code"
     );
     Ok(Zeroizing::new(code.to_owned()))
 }
@@ -468,6 +469,7 @@ mod tests {
     #[test]
     fn test_the_admins_code_is_taken_from_the_variable_when_it_is_set_else_asked() {
         const SET_NOT_SIX: &str = "LLDAP_ADMIN_TOTP_CODE is not a six-digit code";
+        const TYPED_NOT_SIX: &str = "the code typed is not a six-digit code";
         type Row = (
             &'static str,
             Option<&'static str>,
@@ -476,7 +478,7 @@ mod tests {
             bool,
         );
         const LINE: &str = "654321\n";
-        let rows: [Row; 8] = [
+        let rows: [Row; 10] = [
             ("set", Some("123456"), LINE, Ok("123456"), false),
             (
                 "set, spaces around",
@@ -486,7 +488,27 @@ mod tests {
                 false,
             ),
             ("unset", None, LINE, Ok("654321"), true),
-            ("unset, typed as it is", None, "65432 \n", Ok("65432"), true),
+            (
+                "unset, spaces around",
+                None,
+                " 654321 \n",
+                Ok("654321"),
+                true,
+            ),
+            (
+                "unset, five digits",
+                None,
+                "65432 \n",
+                Err(TYPED_NOT_SIX),
+                true,
+            ),
+            (
+                "unset, not digits",
+                None,
+                "65432a\n",
+                Err(TYPED_NOT_SIX),
+                true,
+            ),
             ("set and empty", Some(""), LINE, Err(SET_NOT_SIX), false),
             (
                 "set, five digits",

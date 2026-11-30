@@ -17,7 +17,6 @@ test-admission = []
 [dependencies]
 anyhow = { workspace = true }
 async-trait = { workspace = true }
-chrono = { workspace = true }
 krb5-admin = { workspace = true }
 krb5-config = { workspace = true }
 krb5-crypto = { workspace = true }
@@ -40,6 +39,7 @@ path = "../domain-handlers"
 path = "../opaque-handler"
 
 [dev-dependencies]
+chrono = { workspace = true }
 krb5-asn1 = { workspace = true }
 krb5-gss = { workspace = true }
 pretty_assertions = { workspace = true }

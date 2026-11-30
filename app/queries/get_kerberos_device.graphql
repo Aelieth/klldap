@@ -18,6 +18,7 @@ query GetKerberosDevice($name: String!) {
   kerberosInfo {
     realm
     state
+    cause
   }
   kerberosOverview {
     ticketLifetimeSeconds

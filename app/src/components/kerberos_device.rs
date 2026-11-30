@@ -1,7 +1,7 @@
 use crate::components::{
     form::{static_value::StaticValue, submit::Submit},
     kerberos_devices::{DeleteDevice, keytab_text},
-    kerberos_page::{DISABLED, KerberosHeading, KerberosTab, NOT_READY, hours, not_https_warning},
+    kerberos_page::{DISABLED, KerberosHeading, KerberosTab, hours, not_https_warning, not_ready},
     keytab_panel::{IssuedKeytab, KeytabPanel},
     router::{AppRoute, Link},
 };
@@ -77,6 +77,7 @@ pub struct KerberosDeviceDetails {
     device: Option<Option<Device>>,
     realm: String,
     ready: bool,
+    cause: Option<String>,
     disabled: bool,
     lifetime: (f64, f64),
     note: String,
@@ -139,6 +140,7 @@ impl CommonComponent<KerberosDeviceDetails> for KerberosDeviceDetails {
                 let data = (*response)?;
                 self.ready = data.kerberos_info.state == "ready";
                 self.disabled = data.kerberos_info.state == "disabled";
+                self.cause = data.kerberos_info.cause.clone();
                 self.realm = data.kerberos_info.realm;
                 self.lifetime = (
                     data.kerberos_overview.ticket_lifetime_seconds,
@@ -255,6 +257,7 @@ impl Component for KerberosDeviceDetails {
             device: None,
             realm: String::new(),
             ready: false,
+            cause: None,
             disabled: false,
             lifetime: (0.0, 0.0),
             note: String::new(),
@@ -268,7 +271,9 @@ impl Component for KerberosDeviceDetails {
     }
 
     fn changed(&mut self, ctx: &Context<Self>) -> bool {
-        self.device = None;
+        self.modal.hide();
+        (self.device, self.issued, self.saved, self.rotate) = (None, None, None, None);
+        self.note.clear();
         self.fetch(ctx);
         true
     }
@@ -307,6 +312,7 @@ impl KerberosDeviceDetails {
     fn view_device(&self, ctx: &Context<Self>, device: &Device) -> Html {
         let link = ctx.link();
         let busy = self.common.is_task_running() || !self.ready;
+        let showing_keytab = self.issued.is_some();
         let suspended = device.disabled == Some(true);
         let (toggle_text, toggle_class) = match suspended {
             true => ("✖️ Suspended", "btn btn-outline-secondary"),
@@ -338,7 +344,7 @@ impl KerberosDeviceDetails {
               <Link classes="btn btn-secondary me-2" to={AppRoute::Federation}>{"Open Federation"}</Link>
             },
             false => html! {
-              <button class="btn btn-secondary me-2" disabled={busy}
+              <button class="btn btn-secondary me-2" disabled={busy || showing_keytab}
                 onclick={link.callback(|_| Msg::RotateClicked)}>
                 <i class="bi-arrow-repeat me-2"></i>{"Rotate keys"}
               </button>
@@ -346,25 +352,29 @@ impl KerberosDeviceDetails {
         };
         html! {
           <>
+            <h3>{&device.name}</h3>
             <div class="d-flex flex-row-reverse mb-2">
-              <button class={toggle_class} disabled={busy}
+              <button class={toggle_class} disabled={busy || showing_keytab}
                 onclick={link.callback(|_| Msg::ToggleClicked)}>{toggle_text}</button>
             </div>
-            <h3>{&device.name}</h3>
-            { if self.ready { html! {} } else { html! { <div class="alert alert-warning">{NOT_READY}</div> } } }
+            { if self.ready { html! {} } else { not_ready(self.cause.as_deref()) } }
             <div class="d-flex flex-row-reverse mb-3">
               <DeleteDevice
                 selected={vec![device.name.clone()]}
                 keycloak={if device.keycloak { vec![device.name.clone()] } else { Vec::new() }}
                 realm={self.realm.clone()}
-                disabled={!self.ready}
+                disabled={!self.ready || showing_keytab}
                 on_deleted={link.callback(Msg::Removed)}
                 on_error={link.callback(Msg::OnError)} />
               {rotate}
             </div>
             { match &self.issued {
                 Some(keytab) => html! {
-                  <KeytabPanel keytab={keytab.clone()} on_done={link.callback(|_| Msg::KeytabDone)} />
+                  <KeytabPanel
+                    key={format!("{}-{}", keytab.principal, keytab.kvno)}
+                    keytab={keytab.clone()}
+                    rotated={true}
+                    on_done={link.callback(|_| Msg::KeytabDone)} />
                 },
                 None => html! {},
             }}
@@ -389,21 +399,29 @@ impl KerberosDeviceDetails {
                 Some(text) => html! { <div class="alert alert-success mt-4">{text}</div> },
                 None => html! {},
             }}
-            {self.view_modal(ctx)}
+            {self.view_modal(ctx, device.keycloak)}
           </>
         }
     }
 
-    fn view_modal(&self, ctx: &Context<Self>) -> Html {
+    fn view_modal(&self, ctx: &Context<Self>, keycloak: bool) -> Html {
         let link = ctx.link();
         let (title, body, ready) = match self.asking {
             Asking::Suspend => (
                 "Suspend this device?",
                 html! {
-                  <p>
-                    {"The KDC issues nothing for or to the device until it is resumed; its keytab \
-                      stays valid. Tickets already issued run out on their own."}
-                  </p>
+                  <>
+                    <p>
+                      {"The KDC issues nothing for or to the device until it is resumed; its keytab \
+                        stays valid. Tickets already issued run out on their own."}
+                    </p>
+                    { if keycloak { html! {
+                      <div class="alert alert-warning">
+                        {"This is the Keycloak principal: Keycloak's Kerberos sign-in stops until it \
+                          is resumed."}
+                      </div>
+                    }} else { html! {} }}
+                  </>
                 },
                 true,
             ),

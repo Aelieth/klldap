@@ -3,5 +3,6 @@ query GetKerberosHeading {
     enabled
     realm
     state
+    cause
   }
 }

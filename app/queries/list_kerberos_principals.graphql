@@ -16,5 +16,6 @@ query ListKerberosPrincipals($class: PrincipalClass) {
   kerberosInfo {
     realm
     state
+    cause
   }
 }

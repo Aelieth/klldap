@@ -1,19 +1,18 @@
 use crate::components::{
-    form::{static_value::StaticValue, submit::Submit},
+    form::{field::Field, select::Select, static_value::StaticValue, submit::Submit},
     kerberos_page::{
-        DISABLED, GetKerberosHeading, KerberosHeading, KerberosTab, NOT_READY,
-        get_kerberos_heading, not_https_warning,
+        DISABLED, GetKerberosHeading, KerberosHeading, KerberosTab, get_kerberos_heading,
+        not_https_warning, not_ready,
     },
     keytab_panel::{IssuedKeytab, KeytabPanel},
     router::AppRoute,
 };
-use crate::infra::{
-    common_component::{CommonComponent, CommonComponentParts},
-    form_utils::{input_value, select_value},
-};
+use crate::infra::common_component::{CommonComponent, CommonComponentParts};
 use anyhow::{Result, ensure};
 use graphql_client::GraphQLQuery;
+use validator_derive::Validate;
 use yew::prelude::*;
+use yew_form_derive::Model;
 use yew_router::{prelude::History, scope_ext::RouterScopeExt};
 
 #[derive(GraphQLQuery)]
@@ -29,43 +28,55 @@ const SERVICES: [&str; 8] = [
     "HTTP", "nfs", "cifs", "ldap", "imap", "smtp", "postgres", "other",
 ];
 
-pub struct AddDevice {
-    common: CommonComponentParts<Self>,
-    realm: String,
-    ready: bool,
-    disabled: bool,
-    host_kind: bool,
+/// Each select's default is its first option: `yew_form` writes a select only on its input.
+#[derive(Model, Validate, PartialEq, Eq, Clone)]
+pub struct AddDeviceModel {
+    kind: String,
     service: String,
     other_service: String,
+    #[validate(length(min = 1, message = "A host name is required"))]
     host: String,
     note: String,
+}
+
+impl Default for AddDeviceModel {
+    fn default() -> Self {
+        Self {
+            kind: "Host".to_owned(),
+            service: SERVICES[0].to_owned(),
+            other_service: String::new(),
+            host: String::new(),
+            note: String::new(),
+        }
+    }
+}
+
+impl AddDeviceModel {
+    fn service(&self) -> String {
+        match (self.kind.as_str(), self.service.as_str()) {
+            ("Host", _) => "host".to_owned(),
+            (_, "other") => self.other_service.trim().to_owned(),
+            (_, service) => service.to_owned(),
+        }
+    }
+}
+
+pub struct AddDevice {
+    common: CommonComponentParts<Self>,
+    form: yew_form::Form<AddDeviceModel>,
+    realm: String,
+    ready: bool,
+    cause: Option<String>,
+    disabled: bool,
     issued: Option<IssuedKeytab>,
 }
 
 pub enum Msg {
     State(Result<get_kerberos_heading::ResponseData>),
-    Kind(String),
-    Service(String),
-    OtherService(String),
-    Host(String),
-    Note(String),
+    Update,
     Submit,
     Created(Result<create_kerberos_device::ResponseData>),
     Done,
-}
-
-impl AddDevice {
-    fn service(&self) -> String {
-        match (self.host_kind, self.service.as_str()) {
-            (true, _) => "host".to_owned(),
-            (false, "other") => self.other_service.trim().to_owned(),
-            (false, service) => service.to_owned(),
-        }
-    }
-
-    fn principal(&self) -> String {
-        format!("{}/{}@{}", self.service(), self.host.trim(), self.realm)
-    }
 }
 
 impl CommonComponent<AddDevice> for AddDevice {
@@ -75,22 +86,20 @@ impl CommonComponent<AddDevice> for AddDevice {
                 let info = info?.kerberos_info;
                 self.realm = info.realm;
                 self.ready = info.state == "ready";
+                self.cause = info.cause;
                 self.disabled = !info.enabled;
             }
-            Msg::Kind(kind) => self.host_kind = kind == "Host",
-            Msg::Service(service) => self.service = service,
-            Msg::OtherService(service) => self.other_service = service,
-            Msg::Host(host) => self.host = host,
-            Msg::Note(note) => self.note = note,
+            Msg::Update => {}
             Msg::Submit => {
-                ensure!(!self.host.trim().is_empty(), "A host name is required");
-                ensure!(!self.service().is_empty(), "A service name is required");
-                let note = Some(self.note.trim().to_owned()).filter(|note| !note.is_empty());
+                ensure!(self.form.validate(), "Check the form for errors");
+                let model = self.form.model();
+                ensure!(!model.service().is_empty(), "A service name is required");
+                let note = Some(model.note.trim().to_owned()).filter(|note| !note.is_empty());
                 self.common.call_graphql::<CreateKerberosDevice, _>(
                     ctx,
                     create_kerberos_device::Variables {
-                        service: self.service(),
-                        host: self.host.trim().to_owned(),
+                        service: model.service(),
+                        host: model.host.trim().to_owned(),
                         note,
                     },
                     Msg::Created,
@@ -107,7 +116,8 @@ impl CommonComponent<AddDevice> for AddDevice {
                 });
             }
             Msg::Done => {
-                let (service, host) = (self.service(), self.host.trim().to_owned());
+                let model = self.form.model();
+                let (service, host) = (model.service(), model.host.trim().to_owned());
                 self.issued = None;
                 if let Some(history) = ctx.link().history() {
                     history.push(AppRoute::KerberosDevice { service, host });
@@ -129,14 +139,11 @@ impl Component for AddDevice {
     fn create(ctx: &Context<Self>) -> Self {
         let mut page = Self {
             common: CommonComponentParts::<Self>::create(),
+            form: yew_form::Form::<AddDeviceModel>::new(AddDeviceModel::default()),
             realm: String::new(),
             ready: false,
+            cause: None,
             disabled: false,
-            host_kind: true,
-            service: SERVICES[0].to_owned(),
-            other_service: String::new(),
-            host: String::new(),
-            note: String::new(),
             issued: None,
         };
         page.common.call_graphql::<GetKerberosHeading, _>(
@@ -176,63 +183,59 @@ impl Component for AddDevice {
 }
 
 impl AddDevice {
-    fn row(label: &str, id: &str, control: Html) -> Html {
-        html! {
-          <div class="row mb-3">
-            <label for={id.to_owned()} class="form-label col-4 col-form-label">
-              {label}<span class="text-danger">{"*"}</span>{":"}
-            </label>
-            <div class="col-8">{control}</div>
-          </div>
-        }
-    }
-
     fn view_form(&self, ctx: &Context<Self>) -> Html {
         let link = ctx.link();
-        let text = |id: &str, value: &str, msg: fn(String) -> Msg| {
-            html! {
-              <input id={id.to_owned()} class="form-control" type="text" autocomplete="off"
-                value={value.to_owned()}
-                oninput={link.callback(move |e: InputEvent| msg(input_value(&e)))} />
-            }
-        };
-        let kind = html! {
-          <select id="device-kind" class="form-select"
-            onchange={link.callback(|e: Event| Msg::Kind(select_value(&e)))}>
-            <option value="Host" selected={self.host_kind}>{"Host"}</option>
-            <option value="Service" selected={!self.host_kind}>{"Service"}</option>
-          </select>
-        };
+        let model = self.form.model();
         let service = html! {
-          <select id="device-service" class="form-select"
-            onchange={link.callback(|e: Event| Msg::Service(select_value(&e)))}>
+          <Select<AddDeviceModel>
+            label="Service"
+            required={true}
+            form={&self.form}
+            field_name="service"
+            oninput={link.callback(|_| Msg::Update)}>
             { for SERVICES.iter().map(|s| html! {
-              <option value={*s} selected={self.service == *s}>
+              <option value={*s} selected={model.service == *s}>
                 {if *s == "other" { "other…" } else { *s }}
               </option>
             })}
-          </select>
+          </Select<AddDeviceModel>>
+        };
+        let other = html! {
+          <Field<AddDeviceModel>
+            label="Service name"
+            required={true}
+            form={&self.form}
+            field_name="other_service"
+            oninput={link.callback(|_| Msg::Update)} />
         };
         html! {
-          <form class="form" onsubmit={link.callback(|e: web_sys::FocusEvent| { e.prevent_default(); Msg::Submit })}>
-            { if self.ready { html! {} } else { html! {
-              <div class="alert alert-warning">{NOT_READY}</div>
-            }}}
-            {Self::row("Kind", "device-kind", kind)}
-            { if self.host_kind { html! {} } else { html! {
-              <>
-                {Self::row("Service", "device-service", service)}
-                { if self.service == "other" {
-                    Self::row("Service name", "device-other", text("device-other", &self.other_service, Msg::OtherService))
-                } else { html! {} }}
-              </>
-            }}}
-            {Self::row("Host name", "device-host", text("device-host", &self.host, Msg::Host))}
-            <div class="row mb-3">
-              <label for="device-note" class="form-label col-4 col-form-label">{"Note:"}</label>
-              <div class="col-8">{text("device-note", &self.note, Msg::Note)}</div>
-            </div>
-            <StaticValue label="Will be made" id="device-principal">{self.principal()}</StaticValue>
+          <form class="form py-3" style="max-width: 636px">
+            { if self.ready { html! {} } else { not_ready(self.cause.as_deref()) } }
+            <Select<AddDeviceModel>
+              label="Kind"
+              required={true}
+              form={&self.form}
+              field_name="kind"
+              oninput={link.callback(|_| Msg::Update)}>
+              <option value="Host" selected={model.kind == "Host"}>{"Host"}</option>
+              <option value="Service" selected={model.kind == "Service"}>{"Service"}</option>
+            </Select<AddDeviceModel>>
+            { if model.kind == "Service" { service } else { html! {} } }
+            { if model.kind == "Service" && model.service == "other" { other } else { html! {} } }
+            <Field<AddDeviceModel>
+              label="Host name"
+              required={true}
+              form={&self.form}
+              field_name="host"
+              oninput={link.callback(|_| Msg::Update)} />
+            <Field<AddDeviceModel>
+              label="Note"
+              form={&self.form}
+              field_name="note"
+              oninput={link.callback(|_| Msg::Update)} />
+            <StaticValue label="Will be made" id="device-principal">
+              {format!("{}/{}@{}", model.service(), model.host.trim(), self.realm)}
+            </StaticValue>
             {not_https_warning()}
             <Submit
               disabled={self.common.is_task_running() || !self.ready}

@@ -13,6 +13,9 @@ pub struct IssuedKeytab {
 #[derive(Properties, PartialEq)]
 pub struct Props {
     pub keytab: IssuedKeytab,
+    /// Issued by a rotate: the principal existed before.
+    #[prop_or_default]
+    pub rotated: bool,
     pub on_done: Callback<()>,
 }
 
@@ -35,6 +38,10 @@ pub fn keytab_panel(props: &Props) -> Html {
         keytab.keytab_base64
     );
     let name = file_name(&keytab.principal);
+    let title = match props.rotated {
+        true => format!("{} has new keys.", keytab.principal),
+        false => format!("{} was made.", keytab.principal),
+    };
     let on_download = {
         let downloaded = downloaded.clone();
         Callback::from(move |_: MouseEvent| downloaded.set(true))
@@ -49,7 +56,7 @@ pub fn keytab_panel(props: &Props) -> Html {
     html! {
       <div class="card mb-3" id="keytab-panel">
         <div class="card-body">
-          <h5 class="card-title">{format!("{} was made.", keytab.principal)}</h5>
+          <h5 class="card-title">{title}</h5>
           <p><b>{"This is the only time this keytab can be downloaded."}</b></p>
           <p>
             <a class="btn btn-primary me-3" href={href} download={name.clone()} onclick={on_download}>

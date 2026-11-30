@@ -33,6 +33,19 @@ pub const DISABLED: &str = "Kerberos is disabled in this server's configuration 
 pub const NOT_HTTPS: &str = "This page is not served over HTTPS. A keytab is a secret and would \
     cross the network in the clear.";
 
+/// The not-ready sentence, then what the server gives admins as the cause.
+pub fn not_ready(cause: Option<&str>) -> Html {
+    html! {
+      <div class="alert alert-warning">
+        {NOT_READY}
+        { match cause {
+            Some(cause) => html! { <><br />{cause}</> },
+            None => html! {},
+        }}
+      </div>
+    }
+}
+
 /// HTTPS or loopback: the browser's own test of a secure context.
 pub fn secure_transport() -> bool {
     web_sys::window().is_some_and(|window| window.is_secure_context())

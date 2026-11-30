@@ -1,5 +1,5 @@
 use crate::components::{
-    kerberos_page::{DISABLED, KerberosHeading, KerberosTab, NOT_READY},
+    kerberos_page::{DISABLED, KerberosHeading, KerberosTab, not_ready},
     router::{AppRoute, Link},
     table_action_bar::TableActionBar,
     table_bulk_selection::TableBulkSelection,
@@ -107,6 +107,7 @@ pub struct KerberosDevices {
     principals: Option<Vec<Principal>>,
     realm: String,
     ready: bool,
+    cause: Option<String>,
     disabled: bool,
     show: String,
     search_field: String,
@@ -171,6 +172,7 @@ impl CommonComponent<KerberosDevices> for KerberosDevices {
                 self.realm = data.kerberos_info.realm;
                 self.ready = data.kerberos_info.state == "ready";
                 self.disabled = data.kerberos_info.state == "disabled";
+                self.cause = data.kerberos_info.cause.clone();
                 self.principals = Some(data.kerberos_principals);
             }
             Msg::Show(show) => {
@@ -212,6 +214,7 @@ impl Component for KerberosDevices {
             principals: None,
             realm: String::new(),
             ready: false,
+            cause: None,
             disabled: false,
             show: SHOW[0].to_owned(),
             search_field: FIELDS[0].to_owned(),
@@ -246,7 +249,7 @@ impl Component for KerberosDevices {
           <div>
             <KerberosHeading tab={KerberosTab::Devices} />
             { if self.ready || self.principals.is_none() { html! {} } else { html! {
-              <div class="alert alert-warning">{NOT_READY}</div>
+              {not_ready(self.cause.as_deref())}
             }}}
             <TableActionBar
               create_route={AppRoute::CreateKerberosDevice}

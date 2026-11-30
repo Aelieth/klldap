@@ -67,6 +67,16 @@ fn issued(keytab: IssuedKeytab) -> IssuedKeytabResponse {
 }
 
 const NOT_SAME_NAME: &str = "the name typed is not the device's name";
+const NOTE_MAX: usize = 255;
+const NOTE_TOO_LONG: &str = "a device's note is at most 255 characters";
+
+/// A blank note is none; a longer one than `NOTE_MAX` characters is refused.
+fn bounded_note(note: Option<String>) -> FieldResult<Option<String>> {
+    match note.filter(|note| !note.trim().is_empty()) {
+        Some(note) if note.chars().count() > NOTE_MAX => Err(NOTE_TOO_LONG.into()),
+        note => Ok(note),
+    }
+}
 
 /// The name as the page shows it, or followed by `@` and the realm; trimmed, compared exactly.
 fn confirms(typed: &str, name: &str, realm: &str) -> bool {
@@ -94,7 +104,7 @@ pub(super) async fn create_kerberos_device<Handler: FullHandler + OpaqueHandler>
         .get_admin_handler()
         .ok_or_else(field_error_callback(&span, "Unauthorized device change"))?;
     kerberos_enabled()?;
-    let note = note.filter(|note| !note.trim().is_empty());
+    let note = bounded_note(note)?;
     let keytab = kerberos_backend()
         .create_device(&service, &host, note.as_deref())
         .instrument(span)
@@ -164,7 +174,7 @@ pub(super) async fn set_kerberos_device_note<Handler: FullHandler + OpaqueHandle
         .get_admin_handler()
         .ok_or_else(field_error_callback(&span, "Unauthorized device change"))?;
     kerberos_enabled()?;
-    let note = note.filter(|note| !note.trim().is_empty());
+    let note = bounded_note(note)?;
     kerberos_backend()
         .set_device_note(&name, note.as_deref())
         .instrument(span)
@@ -310,6 +320,23 @@ mod tests {
             [true, true, true, true, false],
             "by its record, with or without @REALM, and by the fixed name; another device is let through"
         );
+    }
+
+    #[test]
+    fn test_a_note_is_bounded_and_a_blank_one_is_none() {
+        let long = |n: usize, c: char| Some(std::iter::repeat_n(c, n).collect::<String>());
+        let rows = [
+            (None, Ok(None)),
+            (Some("  ".to_owned()), Ok(None)),
+            (Some("the rack".to_owned()), Ok(Some("the rack".to_owned()))),
+            (long(255, 'a'), Ok(long(255, 'a'))),
+            (long(255, 'é'), Ok(long(255, 'é'))),
+            (long(256, 'a'), Err(NOTE_TOO_LONG.to_owned())),
+        ];
+        for (note, expected) in rows {
+            let got = bounded_note(note.clone()).map_err(|e| e.message().to_owned());
+            assert_eq!(got, expected, "{note:?}");
+        }
     }
 
     #[test]

@@ -246,6 +246,16 @@ pub trait SystemConfigBackendHandler: Send + Sync {
 }
 
 #[async_trait]
+pub trait KerberosBackendHandler: Send + Sync {
+    /// Every principal by name, read in bounded pages, each with its device record if any.
+    async fn list_kerberos_principals(&self) -> Result<Vec<crate::kerberos::PrincipalListing>>;
+    async fn get_kerberos_principal(
+        &self,
+        name: &str,
+    ) -> Result<Option<crate::kerberos::PrincipalListing>>;
+}
+
+#[async_trait]
 pub trait LogBackendHandler: Send + Sync {
     async fn list_log_events(
         &self,
@@ -393,6 +403,7 @@ pub trait BackendHandler:
     + SystemConfigBackendHandler
     + PosixBackendHandler
     + LogBackendHandler
+    + KerberosBackendHandler
     + MfaBackendHandler
     + PolicyBackendHandler
     + LockoutBackendHandler

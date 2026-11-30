@@ -83,6 +83,10 @@ pub enum LogKind {
     AccountUnlock,
     AccountReenable,
     SignInFlood,
+    ComputerCreate,
+    ComputerUpdate,
+    ComputerDelete,
+    KeytabRotate,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]

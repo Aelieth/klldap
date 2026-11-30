@@ -20,7 +20,7 @@ use helpers::{
     unpack_attributes,
 };
 use juniper::{FieldError, FieldResult, graphql_object};
-use kerberos::ExportKeytabForKeycloakResponse;
+use kerberos::{ExportKeytabForKeycloakResponse, IssuedKeytabResponse};
 use keycloak::{
     PushRealmResponse, PushRealmToKeycloakInput, SaveKeycloakConfigInput,
     SaveKeycloakConfigResponse, TestKeycloakConnectionInput, TestKeycloakConnectionResponse,
@@ -705,6 +705,49 @@ impl<Handler: FullHandler + OpaqueHandler> Mutation<Handler> {
         hostname: String,
     ) -> FieldResult<ExportKeytabForKeycloakResponse> {
         kerberos::export_keytab_for_keycloak(context, hostname).await
+    }
+
+    /// Makes `service/host` with random keys; the answer carries its keytab, once.
+    async fn create_kerberos_device(
+        context: &Context<Handler>,
+        service: String,
+        host: String,
+        note: Option<String>,
+    ) -> FieldResult<IssuedKeytabResponse> {
+        kerberos::create_kerberos_device(context, service, host, note).await
+    }
+
+    /// `keep_old`: the old key version stays until tickets made with it run out.
+    async fn rotate_kerberos_device_keys(
+        context: &Context<Handler>,
+        name: String,
+        keep_old: bool,
+    ) -> FieldResult<IssuedKeytabResponse> {
+        kerberos::rotate_kerberos_device_keys(context, name, keep_old).await
+    }
+
+    async fn set_kerberos_device_enabled(
+        context: &Context<Handler>,
+        name: String,
+        enabled: bool,
+    ) -> FieldResult<Success> {
+        kerberos::set_kerberos_device_enabled(context, name, enabled).await
+    }
+
+    async fn set_kerberos_device_note(
+        context: &Context<Handler>,
+        name: String,
+        note: Option<String>,
+    ) -> FieldResult<Success> {
+        kerberos::set_kerberos_device_note(context, name, note).await
+    }
+
+    async fn delete_kerberos_device(
+        context: &Context<Handler>,
+        name: String,
+        confirm_name: String,
+    ) -> FieldResult<Success> {
+        kerberos::delete_kerberos_device(context, name, confirm_name).await
     }
 
     async fn test_keycloak_connection(

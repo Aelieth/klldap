@@ -246,6 +246,19 @@ pub(crate) enum KerberosDeleteMarks {
     DeletedAt,
 }
 
+#[derive(DeriveIden, Clone, Copy)]
+pub(crate) enum KerberosDevices {
+    Table,
+    Name,
+    Note,
+    CreatedBy,
+    CreatedAt,
+    IssuedKvno,
+    IssuedAt,
+    IssuedBy,
+    Purpose,
+}
+
 // Metadata about the SQL DB.
 #[derive(DeriveIden)]
 pub(crate) enum Metadata {
@@ -2094,6 +2107,7 @@ pub(crate) async fn ensure_v13_additions(pool: &DbConnection) -> Result<(), DbEr
     ensure_code_at_kinit(&transaction, backend).await?;
     ensure_mfa_changed_at(&transaction, backend).await?;
     ensure_kerberos_delete_marks(&transaction, backend).await?;
+    ensure_kerberos_devices(&transaction, backend).await?;
     transaction.commit().await
 }
 
@@ -2509,6 +2523,50 @@ async fn ensure_kerberos_delete_marks(
                             .big_integer()
                             .not_null(),
                     ),
+            ),
+        )
+        .await?;
+    Ok(())
+}
+
+/// What the Kerberos page knows of a device: its note, who made it, the last keytab it issued.
+async fn ensure_kerberos_devices(
+    transaction: &DatabaseTransaction,
+    backend: sea_orm::DbBackend,
+) -> Result<(), DbErr> {
+    let table = KerberosDevices::Table;
+    if !relation_missing(transaction, backend, table.into_iden()).await? {
+        return Ok(());
+    }
+    let text = |column| ColumnDef::new(column).string_len(255).null().to_owned();
+    let time = |column| {
+        fractional_time(ColumnDef::new(column), backend)
+            .null()
+            .to_owned()
+    };
+    transaction
+        .execute(
+            backend.build(
+                Table::create()
+                    .table(table)
+                    .if_not_exists()
+                    .col(
+                        ColumnDef::new(KerberosDevices::Name)
+                            .string_len(255)
+                            .not_null()
+                            .primary_key(),
+                    )
+                    .col(ColumnDef::new(KerberosDevices::Note).text().null())
+                    .col(text(KerberosDevices::CreatedBy))
+                    .col(time(KerberosDevices::CreatedAt))
+                    .col(
+                        ColumnDef::new(KerberosDevices::IssuedKvno)
+                            .big_integer()
+                            .null(),
+                    )
+                    .col(time(KerberosDevices::IssuedAt))
+                    .col(text(KerberosDevices::IssuedBy))
+                    .col(text(KerberosDevices::Purpose)),
             ),
         )
         .await?;

@@ -14,8 +14,8 @@ use lldap_domain::{
 };
 use lldap_domain_handlers::handler::{
     BackendHandler, GroupBackendHandler, GroupListerBackendHandler, GroupRequestFilter,
-    LockoutBackendHandler, LogBackendHandler, MfaBackendHandler, PolicyBackendHandler,
-    PosixBackendHandler, ReadSchemaBackendHandler, SchemaBackendHandler,
+    KerberosBackendHandler, LockoutBackendHandler, LogBackendHandler, MfaBackendHandler,
+    PolicyBackendHandler, PosixBackendHandler, ReadSchemaBackendHandler, SchemaBackendHandler,
     SystemConfigBackendHandler, UserBackendHandler, UserListerBackendHandler, UserRequestFilter,
 };
 use lldap_domain_handlers::policies::{OuPolicyState, Policy, PolicyId, PolicyLevel};
@@ -70,6 +70,7 @@ pub trait AdminBackendHandler:
     + SystemConfigBackendHandler
     + PosixBackendHandler
     + LogBackendHandler
+    + KerberosBackendHandler
     + PolicyBackendHandler
     + LockoutBackendHandler
     + OpaqueHandler

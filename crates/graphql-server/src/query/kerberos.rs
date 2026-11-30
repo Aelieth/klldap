@@ -1,0 +1,237 @@
+use crate::api::{Context, FullHandler, field_error_callback};
+use chrono::{DateTime, NaiveDateTime, Utc};
+use juniper::{FieldResult, GraphQLEnum, GraphQLObject};
+use lldap_domain_handlers::handler::KerberosBackendHandler;
+use lldap_domain_handlers::kerberos::{
+    KEYCLOAK_PURPOSE, PrincipalClass, PrincipalListing, device_parts, domain_from_base_dn,
+    kerberos_backend, principal_class, realm_health,
+};
+use tracing::{Instrument, debug_span};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, GraphQLEnum)]
+#[graphql(name = "PrincipalClass")]
+pub enum GraphQLPrincipalClass {
+    User,
+    Device,
+    AdminName,
+    Realm,
+    Alias,
+    Other,
+}
+
+impl From<PrincipalClass> for GraphQLPrincipalClass {
+    fn from(class: PrincipalClass) -> Self {
+        match class {
+            PrincipalClass::User => Self::User,
+            PrincipalClass::Device => Self::Device,
+            PrincipalClass::AdminName => Self::AdminName,
+            PrincipalClass::Realm => Self::Realm,
+            PrincipalClass::Alias => Self::Alias,
+            PrincipalClass::Other => Self::Other,
+        }
+    }
+}
+
+/// A principal as the page lists it. Realm principals carry their name and dates only.
+#[derive(GraphQLObject)]
+pub struct KerberosPrincipal {
+    pub name: String,
+    pub class: GraphQLPrincipalClass,
+    pub service: Option<String>,
+    pub host: Option<String>,
+    pub user_id: Option<String>,
+    pub disabled: Option<bool>,
+    pub kvno: Option<i32>,
+    pub modified_date: DateTime<Utc>,
+    pub expiration: Option<DateTime<Utc>>,
+    pub alias_target: Option<String>,
+    pub note: Option<String>,
+    pub created_by: Option<String>,
+    pub created_at: Option<DateTime<Utc>>,
+    /// The key version of the last keytab issued here; none: "made outside this page".
+    pub issued_kvno: Option<i32>,
+    pub issued_at: Option<DateTime<Utc>>,
+    pub issued_by: Option<String>,
+    /// The Federation page's Keycloak export owns this principal's keys.
+    pub keycloak: bool,
+}
+
+#[derive(GraphQLObject)]
+pub struct KerberosOverview {
+    pub enabled: bool,
+    pub realm: String,
+    pub state: String,
+    pub cause: Option<String>,
+    pub holds_realm: bool,
+    pub kdc_listen: Vec<String>,
+    pub kadmin_listen: Vec<String>,
+    pub enctypes: Vec<String>,
+    pub ticket_lifetime_seconds: f64,
+    pub renew_lifetime_seconds: f64,
+    pub admin_rights_file: bool,
+    pub users: i32,
+    pub devices: i32,
+    pub admin_names: i32,
+    pub realm_principals: i32,
+    pub others: i32,
+}
+
+fn utc(at: NaiveDateTime) -> DateTime<Utc> {
+    at.and_utc()
+}
+
+fn count(n: usize) -> i32 {
+    i32::try_from(n).unwrap_or(i32::MAX)
+}
+
+/// A device's name as the table writes it: trimmed, without `@` and this realm.
+pub(crate) fn row_name(name: &str) -> String {
+    let (name, suffix) = (name.trim(), format!("@{}", kerberos_backend().realm()));
+    name.strip_suffix(&suffix).unwrap_or(name).to_owned()
+}
+
+/// The name the Federation page's export makes for its fixed host, as the realm computes it.
+pub(crate) fn keycloak_name<Handler: FullHandler>(context: &Context<Handler>) -> String {
+    format!(
+        "HTTP/keycloak.{}",
+        domain_from_base_dn(&context.keycloak.base_dn)
+    )
+}
+
+pub(crate) fn is_keycloak(row: &PrincipalListing, keycloak: &str) -> bool {
+    let recorded = row
+        .device
+        .as_ref()
+        .and_then(|d| d.purpose.as_deref())
+        .is_some_and(|p| p == KEYCLOAK_PURPOSE);
+    recorded || row.name == keycloak
+}
+
+fn principal(row: PrincipalListing, realm: &str, keycloak: &str) -> KerberosPrincipal {
+    let class = principal_class(
+        &row.name,
+        realm,
+        row.user_id.is_some(),
+        row.alias_target.is_some(),
+    );
+    let parts = device_parts(&row.name, realm).ok();
+    let keycloak = class == PrincipalClass::Device && is_keycloak(&row, keycloak);
+    let shown = class != PrincipalClass::Realm;
+    let device = row.device.unwrap_or_default();
+    KerberosPrincipal {
+        class: class.into(),
+        service: parts.map(|(service, _)| service.to_owned()),
+        host: parts.map(|(_, host)| host.to_owned()),
+        user_id: row.user_id,
+        disabled: shown.then_some(row.disabled),
+        kvno: shown.then(|| i32::try_from(row.kvno).unwrap_or(i32::MAX)),
+        modified_date: utc(row.modified_date),
+        expiration: row.expiration.map(utc),
+        alias_target: row.alias_target,
+        note: device.note,
+        created_by: device.created_by,
+        created_at: device.created_at.map(utc),
+        issued_kvno: device.issued_kvno.and_then(|k| i32::try_from(k).ok()),
+        issued_at: device.issued_at.map(utc),
+        issued_by: device.issued_by,
+        keycloak,
+        name: row.name,
+    }
+}
+
+pub(super) async fn kerberos_principals<Handler: FullHandler>(
+    context: &Context<Handler>,
+    class: Option<GraphQLPrincipalClass>,
+) -> FieldResult<Vec<KerberosPrincipal>> {
+    let span = debug_span!("[GraphQL query] kerberos_principals");
+    let handler = context
+        .get_admin_handler()
+        .ok_or_else(field_error_callback(
+            &span,
+            "Unauthorized access to Kerberos principals",
+        ))?;
+    let (realm, keycloak) = (
+        kerberos_backend().realm().to_owned(),
+        keycloak_name(context),
+    );
+    let rows = handler.list_kerberos_principals().instrument(span).await?;
+    Ok(rows
+        .into_iter()
+        .map(|row| principal(row, &realm, &keycloak))
+        .filter(|p| class.is_none_or(|class| p.class == class))
+        .collect())
+}
+
+pub(super) async fn kerberos_device<Handler: FullHandler>(
+    context: &Context<Handler>,
+    name: String,
+) -> FieldResult<Option<KerberosPrincipal>> {
+    let span = debug_span!("[GraphQL query] kerberos_device");
+    let handler = context
+        .get_admin_handler()
+        .ok_or_else(field_error_callback(
+            &span,
+            "Unauthorized access to Kerberos principals",
+        ))?;
+    let (realm, keycloak) = (
+        kerberos_backend().realm().to_owned(),
+        keycloak_name(context),
+    );
+    let row = handler
+        .get_kerberos_principal(&row_name(&name))
+        .instrument(span)
+        .await?;
+    Ok(row.map(|row| principal(row, &realm, &keycloak)))
+}
+
+pub(super) async fn kerberos_overview<Handler: FullHandler>(
+    context: &Context<Handler>,
+) -> FieldResult<KerberosOverview> {
+    let span = debug_span!("[GraphQL query] kerberos_overview");
+    let handler = context
+        .get_admin_handler()
+        .ok_or_else(field_error_callback(
+            &span,
+            "Unauthorized access to the Kerberos overview",
+        ))?;
+    let backend = kerberos_backend();
+    let (realm, health) = (backend.realm().to_owned(), realm_health());
+    let facts = backend.facts();
+    let holds_realm = facts.is_some() && backend.unavailable().is_none();
+    let facts = facts.unwrap_or_default();
+    let rows = match backend.enabled() {
+        true => handler.list_kerberos_principals().instrument(span).await?,
+        false => Vec::new(),
+    };
+    let classes: Vec<PrincipalClass> = rows
+        .iter()
+        .map(|r| {
+            principal_class(
+                &r.name,
+                &realm,
+                r.user_id.is_some(),
+                r.alias_target.is_some(),
+            )
+        })
+        .collect();
+    let of =
+        |wanted: &[PrincipalClass]| count(classes.iter().filter(|c| wanted.contains(c)).count());
+    Ok(KerberosOverview {
+        enabled: backend.enabled(),
+        state: health.word().to_owned(),
+        cause: health.cause().map(str::to_owned),
+        holds_realm,
+        kdc_listen: facts.kdc_listen,
+        kadmin_listen: facts.kadmin_listen,
+        enctypes: facts.enctypes,
+        ticket_lifetime_seconds: facts.ticket_lifetime as f64,
+        renew_lifetime_seconds: facts.renew_lifetime as f64,
+        admin_rights_file: facts.admin_rights_file,
+        users: of(&[PrincipalClass::User]),
+        devices: of(&[PrincipalClass::Device]),
+        admin_names: of(&[PrincipalClass::AdminName]),
+        realm_principals: of(&[PrincipalClass::Realm]),
+        others: of(&[PrincipalClass::Alias, PrincipalClass::Other]),
+        realm,
+    })
+}

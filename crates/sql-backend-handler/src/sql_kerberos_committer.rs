@@ -1,5 +1,6 @@
 use crate::sql_backend_handler::SqlBackendHandler;
 use crate::sql_delete_marks::{clear_delete_mark, delete_marks};
+use crate::sql_kerberos_devices::{device_records, write_device};
 use crate::sql_kerberos_handler::{
     KerberosSqlError, RealmHold, alias_chain, clear_open, commit_batch_with_transaction,
     fill_alias_targets, heartbeat, load_realm, mysql_locked_hold, mysql_realm_probe,
@@ -75,6 +76,8 @@ impl std::fmt::Display for KerberosLost {
 
 type HoldReply = oneshot::Sender<Result<bool, KerberosStoreError>>;
 
+type DeviceRecords = Result<Vec<(String, Option<u32>)>, KerberosStoreError>;
+
 enum Job {
     Load(oneshot::Sender<Result<LoadedRealm, KerberosStoreError>>),
     Hold(HoldReply),
@@ -101,6 +104,7 @@ enum Job {
         oneshot::Sender<Result<u64, KerberosStoreError>>,
     ),
     Marks(oneshot::Sender<Result<Vec<String>, KerberosStoreError>>),
+    Devices(oneshot::Sender<DeviceRecords>),
     Shutdown(oneshot::Sender<()>),
 }
 
@@ -184,6 +188,14 @@ impl KerberosStore for CommitterStore {
         let (tx, rx) = oneshot::channel();
         self.tx
             .blocking_send(Job::Marks(tx))
+            .map_err(|_| stopped())?;
+        rx.blocking_recv().map_err(|_| stopped())?
+    }
+
+    fn device_records(&self) -> Result<Vec<(String, Option<u32>)>, KerberosStoreError> {
+        let (tx, rx) = oneshot::channel();
+        self.tx
+            .blocking_send(Job::Devices(tx))
             .map_err(|_| stopped())?;
         rx.blocking_recv().map_err(|_| stopped())?
     }
@@ -443,6 +455,18 @@ async fn run(
             }
             Incoming::Job(Job::Marks(reply)) => {
                 let _ = reply.send(read_marks(&pool, timings.step).await);
+            }
+            Incoming::Job(Job::Devices(reply)) => {
+                let read = within(
+                    timings.step,
+                    || KerberosStoreError::Failed(late(timings.step)),
+                    async {
+                        device_records(&pool)
+                            .await
+                            .map_err(|err| KerberosStoreError::Failed(err.to_string()))
+                    },
+                );
+                let _ = reply.send(read.await);
             }
             Incoming::Job(Job::Shutdown(reply)) => {
                 clear_held(&pool, &phase, timings.step).await;
@@ -759,6 +783,9 @@ async fn write_host_rows(
             }
             HostRow::ClearDeleteMark(name) => {
                 clear_delete_mark(txn, name).await.map_err(row_failed)?;
+            }
+            HostRow::Device { name, change } => {
+                write_device(txn, name, change).await.map_err(row_failed)?;
             }
         }
     }

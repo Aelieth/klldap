@@ -2,8 +2,9 @@ use crate::seam::{Host, committing};
 use krb5_crypto::{EncryptionType, KeySalt};
 use krb5_kdc::{Error as StoreError, PrincipalRead, PrincipalStore, TL_LAST_PWD_CHANGE, TlData};
 use krb5_types::PrincipalName;
+use lldap_domain_handlers::kerberos::device_parts;
 use std::time::{SystemTime, UNIX_EPOCH};
-use tracing::info;
+use tracing::{info, warn};
 
 fn services(realm: &str) -> [PrincipalName; 3] {
     [
@@ -53,8 +54,17 @@ pub(crate) fn purge_old_keys(
     actor: &str,
     host: &dyn Host,
 ) -> Result<usize, StoreError> {
+    let devices = host.device_records().unwrap_or_else(|e| {
+        warn!("The device records were not read; their old keys wait for the next hour: {e}");
+        Vec::new()
+    });
+    let devices = devices.iter().filter_map(|(row, issued)| {
+        let (name, in_realm) = krb5_types::principal_from_unparsed(row, realm).ok()?;
+        (in_realm == realm && device_parts(row, realm).is_ok()).then_some((name, Some((*issued)?)))
+    });
     let mut due = Vec::new();
-    for name in services(realm) {
+    let services = services(realm).into_iter().map(|name| (name, None));
+    for (name, issued) in services.chain(devices) {
         let Some(principal) = store.fetch_name(&name)? else {
             continue;
         };
@@ -64,7 +74,8 @@ pub(crate) fn purge_old_keys(
             continue;
         };
         let older = principal.key_slots().iter().any(|slot| slot.kvno() < top);
-        if older && now.saturating_sub(u64::from(changed)) >= grace {
+        let issued_here = issued.is_none_or(|issued| issued == top);
+        if older && issued_here && now.saturating_sub(u64::from(changed)) >= grace {
             due.push((name, top));
         }
     }

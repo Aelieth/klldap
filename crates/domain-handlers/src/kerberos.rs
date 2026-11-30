@@ -111,6 +111,134 @@ pub fn validate_keytab_hostname(hostname: &str) -> Result<(), String> {
     Ok(())
 }
 
+const REALM_SERVICES: &[&str] = &["k", "krbtgt", "kadmin", "kiprop", "wellknown"];
+const RESERVED_HOSTS: &[&str] = &["admin", "changepw", "history"];
+pub const NOT_A_DEVICE: &str =
+    "is not a device's name: a device is host/<host name> or <service>/<host name>";
+
+/// A device is `service/host` in this realm, the service of letters, digits, `-` and `_`.
+pub fn device_parts<'a>(name: &'a str, realm: &str) -> Result<(&'a str, &'a str), String> {
+    let refused = || format!("{name} {NOT_A_DEVICE}");
+    let principal = match name.rsplit_once('@') {
+        Some((principal, in_realm)) if in_realm == realm => principal,
+        Some(_) => return Err(refused()),
+        None => name,
+    };
+    let (service, host) = principal.split_once('/').ok_or_else(refused)?;
+    let service_ok = !service.is_empty()
+        && service.len() <= 64
+        && service
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        && !REALM_SERVICES
+            .iter()
+            .chain(&["admin"])
+            .any(|reserved| service.eq_ignore_ascii_case(reserved));
+    let host_ok = validate_keytab_hostname(host).is_ok()
+        && !RESERVED_HOSTS
+            .iter()
+            .any(|reserved| host.eq_ignore_ascii_case(reserved));
+    match service_ok && host_ok {
+        true => Ok((service, host)),
+        false => Err(refused()),
+    }
+}
+
+/// `name@realm`, as the store and the `kerberos_principals` table write a principal.
+pub fn device_principal(service: &str, host: &str, realm: &str) -> String {
+    format!("{service}/{host}@{realm}")
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PrincipalClass {
+    User,
+    Device,
+    AdminName,
+    Realm,
+    Alias,
+    Other,
+}
+
+pub fn principal_class(name: &str, realm: &str, user: bool, alias: bool) -> PrincipalClass {
+    let local = name
+        .strip_suffix(realm)
+        .and_then(|rest| rest.strip_suffix('@'))
+        .unwrap_or(name);
+    let parts: Vec<&str> = local.split('/').collect();
+    let realm_name = local == "K/M"
+        || (parts.len() > 1
+            && REALM_SERVICES
+                .iter()
+                .any(|service| parts[0].eq_ignore_ascii_case(service)));
+    if alias {
+        PrincipalClass::Alias
+    } else if user {
+        PrincipalClass::User
+    } else if realm_name {
+        PrincipalClass::Realm
+    } else if parts.len() == 2 && parts[1] == "admin" {
+        PrincipalClass::AdminName
+    } else if device_parts(name, realm).is_ok() {
+        PrincipalClass::Device
+    } else {
+        PrincipalClass::Other
+    }
+}
+
+/// A device's keytab, made by a create or a rotate: handed to the admin once, never stored.
+pub struct IssuedKeytab {
+    pub principal: String,
+    pub kvno: u32,
+    pub enctypes: Vec<String>,
+    pub keytab: lldap_auth::zeroize::Zeroizing<Vec<u8>>,
+}
+
+/// What `kerberos_devices` records of a device, written in the commit that changes it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DeviceChange {
+    Made {
+        note: Option<String>,
+        by: String,
+        at: Timestamp,
+    },
+    Issued {
+        kvno: u32,
+        by: String,
+        at: Timestamp,
+        purpose: Option<String>,
+    },
+    Note(Option<String>),
+    Gone,
+}
+
+pub const KEYCLOAK_PURPOSE: &str = "keycloak";
+
+/// A principal as the `kerberos_principals` table's clear columns show it, any server, any state.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PrincipalListing {
+    pub name: String,
+    pub user_id: Option<String>,
+    pub has_keys: bool,
+    pub disabled: bool,
+    pub kvno: i64,
+    pub expiration: Option<chrono::NaiveDateTime>,
+    pub policy: Option<String>,
+    pub modified_date: chrono::NaiveDateTime,
+    pub alias_target: Option<String>,
+    pub device: Option<DeviceRecord>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DeviceRecord {
+    pub note: Option<String>,
+    pub created_by: Option<String>,
+    pub created_at: Option<chrono::NaiveDateTime>,
+    pub issued_kvno: Option<i64>,
+    pub issued_at: Option<chrono::NaiveDateTime>,
+    pub issued_by: Option<String>,
+    pub purpose: Option<String>,
+}
+
 #[async_trait]
 pub trait KerberosSync: Send + Sync {
     /// Whether the KDC has been reachable at least once since the process started.
@@ -170,6 +298,42 @@ pub trait KerberosSync: Send + Sync {
     async fn delete_principal(&self, user: &UserId) -> Result<(), String>;
     async fn set_principal_enabled(&self, user: &UserId, enabled: bool) -> Result<(), String>;
     async fn export_keytab_for_keycloak(&self, hostname: &str) -> Result<String, String>;
+    /// The realm's settings for the Kerberos page; None: no realm runs here.
+    fn facts(&self) -> Option<KerberosFacts> {
+        None
+    }
+    async fn create_device(
+        &self,
+        _service: &str,
+        _host: &str,
+        _note: Option<&str>,
+    ) -> Result<IssuedKeytab, String> {
+        Err(NOT_REGISTERED.to_owned())
+    }
+    /// `keep_old`: the old key version stays until tickets made with it run out.
+    async fn rotate_device(&self, _name: &str, _keep_old: bool) -> Result<IssuedKeytab, String> {
+        Err(NOT_REGISTERED.to_owned())
+    }
+    async fn set_device_enabled(&self, _name: &str, _enabled: bool) -> Result<(), String> {
+        Err(NOT_REGISTERED.to_owned())
+    }
+    async fn set_device_note(&self, _name: &str, _note: Option<&str>) -> Result<(), String> {
+        Err(NOT_REGISTERED.to_owned())
+    }
+    async fn delete_device(&self, _name: &str) -> Result<(), String> {
+        Err(NOT_REGISTERED.to_owned())
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct KerberosFacts {
+    pub kdc_listen: Vec<String>,
+    pub kadmin_listen: Vec<String>,
+    pub enctypes: Vec<String>,
+    pub ticket_lifetime: u64,
+    pub renew_lifetime: u64,
+    /// Whether `kerberos_options.kadmin_acl` names a file beside the built-in admin line.
+    pub admin_rights_file: bool,
 }
 
 const NOT_REGISTERED: &str = "Kerberos backend not registered";
@@ -236,6 +400,10 @@ pub enum HostRow {
     },
     /// The delete mark of this principal name goes, in the commit that removes the principal.
     ClearDeleteMark(String),
+    Device {
+        name: String,
+        change: DeviceChange,
+    },
 }
 
 pub type UserOf = Arc<dyn Fn(&str) -> Option<UserId> + Send + Sync>;
@@ -280,6 +448,12 @@ impl HostRow {
             Self::Membership { user, group, .. } => format!("remove {user} from group {}", group.0),
             Self::Unlock { user, .. } => format!("unlock {user}"),
             Self::ClearDeleteMark(name) => format!("clear the delete mark of {name}"),
+            Self::Device { name, change } => match change {
+                DeviceChange::Made { .. } => format!("device {name} made"),
+                DeviceChange::Issued { kvno, .. } => format!("device {name} issued key {kvno}"),
+                DeviceChange::Note(_) => format!("device {name} note"),
+                DeviceChange::Gone => format!("device {name} gone"),
+            },
         }
     }
 }
@@ -514,6 +688,26 @@ impl KerberosSync for DegradedKerberos {
     async fn export_keytab_for_keycloak(&self, _: &str) -> Result<String, String> {
         Err(self.cause.clone())
     }
+    async fn create_device(
+        &self,
+        _: &str,
+        _: &str,
+        _: Option<&str>,
+    ) -> Result<IssuedKeytab, String> {
+        Err(self.cause.clone())
+    }
+    async fn rotate_device(&self, _: &str, _: bool) -> Result<IssuedKeytab, String> {
+        Err(self.cause.clone())
+    }
+    async fn set_device_enabled(&self, _: &str, _: bool) -> Result<(), String> {
+        Err(self.cause.clone())
+    }
+    async fn set_device_note(&self, _: &str, _: Option<&str>) -> Result<(), String> {
+        Err(self.cause.clone())
+    }
+    async fn delete_device(&self, _: &str) -> Result<(), String> {
+        Err(self.cause.clone())
+    }
 }
 
 // Process-global so ldap/sql call sites stay one-liners; tests that install a
@@ -692,6 +886,10 @@ pub trait KerberosStore: Send + Sync {
     /// The principal names a delete left while the realm was closed, read outside any transaction.
     fn delete_marks(&self) -> Result<Vec<String>, KerberosStoreError> {
         Err(KerberosStoreError::NotReady(NO_HOST_ROWS.to_owned()))
+    }
+    /// Each `kerberos_devices` row's name and issued key version; none without directory rows.
+    fn device_records(&self) -> Result<Vec<(String, Option<u32>)>, KerberosStoreError> {
+        Ok(Vec::new())
     }
     /// Whether this server holds the realm's row, answered once its look for another holder has
     /// ended; false: the database has no realm row to hold.
@@ -1759,6 +1957,84 @@ mod tests {
                 validate_keytab_hostname(host).is_err(),
                 "expected {host:?} to be rejected"
             );
+        }
+    }
+
+    #[test]
+    fn test_device_parts() {
+        let realm = "EXAMPLE.COM";
+        for (name, parts) in [
+            ("host/nas.example.com", ("host", "nas.example.com")),
+            (
+                "nfs/nas.example.com@EXAMPLE.COM",
+                ("nfs", "nas.example.com"),
+            ),
+            ("HTTP/wiki.example.com", ("HTTP", "wiki.example.com")),
+            ("my_svc-2/192.0.2.10", ("my_svc-2", "192.0.2.10")),
+            ("host/keycloak", ("host", "keycloak")),
+        ] {
+            assert_eq!(device_parts(name, realm), Ok(parts), "{name}");
+        }
+        for name in [
+            "",
+            "alice",
+            "alice@EXAMPLE.COM",
+            "K/M",
+            "k/M",
+            "krbtgt/EXAMPLE.COM",
+            "KRBTGT/EXAMPLE.COM",
+            "kadmin/admin",
+            "kadmin/changepw",
+            "kadmin/history",
+            "kadmin/nas.example.com",
+            "kiprop/nas.example.com",
+            "WELLKNOWN/ANONYMOUS",
+            "wellknown/anonymous",
+            "admin/admin",
+            "Admin/nas.example.com",
+            "alice/admin",
+            "host/admin",
+            "host/ChangePW",
+            "host/history",
+            "host/nas.example.com/extra",
+            "host/nas.example.com@OTHER.COM",
+            "host/nas.example.com@EXAMPLE.COM@EXAMPLE.COM",
+            "host/",
+            "/nas.example.com",
+            "ho st/nas.example.com",
+            "ho\\/st/nas.example.com",
+            "host/nas\\@x",
+            "host/nas.example.com\n",
+            "host/-nas.example.com",
+            "ser.vice/nas.example.com",
+        ] {
+            assert!(
+                device_parts(name, realm).is_err(),
+                "expected {name:?} to be refused"
+            );
+        }
+    }
+
+    #[test]
+    fn test_principal_class() {
+        use PrincipalClass::*;
+        let realm = "EXAMPLE.COM";
+        for (name, user, alias, class) in [
+            ("alice@EXAMPLE.COM", true, false, User),
+            ("host/nas.example.com@EXAMPLE.COM", false, false, Device),
+            ("host/nas.example.com@EXAMPLE.COM", false, true, Alias),
+            ("bob/admin@EXAMPLE.COM", false, false, AdminName),
+            ("admin/admin@EXAMPLE.COM", false, false, AdminName),
+            ("K/M@EXAMPLE.COM", false, false, Realm),
+            ("krbtgt/EXAMPLE.COM@EXAMPLE.COM", false, false, Realm),
+            ("kadmin/admin@EXAMPLE.COM", false, false, Realm),
+            ("kadmin/history@EXAMPLE.COM", false, false, Realm),
+            ("kiprop/kdc.example.com@EXAMPLE.COM", false, false, Realm),
+            ("WELLKNOWN/ANONYMOUS@EXAMPLE.COM", false, false, Realm),
+            ("orphan@EXAMPLE.COM", false, false, Other),
+            ("a/b/c@EXAMPLE.COM", false, false, Other),
+        ] {
+            assert_eq!(principal_class(name, realm, user, alias), class, "{name}");
         }
     }
 }

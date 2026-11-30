@@ -63,6 +63,10 @@ pub enum GraphQLLogKind {
     AccountUnlock,
     AccountReenable,
     SignInFlood,
+    ComputerCreate,
+    ComputerUpdate,
+    ComputerDelete,
+    KeytabRotate,
 }
 
 #[derive(

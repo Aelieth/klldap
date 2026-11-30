@@ -1,6 +1,7 @@
 pub mod attribute;
 pub mod filters;
 pub mod group;
+pub mod kerberos;
 pub mod logs;
 pub mod policy;
 pub mod schema;
@@ -51,6 +52,7 @@ pub struct Query<Handler: FullHandler + OpaqueHandler> {
 #[derive(GraphQLObject)]
 pub struct KerberosInfo {
     pub enabled: bool,
+    pub realm: String,
     /// The realm's state, in the words of /health.
     pub state: String,
     /// Why the realm is in that state, in full; answered to admins only.
@@ -233,9 +235,31 @@ impl<Handler: FullHandler + OpaqueHandler> Query<Handler> {
         let admin = context.get_admin_handler().is_some();
         Ok(KerberosInfo {
             enabled: kerberos_backend().enabled(),
+            realm: kerberos_backend().realm().to_owned(),
             state: health.word().to_owned(),
             cause: health.cause().filter(|_| admin).map(str::to_owned),
         })
+    }
+
+    async fn kerberos_overview(
+        context: &Context<Handler>,
+    ) -> FieldResult<kerberos::KerberosOverview> {
+        kerberos::kerberos_overview(context).await
+    }
+
+    /// The principals of one class, or of every class when `class` is null.
+    async fn kerberos_principals(
+        context: &Context<Handler>,
+        class: Option<kerberos::GraphQLPrincipalClass>,
+    ) -> FieldResult<Vec<kerberos::KerberosPrincipal>> {
+        kerberos::kerberos_principals(context, class).await
+    }
+
+    async fn kerberos_device(
+        context: &Context<Handler>,
+        name: String,
+    ) -> FieldResult<Option<kerberos::KerberosPrincipal>> {
+        kerberos::kerberos_device(context, name).await
     }
 
     async fn keycloak_suggested_config(

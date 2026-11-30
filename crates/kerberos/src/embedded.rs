@@ -21,9 +21,10 @@ use lldap_domain::types::UserId;
 use lldap_domain_handlers::enforcement::{CommitFollower, touched_users};
 use lldap_domain_handlers::kdc_code::{CODE_KEY, CODE_OFFER};
 use lldap_domain_handlers::kerberos::{
-    CommitError, Held, HostRow, KerberosSync, PasswordCommit, SYNC_CHANGED, SyncedStatus,
-    UNREAD_AFTER_COMMIT, USER_GONE as NO_USER_ROW, UserChange, UserStep,
-    validate_kerberos_username, validate_keytab_hostname,
+    CommitError, DeviceChange, Held, HostRow, IssuedKeytab, KEYCLOAK_PURPOSE, KerberosFacts,
+    KerberosSync, PasswordCommit, SYNC_CHANGED, SyncedStatus, UNREAD_AFTER_COMMIT,
+    USER_GONE as NO_USER_ROW, UserChange, UserStep, validate_kerberos_username,
+    validate_keytab_hostname,
 };
 use lldap_domain_handlers::logging::{
     self, LogKind, current_request, record, record_outcome, with_request_sync,
@@ -43,6 +44,8 @@ use std::time::Duration;
 use tokio::sync::{Mutex, mpsc};
 use tracing::{Span, debug, error, info, warn};
 use zeroize::Zeroizing;
+
+mod devices;
 
 const KADMIND_START: Duration = Duration::from_secs(10);
 const WRITE_WAIT: Duration = Duration::from_secs(10);
@@ -130,6 +133,7 @@ pub struct EmbeddedKerberos {
     writes: Arc<Mutex<()>>,
     write_wait: Duration,
     follower: OnceLock<Arc<dyn CommitFollower>>,
+    facts: KerberosFacts,
 }
 
 /// The KDC and kadmind threads. A thread that stops on its own stops the other one and
@@ -240,6 +244,18 @@ impl EmbeddedKerberos {
             writes: Arc::new(Mutex::new(())),
             write_wait: WRITE_WAIT,
             follower: OnceLock::new(),
+            facts: KerberosFacts {
+                kdc_listen: vec![format!("{}:{}", settings.kdc_host, settings.kdc_port)],
+                kadmin_listen: vec![format!("{}:{}", settings.kadmin_host, settings.kadmin_port)],
+                enctypes: settings
+                    .supported_enctypes
+                    .iter()
+                    .map(|e| e.to_mit_name().to_owned())
+                    .collect(),
+                ticket_lifetime: settings.ticket_lifetime,
+                renew_lifetime: settings.renew_lifetime,
+                admin_rights_file: settings.kadmin_acl.is_some(),
+            },
         };
         engine.host.follow_with(engine.follow());
         engine
@@ -708,6 +724,29 @@ impl KerberosSync for EmbeddedKerberos {
         )
         .await
     }
+    fn facts(&self) -> Option<KerberosFacts> {
+        Some(self.facts.clone())
+    }
+    async fn create_device(
+        &self,
+        service: &str,
+        host: &str,
+        note: Option<&str>,
+    ) -> Result<IssuedKeytab, String> {
+        self.make_device(service, host, note).await
+    }
+    async fn rotate_device(&self, name: &str, keep_old: bool) -> Result<IssuedKeytab, String> {
+        self.rotate_device_keys(name, keep_old).await
+    }
+    async fn set_device_enabled(&self, name: &str, enabled: bool) -> Result<(), String> {
+        self.device_enabled(name, enabled).await
+    }
+    async fn set_device_note(&self, name: &str, note: Option<&str>) -> Result<(), String> {
+        self.device_note(name, note).await
+    }
+    async fn delete_device(&self, name: &str) -> Result<(), String> {
+        self.remove_device(name).await
+    }
     async fn export_keytab_for_keycloak(&self, hostname: &str) -> Result<String, String> {
         let host = match hostname.trim() {
             "" | "keycloak" => format!("keycloak.{}", self.domain),
@@ -723,12 +762,20 @@ impl KerberosSync for EmbeddedKerberos {
             &host,
             "keycloak",
             move || {
-                let keytab = in_change(&own, |s| {
+                let keytab = devices::in_change_rows(&own, |s| {
                     if s.fetch_name(&name)?.is_none() {
                         s.insert_new_randkey(&name, &own.realm, &etypes, &own.actor)?;
                     }
                     s.chrand_etypes_keepold_in(&name, &own.realm, &etypes, 0, &own.actor)?;
-                    s.export_keytab_local(&name)
+                    let keytab = s.export_keytab_local(&name)?;
+                    let change = DeviceChange::Issued {
+                        kvno: keytab.entries.iter().map(|e| e.kvno).max().unwrap_or(0),
+                        by: devices::by(),
+                        at: lldap_domain_handlers::instant::Timestamp::now(),
+                        purpose: Some(KEYCLOAK_PURPOSE.to_owned()),
+                    };
+                    let name = name.components_joined_lossy();
+                    Ok((keytab, vec![HostRow::Device { name, change }]))
                 })
                 .map_err(|e| anyhow!("while rotating the Keycloak service key: {e}"))?;
                 if let Some(dir) = path.parent() {
@@ -1937,6 +1984,7 @@ pub(crate) mod tests {
         logged: std::sync::Mutex<Vec<logging::LogEvent>>,
         marks: std::sync::Mutex<Vec<String>>,
         marks_unread: AtomicBool,
+        pub(crate) devices: std::sync::Mutex<Vec<(String, Option<u32>)>>,
     }
 
     /// The realm's first commit, once: refused, or written with its answer lost.
@@ -2097,6 +2145,22 @@ pub(crate) mod tests {
                     HostRow::ClearDeleteMark(name) => {
                         self.marks.lock().unwrap().retain(|mark| mark != name);
                     }
+                    HostRow::Device { name, change } => {
+                        let mut devices = self.devices.lock().unwrap();
+                        let kept = devices
+                            .iter()
+                            .find(|(device, _)| device == name)
+                            .map(|d| d.1);
+                        devices.retain(|(device, _)| device != name);
+                        match change {
+                            DeviceChange::Gone => {}
+                            DeviceChange::Made { .. } => devices.push((name.clone(), None)),
+                            DeviceChange::Issued { kvno, .. } => {
+                                devices.push((name.clone(), Some(*kvno)));
+                            }
+                            DeviceChange::Note(_) => devices.push((name.clone(), kept.flatten())),
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -2153,6 +2217,10 @@ pub(crate) mod tests {
             let sync = self.sync.lock().unwrap();
             let present = users.iter().filter(|u| sync.contains_key(u.as_str()));
             Ok(present.cloned().collect())
+        }
+
+        fn device_records(&self) -> Result<Vec<(String, Option<u32>)>, KerberosStoreError> {
+            Ok(self.devices.lock().unwrap().clone())
         }
 
         fn delete_marks(&self) -> Result<Vec<String>, KerberosStoreError> {

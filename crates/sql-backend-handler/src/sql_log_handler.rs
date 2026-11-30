@@ -1320,7 +1320,7 @@ mod tests {
             .unwrap();
         model::Logs::insert(model::logs::ActiveModel {
             timestamp: ActiveValue::Set(chrono::Utc::now().naive_utc()),
-            kind: ActiveValue::Set("computer_create".to_owned()),
+            kind: ActiveValue::Set("kind_from_a_later_version".to_owned()),
             success: ActiveValue::Set(true),
             protocol: ActiveValue::Set("graphql".to_owned()),
             ..Default::default()
@@ -2711,7 +2711,7 @@ mod tests {
             .unwrap();
         model::Logs::insert(model::logs::ActiveModel {
             timestamp: ActiveValue::Set(to_naive(at(3, 12, 0))),
-            kind: ActiveValue::Set("computer_create".to_owned()),
+            kind: ActiveValue::Set("kind_from_a_later_version".to_owned()),
             success: ActiveValue::Set(true),
             protocol: ActiveValue::Set("graphql".to_owned()),
             ..Default::default()

@@ -13,7 +13,8 @@ use lldap_domain::types::UserId;
 use lldap_domain_handlers::handler::PolicyBackendHandler;
 use lldap_domain_handlers::instant::Timestamp;
 use lldap_domain_handlers::kerberos::{
-    self as directory, AliasOnto, DIRECTORY_TARGET, DIRECTORY_USER, HostRow, SyncedStatus,
+    self as directory, AliasOnto, DIRECTORY_TARGET, DIRECTORY_USER, DeviceChange, HostRow,
+    SyncedStatus, device_parts,
 };
 use lldap_domain_handlers::lockout::{UNLOCKED_BY_KADMIN, lock_clock, lockout};
 use lldap_domain_handlers::logging::{self, LogKind};
@@ -156,6 +157,11 @@ pub(crate) trait Host: KerberosStore {
     fn synced_statuses(&self) -> Result<Vec<(UserId, SyncedStatus)>, KerberosStoreError>;
     fn directory_users(&self, users: &[UserId]) -> Result<Vec<UserId>, KerberosStoreError>;
     fn delete_marks(&self) -> Result<Vec<String>, KerberosStoreError>;
+    /// Each device record's row name and the key version last issued here; none where the
+    /// host keeps no directory rows.
+    fn device_records(&self) -> Result<Vec<(String, Option<u32>)>, KerberosStoreError> {
+        Ok(Vec::new())
+    }
     /// Until the start pass has committed, only the bootstrap may come from outside.
     fn start_pass_committed(&self);
     fn fill_alias_targets(&self, rows: &[(String, String)]) -> Result<u64, KerberosStoreError>;
@@ -463,6 +469,37 @@ fn self_service(caller: &Caller) -> bool {
     )
 }
 
+/// A kadmin client's create, delete or re-key of a device: the page's log row, in its commit.
+fn kadmin_device_rows(change: &HostChange, realm: &str) -> Vec<HostRow> {
+    let kind = match change.intent.operation {
+        Operation::Create => LogKind::ComputerCreate,
+        Operation::Delete => LogKind::ComputerDelete,
+        Operation::Randkey | Operation::SetKey | Operation::ChangePassword => LogKind::KeytabRotate,
+        _ => return Vec::new(),
+    };
+    let by = client(&change.intent.caller);
+    let detail = format!("kadmin {} by {by}", operation_name(change.intent.operation));
+    let shaped = |row: &&RowChange| match kind {
+        LogKind::ComputerCreate => row.before.is_none() && row.after.is_some(),
+        LogKind::ComputerDelete => row.before.is_some() && row.after.is_none(),
+        _ => row.before.is_some() && row.after.is_some(),
+    };
+    let mut rows = Vec::new();
+    for row in change.rows.iter().filter(shaped) {
+        let name = row_name(row.id.clone(), realm);
+        if device_parts(&name, realm).is_err() {
+            continue;
+        }
+        let event = logging::kadmin_event(by, kind, Some(&name), true, Some(&detail));
+        rows.push(HostRow::Log(event));
+        if kind == LogKind::ComputerDelete {
+            let change = DeviceChange::Gone;
+            rows.push(HostRow::Device { name, change });
+        }
+    }
+    rows
+}
+
 fn operation_name(operation: Operation) -> &'static str {
     match operation {
         Operation::Create => "create",
@@ -747,6 +784,10 @@ impl Host for SqlRealm {
         self.store.delete_marks().map_err(store_error)
     }
 
+    fn device_records(&self) -> Result<Vec<(String, Option<u32>)>, KerberosStoreError> {
+        self.store.device_records().map_err(store_error)
+    }
+
     fn start_pass_committed(&self) {
         self.started.store(true, Ordering::Release);
     }
@@ -899,7 +940,7 @@ impl SqlRealm {
         onto: &[Named],
     ) -> Result<(), KerberosStoreError> {
         let new_users = users_of(new);
-        let mut rows = Vec::new();
+        let mut rows = kadmin_device_rows(&change, &self.realm);
         if !onto.is_empty() {
             rows.push(HostRow::NoAliasOnto(self.alias_onto(onto)));
         }
@@ -5473,6 +5514,9 @@ mod tests {
                 &moved,
             ),
         ];
+        let device_kinds = ["computer_create", "keytab_rotate", "computer_delete"];
+        let device_rows = || device_kinds.map(|kind| details(&pool, &runtime, kind));
+        let before = device_rows();
         let (mut got, mut want) = (Vec::new(), Vec::new());
         for ((label, operation, requested, fill, edit, _), peek) in &control {
             let intent = intent_of(*operation, kadmin(false), requested, fill);
@@ -5484,6 +5528,38 @@ mod tests {
             (got, record() == stored),
             (want, true),
             "a service principal: MIT's"
+        );
+        let (device, admin_name) = (name("host/dev.example.com"), name("carl/admin"));
+        for (requested, made) in [
+            ("host/dev.example.com", &device),
+            ("carl/admin", &admin_name),
+        ] {
+            let fill = |_: &mut WriteIntent| {};
+            let intent = intent_of(Operation::Create, kadmin(false), &[requested], &fill);
+            let edit =
+                |s: &mut PrincipalStore| s.insert_new_randkey(made, "EXAMPLE.COM", &[], ADMIN);
+            assert_eq!(kadmin_write(&store, true, intent, made, &edit), "written");
+        }
+        let by = |op: &str| format!("kadmin {op} by {ADMIN}");
+        let added = device_rows()
+            .iter()
+            .zip(&before)
+            .map(|(now, was)| now[was.len()..].to_vec())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            added,
+            [
+                vec![by("create")],
+                vec![
+                    by("randkey"),
+                    by("set_key"),
+                    by("change_password"),
+                    by("change_password")
+                ],
+                vec![by("delete")],
+            ],
+            "a device's create, re-keys and delete leave the page's rows; an x/admin name, a \
+             purge, a modify, a string, an alias and a rename leave none"
         );
 
         sql(
@@ -6518,6 +6594,7 @@ mod tests {
             ("admission_test.rs", include_str!("admission_test.rs")),
             ("boot.rs", include_str!("boot.rs")),
             ("embedded.rs", include_str!("embedded.rs")),
+            ("embedded/devices.rs", include_str!("embedded/devices.rs")),
             ("lib.rs", include_str!("lib.rs")),
             ("migrate.rs", include_str!("migrate.rs")),
             ("otp.rs", include_str!("otp.rs")),

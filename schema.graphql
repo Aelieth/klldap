@@ -57,6 +57,10 @@ enum LogKind {
   ACCOUNT_UNLOCK
   ACCOUNT_REENABLE
   SIGN_IN_FLOOD
+  COMPUTER_CREATE
+  COMPUTER_UPDATE
+  COMPUTER_DELETE
+  KEYTAB_ROTATE
 }
 
 enum LogProtocol {
@@ -81,6 +85,15 @@ enum PolicyValueKind {
   ENUM
   STRING
   STRING_LIST
+}
+
+enum PrincipalClass {
+  USER
+  DEVICE
+  ADMIN_NAME
+  REALM
+  ALIAS
+  OTHER
 }
 
 input AttributeValueInput {
@@ -315,12 +328,63 @@ type Group {
   users: [User!]!
 }
 
+"A device's keytab, answered once by the make or the rotate that issued it, never again."
+type IssuedKeytabResponse {
+  principal: String!
+  kvno: Int!
+  enctypes: [String!]!
+  keytabBase64: String!
+}
+
 type KerberosInfo {
   enabled: Boolean!
+  realm: String!
   "The realm's state, in the words of /health."
   state: String!
   "Why the realm is in that state, in full; answered to admins only."
   cause: String
+}
+
+type KerberosOverview {
+  enabled: Boolean!
+  realm: String!
+  state: String!
+  cause: String
+  holdsRealm: Boolean!
+  kdcListen: [String!]!
+  kadminListen: [String!]!
+  enctypes: [String!]!
+  ticketLifetimeSeconds: Float!
+  renewLifetimeSeconds: Float!
+  adminRightsFile: Boolean!
+  users: Int!
+  devices: Int!
+  adminNames: Int!
+  realmPrincipals: Int!
+  others: Int!
+}
+
+"A principal as the page lists it. Realm principals carry their name and dates only."
+type KerberosPrincipal {
+  name: String!
+  class: PrincipalClass!
+  service: String
+  host: String
+  userId: String
+  disabled: Boolean
+  kvno: Int
+  modifiedDate: DateTime!
+  expiration: DateTime
+  aliasTarget: String
+  note: String
+  createdBy: String
+  createdAt: DateTime
+  "The key version of the last keytab issued here; none: \"made outside this page\"."
+  issuedKvno: Int
+  issuedAt: DateTime
+  issuedBy: String
+  "The Federation page's Keycloak export owns this principal's keys."
+  keycloak: Boolean!
 }
 
 type KeycloakConfigResponse {
@@ -418,6 +482,13 @@ type Mutation {
   deleteUserObjectClass(name: String!): Success!
   deleteGroupObjectClass(name: String!): Success!
   exportKeytabForKeycloak(hostname: String!): ExportKeytabForKeycloakResponse!
+  "Makes `service/host` with random keys; the answer carries its keytab, once."
+  createKerberosDevice(service: String!, host: String!, note: String): IssuedKeytabResponse!
+  "`keep_old`: the old key version stays until tickets made with it run out."
+  rotateKerberosDeviceKeys(name: String!, keepOld: Boolean!): IssuedKeytabResponse!
+  setKerberosDeviceEnabled(name: String!, enabled: Boolean!): Success!
+  setKerberosDeviceNote(name: String!, note: String): Success!
+  deleteKerberosDevice(name: String!, confirmName: String!): Success!
   testKeycloakConnection(input: TestKeycloakConnectionInput!): TestKeycloakConnectionResponse!
   saveKeycloakConfig(input: SaveKeycloakConfigInput!): SaveKeycloakConfigResponse!
   pushRealmToKeycloak(input: PushRealmToKeycloakInput!): PushRealmResponse!
@@ -509,6 +580,10 @@ type Query {
   group(groupId: Int!): Group!
   schema: Schema!
   kerberosInfo: KerberosInfo!
+  kerberosOverview: KerberosOverview!
+  "The principals of one class, or of every class when `class` is null."
+  kerberosPrincipals(class: PrincipalClass): [KerberosPrincipal!]!
+  kerberosDevice(name: String!): KerberosPrincipal
   keycloakSuggestedConfig: KeycloakSuggestedConfig!
   keycloakConfig: KeycloakConfigResponse!
   listOus: [String!]!

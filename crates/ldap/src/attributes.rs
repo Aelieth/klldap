@@ -261,10 +261,9 @@ pub fn get_user_attribute(
                 }
             }
             s if s.eq_ignore_ascii_case("sudohost") => {
-                if groups.is_some_and(|gs| {
-                    gs.iter()
-                        .any(|g| g.display_name.as_str() == "lldap_sudohost")
-                }) {
+                if groups
+                    .is_some_and(|gs| gs.iter().any(|g| g.display_name == "lldap_sudohost".into()))
+                {
                     vec![b"ALL".to_vec()]
                 } else {
                     return None;
@@ -755,7 +754,7 @@ mod tests {
     }
 
     #[test]
-    fn test_login_disabled_follows_the_disabled_group_in_any_case() {
+    fn test_the_built_in_group_attributes_follow_their_group_in_any_case() {
         let epoch = chrono::Utc.timestamp_opt(0, 0).unwrap().naive_utc();
         let member_of = |name: &str| GroupDetails {
             group_id: lldap_domain::types::GroupId(7),
@@ -765,23 +764,28 @@ mod tests {
             attributes: vec![],
             modified_date: epoch,
         };
+        let (disabled, sudo) = (Some(vec![b"TRUE".to_vec()]), Some(vec![b"ALL".to_vec()]));
         let rows = [
-            ("lldap_disabled", Some(vec![b"TRUE".to_vec()])),
-            ("LLDAP_Disabled", Some(vec![b"TRUE".to_vec()])),
-            ("LLDAP_DISABLED", Some(vec![b"TRUE".to_vec()])),
-            ("lldap_disabled_x", None),
+            ("loginDisabled", "lldap_disabled", disabled.clone()),
+            ("loginDisabled", "LLDAP_Disabled", disabled.clone()),
+            ("loginDisabled", "LLDAP_DISABLED", disabled),
+            ("loginDisabled", "lldap_disabled_x", None),
+            ("sudoHost", "lldap_sudohost", sudo.clone()),
+            ("sudoHost", "LLDAP_SudoHost", sudo.clone()),
+            ("sudoHost", "LLDAP_SUDOHOST", sudo),
+            ("sudoHost", "lldap_sudohost_x", None),
         ];
-        for (name, expected) in rows {
+        for (attribute, name, expected) in rows {
             let groups = [member_of(name)];
             let got = get_user_attribute(
                 &sample_user(),
-                &AttributeName::from("loginDisabled"),
+                &AttributeName::from(attribute),
                 "dc=example,dc=com",
                 Some(&groups[..]),
                 &[],
                 PublicSchema::shared(),
             );
-            assert_eq!(got, expected, "{name}");
+            assert_eq!(got, expected, "{attribute} for a member of {name}");
         }
     }
 

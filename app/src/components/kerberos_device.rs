@@ -1,0 +1,465 @@
+use crate::components::{
+    form::{static_value::StaticValue, submit::Submit},
+    kerberos_devices::{DeleteDevice, keytab_text},
+    kerberos_page::{DISABLED, KerberosHeading, KerberosTab, NOT_READY, hours, not_https_warning},
+    keytab_panel::{IssuedKeytab, KeytabPanel},
+    router::{AppRoute, Link},
+};
+use crate::infra::{
+    common_component::{CommonComponent, CommonComponentParts},
+    form_utils::input_value,
+    modal::ModalHandle,
+};
+use anyhow::{Error, Result};
+use graphql_client::GraphQLQuery;
+use yew::prelude::*;
+use yew_router::{prelude::History, scope_ext::RouterScopeExt};
+
+#[derive(GraphQLQuery)]
+#[graphql(
+    schema_path = "../schema.graphql",
+    query_path = "queries/get_kerberos_device.graphql",
+    response_derives = "Debug,Clone",
+    custom_scalars_module = "crate::infra::graphql"
+)]
+pub struct GetKerberosDevice;
+
+#[derive(GraphQLQuery)]
+#[graphql(
+    schema_path = "../schema.graphql",
+    query_path = "queries/rotate_kerberos_device_keys.graphql",
+    response_derives = "Debug",
+    custom_scalars_module = "crate::infra::graphql"
+)]
+pub struct RotateKerberosDeviceKeys;
+
+#[derive(GraphQLQuery)]
+#[graphql(
+    schema_path = "../schema.graphql",
+    query_path = "queries/set_kerberos_device_enabled.graphql",
+    response_derives = "Debug",
+    custom_scalars_module = "crate::infra::graphql"
+)]
+pub struct SetKerberosDeviceEnabled;
+
+#[derive(GraphQLQuery)]
+#[graphql(
+    schema_path = "../schema.graphql",
+    query_path = "queries/set_kerberos_device_note.graphql",
+    response_derives = "Debug",
+    custom_scalars_module = "crate::infra::graphql"
+)]
+pub struct SetKerberosDeviceNote;
+
+type Device = get_kerberos_device::GetKerberosDeviceKerberosDevice;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Rotate {
+    Now,
+    Routine,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Asking {
+    Rotate,
+    Suspend,
+}
+
+#[derive(Properties, PartialEq)]
+pub struct Props {
+    pub service: String,
+    pub host: String,
+}
+
+pub struct KerberosDeviceDetails {
+    common: CommonComponentParts<Self>,
+    modal: ModalHandle,
+    device: Option<Option<Device>>,
+    realm: String,
+    ready: bool,
+    disabled: bool,
+    lifetime: (f64, f64),
+    note: String,
+    asking: Asking,
+    rotate: Option<Rotate>,
+    issued: Option<IssuedKeytab>,
+    saved: Option<&'static str>,
+}
+
+pub enum Msg {
+    Loaded(Box<Result<get_kerberos_device::ResponseData>>),
+    Note(String),
+    SaveNote,
+    NoteSaved(Result<set_kerberos_device_note::ResponseData>),
+    ToggleClicked,
+    Choose(Rotate),
+    RotateClicked,
+    Confirm,
+    Dismiss,
+    Rotated(Result<rotate_kerberos_device_keys::ResponseData>),
+    Enabled(Result<set_kerberos_device_enabled::ResponseData>, bool),
+    Removed(String),
+    KeytabDone,
+    OnError(Error),
+}
+
+impl KerberosDeviceDetails {
+    fn name(ctx: &Context<Self>) -> String {
+        format!("{}/{}", ctx.props().service, ctx.props().host)
+    }
+
+    fn fetch(&mut self, ctx: &Context<Self>) {
+        self.common.call_graphql::<GetKerberosDevice, _>(
+            ctx,
+            get_kerberos_device::Variables {
+                name: Self::name(ctx),
+            },
+            |response| Msg::Loaded(Box::new(response)),
+            "Error trying to fetch the device",
+        );
+    }
+
+    fn set_enabled(&mut self, ctx: &Context<Self>, enabled: bool) {
+        self.common.call_graphql::<SetKerberosDeviceEnabled, _>(
+            ctx,
+            set_kerberos_device_enabled::Variables {
+                name: Self::name(ctx),
+                enabled,
+            },
+            move |response| Msg::Enabled(response, enabled),
+            "Error trying to change the device's status",
+        );
+    }
+}
+
+impl CommonComponent<KerberosDeviceDetails> for KerberosDeviceDetails {
+    fn handle_msg(&mut self, ctx: &Context<Self>, msg: Msg) -> Result<bool> {
+        match msg {
+            Msg::Loaded(response) => {
+                let data = (*response)?;
+                self.ready = data.kerberos_info.state == "ready";
+                self.disabled = data.kerberos_info.state == "disabled";
+                self.realm = data.kerberos_info.realm;
+                self.lifetime = (
+                    data.kerberos_overview.ticket_lifetime_seconds,
+                    data.kerberos_overview.renew_lifetime_seconds,
+                );
+                self.note = data
+                    .kerberos_device
+                    .as_ref()
+                    .and_then(|d| d.note.clone())
+                    .unwrap_or_default();
+                self.device = Some(data.kerberos_device);
+            }
+            Msg::Note(note) => {
+                self.note = note;
+                self.saved = None;
+            }
+            Msg::SaveNote => {
+                let note = Some(self.note.trim().to_owned()).filter(|note| !note.is_empty());
+                self.common.call_graphql::<SetKerberosDeviceNote, _>(
+                    ctx,
+                    set_kerberos_device_note::Variables {
+                        name: Self::name(ctx),
+                        note,
+                    },
+                    Msg::NoteSaved,
+                    "Error trying to save the note",
+                );
+            }
+            Msg::NoteSaved(response) => {
+                response?;
+                self.saved = Some("The note was saved.");
+            }
+            Msg::ToggleClicked => {
+                let suspended = self
+                    .device
+                    .as_ref()
+                    .and_then(|d| d.as_ref()?.disabled)
+                    .unwrap_or(false);
+                match suspended {
+                    true => self.set_enabled(ctx, true),
+                    false => {
+                        self.asking = Asking::Suspend;
+                        self.modal.show();
+                    }
+                }
+            }
+            Msg::RotateClicked => {
+                self.asking = Asking::Rotate;
+                self.rotate = None;
+                self.modal.show();
+            }
+            Msg::Choose(choice) => self.rotate = Some(choice),
+            Msg::Confirm => {
+                self.modal.hide();
+                match (self.asking, self.rotate) {
+                    (Asking::Suspend, _) => self.set_enabled(ctx, false),
+                    (Asking::Rotate, Some(choice)) => {
+                        self.common.call_graphql::<RotateKerberosDeviceKeys, _>(
+                            ctx,
+                            rotate_kerberos_device_keys::Variables {
+                                name: Self::name(ctx),
+                                keep_old: choice == Rotate::Routine,
+                            },
+                            Msg::Rotated,
+                            "Error trying to change the device's keys",
+                        );
+                    }
+                    (Asking::Rotate, None) => {}
+                }
+            }
+            Msg::Dismiss => self.modal.hide(),
+            Msg::Rotated(response) => {
+                let made = response?.rotate_kerberos_device_keys;
+                self.issued = Some(IssuedKeytab {
+                    principal: made.principal,
+                    kvno: made.kvno,
+                    enctypes: made.enctypes,
+                    keytab_base64: made.keytab_base64,
+                });
+            }
+            Msg::Enabled(response, enabled) => {
+                response?;
+                if let Some(Some(device)) = &mut self.device {
+                    device.disabled = Some(!enabled);
+                }
+            }
+            Msg::Removed(_) => {
+                if let Some(history) = ctx.link().history() {
+                    history.push(AppRoute::KerberosDevices);
+                }
+            }
+            Msg::KeytabDone => {
+                self.issued = None;
+                self.fetch(ctx);
+            }
+            Msg::OnError(e) => return Err(e),
+        }
+        Ok(true)
+    }
+
+    fn mut_common(&mut self) -> &mut CommonComponentParts<Self> {
+        &mut self.common
+    }
+}
+
+impl Component for KerberosDeviceDetails {
+    type Message = Msg;
+    type Properties = Props;
+
+    fn create(ctx: &Context<Self>) -> Self {
+        let mut page = Self {
+            common: CommonComponentParts::<Self>::create(),
+            modal: ModalHandle::new(),
+            device: None,
+            realm: String::new(),
+            ready: false,
+            disabled: false,
+            lifetime: (0.0, 0.0),
+            note: String::new(),
+            asking: Asking::Rotate,
+            rotate: None,
+            issued: None,
+            saved: None,
+        };
+        page.fetch(ctx);
+        page
+    }
+
+    fn changed(&mut self, ctx: &Context<Self>) -> bool {
+        self.device = None;
+        self.fetch(ctx);
+        true
+    }
+
+    fn rendered(&mut self, _: &Context<Self>, _: bool) {
+        self.modal.init_once();
+    }
+
+    fn update(&mut self, ctx: &Context<Self>, msg: Self::Message) -> bool {
+        CommonComponentParts::<Self>::update(self, ctx, msg)
+    }
+
+    fn view(&self, ctx: &Context<Self>) -> Html {
+        let body = match &self.device {
+            _ if self.disabled => html! { <p>{DISABLED}</p> },
+            None => html! { {"Loading..."} },
+            Some(None) => html! {
+              <div class="alert alert-danger">{format!("There is no principal {}.", Self::name(ctx))}</div>
+            },
+            Some(Some(device)) => self.view_device(ctx, device),
+        };
+        html! {
+          <div>
+            <KerberosHeading tab={KerberosTab::Devices} />
+            {body}
+            { match &self.common.error {
+                Some(e) => html! { <div class="alert alert-danger">{"Error: "}{e.to_string()}</div> },
+                None => html! {},
+            }}
+          </div>
+        }
+    }
+}
+
+impl KerberosDeviceDetails {
+    fn view_device(&self, ctx: &Context<Self>, device: &Device) -> Html {
+        let link = ctx.link();
+        let busy = self.common.is_task_running() || !self.ready;
+        let suspended = device.disabled == Some(true);
+        let (toggle_text, toggle_class) = match suspended {
+            true => ("✖️ Suspended", "btn btn-outline-secondary"),
+            false => ("🟢 Active", "btn btn-success"),
+        };
+        let issued = device.issued_kvno.map(|kvno| {
+            let at = device
+                .issued_at
+                .map(|at| at.naive_local().date().to_string())
+                .unwrap_or_default();
+            (kvno, at, device.issued_by.clone())
+        });
+        let kind = match device.service.as_deref() {
+            Some("host") | None => "host".to_owned(),
+            Some(service) => format!("service ({service})"),
+        };
+        let made = match (&device.created_at, &device.created_by) {
+            (Some(at), by) => format!(
+                "{}{}",
+                at.naive_local().date(),
+                by.as_ref()
+                    .map(|by| format!(" by {by}"))
+                    .unwrap_or_default()
+            ),
+            (None, _) => "outside this page".to_owned(),
+        };
+        let rotate = match device.keycloak {
+            true => html! {
+              <Link classes="btn btn-secondary me-2" to={AppRoute::Federation}>{"Open Federation"}</Link>
+            },
+            false => html! {
+              <button class="btn btn-secondary me-2" disabled={busy}
+                onclick={link.callback(|_| Msg::RotateClicked)}>
+                <i class="bi-arrow-repeat me-2"></i>{"Rotate keys"}
+              </button>
+            },
+        };
+        html! {
+          <>
+            <div class="d-flex flex-row-reverse mb-2">
+              <button class={toggle_class} disabled={busy}
+                onclick={link.callback(|_| Msg::ToggleClicked)}>{toggle_text}</button>
+            </div>
+            <h3>{&device.name}</h3>
+            { if self.ready { html! {} } else { html! { <div class="alert alert-warning">{NOT_READY}</div> } } }
+            <div class="d-flex flex-row-reverse mb-3">
+              <DeleteDevice
+                selected={vec![device.name.clone()]}
+                keycloak={if device.keycloak { vec![device.name.clone()] } else { Vec::new() }}
+                realm={self.realm.clone()}
+                disabled={!self.ready}
+                on_deleted={link.callback(Msg::Removed)}
+                on_error={link.callback(Msg::OnError)} />
+              {rotate}
+            </div>
+            { match &self.issued {
+                Some(keytab) => html! {
+                  <KeytabPanel keytab={keytab.clone()} on_done={link.callback(|_| Msg::KeytabDone)} />
+                },
+                None => html! {},
+            }}
+            <h5 class="fw-bold">{"Device details"}</h5>
+            <StaticValue label="Kind" id="device-kind">{kind}</StaticValue>
+            <StaticValue label="Key version" id="device-kvno">
+              {device.kvno.map(|k| k.to_string()).unwrap_or_default()}
+            </StaticValue>
+            <StaticValue label="Keytab" id="device-keytab">{keytab_text(device.kvno, issued, device.keycloak)}</StaticValue>
+            <StaticValue label="Made" id="device-made">{made}</StaticValue>
+            <StaticValue label="Changed" id="device-changed">{device.modified_date.naive_local().date()}</StaticValue>
+            <div class="row mb-3">
+              <label for="device-note" class="form-label col-4 col-form-label">{"Note:"}</label>
+              <div class="col-8">
+                <input id="device-note" class="form-control" type="text" autocomplete="off"
+                  value={self.note.clone()}
+                  oninput={link.callback(|e: InputEvent| Msg::Note(input_value(&e)))} />
+              </div>
+            </div>
+            <Submit disabled={busy} onclick={link.callback(|e: MouseEvent| { e.prevent_default(); Msg::SaveNote })} />
+            { match self.saved {
+                Some(text) => html! { <div class="alert alert-success mt-4">{text}</div> },
+                None => html! {},
+            }}
+            {self.view_modal(ctx)}
+          </>
+        }
+    }
+
+    fn view_modal(&self, ctx: &Context<Self>) -> Html {
+        let link = ctx.link();
+        let (title, body, ready) = match self.asking {
+            Asking::Suspend => (
+                "Suspend this device?",
+                html! {
+                  <p>
+                    {"The KDC issues nothing for or to the device until it is resumed; its keytab \
+                      stays valid. Tickets already issued run out on their own."}
+                  </p>
+                },
+                true,
+            ),
+            Asking::Rotate => {
+                let (life, renew) = (hours(self.lifetime.0), hours(self.lifetime.1));
+                let choice = |id: &'static str, value: Rotate, text: String| {
+                    html! {
+                      <div class="form-check mb-2">
+                        <input class="form-check-input" type="radio" name="rotate-mode" id={id}
+                          checked={self.rotate == Some(value)}
+                          onchange={link.callback(move |_| Msg::Choose(value))} />
+                        <label class="form-check-label" for={id}>{text}</label>
+                      </div>
+                    }
+                };
+                (
+                    "Rotate this device's keys?",
+                    html! {
+                      <>
+                        {choice("rotate-now", Rotate::Now, format!(
+                            "The keytab may have leaked: the old key stops now. People already using \
+                             this device may be refused until their ticket runs out (up to {life}) or \
+                             they sign in again."
+                        ))}
+                        {choice("rotate-routine", Rotate::Routine, format!(
+                            "Routine change: the old key keeps working until tickets run out (about \
+                             {life}, renewable to {renew}), then is removed. Nobody is interrupted."
+                        ))}
+                        {not_https_warning()}
+                      </>
+                    },
+                    self.rotate.is_some(),
+                )
+            }
+        };
+        html! {
+          <div class="modal fade" id="deviceModal" tabindex="-1" aria-labelledby="deviceModalLabel"
+            aria-hidden="true" ref={self.modal.node_ref()}>
+            <div class="modal-dialog">
+              <div class="modal-content">
+                <div class="modal-header">
+                  <h5 class="modal-title" id="deviceModalLabel">{title}</h5>
+                  <button type="button" class="btn-close" aria-label="Close"
+                    onclick={link.callback(|_| Msg::Dismiss)} />
+                </div>
+                <div class="modal-body">{body}</div>
+                <div class="modal-footer">
+                  <button type="button" class="btn btn-secondary"
+                    onclick={link.callback(|_| Msg::Dismiss)}>{"Cancel"}</button>
+                  <button type="button" class="btn btn-danger"
+                    disabled={!ready || self.common.is_task_running()}
+                    onclick={link.callback(|_| Msg::Confirm)}>{"Confirm"}</button>
+                </div>
+              </div>
+            </div>
+          </div>
+        }
+    }
+}

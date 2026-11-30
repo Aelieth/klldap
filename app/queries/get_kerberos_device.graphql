@@ -1,0 +1,26 @@
+query GetKerberosDevice($name: String!) {
+  kerberosDevice(name: $name) {
+    name
+    class
+    service
+    host
+    disabled
+    kvno
+    modifiedDate
+    note
+    createdBy
+    createdAt
+    issuedKvno
+    issuedAt
+    issuedBy
+    keycloak
+  }
+  kerberosInfo {
+    realm
+    state
+  }
+  kerberosOverview {
+    ticketLifetimeSeconds
+    renewLifetimeSeconds
+  }
+}

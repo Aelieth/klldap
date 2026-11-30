@@ -36,6 +36,14 @@ pub enum AppRoute {
     ListGroupSchema,
     #[at("/group-attributes/create")]
     CreateGroupAttribute,
+    #[at("/kerberos")]
+    Kerberos,
+    #[at("/kerberos/devices")]
+    KerberosDevices,
+    #[at("/kerberos/devices/create")]
+    CreateKerberosDevice,
+    #[at("/kerberos/device/:service/:host")]
+    KerberosDevice { service: String, host: String },
     #[at("/federation")]
     Federation,
     #[at("/")]

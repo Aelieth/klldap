@@ -1,0 +1,28 @@
+query KerberosOverviewQuery($recent: LogFilter!) {
+  kerberosOverview {
+    enabled
+    realm
+    state
+    cause
+    holdsRealm
+    kdcListen
+    kadminListen
+    enctypes
+    ticketLifetimeSeconds
+    renewLifetimeSeconds
+    adminRightsFile
+    users
+    devices
+    adminNames
+    realmPrincipals
+    others
+  }
+  logs(filter: $recent, limit: 5) {
+    timestamp
+    kind
+    success
+    actor
+    target
+    detail
+  }
+}

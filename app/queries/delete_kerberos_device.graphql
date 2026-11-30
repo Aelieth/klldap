@@ -1,0 +1,5 @@
+mutation DeleteKerberosDevice($name: String!, $confirmName: String!) {
+  deleteKerberosDevice(name: $name, confirmName: $confirmName) {
+    ok
+  }
+}

@@ -1,0 +1,8 @@
+mutation CreateKerberosDevice($service: String!, $host: String!, $note: String) {
+  createKerberosDevice(service: $service, host: $host, note: $note) {
+    principal
+    kvno
+    enctypes
+    keytabBase64
+  }
+}

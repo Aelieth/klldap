@@ -1,0 +1,5 @@
+mutation SetKerberosDeviceNote($name: String!, $note: String) {
+  setKerberosDeviceNote(name: $name, note: $note) {
+    ok
+  }
+}

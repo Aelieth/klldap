@@ -1,3 +1,4 @@
+pub mod add_device;
 pub mod add_group_member;
 pub mod add_user_to_group;
 pub mod app;
@@ -22,9 +23,13 @@ pub mod group_details;
 pub mod group_details_form;
 pub mod group_schema_table;
 pub mod group_table;
+pub mod kerberos_device;
+pub mod kerberos_devices;
 pub mod kerberos_notice;
+pub mod kerberos_page;
 pub mod kerberos_switch;
 pub mod keycloak_settings;
+pub mod keytab_panel;
 pub mod login;
 pub mod logout;
 pub mod ou_selector;

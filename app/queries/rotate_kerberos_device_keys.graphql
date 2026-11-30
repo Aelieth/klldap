@@ -1,0 +1,8 @@
+mutation RotateKerberosDeviceKeys($name: String!, $keepOld: Boolean!) {
+  rotateKerberosDeviceKeys(name: $name, keepOld: $keepOld) {
+    principal
+    kvno
+    enctypes
+    keytabBase64
+  }
+}

@@ -1,5 +1,6 @@
 use crate::{
     components::{
+        add_device::AddDevice,
         banner::Banner,
         change_password::ChangePasswordForm,
         create_group::CreateGroupForm,
@@ -10,7 +11,10 @@ use crate::{
         group_details::GroupDetails,
         group_schema_table::ListGroupSchema,
         group_table::GroupTable,
+        kerberos_device::KerberosDeviceDetails,
+        kerberos_devices::KerberosDevices,
         kerberos_notice::KerberosNotice,
+        kerberos_page::KerberosOverview,
         login::LoginForm,
         policy_workbench::PolicyWorkbench,
         register_mfa::RegisterMfa,
@@ -311,6 +315,31 @@ impl App {
             },
             AppRoute::Federation => html! {
                 <Federation />
+            },
+            AppRoute::Kerberos
+            | AppRoute::KerberosDevices
+            | AppRoute::CreateKerberosDevice
+            | AppRoute::KerberosDevice { .. }
+                if !is_admin =>
+            {
+                match logged_in_user {
+                    Some(user) => html! {
+                        <Redirect to={AppRoute::UserDetails { user_id: user.to_owned() }} />
+                    },
+                    None => html! { <Redirect to={AppRoute::Login} /> },
+                }
+            }
+            AppRoute::Kerberos => html! {
+                <KerberosOverview />
+            },
+            AppRoute::KerberosDevices => html! {
+                <KerberosDevices />
+            },
+            AppRoute::CreateKerberosDevice => html! {
+                <AddDevice />
+            },
+            AppRoute::KerberosDevice { service, host } => html! {
+                <KerberosDeviceDetails service={service.clone()} host={host.clone()} />
             },
             AppRoute::GroupDetails { group_id } => html! {
                 <GroupDetails group_id={*group_id} is_admin={is_admin} />

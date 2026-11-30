@@ -1,0 +1,5 @@
+mutation SetKerberosDeviceEnabled($name: String!, $enabled: Boolean!) {
+  setKerberosDeviceEnabled(name: $name, enabled: $enabled) {
+    ok
+  }
+}

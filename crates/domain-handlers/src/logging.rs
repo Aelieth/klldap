@@ -340,6 +340,18 @@ pub fn set_log_sink(sink: Arc<dyn LogSink>) {
     *SINK.write().expect("log sink") = sink;
 }
 
+#[cfg(any(test, feature = "test-backend-scope"))]
+thread_local! {
+    static THREAD_SINK: std::cell::RefCell<Option<Arc<dyn LogSink>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// For tests only: this thread's events go to `sink` alone; the process-wide sink is untouched.
+#[cfg(any(test, feature = "test-backend-scope"))]
+pub fn set_thread_log_sink(sink: Option<Arc<dyn LogSink>>) {
+    THREAD_SINK.set(sink);
+}
+
 pub fn record(kind: LogKind, target: Option<&str>, detail: Option<&str>) {
     record_outcome(kind, target, true, detail);
 }
@@ -461,6 +473,11 @@ fn record_event(mut event: LogEvent) {
         });
     }
     emit(&event);
+    #[cfg(any(test, feature = "test-backend-scope"))]
+    if let Some(sink) = THREAD_SINK.with_borrow(Clone::clone) {
+        sink.record(event);
+        return;
+    }
     log_sink().record(event);
 }
 

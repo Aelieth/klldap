@@ -1,4 +1,6 @@
-use lldap_domain_handlers::logging::{LogEvent, LogSink, NoopLogSink, set_log_sink};
+use lldap_domain_handlers::logging::{
+    LogEvent, LogSink, NoopLogSink, set_log_sink, set_thread_log_sink,
+};
 use std::sync::{Arc, Mutex};
 use std::thread::ThreadId;
 
@@ -34,6 +36,7 @@ impl LogSink for RecordingLog {
 
 pub struct LogGuard {
     rec: Arc<RecordingLog>,
+    thread: bool,
 }
 
 impl LogGuard {
@@ -41,17 +44,17 @@ impl LogGuard {
     pub fn install() -> Self {
         let rec = RecordingLog::new();
         set_log_sink(rec.clone());
-        Self { rec }
+        Self { rec, thread: false }
     }
 
-    /// As `install`, keeping only this thread's events: tests outside `#[serial]` log too.
+    /// This thread's events only, in a slot of this thread: the test needs no `#[serial]`.
     pub fn install_on_this_thread() -> Self {
         let rec = Arc::new(RecordingLog {
             events: Mutex::new(Vec::new()),
             only: Some(std::thread::current().id()),
         });
-        set_log_sink(rec.clone());
-        Self { rec }
+        set_thread_log_sink(Some(rec.clone()));
+        Self { rec, thread: true }
     }
 
     pub fn recorder(&self) -> &RecordingLog {
@@ -61,6 +64,38 @@ impl LogGuard {
 
 impl Drop for LogGuard {
     fn drop(&mut self) {
-        set_log_sink(Arc::new(NoopLogSink));
+        match self.thread {
+            true => set_thread_log_sink(None),
+            false => set_log_sink(Arc::new(NoopLogSink)),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use lldap_domain_handlers::logging::{LogKind, record};
+
+    #[test]
+    fn test_two_threads_with_a_guard_each_keep_only_their_own_events() {
+        let logging = |target: &'static str| {
+            std::thread::spawn(move || {
+                let guard = LogGuard::install_on_this_thread();
+                for _ in 0..50 {
+                    record(LogKind::UserCreate, Some(target), None);
+                    std::thread::yield_now();
+                }
+                let events = guard.recorder().take_events();
+                events.into_iter().map(|e| e.target).collect::<Vec<_>>()
+            })
+        };
+        let (a, b) = (logging("a"), logging("b"));
+        assert_eq!(
+            (a.join().unwrap(), b.join().unwrap()),
+            (
+                vec![Some("a".to_owned()); 50],
+                vec![Some("b".to_owned()); 50]
+            )
+        );
     }
 }

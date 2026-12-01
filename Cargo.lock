@@ -3447,6 +3447,7 @@ dependencies = [
  "lldap_frontend_options",
  "lldap_mfa",
  "lldap_validation",
+ "percent-encoding",
  "qrcode",
  "rand 0.8.6",
  "serde",

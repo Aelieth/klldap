@@ -252,6 +252,32 @@ impl App {
         }
     }
 
+    /// The route with its user id percent-decoded; None: not UTF-8 once decoded (upstream
+    /// e567d170, here for every route that takes a user id).
+    fn decoded(route: &AppRoute) -> Option<AppRoute> {
+        let decode = |raw: &str| {
+            percent_encoding::percent_decode_str(raw)
+                .decode_utf8()
+                .ok()
+                .map(|id| id.into_owned())
+        };
+        Some(match route {
+            AppRoute::UserDetails { user_id } => AppRoute::UserDetails {
+                user_id: decode(user_id)?,
+            },
+            AppRoute::ChangePassword { user_id } => AppRoute::ChangePassword {
+                user_id: decode(user_id)?,
+            },
+            AppRoute::RegisterMfa { user_id } => AppRoute::RegisterMfa {
+                user_id: decode(user_id)?,
+            },
+            AppRoute::ResetOwnMfa { user_id } => AppRoute::ResetOwnMfa {
+                user_id: decode(user_id)?,
+            },
+            other => other.clone(),
+        })
+    }
+
     fn dispatch_route(
         switch: &AppRoute,
         link: &Scope<Self>,
@@ -259,6 +285,10 @@ impl App {
         password_reset_enabled: Option<bool>,
         session: &SessionRouting,
     ) -> Html {
+        let Some(decoded) = Self::decoded(switch) else {
+            return html! { <Redirect to={AppRoute::Login} /> };
+        };
+        let switch = &decoded;
         let logged_in_user = session.user.as_deref();
         let is_self =
             |user_id: &str| logged_in_user.is_some_and(|u| u.eq_ignore_ascii_case(user_id));
@@ -427,5 +457,35 @@ impl App {
             None => false,
             Some((_, is_admin)) => *is_admin,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_a_user_id_in_a_route_is_percent_decoded() {
+        let user = |id: &str| AppRoute::UserDetails {
+            user_id: id.to_owned(),
+        };
+        assert_eq!(
+            [
+                App::decoded(&user("john%20doe")),
+                App::decoded(&AppRoute::RegisterMfa {
+                    user_id: "a%2Fb".to_owned()
+                }),
+                App::decoded(&user("bad%FF")),
+                App::decoded(&AppRoute::ListUsers),
+            ],
+            [
+                Some(user("john doe")),
+                Some(AppRoute::RegisterMfa {
+                    user_id: "a/b".to_owned()
+                }),
+                None,
+                Some(AppRoute::ListUsers),
+            ]
+        );
     }
 }

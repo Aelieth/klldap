@@ -150,9 +150,10 @@ prep() {
         [ -e "$entry" ] && [ "${entry##*/}" != run.log ] && { refuse "FINAL_RESULTS is not empty"; break; }
     done
     [ -d "$(dirname "$FINAL_LOCK")" ] || refuse "the lock file's directory does not exist"
-    if [ -e "$FINAL_LOCK" ]; then
-        say "WARN the lock file exists: $(head -1 "$FINAL_LOCK" 2>/dev/null || true); the run will wait for it to be removed"
-        [ -s "$FINAL_LOCK" ] || say "WARN the lock file is empty: ask D whose it is; the run will not take it"
+    if [ -s "$FINAL_LOCK" ]; then
+        say "WARN the lock file is held: $(head -1 "$FINAL_LOCK"); the run will wait for it to be removed"
+    elif [ -e "$FINAL_LOCK" ]; then
+        say "NOTE the lock file is empty: free, will be taken"
     fi
     for c in "${OWN_CONTAINERS[@]}"; do
         docker container inspect "$c" >/dev/null 2>&1 && refuse "container $c exists from an earlier run"
@@ -169,23 +170,36 @@ nearest() { local d=$1; while [ ! -e "$d" ]; do d="$(dirname "$d")"; done; print
 # --- the lock and the end -------------------------------------------------------------------
 LOCK_LINE=""
 take_lock() {
-    # Only a missing lock is taken. A file that exists, empty or not, is someone's: wait, and say
-    # whose every five minutes. The runner removes no lock file but the one holding its own line.
-    local waited=0 held
-    LOCK_LINE="$OWNER final-run $(date '+%F %T %Z'); the full run on $FINAL_HEAD"
+    # A missing file is free. An empty one is free too (Phil 11-30, D 12-01 04:40) once its time
+    # is unchanged across two polls 30 s apart: then it is removed and the runner's own is made
+    # with noclobber and the owner line in one step. A file with a line is waited on.
+    local waited=0 held stamp seen=""
     while true; do
+        LOCK_LINE="$OWNER final-run $(date '+%F %T %Z'); the full run on $FINAL_HEAD"
+        if [ -e "$FINAL_LOCK" ] && [ ! -s "$FINAL_LOCK" ]; then
+            stamp="$(stat -c %Y "$FINAL_LOCK" 2>/dev/null)"
+            if [ -n "$seen" ] && [ "$stamp" = "$seen" ] && [ ! -s "$FINAL_LOCK" ]; then
+                LOCK_LINE="$LOCK_LINE; took an empty file of $(date -d "@$stamp" '+%F %T %Z')"
+                rm -f "$FINAL_LOCK"
+            else
+                seen="$stamp"
+            fi
+        else
+            seen=""
+        fi
         if (set -C; printf '%s\n' "$LOCK_LINE" >"$FINAL_LOCK") 2>/dev/null; then
             sleep 2
             [ "$(cat "$FINAL_LOCK")" = "$LOCK_LINE" ] && { say "LOCK taken: $LOCK_LINE"; return; }
         fi
         if [ $((waited % 300)) -eq 0 ]; then
             held="$(head -1 "$FINAL_LOCK" 2>/dev/null)"
-            say "LOCK waiting: ${held:-the file exists and is empty; ask D whose it is}"
+            say "LOCK waiting: ${held:-an empty file, taken once its time is unchanged for 30 s}"
         fi
         sleep 30
         waited=$((waited + 30))
     done
 }
+
 finish() {
     local c
     if [ -n "${SNAP_PID:-}" ]; then pkill -P "$SNAP_PID" 2>/dev/null; kill "$SNAP_PID" 2>/dev/null; fi

@@ -63,7 +63,7 @@ pub const RIGHTS: [(char, &str); 9] = [
     ('e', "take keys out"),
 ];
 
-const TRY_WORDS: [&str; 8] = [
+const TRY_WORDS: [&str; 9] = [
     "change the password of",
     "look up",
     "list",
@@ -72,6 +72,7 @@ const TRY_WORDS: [&str; 8] = [
     "modify",
     "set the keys of",
     "take the keys of",
+    "propagate the database",
 ];
 
 fn try_op(at: usize) -> RightsOperation {
@@ -83,7 +84,8 @@ fn try_op(at: usize) -> RightsOperation {
         4 => RightsOperation::DELETE,
         5 => RightsOperation::MODIFY,
         6 => RightsOperation::SET_KEY,
-        _ => RightsOperation::EXTRACT,
+        7 => RightsOperation::EXTRACT,
+        _ => RightsOperation::PROPAGATE,
     }
 }
 
@@ -173,6 +175,21 @@ pub fn effect(version: i64, in_effect: Option<i64>, holds: bool, live: bool) -> 
             " · the server that holds the realm applies it within about 30 seconds".to_owned()
         }
     }
+}
+
+/// What the review says a save will do: the same three cases as `saved_words` (L1).
+pub fn review_words(holds: bool, live: bool) -> &'static str {
+    match (holds, live) {
+        (_, false) => "A save serves from the next start of the server that holds the realm.",
+        (true, true) => "A save applies now, on this server, which holds the realm.",
+        (false, true) => "The server that holds the realm applies a save within about 30 seconds.",
+    }
+}
+
+/// The errors of the whole text (line 0), which no line of the Explained view carries (L2).
+fn whole_text_errors<'a>(errors: impl IntoIterator<Item = (i64, &'a str)>) -> Vec<&'a str> {
+    let whole = errors.into_iter().filter(|(line, _)| *line == 0);
+    whole.map(|(_, message)| message).collect()
 }
 
 pub fn saved_words(version: i64, holds: bool, live: bool) -> String {
@@ -643,8 +660,13 @@ impl AdminRights {
             .map(|c| c.lines.clone())
             .unwrap_or_default();
         let has_errors = self.checked.as_ref().is_some_and(|c| !c.errors.is_empty());
+        let whole = self
+            .checked
+            .as_ref()
+            .map(|c| whole_text_errors(c.errors.iter().map(|e| (e.line, e.message.as_str()))));
         html! {
           <div class="table-responsive">
+            { for whole.unwrap_or_default().into_iter().map(|m| html! { <div class="text-danger small mb-2">{"✖ "}{m}</div> }) }
             <table class="table table-hover">
               <tbody>
                 <tr key="built-in">
@@ -819,6 +841,10 @@ impl AdminRights {
         let checked = self.checked.clone();
         let (diff, warnings) = checked.map(|c| (c.diff, c.warnings)).unwrap_or_default();
         let all_ticked = (0..warnings.len()).all(|at| self.ticked.contains(&at));
+        let applies = self
+            .rights
+            .as_ref()
+            .map_or("", |r| review_words(r.holds_realm, r.applies_live));
         html! {
           <div class="modal fade" id="reviewRightsModal" tabindex="-1" aria-labelledby="reviewRightsModalLabel"
             aria-hidden="true" ref={self.modal.node_ref()}>
@@ -853,7 +879,7 @@ impl AdminRights {
                       </label>
                     </div>
                   })}
-                  <p class="text-muted small mt-2">{"A save applies while the realm runs: at once on the server that holds it, within about 30 seconds from any other."}</p>
+                  <p class="text-muted small mt-2">{applies}</p>
                 </div>
                 <div class="modal-footer">
                   <button type="button" class="btn btn-secondary" onclick={link.callback(|_| Msg::Dismiss)}>{"Cancel"}</button>
@@ -949,6 +975,55 @@ mod tests {
                 "Saved as version 4. It serves from the next start of the server that holds the realm.",
             ]
             .map(str::to_owned)
+        );
+    }
+
+    #[test]
+    fn test_the_review_says_what_the_save_will_say() {
+        assert_eq!(
+            [
+                review_words(true, true),
+                review_words(false, true),
+                review_words(true, false),
+                review_words(false, false),
+            ],
+            [
+                "A save applies now, on this server, which holds the realm.",
+                "The server that holds the realm applies a save within about 30 seconds.",
+                "A save serves from the next start of the server that holds the realm.",
+                "A save serves from the next start of the server that holds the realm.",
+            ]
+        );
+    }
+
+    #[test]
+    fn test_the_explained_view_shows_the_whole_texts_errors() {
+        let errors = [
+            (0, "the text is too long"),
+            (3, "unknown letter"),
+            (0, "no parser"),
+        ];
+        assert_eq!(
+            whole_text_errors(errors),
+            ["the text is too long", "no parser"]
+        );
+    }
+
+    #[test]
+    fn test_try_it_offers_every_right_the_editor_offers() {
+        let offered: Vec<String> = (0..TRY_WORDS.len())
+            .map(|at| serde_json::to_string(&try_op(at)).unwrap())
+            .collect();
+        let mut sorted = offered.clone();
+        sorted.sort();
+        sorted.dedup();
+        assert_eq!(
+            (
+                offered.len(),
+                sorted.len(),
+                offered.last().map(String::as_str)
+            ),
+            (9, 9, Some("\"PROPAGATE\""))
         );
     }
 

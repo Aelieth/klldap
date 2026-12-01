@@ -165,7 +165,7 @@ where
             "Invalid refresh token".to_string(),
         )));
     };
-    logging::proved(refresh_found(data, user, with_code)).await
+    logging::proved(refresh_found(data, user, with_code, refresh_token_hash)).await
 }
 
 /// The refresh once its token was found. A session made without a code does not refresh
@@ -174,6 +174,7 @@ async fn refresh_found<Backend>(
     data: web::Data<AppState<Backend>>,
     user: UserId,
     with_code: bool,
+    refresh_token_hash: u64,
 ) -> TcpResult<HttpResponse>
 where
     Backend: TcpBackendHandler + BackendHandler + 'static,
@@ -213,7 +214,7 @@ where
                 false,
                 Some(CODE_FIRST),
             );
-            return Err(refresh_refused(&user));
+            return Ok(ended_for_a_code(&data, refresh_token_hash, &user, &path).await);
         }
         Ok(requirement) => requirement == MfaRequirement::Enrollment,
         Err(e) => {
@@ -1259,6 +1260,31 @@ async fn admit_refresh<H: BackendHandler + ?Sized>(handler: &H, user: &UserId) -
     admit(handler, &Attempt::new(user, Door::Refresh))
         .await
         .map_err(|_| refresh_refused(user))
+}
+
+/// A session refused for want of a code ends here: its refresh token goes, and the answer
+/// clears its cookie, so the refusal is said once (M1).
+async fn ended_for_a_code<Backend: TcpBackendHandler>(
+    data: &AppState<Backend>,
+    refresh_token_hash: u64,
+    user: &UserId,
+    path: &str,
+) -> HttpResponse {
+    let handler = data.get_tcp_handler();
+    if let Err(e) = handler.delete_refresh_token(refresh_token_hash).await {
+        warn!("A refresh refused for want of a code could not end its token: {e}");
+    }
+    let mut answer = error_to_http_response(refresh_refused(user));
+    let gone = Cookie::build("refresh_token", "")
+        .max_age(0.days())
+        .path(format!("{path}auth"))
+        .http_only(true)
+        .same_site(SameSite::Strict)
+        .finish();
+    if let Err(e) = answer.add_cookie(&gone) {
+        warn!("A refresh refused for want of a code could not clear its cookie: {e}");
+    }
+    answer
 }
 
 fn refresh_refused(user: &UserId) -> TcpError {
@@ -3835,6 +3861,38 @@ pub(crate) mod tests {
             (vec![200, 401, 200], 1),
             "a user with a factor: made with a code refreshes, made without is refused with one \
              row; a user without a factor refreshes either way"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_a_session_refused_for_want_of_a_code_ends_so_its_refusal_is_said_once() {
+        use lldap_test_utils::recording_log::LogGuard;
+        let _backend = ONE_BACKEND.lock().await;
+        let _guard = EnforcementGuard::none();
+        let (handler, _clock, _code) = doors_directory().await;
+        let state = app_state(handler.clone());
+        let log = LogGuard::install_on_this_thread();
+        let user = UserId::new("e3code");
+        let (token, _) = handler.create_refresh_token(&user, false).await.unwrap();
+        let (mut answers, mut cleared) = (Vec::new(), Vec::new());
+        for _ in 0..2 {
+            let request = actix_web::test::TestRequest::get()
+                .insert_header(("refresh-token", format!("{token}+e3code")))
+                .to_http_request();
+            let answer = get_refresh_handler(state.clone(), request).await;
+            let gone = |c: &Cookie| c.name() == "refresh_token" && c.max_age() == Some(0.days());
+            cleared.push(answer.cookies().any(|c| gone(&c)));
+            answers.push(answer.status().as_u16());
+        }
+        let events = log.recorder().take_events().into_iter();
+        let said = events
+            .filter(|e| e.detail.as_deref() == Some(CODE_FIRST))
+            .count();
+        assert_eq!(
+            (answers, cleared, said),
+            (vec![401, 401], vec![true, false], 1),
+            "the first refresh is refused, its token removed and its cookie cleared; the same \
+             token again finds nothing, so the second-factor row is written once"
         );
     }
 

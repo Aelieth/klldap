@@ -34,7 +34,8 @@ on this page follows the user's value: every door, whether enrollment is open, o
 reset, the token refresh and use, and what the web app shows. A session made without a code
 does not refresh while its user must give one, as after an enrollment or once the value
 applies to a user with a factor: the refresh is refused (*second factor required: sign in
-again with the code*), and the session's access token runs to its expiry, at most a day. A
+again with the code*) and ends the session's refresh token, so that refusal is written once,
+and the session's access token runs to its expiry, at most a day. A
 refresh whose user's value cannot be read is refused as well. The web app ends the session
 that enrolled and asks for a sign-in with the new code. A user without a factor is confined
 to enrolling from the next request. An administrator who must stop a session sooner adds the

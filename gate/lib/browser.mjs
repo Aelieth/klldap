@@ -6,7 +6,7 @@
 import { spawn } from "node:child_process";
 import { createHmac } from "node:crypto";
 import { existsSync, readdirSync } from "node:fs";
-import { mkdir, writeFile } from "node:fs/promises";
+import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { networkInterfaces } from "node:os";
 
 const outDir = process.env.BROWSER_OUT || "/out";
@@ -25,6 +25,7 @@ const LOGIN_START = "/auth/opaque/login/start";
 const LOGIN_FINISH = "/auth/opaque/login/finish";
 const LOGOUT_VISIBLE = `[...document.querySelectorAll("button")].some((b) => b.textContent.includes("Logout"))`;
 const wire = { requests: [], finishStatuses: [], consoleLeaks: 0 };
+const refreshStatuses = [];
 const usedCodes = new Set();
 
 // The password as a request or a print could carry it: plain, base64, hex, URL- and
@@ -132,6 +133,7 @@ function onMessage(raw) {
   } else if (msg.method === "Network.responseReceived") {
     const response = msg.params.response || {};
     if ((response.url || "").includes(LOGIN_FINISH)) wire.finishStatuses.push(String(response.status));
+    if ((response.url || "").includes("/auth/refresh")) refreshStatuses.push(String(response.status));
   }
 }
 
@@ -209,6 +211,14 @@ async function fill(selector, value) {
     if (err.finding) throw err;
     throw fail(selector);
   }
+}
+
+// Enrolment ends the session. The banner is gone and the page offers Sign in.
+async function signInAgain() {
+  await waitText("This session has ended. Sign in again with your password and your new code.");
+  await waitFor(`!(${LOGOUT_VISIBLE})`, "banner gone");
+  await clickButton("Sign in");
+  await waitFor(`!!document.querySelector("#username")`, "#username");
 }
 
 async function clickButton(label) {
@@ -563,7 +573,7 @@ async function mfaPages() {
   await waitText("Two-factor authentication is enabled.");
   await endRow("mfa-enrol");
 
-  await clickButton("Logout");
+  await signInAgain();
   beginRow("mfa-old-form");
   await typeCredentials(userId, `${firstPass}:${totp(first, 0)}`);
   await waitText("the code is asked in the next step");
@@ -594,6 +604,13 @@ async function mfaPages() {
   await clickButton("Enable two-factor");
   await waitText("Two-factor authentication is enabled.");
   await endRow("mfa-replace");
+
+  await signInAgain();
+  await typeCredentials(userId, firstPass);
+  await waitFor(`!!document.querySelector("#totp_code")`, "#totp_code");
+  await fill("#totp_code", await freshCode(second));
+  await twoSubmits("Verify");
+  await waitFor(LOGOUT_VISIBLE, "button Logout");
 
   beginRow("mfa-change");
   await goto(`${own}/password`);
@@ -705,7 +722,7 @@ async function codeRetry() {
   await waitText("Two-factor authentication is enabled.");
   await endRow("retry-enrol");
 
-  await clickButton("Logout");
+  await signInAgain();
   beginRow("retry-wrong");
   await typeCredentials(userId, firstPass);
   await waitFor(`!!document.querySelector("#totp_code")`, "#totp_code");
@@ -746,7 +763,7 @@ async function pagesAtOne() {
   await waitText("Two-factor authentication is enabled.");
   await endRow("one-enrol");
 
-  await clickButton("Logout");
+  await signInAgain();
   beginRow("one-signin");
   await typeCredentials(userId, firstPass);
   await waitFor(`!!document.querySelector("#totp_code")`, "#totp_code");
@@ -772,6 +789,97 @@ async function pagesAtOne() {
   await endRow("one-reset");
 }
 
+async function refreshCookie() {
+  // The cookie's path is /auth, so the current page's cookies do not include it.
+  const cookies = await send("Network.getAllCookies");
+  const list = cookies.cookies || [];
+  const found = list.find((cookie) => cookie.name === "refresh_token");
+  if (!found) {
+    const names = list.map((cookie) => `${cookie.name}@${cookie.path}`).join(" ") || "none";
+    say(`COOKIES ${names}`);
+  }
+  return found;
+}
+
+// The token kept is this sign-in. Enrolment of it would delete it, so this browser stops here.
+async function pbCapture() {
+  currentStep = "pb";
+  await send("Network.enable");
+  await goto("/login");
+  await typeCredentials(userId, firstPass);
+  const enrol = `/user/${userId}/mfa`;
+  await waitFor(`location.pathname === ${JSON.stringify(enrol)}`, `path ${enrol}`);
+  await waitFor(`!!document.querySelector("#current_password")`, "#current_password");
+  const earlier = await refreshCookie();
+  if (!earlier || !earlier.value) throw fail("refresh_token", "the login set no refresh cookie");
+  secrets.push(earlier.value);
+  await writeFile(`${outDir}/pb-refresh.txt`, `${earlier.value}\n`);
+  say("ROW capture PASS");
+}
+
+// A second sign-in enrols. That logout is not the token captured above.
+async function pbEnrol() {
+  currentStep = "pb-words";
+  await goto("/login");
+  await typeCredentials(userId, firstPass);
+  const enrol = `/user/${userId}/mfa`;
+  await waitFor(`location.pathname === ${JSON.stringify(enrol)}`, `path ${enrol}`);
+  await waitFor(`!!document.querySelector("#current_password")`, "#current_password");
+  await fill("#current_password", firstPass);
+  await clickButton("Continue");
+  const secret = await readSecret();
+  await fill("#combined", `${firstPass}:${await freshCode(secret)}`);
+  await clickButton("Enable two-factor");
+  await waitText("Two-factor authentication is enabled.");
+  await waitText("This session has ended. Sign in again with your password and your new code.");
+  await waitFor(`!(${LOGOUT_VISIBLE})`, "banner gone");
+  say("ROW words PASS");
+}
+
+// The app boots with the captured token. A refused refresh must land on the sign-in page.
+async function pbReload() {
+  currentStep = "pb";
+  await send("Network.enable");
+  const token = (await readFile(`${outDir}/pb-refresh.txt`, "utf8")).trim();
+  if (!token) throw fail("refresh_token", "the capture wrote no token");
+  secrets.push(token);
+  await send("Network.setCookie", {
+    name: "user_id",
+    value: userId,
+    url: `${base}/`,
+    path: "/",
+    sameSite: "Strict",
+  });
+  await send("Network.setCookie", {
+    name: "is_admin",
+    value: "true",
+    url: `${base}/`,
+    path: "/",
+    sameSite: "Strict",
+  });
+  await send("Network.setCookie", {
+    name: "refresh_token",
+    value: token,
+    url: `${base}/auth`,
+    path: "/auth",
+    httpOnly: true,
+    sameSite: "Strict",
+  });
+  refreshStatuses.length = 0;
+  await send("Page.navigate", { url: `${base}/users` });
+  await waitFor(
+    `location.pathname === "/login" && !!document.querySelector("#username")`,
+    "#username",
+    60000,
+  );
+  await waitFor(`!(${LOGOUT_VISIBLE})`, "banner gone");
+  const status = refreshStatuses.includes("401") ? "401" : refreshStatuses[0] || "";
+  say(`REFRESH ${status}`);
+  if (status !== "401") throw fail("refresh", status || "no refresh");
+  say("ROW pb PASS");
+  say("ROW j3 PASS");
+}
+
 async function main() {
   await connect();
   if (mode === "create") {
@@ -794,6 +902,12 @@ async function main() {
     await ouMfa();
   } else if (mode === "ou-main") {
     await ouMain();
+  } else if (mode === "pb") {
+    await pbCapture();
+  } else if (mode === "pb-enrol") {
+    await pbEnrol();
+  } else if (mode === "pb-reload") {
+    await pbReload();
   } else {
     throw fail("BROWSER_MODE", mode || "unset");
   }

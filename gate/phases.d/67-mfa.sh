@@ -491,3 +491,84 @@ ou_main 2>"$D/ou-main-setup.err"
 ou_main_cleanup
 ou_side 2>"$D/ou-side-setup.err"
 ou_off 2>"$D/ou-off-setup.err"
+
+# A web login while enrolment is still owed, then enrolment, then that same refresh token.
+pb_refresh() {
+    local name="$CONTAINER-pb" vol="klldap-gate-pb-$RUNID"
+    local copy="$D/pb-logs.db" status="" rows="" kind=""
+    EXTRA_CONTAINERS+=("$name")
+    EXTRA_VOLUMES+=("$vol")
+    if ! docker image inspect "$MFA_BROWSER_IMAGE" >/dev/null 2>&1; then
+        p_skip "[P-b.browser] browser image absent; the refresh row did not run"
+        return
+    fi
+    if ! side_up "$name" "$vol" -e LLDAP_ENABLE_MFA=always >"$D/pb.ports" 2>"$D/pb-boot.err"; then
+        p_bad "[P-b.setup] the server that requires a factor did not become healthy (see pb-boot.err)"
+        side_down "$name" "$vol" "$D/pb.log"
+        return
+    fi
+    rm -f "$D/pb-refresh.txt" "$D/pb.out" "$D/pb.err"
+    pb_browser() {
+        local mode="$1"
+        local out="$2"
+        local err="$3"
+        local one="klldap-pb-${mode}-$RUNID"
+        EXTRA_CONTAINERS+=("$one")
+        (
+            export BROWSER_PASS="$ADMIN_PASS"
+            timeout 180 docker run --rm --name "$one" --network "$NET" --init --shm-size=1g \
+                --user "$(id -u):$(id -g)" --entrypoint node \
+                -v "$GATE_ROOT/lib/browser.mjs:/work/browser.mjs:ro" -v "$D:/out" \
+                -e HOME=/tmp/home -e BROWSER_OUT=/out -e BROWSER_MODE="$mode" \
+                -e BROWSER_URL="http://${name}:17170" -e BROWSER_USER=admin \
+                -e BROWSER_PASS \
+                "$MFA_BROWSER_IMAGE" /work/browser.mjs >"$out" 2>"$err"
+        ) || true
+    }
+    pb_browser pb "$D/pb-capture.out" "$D/pb-capture.err"
+    pb_browser pb-enrol "$D/pb-enrol.out" "$D/pb-enrol.err"
+    pb_browser pb-reload "$D/pb-reload.out" "$D/pb-reload.err"
+    cat "$D/pb-capture.out" "$D/pb-enrol.out" "$D/pb-reload.out" >"$D/pb.out" 2>/dev/null || true
+    status="$(sed -n 's/^REFRESH //p' "$D/pb.out" | head -1)"
+    if ! grep -q '^ROW words PASS$' "$D/pb.out" 2>/dev/null \
+        || ! grep -q '^ROW pb PASS$' "$D/pb.out" 2>/dev/null \
+        || ! grep -q '^ROW j3 PASS$' "$D/pb.out" 2>/dev/null \
+        || [ "$status" != 401 ]; then
+        p_bad "[P-b.refresh] a session from before enrolment, refreshed after: ${status:-no status} (see pb.out)"
+        side_down "$name" "$vol" "$D/pb.log"
+        return
+    fi
+    local i=0
+    while [ "$i" -lt 20 ]; do
+        docker cp "$name:/data/users.db" "$copy" >/dev/null 2>&1 || true
+        if [ -f "$copy" ]; then
+            rows="$(LOGS_DB="$copy" python3 - <<'PY'
+import os, sqlite3
+con = sqlite3.connect(os.environ["LOGS_DB"])
+detail = "second factor required: sign in again with the code"
+found = con.execute(
+    "SELECT kind FROM logs WHERE NOT success AND actor = 'admin' AND detail = ?",
+    (detail,),
+).fetchall()
+print(len(found), found[0][0] if found else "")
+PY
+)"
+            set -- $rows
+            if [ "${1:-0}" != 0 ]; then
+                kind="$2"
+                break
+            fi
+        fi
+        i=$((i + 1))
+        sleep 0.5
+    done
+    if [ "${rows%% *}" = 1 ] && [ -n "$kind" ]; then
+        p_ok "[P-b.refresh] a session from before enrolment, refreshed after: 401 and one ${kind} failure row"
+        p_ok "[J3.refresh] after a refused refresh the app shows the sign-in page"
+    else
+        p_bad "[P-b.refresh] 401, and the failure row was ${rows:-absent} (see pb.out)"
+    fi
+    side_down "$name" "$vol" "$D/pb.log"
+}
+
+pb_refresh

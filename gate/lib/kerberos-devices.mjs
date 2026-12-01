@@ -303,6 +303,14 @@ async function takeKeytab(tag, titlePart) {
   const stayed = await evalValue(`!!document.querySelector("#keytab-panel .alert-warning")`);
   if (stayed) await clickButton("Done");
   await waitFor(`!document.querySelector("#keytab-panel")`, "#keytab-panel gone");
+  if (tag === "now" || tag === "routine") {
+    const key = `(key ${kvno})`;
+    await waitFor(
+      `(document.querySelector("#device-kvno")?.textContent || "").trim() === ${JSON.stringify(kvno)} && (document.querySelector("#device-keytab")?.textContent || "").includes(${JSON.stringify(key)})`,
+      "#device-kvno",
+    );
+    pass(tag === "now" ? "details-now" : "details-routine", kvno);
+  }
 }
 
 async function addHost(name, tag) {

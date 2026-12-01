@@ -9,14 +9,18 @@ Read queries about users and groups are supported: base, one-level and subtree
 searches with the usual filters (`&`, `|`, `!`, equality, substring, presence,
 `>=`/`<=` on timestamps and numbers, `memberOf`, `memberUid`), operational
 attributes (`+`), the subschema and the root DSE, compare and whoami. Anything not
-supported would be considered a missing feature or a bug.
+supported would be considered a missing feature or a bug. An equality filter on a list
+attribute (`sshPublicKey`, or a custom attribute marked as a list) is refused with error 53
+(*unwillingToPerform*), as in LLDAP: search by the user and read the attribute, or use a
+presence filter.
 
 Writes are supported for the common administrative operations:
 
 - `ldapadd` a user under `ou=people` (`inetOrgPerson`; `mail`, `cn`, `givenName`,
   `sn`, `userPassword`, POSIX numbers, `sshPublicKey`, `kerberosSync`, custom
   attributes) or a group under `ou=groups` (`groupOfUniqueNames`/`posixGroup`,
-  `gidNumber`, custom attributes). Read-only and unknown attributes are skipped with
+  `gidNumber`, custom attributes). A list attribute keeps every value given; an
+  attribute named twice is refused. Read-only and unknown attributes are skipped with
   a warning; the user's OU comes from the DN.
 - `ldapmodify` on a user: replace/add/delete `mail`, `cn`, `givenName`, `sn`,
   `jpegPhoto`, `sshPublicKey`, and replace `userPassword` (self, admin, or a

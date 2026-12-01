@@ -17,6 +17,38 @@ fn raw_statement(sql: &str) -> sea_orm::Statement {
 }
 
 #[tokio::test]
+async fn test_a_fresh_database_gets_the_first_tables_primary_keys() {
+    let sql_pool = get_in_memory_db().await;
+    init_table(&sql_pool).await.unwrap();
+    #[derive(FromQueryResult, PartialEq, Eq, Debug)]
+    struct Key {
+        name: String,
+        pk: i64,
+    }
+    let keys = |table: &str| {
+        let sql =
+            format!("SELECT name, pk FROM pragma_table_info('{table}') WHERE pk > 0 ORDER BY pk");
+        let pool = &sql_pool;
+        async move {
+            Key::find_by_statement(raw_statement(&sql))
+                .all(pool)
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|k| (k.name, k.pk))
+                .collect::<Vec<_>>()
+        }
+    };
+    assert_eq!(
+        (keys("metadata").await, keys("memberships").await),
+        (
+            vec![("version".to_owned(), 1)],
+            vec![("user_id".to_owned(), 1), ("group_id".to_owned(), 2)]
+        )
+    );
+}
+
+#[tokio::test]
 async fn test_init_table() {
     let sql_pool = get_in_memory_db().await;
     init_table(&sql_pool).await.unwrap();

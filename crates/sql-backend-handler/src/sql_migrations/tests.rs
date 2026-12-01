@@ -764,10 +764,29 @@ async fn add_full_eav_richness(pool: &DbConnection) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Memberships as the first version made them, without the key a fresh database now gets
+/// (upstream 803cf97b), so a legacy database can hold the duplicates v8 removes.
+async fn unkeyed_memberships(pool: &DbConnection) -> anyhow::Result<()> {
+    for sql in [
+        "ALTER TABLE memberships RENAME TO memberships_keyed",
+        r#"CREATE TABLE memberships (user_id varchar(255) NOT NULL, group_id integer NOT NULL,
+            CONSTRAINT "MembershipUserForeignKey" FOREIGN KEY (user_id) REFERENCES users (user_id)
+            ON DELETE CASCADE ON UPDATE CASCADE,
+            CONSTRAINT "MembershipGroupForeignKey" FOREIGN KEY (group_id) REFERENCES groups (group_id)
+            ON DELETE CASCADE ON UPDATE CASCADE)"#,
+        "INSERT INTO memberships SELECT user_id, group_id FROM memberships_keyed",
+        "DROP TABLE memberships_keyed",
+    ] {
+        pool.execute(raw_statement(sql)).await?;
+    }
+    Ok(())
+}
+
 async fn setup_legacy_rich_db(up_to_version: SchemaVersion) -> anyhow::Result<DatabaseConnection> {
     let pool = get_in_memory_db().await;
 
     upgrade_to_v1(&pool).await?;
+    unkeyed_memberships(&pool).await?;
     if up_to_version.0 > 1 {
         migrate_from_version(&pool, SchemaVersion(1), up_to_version).await?;
     }

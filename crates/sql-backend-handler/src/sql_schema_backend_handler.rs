@@ -11,7 +11,7 @@ use lldap_domain_model::{
     error::{DomainError, Result},
     model,
 };
-use lldap_schema::{AttributeSchema, PublicSchema};
+use lldap_schema::{AttributeList, AttributeSchema, PublicSchema};
 use sea_orm::{ActiveModelTrait, ConnectionTrait, EntityTrait, QueryOrder, Set, TransactionTrait};
 
 #[async_trait]
@@ -26,22 +26,57 @@ impl ReadSchemaBackendHandler for SqlBackendHandler {
     }
 }
 
+/// LDAP names each attribute with one type: a name or alias the other side holds with another
+/// type is refused, in the insert's own transaction (upstream 3bf9ea52).
+fn one_type(
+    other: &AttributeList,
+    request: &CreateAttributeRequest,
+    other_side: &str,
+    side: &str,
+) -> Result<()> {
+    match other.get_by_name_or_alias(request.name.as_str()) {
+        Some(held) if held.attribute_type != request.attribute_type => {
+            Err(DomainError::InternalError(format!(
+                "A {other_side} attribute '{}' already exists with type {:?}, cannot create a \
+                 {side} attribute with type {:?}. LDAP requires each attribute name to have a \
+                 single type.",
+                request.name, held.attribute_type, request.attribute_type
+            )))
+        }
+        _ => Ok(()),
+    }
+}
+
 #[async_trait]
 impl SchemaBackendHandler for SqlBackendHandler {
     async fn add_user_attribute(&self, request: CreateAttributeRequest) -> Result<()> {
         require_kdc_ready()?;
         let name = request.name.clone();
-        let new_attribute = model::user_attribute_schema::ActiveModel {
-            attribute_name: Set(request.name),
-            attribute_type: Set(request.attribute_type),
-            is_list: Set(request.is_list),
-            is_user_visible: Set(request.is_visible),
-            is_user_editable: Set(request.is_editable),
-            is_hardcoded: Set(false),
-            is_readonly: Set(false), // custom attributes are never readonly
-            aliases: Set("[]".to_string()),
-        };
-        new_attribute.insert(&self.sql_pool).await?;
+        self.sql_pool
+            .transaction::<_, (), DomainError>(|transaction| {
+                Box::pin(async move {
+                    let schema = Self::get_schema_with_transaction(transaction).await?;
+                    one_type(
+                        &schema.get_schema().group_attributes,
+                        &request,
+                        "group",
+                        "user",
+                    )?;
+                    let new_attribute = model::user_attribute_schema::ActiveModel {
+                        attribute_name: Set(request.name),
+                        attribute_type: Set(request.attribute_type),
+                        is_list: Set(request.is_list),
+                        is_user_visible: Set(request.is_visible),
+                        is_user_editable: Set(request.is_editable),
+                        is_hardcoded: Set(false),
+                        is_readonly: Set(false), // custom attributes are never readonly
+                        aliases: Set("[]".to_string()),
+                    };
+                    new_attribute.insert(transaction).await?;
+                    Ok(())
+                })
+            })
+            .await?;
         logging::record(
             LogKind::SchemaChange,
             Some(name.as_str()),
@@ -53,17 +88,31 @@ impl SchemaBackendHandler for SqlBackendHandler {
     async fn add_group_attribute(&self, request: CreateAttributeRequest) -> Result<()> {
         require_kdc_ready()?;
         let name = request.name.clone();
-        let new_attribute = model::group_attribute_schema::ActiveModel {
-            attribute_name: Set(request.name),
-            attribute_type: Set(request.attribute_type),
-            is_list: Set(request.is_list),
-            is_group_visible: Set(request.is_visible),
-            is_group_editable: Set(request.is_editable),
-            is_hardcoded: Set(false),
-            is_readonly: Set(false), // custom attributes are never readonly
-            aliases: Set("[]".to_string()),
-        };
-        new_attribute.insert(&self.sql_pool).await?;
+        self.sql_pool
+            .transaction::<_, (), DomainError>(|transaction| {
+                Box::pin(async move {
+                    let schema = Self::get_schema_with_transaction(transaction).await?;
+                    one_type(
+                        &schema.get_schema().user_attributes,
+                        &request,
+                        "user",
+                        "group",
+                    )?;
+                    let new_attribute = model::group_attribute_schema::ActiveModel {
+                        attribute_name: Set(request.name),
+                        attribute_type: Set(request.attribute_type),
+                        is_list: Set(request.is_list),
+                        is_group_visible: Set(request.is_visible),
+                        is_group_editable: Set(request.is_editable),
+                        is_hardcoded: Set(false),
+                        is_readonly: Set(false), // custom attributes are never readonly
+                        aliases: Set("[]".to_string()),
+                    };
+                    new_attribute.insert(transaction).await?;
+                    Ok(())
+                })
+            })
+            .await?;
         logging::record(
             LogKind::SchemaChange,
             Some(name.as_str()),
@@ -332,6 +381,48 @@ mod tests {
                 .user_attributes()
                 .get_by_name_or_alias("uidnumber")
                 .is_some()
+        );
+    }
+
+    #[tokio::test]
+    async fn test_a_name_keeps_one_type_across_users_and_groups() {
+        let fixture = TestFixture::new().await;
+        let attribute = |name: &str, attribute_type| CreateAttributeRequest {
+            name: name.into(),
+            attribute_type,
+            is_list: false,
+            is_visible: false,
+            is_editable: false,
+        };
+        let handler = &fixture.handler;
+        handler
+            .add_user_attribute(attribute("badge", AttributeType::String))
+            .await
+            .unwrap();
+        handler
+            .add_group_attribute(attribute("room", AttributeType::Integer))
+            .await
+            .unwrap();
+        let refused = |r: Result<()>| r.err().map(|e| e.to_string().contains("single type"));
+        assert_eq!(
+            (
+                refused(
+                    handler
+                        .add_group_attribute(attribute("badge", AttributeType::Integer))
+                        .await
+                ),
+                refused(
+                    handler
+                        .add_user_attribute(attribute("room", AttributeType::String))
+                        .await
+                ),
+                refused(
+                    handler
+                        .add_group_attribute(attribute("badge", AttributeType::String))
+                        .await
+                ),
+            ),
+            (Some(true), Some(true), None)
         );
     }
 

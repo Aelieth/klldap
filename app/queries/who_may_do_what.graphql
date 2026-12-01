@@ -1,0 +1,6 @@
+query WhoMayDoWhat($actor: String!, $operation: RightsOperation!, $target: String, $text: String) {
+  whoMayDoWhat(actor: $actor, operation: $operation, target: $target, text: $text) {
+    allowed
+    line
+  }
+}

@@ -62,6 +62,7 @@ pub fn not_https_warning() -> Html {
 pub enum KerberosTab {
     Overview,
     Devices,
+    AdminRights,
 }
 
 #[derive(Properties, PartialEq)]
@@ -108,6 +109,7 @@ pub fn kerberos_heading(props: &HeadingProps) -> Html {
         <ul class="nav nav-tabs mb-3">
           {tab(KerberosTab::Overview, AppRoute::Kerberos, "Overview")}
           {tab(KerberosTab::Devices, AppRoute::KerberosDevices, "Devices")}
+          {tab(KerberosTab::AdminRights, AppRoute::KerberosAdminRights, "Admin rights")}
         </ul>
       </>
     }
@@ -173,9 +175,20 @@ fn view_overview(data: &kerberos_overview_query::ResponseData) -> Html {
         ("ready", true) => "ready (this server holds the realm)".to_owned(),
         (state, _) => state.to_owned(),
     };
-    let rights = match o.admin_rights_file {
-        true => "the built-in admin line and the configured file (kerberos_options.kadmin_acl)",
-        false => "the built-in admin line only",
+    let rights = match (
+        o.admin_rights_version,
+        &o.admin_rights_saved_by,
+        &o.admin_rights_saved_at,
+    ) {
+        (version, Some(by), Some(at)) if version > 0 => format!(
+            "the built-in admin line and version {version}, saved {} by {by}",
+            at.naive_local().format("%Y-%m-%d %H:%M")
+        ),
+        _ if o.admin_rights_file => {
+            "the built-in admin line and the configured file (kerberos_options.kadmin_acl)"
+                .to_owned()
+        }
+        _ => "the built-in admin line only".to_owned(),
     };
     html! {
       <>

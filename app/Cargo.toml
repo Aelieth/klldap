@@ -69,6 +69,7 @@ features = [
   "HtmlFormElement",
   "HtmlInputElement",
   "HtmlSelectElement",
+  "HtmlTextAreaElement",
   "InputEvent",
   "MouseEvent",
   "RequestCredentials",

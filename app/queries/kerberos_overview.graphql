@@ -11,6 +11,9 @@ query KerberosOverviewQuery($recent: LogFilter!) {
     ticketLifetimeSeconds
     renewLifetimeSeconds
     adminRightsFile
+    adminRightsVersion
+    adminRightsSavedBy
+    adminRightsSavedAt
     users
     devices
     adminNames

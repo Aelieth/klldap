@@ -44,6 +44,8 @@ pub enum AppRoute {
     CreateKerberosDevice,
     #[at("/kerberos/device/:service/:host")]
     KerberosDevice { service: String, host: String },
+    #[at("/kerberos/admin-rights")]
+    KerberosAdminRights,
     #[at("/federation")]
     Federation,
     #[at("/")]

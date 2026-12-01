@@ -1,6 +1,7 @@
 use crate::{
     components::{
         add_device::AddDevice,
+        admin_rights::AdminRights,
         banner::Banner,
         change_password::ChangePasswordForm,
         create_group::CreateGroupForm,
@@ -320,6 +321,7 @@ impl App {
             | AppRoute::KerberosDevices
             | AppRoute::CreateKerberosDevice
             | AppRoute::KerberosDevice { .. }
+            | AppRoute::KerberosAdminRights
                 if !is_admin =>
             {
                 match logged_in_user {
@@ -340,6 +342,9 @@ impl App {
             },
             AppRoute::KerberosDevice { service, host } => html! {
                 <KerberosDeviceDetails service={service.clone()} host={host.clone()} />
+            },
+            AppRoute::KerberosAdminRights => html! {
+                <AdminRights />
             },
             AppRoute::GroupDetails { group_id } => html! {
                 <GroupDetails group_id={*group_id} is_admin={is_admin} />

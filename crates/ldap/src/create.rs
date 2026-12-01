@@ -10,9 +10,7 @@ use crate::{
     handler::make_add_response,
     password::password_change_error,
 };
-use ldap3_proto::proto::{
-    LdapAddRequest, LdapAttribute, LdapOp, LdapPartialAttribute, LdapResultCode,
-};
+use ldap3_proto::proto::{LdapAddRequest, LdapAttribute, LdapOp, LdapResultCode};
 use lldap_access_control::AdminBackendHandler;
 use lldap_domain::{
     requests::{CreateGroupRequest, CreateUserRequest},
@@ -68,23 +66,6 @@ fn constraint_violation(message: String) -> LdapError {
     }
 }
 
-fn single_value(mut attribute: LdapPartialAttribute) -> LdapResult<(String, Vec<u8>)> {
-    if attribute.vals.len() > 1 {
-        return Err(constraint_violation(format!(
-            "Expected a single value for attribute {}",
-            attribute.atype
-        )));
-    }
-    attribute.atype.make_ascii_lowercase();
-    match attribute.vals.pop() {
-        Some(value) => Ok((attribute.atype, value)),
-        None => Err(constraint_violation(format!(
-            "Missing value for attribute {}",
-            attribute.atype
-        ))),
-    }
-}
-
 type Taken = Vec<(String, Zeroizing<Vec<Vec<u8>>>)>;
 
 /// Every `userPassword` attribute, out of the request before anything reads it; wiped on drop.
@@ -117,12 +98,51 @@ fn one_password(taken: Taken) -> LdapResult<Option<Zeroizing<Vec<u8>>>> {
     Ok(password)
 }
 
-fn parse_attributes(attributes: Vec<LdapAttribute>) -> LdapResult<HashMap<String, Vec<u8>>> {
-    attributes
-        .into_iter()
-        .filter(|a| !a.atype.eq_ignore_ascii_case("objectclass"))
-        .map(single_value)
-        .collect()
+type Values = HashMap<String, Vec<Vec<u8>>>;
+
+/// Each attribute's values by lower-case name; a name given twice is refused, as upstream does.
+fn parse_attributes(attributes: Vec<LdapAttribute>) -> LdapResult<Values> {
+    let mut values = Values::new();
+    for mut attribute in attributes {
+        attribute.atype.make_ascii_lowercase();
+        if attribute.atype == "objectclass" {
+            continue;
+        }
+        if attribute.vals.is_empty() {
+            let missing = format!("Missing value for attribute {}", attribute.atype);
+            return Err(constraint_violation(missing));
+        }
+        if values.contains_key(&attribute.atype) {
+            return Err(LdapError {
+                code: LdapResultCode::ProtocolError,
+                message: format!("Duplicate attribute {}", attribute.atype),
+            });
+        }
+        values.insert(attribute.atype, attribute.vals);
+    }
+    Ok(values)
+}
+
+fn single(name: &str, values: &[Vec<u8>]) -> LdapResult<String> {
+    match values {
+        [value] => utf8_value(name, value),
+        _ => Err(constraint_violation(format!(
+            "Expected a single value for attribute {name}"
+        ))),
+    }
+}
+
+/// A schema attribute's values: one unless the schema lists it; none when one is not UTF-8.
+fn schema_values(name: &str, is_list: bool, values: &[Vec<u8>]) -> LdapResult<Option<Vec<String>>> {
+    if !is_list && values.len() > 1 {
+        return Err(constraint_violation(format!(
+            "Expected a single value for attribute {name}"
+        )));
+    }
+    let texts = values
+        .iter()
+        .map(|v| std::str::from_utf8(v).map(str::to_owned));
+    Ok(texts.collect::<Result<Vec<_>, _>>().ok())
 }
 
 fn utf8_value(name: &str, value: &[u8]) -> LdapResult<String> {
@@ -135,7 +155,7 @@ fn utf8_value(name: &str, value: &[u8]) -> LdapResult<String> {
 // skipped with a warning. The live schema is only read when something is left to place.
 async fn schema_attributes(
     backend_handler: &impl AdminBackendHandler,
-    attributes: &HashMap<String, Vec<u8>>,
+    attributes: &Values,
     consumed: &[&str],
     list: fn(&PublicSchema) -> &AttributeList,
 ) -> LdapResult<Vec<Attribute>> {
@@ -165,13 +185,13 @@ async fn schema_attributes(
             warn!("LDAP add: ignoring read-only attribute {name}");
             continue;
         }
-        let Ok(value) = std::str::from_utf8(&attributes[name]) else {
+        let Some(values) = schema_values(name, attribute_schema.is_list, &attributes[name])? else {
             warn!("LDAP add: ignoring attribute {name} (value is not valid UTF-8)");
             continue;
         };
         result.push(typed_attribute(
             &attribute_schema.name,
-            &[value.to_owned()],
+            &values,
             attribute_schema.attribute_type,
             attribute_schema.is_list,
         )?);
@@ -193,14 +213,9 @@ async fn create_user(
     // internal form so bind and search rebuild the same DN.
     attributes
         .entry(KERBEROS_SYNC.to_string())
-        .or_insert_with(|| b"0".to_vec());
-    attributes.insert("ou".to_string(), internal_ou.as_bytes().to_vec());
-    let text = |name: &str| {
-        attributes
-            .get(name)
-            .map(|v| utf8_value(name, v))
-            .transpose()
-    };
+        .or_insert_with(|| vec![b"0".to_vec()]);
+    attributes.insert("ou".to_string(), vec![internal_ou.as_bytes().to_vec()]);
+    let text = |name: &str| attributes.get(name).map(|v| single(name, v)).transpose();
 
     let mut new_user_attributes = Vec::new();
     if let Some(first_name) = text("givenname")? {
@@ -381,6 +396,7 @@ mod tests {
     use crate::password::tests::{
         expect_password_registration, expect_registration_start, install, kdc_rows,
     };
+    use ldap3_proto::proto::LdapPartialAttribute;
     use lldap_domain::{deserialize, types::*};
     use lldap_domain_model::error::DomainError;
     use lldap_test_utils::MockTestBackendHandler;
@@ -388,6 +404,49 @@ mod tests {
     use mockall::predicate::eq;
     use pretty_assertions::assert_eq;
     use serial_test::serial;
+
+    #[test]
+    fn test_add_keeps_each_attributes_values_and_refuses_a_name_given_twice() {
+        let attribute = |name: &str, vals: &[&str]| LdapAttribute {
+            atype: name.to_owned(),
+            vals: vals.iter().map(|v| v.as_bytes().to_vec()).collect(),
+        };
+        let parsed = parse_attributes(vec![
+            attribute("sshPublicKey", &["k1", "k2"]),
+            attribute("objectClass", &["person"]),
+        ])
+        .unwrap();
+        let code = |attributes| parse_attributes(attributes).err().map(|e| e.code);
+        assert_eq!(
+            (
+                parsed.get("sshpublickey").map(Vec::len),
+                parsed.contains_key("objectclass"),
+                code(vec![attribute("mail", &["a"]), attribute("MAIL", &["b"])]),
+                code(vec![attribute("mail", &[])]),
+            ),
+            (
+                Some(2),
+                false,
+                Some(LdapResultCode::ProtocolError),
+                Some(LdapResultCode::ConstraintViolation),
+            )
+        );
+        let two = [b"a".to_vec(), b"b".to_vec()];
+        assert_eq!(
+            (
+                schema_values("keys", true, &two).unwrap(),
+                schema_values("keys", false, &two).err().map(|e| e.code),
+                schema_values("keys", false, &[vec![0xff]]).unwrap(),
+                single("mail", &two).err().map(|e| e.code),
+            ),
+            (
+                Some(vec!["a".to_owned(), "b".to_owned()]),
+                Some(LdapResultCode::ConstraintViolation),
+                None,
+                Some(LdapResultCode::ConstraintViolation),
+            )
+        );
+    }
 
     #[tokio::test]
     async fn test_create_user() {

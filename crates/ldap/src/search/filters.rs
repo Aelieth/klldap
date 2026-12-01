@@ -25,28 +25,40 @@ fn is_object_class(value: &str, classes: &[Vec<u8>]) -> bool {
         .any(|class| class.eq_ignore_ascii_case(value.as_bytes()))
 }
 
+/// A list attribute is stored as one value, so equality on one member would only match a
+/// one-member list: refused, as upstream does (dbc85d95).
+fn list_equality_refused(field: &AttributeName) -> LdapError {
+    LdapError {
+        code: ldap3_proto::LdapResultCode::UnwillingToPerform,
+        message: format!("Equality filter on list attribute \"{field}\" is not supported"),
+    }
+}
+
 fn get_user_attribute_equality_filter(
     field: &AttributeName,
     typ: AttributeType,
     is_list: bool,
     value: &str,
-) -> UserRequestFilter {
+) -> LdapResult<UserRequestFilter> {
+    if is_list {
+        return Err(list_equality_refused(field));
+    }
     let value_lc = value.to_ascii_lowercase();
-    let attribute_value = deserialize_attribute_value(&[value.to_owned()], typ, is_list);
+    let attribute_value = deserialize_attribute_value(&[value.to_owned()], typ, false);
     let attribute_value_lc =
-        deserialize_attribute_value(std::slice::from_ref(&value_lc), typ, is_list);
+        deserialize_attribute_value(std::slice::from_ref(&value_lc), typ, false);
     match (attribute_value, attribute_value_lc) {
-        (Ok(v), Ok(v_lc)) => UserRequestFilter::Or(vec![
+        (Ok(v), Ok(v_lc)) => Ok(UserRequestFilter::Or(vec![
             UserRequestFilter::AttributeEquality(field.clone(), v),
             UserRequestFilter::AttributeEquality(field.clone(), v_lc),
-        ]),
+        ])),
         (Ok(_), Err(e)) => {
             warn!("Invalid value for attribute {} (lowercased): {}", field, e);
-            UserRequestFilter::False
+            Ok(UserRequestFilter::False)
         }
         (Err(e), _) => {
             warn!("Invalid value for attribute {}: {}", field, e);
-            UserRequestFilter::False
+            Ok(UserRequestFilter::False)
         }
     }
 }
@@ -143,9 +155,9 @@ pub fn convert_user_filter(
                 UserFieldType::PrimaryField(field) => {
                     Ok(UserRequestFilter::Equality(field, value_lc))
                 }
-                UserFieldType::Attribute(field, typ, is_list) => Ok(
-                    get_user_attribute_equality_filter(&field, typ, is_list, value),
-                ),
+                UserFieldType::Attribute(field, typ, is_list) => {
+                    get_user_attribute_equality_filter(&field, typ, is_list, value)
+                }
                 UserFieldType::NoMatch => {
                     if is_unrecognized_attribute(&field, &ldap_info.ignored_user_attributes) {
                         debug!(
@@ -310,23 +322,26 @@ fn get_group_attribute_equality_filter(
     typ: AttributeType,
     is_list: bool,
     value: &str,
-) -> GroupRequestFilter {
+) -> LdapResult<GroupRequestFilter> {
+    if is_list {
+        return Err(list_equality_refused(field));
+    }
     let value_lc = value.to_ascii_lowercase();
-    let serialized_value = deserialize_attribute_value(&[value.to_owned()], typ, is_list);
+    let serialized_value = deserialize_attribute_value(&[value.to_owned()], typ, false);
     let serialized_value_lc =
-        deserialize_attribute_value(std::slice::from_ref(&value_lc), typ, is_list);
+        deserialize_attribute_value(std::slice::from_ref(&value_lc), typ, false);
     match (serialized_value, serialized_value_lc) {
-        (Ok(v), Ok(v_lc)) => GroupRequestFilter::Or(vec![
+        (Ok(v), Ok(v_lc)) => Ok(GroupRequestFilter::Or(vec![
             GroupRequestFilter::AttributeEquality(field.clone(), v),
             GroupRequestFilter::AttributeEquality(field.clone(), v_lc),
-        ]),
+        ])),
         (Ok(_), Err(e)) => {
             warn!("Invalid value for attribute {} (lowercased): {}", field, e);
-            GroupRequestFilter::False
+            Ok(GroupRequestFilter::False)
         }
         (Err(e), _) => {
             warn!("Invalid value for attribute {}: {}", field, e);
-            GroupRequestFilter::False
+            Ok(GroupRequestFilter::False)
         }
     }
 }
@@ -412,9 +427,9 @@ pub fn convert_group_filter(
                     }
                     Ok(GroupRequestFilter::False)
                 }
-                GroupFieldType::Attribute(field, typ, is_list) => Ok(
-                    get_group_attribute_equality_filter(&field, typ, is_list, value),
-                ),
+                GroupFieldType::Attribute(field, typ, is_list) => {
+                    get_group_attribute_equality_filter(&field, typ, is_list, value)
+                }
                 GroupFieldType::CreationDate => Err(LdapError {
                     code: ldap3_proto::LdapResultCode::UnwillingToPerform,
                     message: "Creation date filter for groups not supported".to_owned(),
@@ -562,6 +577,30 @@ mod tests {
     use lldap_domain_model::model::UserColumn;
     use lldap_schema::PublicSchema;
     use pretty_assertions::assert_eq;
+
+    #[test]
+    fn test_equality_on_a_list_attribute_is_refused_and_on_one_value_kept() {
+        let field = AttributeName::from("sshpublickey");
+        let user = |is_list| {
+            get_user_attribute_equality_filter(&field, AttributeType::String, is_list, "k")
+                .map_err(|e| e.code)
+                .map(|_| ())
+        };
+        let group = |is_list| {
+            get_group_attribute_equality_filter(&field, AttributeType::String, is_list, "k")
+                .map_err(|e| e.code)
+                .map(|_| ())
+        };
+        assert_eq!(
+            [user(true), user(false), group(true), group(false)],
+            [
+                Err(LdapResultCode::UnwillingToPerform),
+                Ok(()),
+                Err(LdapResultCode::UnwillingToPerform),
+                Ok(()),
+            ]
+        );
+    }
 
     fn info() -> LdapInfo {
         LdapInfo::new("dc=example,dc=com", vec![], vec![]).unwrap()

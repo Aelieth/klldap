@@ -4,13 +4,27 @@ use std::sync::{Arc, LazyLock, RwLock};
 pub enum RightsOp {
     Create,
     Delete,
-    Ktadd,
     ChangePassword,
     Inquire,
     Extract,
     Modify,
     SetKey,
     List,
+    Propagate,
+}
+
+impl RightsOp {
+    pub const ALL: [RightsOp; 9] = [
+        RightsOp::Create,
+        RightsOp::Delete,
+        RightsOp::ChangePassword,
+        RightsOp::Inquire,
+        RightsOp::Modify,
+        RightsOp::SetKey,
+        RightsOp::List,
+        RightsOp::Propagate,
+        RightsOp::Extract,
+    ];
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -24,6 +38,7 @@ pub struct RightsCheck {
     pub errors: Vec<RightsProblem>,
     pub warnings: Vec<RightsProblem>,
     pub lines: Vec<LineView>,
+    pub built_in: Option<LineView>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -41,6 +56,7 @@ pub struct LineView {
     pub letters: String,
     pub target: Option<String>,
     pub restrictions: String,
+    pub grants: Option<Vec<RightsOp>>,
 }
 
 /// Fields split as kerber-rust's reader does: blanks and commas separate, `#` in the first byte
@@ -65,6 +81,7 @@ pub fn split_line(line: usize, text: &str) -> LineView {
         letters: letters.unwrap_or_default().to_owned(),
         target: target.map(str::to_owned),
         restrictions: fields.collect::<Vec<_>>().join(" "),
+        grants: None,
     }
 }
 
@@ -89,6 +106,7 @@ pub const NO_PARSER: &str = "the admin rights cannot be checked on this server";
 pub const NOT_A_NAME: &str = "is not a principal name";
 pub const MAX_TEXT_BYTES: usize = 16 * 1024;
 pub const MAX_TEXT_LINES: usize = 200;
+pub const HISTORY_SHOWN: u64 = 20;
 const TOO_LONG: &str = "the text is longer than 16 KiB or 200 lines";
 
 pub fn built_in_line(realm: &str) -> String {

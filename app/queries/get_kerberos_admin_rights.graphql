@@ -6,6 +6,7 @@ query GetKerberosAdminRights {
     version
     inEffectVersion
     holdsRealm
+    appliesLive
     startProblem
     history {
       version

@@ -6,6 +6,7 @@ mod admission;
 mod admission_test;
 pub mod boot;
 pub mod embedded;
+mod live_rights;
 mod migrate;
 #[cfg(any(test, not(feature = "test-admission")))]
 mod otp;

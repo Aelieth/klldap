@@ -15,10 +15,23 @@ query CheckKerberosAdminRights($text: String!) {
       letters
       target
       restrictions
+      grants
     }
     diff {
       change
       text
+      view {
+        client
+        target
+        restrictions
+        grants
+      }
+    }
+    builtIn {
+      client
+      target
+      restrictions
+      grants
     }
   }
 }

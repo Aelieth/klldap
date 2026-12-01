@@ -100,13 +100,13 @@ enum PrincipalClass {
 enum RightsOperation {
   CREATE
   DELETE
-  KTADD
   CHANGE_PASSWORD
   INQUIRE
   EXTRACT
   MODIFY
   SET_KEY
   LIST
+  PROPAGATE
 }
 
 input AttributeValueInput {
@@ -358,6 +358,8 @@ type KerberosAdminRights {
   version: Int!
   inEffectVersion: Int
   holdsRealm: Boolean!
+  "A save applies while the realm runs, within about 30 seconds; false: at its next start."
+  appliesLive: Boolean!
   startProblem: String
   history: [RightsSaved!]!
 }
@@ -653,12 +655,14 @@ type RightsCheckResponse {
   warnings: [RightsLine!]!
   lines: [RightsLineView!]!
   diff: [RightsDiffLine!]!
+  builtIn: RightsLineView
 }
 
 type RightsDiffLine {
   "\"kept\", \"added\" or \"removed\"."
   change: String!
   text: String!
+  view: RightsLineView
 }
 
 type RightsLine {
@@ -676,6 +680,8 @@ type RightsLineView {
   letters: String!
   target: String
   restrictions: String!
+  "What kerber-rust reads the line to grant; none: not a rule it read."
+  grants: [RightsOperation!]
 }
 
 type RightsSaved {

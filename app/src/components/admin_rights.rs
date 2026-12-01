@@ -46,6 +46,7 @@ pub struct WhoMayDoWhat;
 pub struct SaveKerberosAdminRights;
 
 type Checked = check_kerberos_admin_rights::CheckKerberosAdminRightsCheckKerberosAdminRights;
+use check_kerberos_admin_rights::RightsOperation as Right;
 type Rights = get_kerberos_admin_rights::GetKerberosAdminRightsKerberosAdminRights;
 use who_may_do_what::RightsOperation;
 
@@ -86,6 +87,9 @@ fn try_op(at: usize) -> RightsOperation {
     }
 }
 
+/// The server's refusal when another admin saved first (`VERSION_MOVED`).
+const MOVED: &str = "another admin saved the rights meanwhile";
+
 const DIRECTORY_NOTE: &str = "The directory's own rules still apply: on a directory user's \
     principal, a kadmin client may change the password and unlock, nothing else.";
 const TRY_NOTES: [&str; 5] = [
@@ -96,14 +100,35 @@ const TRY_NOTES: [&str; 5] = [
     "kadmin's getprivs answers every right whatever the ACL says: it is never a check.",
 ];
 
-/// One line in plain words, from its fields as written.
-pub fn sentence(client: &str, letters: &str, target: Option<&str>, restrictions: &str) -> String {
+/// A right's letter, for the page's own order of rights.
+fn letter(right: &Right) -> Option<char> {
+    Some(match right {
+        Right::CREATE => 'a',
+        Right::DELETE => 'd',
+        Right::MODIFY => 'm',
+        Right::CHANGE_PASSWORD => 'c',
+        Right::INQUIRE => 'i',
+        Right::LIST => 'l',
+        Right::PROPAGATE => 'p',
+        Right::SET_KEY => 's',
+        Right::EXTRACT => 'e',
+        Right::Other(_) => return None,
+    })
+}
+
+/// One line in plain words: what kerber-rust reads it to grant, and to whom.
+pub fn sentence(
+    client: &str,
+    grants: &[Right],
+    target: Option<&str>,
+    restrictions: &str,
+) -> String {
     let who = match client {
         "*" => "Everyone".to_owned(),
         c if c.contains('*') => format!("Anyone whose name matches {c}"),
         c => c.to_owned(),
     };
-    let granted = effective_rights(letters);
+    let granted: Vec<char> = grants.iter().filter_map(letter).collect();
     let eight = RIGHTS
         .iter()
         .filter(|(l, _)| *l != 'e')
@@ -131,34 +156,41 @@ pub fn sentence(client: &str, letters: &str, target: Option<&str>, restrictions:
     text
 }
 
-/// The rights a line grants, its letters taken left to right as kerber-rust's parser takes
-/// them: upper case takes a right away, `*` and `x` set the eight that are not `e`.
-pub fn effective_rights(letters: &str) -> Vec<char> {
-    let mut on: Vec<char> = Vec::new();
-    for ch in letters.chars() {
-        let (letter, grant) = (
-            ch.to_ascii_lowercase(),
-            ch.is_ascii_lowercase() || ch == '*',
-        );
-        let touched: Vec<char> = match letter {
-            '*' | 'x' => RIGHTS
-                .iter()
-                .map(|(l, _)| *l)
-                .filter(|l| *l != 'e')
-                .collect(),
-            letter => vec![letter],
-        };
-        on.retain(|l| !touched.contains(l));
-        if grant {
-            on.extend(touched);
+/// Whether the saved version serves: here at once, from the holder within about 30 seconds, or
+/// at the holder's next start when kadmind cannot take rights while it runs.
+pub fn effect(version: i64, in_effect: Option<i64>, holds: bool, live: bool) -> String {
+    let serving = in_effect
+        .map(|v| format!(" (version {v} is in effect)"))
+        .unwrap_or_default();
+    match (version, holds, live) {
+        (0, _, _) => String::new(),
+        (_, true, _) if in_effect == Some(version) => " · ● in effect".to_owned(),
+        (_, _, false) => {
+            format!(" · serves from the next start of the server that holds the realm{serving}")
+        }
+        (_, true, true) => format!(" · not in effect yet{serving}"),
+        (_, false, true) => {
+            " · the server that holds the realm applies it within about 30 seconds".to_owned()
         }
     }
-    on
+}
+
+pub fn saved_words(version: i64, holds: bool, live: bool) -> String {
+    let when = match (holds, live) {
+        (_, false) => "It serves from the next start of the server that holds the realm.",
+        (true, true) => "It applies now; the line above says when it is in effect.",
+        (false, true) => "The server that holds the realm applies it within about 30 seconds.",
+    };
+    format!("Saved as version {version}. {when}")
 }
 
 /// The line the editor builds: client, letters, target if any, restrictions if any.
 pub fn line_text(client: &str, letters: &str, target: &str, restrictions: &str) -> String {
-    [client.trim(), letters, target.trim(), restrictions.trim()]
+    let target = match (target.trim(), restrictions.trim()) {
+        ("", limits) if !limits.is_empty() => "*",
+        (target, _) => target,
+    };
+    [client.trim(), letters, target, restrictions.trim()]
         .into_iter()
         .filter(|field| !field.is_empty())
         .collect::<Vec<_>>()
@@ -196,6 +228,9 @@ pub struct AdminRights {
     try_op: usize,
     try_target: String,
     tried: Option<(bool, Option<i64>)>,
+    /// Another admin saved first: the page offers to reload and keeps the text.
+    moved: bool,
+    keep_draft: bool,
 }
 
 pub enum Msg {
@@ -214,13 +249,50 @@ pub enum Msg {
     Tick(usize, bool),
     Save,
     Saved(Result<save_kerberos_admin_rights::ResponseData>),
+    Reload,
     Dismiss,
     TryField(&'static str, String),
     Try,
     Tried(Result<who_may_do_what::ResponseData>),
 }
 
+/// The lines with `new` added last, before a trailing line end if the text has one.
+pub fn added(mut lines: Vec<String>, new: String) -> Vec<String> {
+    let trailing = lines.len() > 1 && lines.last().is_some_and(|line| line.is_empty());
+    match (lines.len(), trailing) {
+        (1, _) if lines[0].trim().is_empty() => lines = vec![new],
+        (n, true) => lines.insert(n - 1, new),
+        _ => lines.push(new),
+    }
+    lines
+}
+
+/// Line `at` moved one up or down; none past either end, a trailing line end staying last.
+pub fn moved(mut lines: Vec<String>, at: usize, up: bool) -> Option<Vec<String>> {
+    let trailing = lines.len() > 1 && lines.last().is_some_and(|line| line.is_empty());
+    let movable = lines.len() - usize::from(trailing);
+    let other = if up { at.checked_sub(1)? } else { at + 1 };
+    (at < movable && other < movable).then(|| {
+        lines.swap(at, other);
+        lines
+    })
+}
+
 impl AdminRights {
+    /// The last check was of the text as it stands, and found no error.
+    fn reviewable(&self) -> bool {
+        let checked = self
+            .checked
+            .as_ref()
+            .filter(|_| self.checked_for == self.draft);
+        checked.is_some_and(|checked| checked.errors.is_empty())
+    }
+
+    fn all_ticked(&self) -> bool {
+        let warnings = self.checked.as_ref().map_or(0, |c| c.warnings.len());
+        (0..warnings).all(|at| self.ticked.contains(&at))
+    }
+
     fn lines(&self) -> Vec<String> {
         self.draft.split('\n').map(str::to_owned).collect()
     }
@@ -258,7 +330,10 @@ impl CommonComponent<AdminRights> for AdminRights {
             Msg::Loaded(response) => {
                 let data = (*response)?;
                 self.enabled = data.kerberos_info.enabled;
-                self.draft = data.kerberos_admin_rights.text.clone();
+                if !std::mem::take(&mut self.keep_draft) {
+                    self.draft = data.kerberos_admin_rights.text.clone();
+                }
+                self.moved = false;
                 if data.kerberos_admin_rights.start_problem.is_some() {
                     self.mode = Mode::Text;
                 }
@@ -327,18 +402,14 @@ impl CommonComponent<AdminRights> for AdminRights {
                     let mut lines = self.lines();
                     match editing.at {
                         Some(at) if at < lines.len() => lines[at] = new,
-                        _ if self.draft.trim().is_empty() => lines = vec![new],
-                        _ => lines.push(new),
+                        _ => lines = added(lines, new),
                     }
                     self.set_lines(lines);
                     self.check(ctx);
                 }
             }
             Msg::Move(at, up) => {
-                let mut lines = self.lines();
-                let other = if up { at.checked_sub(1) } else { Some(at + 1) };
-                if let Some(other) = other.filter(|other| *other < lines.len()) {
-                    lines.swap(at, other);
+                if let Some(lines) = moved(self.lines(), at, up) {
                     self.set_lines(lines);
                     self.check(ctx);
                 }
@@ -352,6 +423,9 @@ impl CommonComponent<AdminRights> for AdminRights {
                 }
             }
             Msg::Review => {
+                if !self.reviewable() {
+                    return Ok(false);
+                }
                 self.ticked.clear();
                 self.modal.show();
             }
@@ -362,6 +436,9 @@ impl CommonComponent<AdminRights> for AdminRights {
                 }
             }
             Msg::Save => {
+                if !self.reviewable() || !self.all_ticked() {
+                    return Ok(false);
+                }
                 let expected = self.rights.as_ref().map_or(0, |r| r.version);
                 self.common.call_graphql::<SaveKerberosAdminRights, _>(
                     ctx,
@@ -374,8 +451,13 @@ impl CommonComponent<AdminRights> for AdminRights {
                 );
                 self.modal.hide();
             }
+            Msg::Saved(Err(e)) if format!("{e:#}").contains(MOVED) => self.moved = true,
             Msg::Saved(response) => {
                 self.saved = Some(response?.save_kerberos_admin_rights.version);
+                self.load(ctx);
+            }
+            Msg::Reload => {
+                self.keep_draft = true;
                 self.load(ctx);
             }
             Msg::Dismiss => self.modal.hide(),
@@ -432,6 +514,8 @@ impl Component for AdminRights {
             try_op: 0,
             try_target: String::new(),
             tried: None,
+            moved: false,
+            keep_draft: false,
         };
         page.load(ctx);
         page
@@ -481,17 +565,12 @@ impl AdminRights {
             }
             _ => "Only the built-in line: nothing is saved and no file is configured.".to_owned(),
         };
-        let effect = match (rights.in_effect_version, rights.version) {
-            (_, 0) => String::new(),
-            (Some(serving), saved) if serving == saved => " · ● in effect".to_owned(),
-            (serving, _) => format!(
-                " · serves from the next start of the server that holds the realm{}",
-                serving
-                    .map(|v| format!(" (version {v} is in effect)"))
-                    .unwrap_or_default()
-            ),
-        };
-        let errors = self.checked.as_ref().map_or(0, |c| c.errors.len());
+        let effect = effect(
+            rights.version,
+            rights.in_effect_version,
+            rights.holds_realm,
+            rights.applies_live,
+        );
         let tab = |mode: Mode, label: &'static str| {
             html! {
               <button type="button"
@@ -505,7 +584,7 @@ impl AdminRights {
             <p class="text-muted">{head}{effect}</p>
             { match &self.saved {
                 Some(v) => html! { <div class="alert alert-success">
-                  {format!("Saved as version {v}. It serves from the next start of the server that holds the realm.")}
+                  {saved_words(*v, rights.holds_realm, rights.applies_live)}
                 </div> },
                 None => html! {},
             }}
@@ -513,13 +592,20 @@ impl AdminRights {
                 Some(problem) => html! { <div class="alert alert-danger">{problem}</div> },
                 None => html! {},
             }}
+            { if self.moved { html! {
+                <div class="alert alert-warning">
+                  {"Another admin saved the rights meanwhile, so this save was refused. Your text stays here; it is checked again against what they saved."}
+                  <button type="button" class="btn btn-sm btn-outline-secondary ms-2"
+                    onclick={link.callback(|_| Msg::Reload)}>{"Reload the saved rights"}</button>
+                </div>
+            }} else { html! {} } }
             <div class="d-flex justify-content-between mb-2">
               <div class="btn-group">{tab(Mode::Explained, "Explained")}{tab(Mode::Text, "Text")}</div>
               <div>
                 <button type="button" class="btn btn-sm btn-outline-primary me-2"
                   onclick={link.callback(|_| Msg::Check)}>{"Check"}</button>
                 <button type="button" class="btn btn-sm btn-primary"
-                  disabled={self.checked.is_none() || self.checked_for != self.draft || errors > 0 || self.common.is_task_running()}
+                  disabled={!self.reviewable() || self.common.is_task_running()}
                   onclick={link.callback(|_| Msg::Review)}>{"Review and save"}</button>
               </div>
             </div>
@@ -564,7 +650,10 @@ impl AdminRights {
                 <tr key="built-in">
                   <td>{"—"}</td>
                   <td>
-                    {"🔒 "}{sentence(rights.built_in_line.split(' ').next().unwrap_or_default(), "*", None, "")}
+                    {"🔒 "}{ match self.checked.as_ref().and_then(|c| c.built_in.as_ref()) {
+                        Some(b) => sentence(&b.client, b.grants.as_deref().unwrap_or_default(), b.target.as_deref(), &b.restrictions),
+                        None => rights.built_in_line.clone(),
+                    }}
                     <div class="text-muted small"><code>{&rights.built_in_line}</code>{" (built in)"}</div>
                   </td>
                   <td></td>
@@ -573,7 +662,10 @@ impl AdminRights {
                     let raw = lines.get(at).cloned().unwrap_or_default();
                     let said = match view.kind.as_str() {
                         "rule" if has_errors => raw.clone(),
-                        "rule" => sentence(&view.client, &view.letters, view.target.as_deref(), &view.restrictions),
+                        "rule" => match &view.grants {
+                            Some(grants) => sentence(&view.client, grants, view.target.as_deref(), &view.restrictions),
+                            None => raw.clone(),
+                        },
                         "comment" => raw.clone(),
                         _ => String::new(),
                     };
@@ -740,7 +832,15 @@ impl AdminRights {
                   <pre class="small">
                     { for diff.iter().map(|d| {
                         let mark = match d.change.as_str() { "added" => "+ ", "removed" => "- ", _ => "  " };
-                        html! { <div>{format!("{mark}{}", d.text)}</div> }
+                        let said = d.view.as_ref().map(|v| {
+                            sentence(&v.client, v.grants.as_deref().unwrap_or_default(), v.target.as_deref(), &v.restrictions)
+                        });
+                        html! {
+                          <div>
+                            {format!("{mark}{}", d.text)}
+                            { match said { Some(said) => html! { <div class="text-muted">{format!("  {said}")}</div> }, None => html! {} } }
+                          </div>
+                        }
                     })}
                   </pre>
                   { for warnings.iter().enumerate().map(|(at, w)| html! {
@@ -753,7 +853,7 @@ impl AdminRights {
                       </label>
                     </div>
                   })}
-                  <p class="text-muted small mt-2">{"A save serves from the next start of the server that holds the realm."}</p>
+                  <p class="text-muted small mt-2">{"A save applies while the realm runs: at once on the server that holds it, within about 30 seconds from any other."}</p>
                 </div>
                 <div class="modal-footer">
                   <button type="button" class="btn btn-secondary" onclick={link.callback(|_| Msg::Dismiss)}>{"Cancel"}</button>
@@ -771,18 +871,32 @@ impl AdminRights {
 mod tests {
     use super::*;
 
+    fn reads(letters: &str) -> Vec<Right> {
+        let right = |letter| match letter {
+            'a' => Right::CREATE,
+            'd' => Right::DELETE,
+            'm' => Right::MODIFY,
+            'c' => Right::CHANGE_PASSWORD,
+            'i' => Right::INQUIRE,
+            'l' => Right::LIST,
+            'p' => Right::PROPAGATE,
+            's' => Right::SET_KEY,
+            _ => Right::EXTRACT,
+        };
+        letters.chars().map(right).collect()
+    }
+
     #[test]
     fn test_a_line_in_plain_words() {
         assert_eq!(
             [
-                sentence("helpdesk", "ci", None, ""),
-                sentence("*/admin@EXAMPLE.COM", "*", None, ""),
-                sentence("*", "l", Some("bob"), ""),
-                sentence("ops", "lD", Some("*"), "-maxlife 1h"),
-                sentence("backup", "e", None, ""),
-                sentence("a", "D*", None, ""),
-                sentence("a", "*D", None, ""),
-                sentence("a", "D", None, ""),
+                sentence("helpdesk", &reads("ci"), None, ""),
+                sentence("*/admin@EXAMPLE.COM", &reads("admcilps"), None, ""),
+                sentence("*", &reads("l"), Some("bob"), ""),
+                sentence("ops", &reads("l"), Some("*"), "-maxlife 1h"),
+                sentence("backup", &reads("e"), None, ""),
+                sentence("a", &reads("acilmps"), None, ""),
+                sentence("a", &[], None, ""),
             ],
             [
                 "helpdesk may change passwords, look up principals, for every principal.",
@@ -790,16 +904,76 @@ mod tests {
                 "Everyone may list principals, for bob.",
                 "ops may list principals, for every principal. Limits: -maxlife 1h.",
                 "backup may take keys out, for every principal.",
-                "a may do everything except take keys out, for every principal.",
                 "a may add principals, modify principals, change passwords, look up principals, list principals, propagate the database, set keys, for every principal.",
                 "a may do nothing, for every principal.",
             ]
-            .map(str::to_owned)
+            .map(str::to_owned),
+            "the rights the server reads, in the page's own order"
         );
         assert_eq!(line_text(" ops ", "li", "", " "), "ops li");
         assert_eq!(
             line_text("ops", "li", "bob/*", "-maxlife 1h"),
             "ops li bob/* -maxlife 1h"
+        );
+        assert_eq!(
+            line_text("ops", "li", " ", "-maxlife 1h"),
+            "ops li * -maxlife 1h",
+            "limits with no target: the target is * so the limits keep their place"
+        );
+    }
+
+    #[test]
+    fn test_the_page_says_when_a_save_serves() {
+        assert_eq!(
+            [
+                effect(0, None, true, true),
+                effect(3, Some(3), true, true),
+                effect(3, Some(2), true, true),
+                effect(3, Some(2), false, true),
+                effect(3, Some(2), true, false),
+            ],
+            [
+                "",
+                " · ● in effect",
+                " · not in effect yet (version 2 is in effect)",
+                " · the server that holds the realm applies it within about 30 seconds",
+                " · serves from the next start of the server that holds the realm (version 2 is in effect)",
+            ]
+            .map(str::to_owned)
+        );
+        assert_eq!(
+            [saved_words(4, true, true), saved_words(4, false, true), saved_words(4, true, false)],
+            [
+                "Saved as version 4. It applies now; the line above says when it is in effect.",
+                "Saved as version 4. The server that holds the realm applies it within about 30 seconds.",
+                "Saved as version 4. It serves from the next start of the server that holds the realm.",
+            ]
+            .map(str::to_owned)
+        );
+    }
+
+    #[test]
+    fn test_add_and_move_keep_a_trailing_line_end_last() {
+        let text = |t: &str| t.split('\n').map(str::to_owned).collect::<Vec<_>>();
+        let join = |lines: Vec<String>| lines.join("\n");
+        let new = || "c l".to_owned();
+        assert_eq!(
+            (
+                join(added(text("a l\nb l\n"), new())),
+                join(added(text("a l"), new())),
+                join(added(text(""), new())),
+                moved(text("a l\nb l\n"), 1, false).map(join),
+                moved(text("a l\nb l\n"), 1, true).map(join),
+                moved(text("a l\nb l"), 0, true).map(join),
+            ),
+            (
+                "a l\nb l\nc l\n".to_owned(),
+                "a l\nc l".to_owned(),
+                "c l".to_owned(),
+                None,
+                Some("b l\na l\n".to_owned()),
+                None,
+            )
         );
     }
 }

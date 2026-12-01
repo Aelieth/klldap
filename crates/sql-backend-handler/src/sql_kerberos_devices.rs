@@ -231,7 +231,8 @@ impl KerberosBackendHandler for SqlBackendHandler {
     }
 
     async fn list_admin_rights(&self) -> DomainResult<Vec<RightsVersion>> {
-        Ok(crate::sql_admin_rights::versions(&self.read_pool).await?)
+        let shown = lldap_domain_handlers::admin_rights::HISTORY_SHOWN;
+        Ok(crate::sql_admin_rights::versions(&self.read_pool, shown).await?)
     }
 
     async fn save_admin_rights(

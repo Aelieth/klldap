@@ -161,6 +161,10 @@ pub(crate) trait Host: KerberosStore {
     fn admin_rights(&self) -> Result<Option<(i64, String)>, KerberosStoreError> {
         Ok(None)
     }
+    /// The newest saved version's number alone; the text is read only when it is newer.
+    fn admin_rights_version(&self) -> Result<Option<i64>, KerberosStoreError> {
+        Ok(self.admin_rights()?.map(|(version, _)| version))
+    }
     /// Each device record's row name and the key version last issued here; none where the
     /// host keeps no directory rows.
     fn device_records(&self) -> Result<Vec<(String, Option<u32>)>, KerberosStoreError> {
@@ -794,6 +798,10 @@ impl Host for SqlRealm {
 
     fn admin_rights(&self) -> Result<Option<(i64, String)>, KerberosStoreError> {
         self.store.admin_rights().map_err(store_error)
+    }
+
+    fn admin_rights_version(&self) -> Result<Option<i64>, KerberosStoreError> {
+        self.store.admin_rights_version().map_err(store_error)
     }
 
     fn start_pass_committed(&self) {
@@ -6604,6 +6612,7 @@ mod tests {
             ("embedded.rs", include_str!("embedded.rs")),
             ("embedded/devices.rs", include_str!("embedded/devices.rs")),
             ("lib.rs", include_str!("lib.rs")),
+            ("live_rights.rs", include_str!("live_rights.rs")),
             ("migrate.rs", include_str!("migrate.rs")),
             ("otp.rs", include_str!("otp.rs")),
             ("policy.rs", include_str!("policy.rs")),

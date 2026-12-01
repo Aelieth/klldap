@@ -79,6 +79,8 @@ pub fn parse_enctypes(names: &[String]) -> Result<Vec<EncryptionType>> {
 pub(crate) struct RightsServing {
     pub version: Option<i64>,
     pub problem: Option<String>,
+    /// The saved version that did not parse at the start: its failure row is written.
+    pub failed: Option<i64>,
     /// The configured file's text, while nothing is saved.
     pub file_text: Option<String>,
 }
@@ -395,6 +397,15 @@ pub(crate) fn profile(settings: &RealmSettings) -> ProfileSet {
     ProfileSet::from_structs(&settings.realm, krb5, Some(kdc))
 }
 
+/// The built-in line, then a saved text, as kadmind reads them; why, when it does not parse.
+pub(crate) fn saved_acl(realm: &str, text: &str) -> std::result::Result<Acl, String> {
+    if let Some(problem) = text_problems(text).first() {
+        return Err(format!("line {}: {}", problem.line, problem.message));
+    }
+    let full = format!("{}\n{text}", built_in_line(realm));
+    Acl::parse_with_realm(&full, realm).map_err(|e| e.to_string())
+}
+
 /// The built-in line, then the newest saved text, else the configured file as before. A saved
 /// text that does not parse leaves the built-in line alone: fewer rights, the realm serves.
 fn acl(realm: &str, extra: Option<&Path>, host: &dyn Host) -> Result<(Acl, RightsServing)> {
@@ -409,21 +420,19 @@ fn acl(realm: &str, extra: Option<&Path>, host: &dyn Host) -> Result<(Acl, Right
                  kerberos_options.kadmin_acl is no longer read"
             );
         }
-        let parsed = Acl::parse_with_realm(&format!("{built_in}{text}"), realm);
-        let why = match (text_problems(&text).first(), parsed) {
-            (None, Ok(acl)) => {
+        let why = match saved_acl(realm, &text) {
+            Ok(acl) => {
                 let serving = RightsServing {
                     version: Some(version),
                     ..Default::default()
                 };
                 return Ok((acl, serving));
             }
-            (Some(problem), _) => format!("line {}: {}", problem.line, problem.message),
-            (None, Err(e)) => e.to_string(),
+            Err(why) => why,
         };
         let problem = format!(
             "the saved admin rights (version {version}) do not parse ({why}); the built-in line \
-             alone serves until a text that parses is saved and the realm starts again"
+             alone serves until a text that parses is saved"
         );
         warn!("{problem}");
         record_failure(LogKind::KerberosAclChange, None, &problem);
@@ -431,6 +440,7 @@ fn acl(realm: &str, extra: Option<&Path>, host: &dyn Host) -> Result<(Acl, Right
             Acl::parse_with_realm(&built_in, realm).context("while parsing the built-in line")?;
         let serving = RightsServing {
             problem: Some(problem),
+            failed: Some(version),
             ..Default::default()
         };
         return Ok((acl, serving));

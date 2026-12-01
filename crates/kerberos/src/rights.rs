@@ -1,8 +1,9 @@
-use krb5_kdc::{Acl, AdminOp};
+use krb5_kdc::{Acl, AclEntry, AdminOp};
 use lldap_domain_handlers::admin_rights::{
     AdminRightsParser, Decision, LineKind, LineView, NOT_A_NAME, RightsCheck, RightsOp,
     RightsProblem, built_in_line, split_line, text_problems,
 };
+use std::collections::HashMap;
 
 /// kerber-rust's own parser and matcher, for the page: the built-in line always comes first.
 pub struct KerberRustRights;
@@ -15,13 +16,13 @@ fn op(op: RightsOp) -> AdminOp {
     match op {
         RightsOp::Create => AdminOp::Create,
         RightsOp::Delete => AdminOp::Delete,
-        RightsOp::Ktadd => AdminOp::Ktadd,
         RightsOp::ChangePassword => AdminOp::ChangePassword,
         RightsOp::Inquire => AdminOp::Inquire,
         RightsOp::Extract => AdminOp::Extract,
         RightsOp::Modify => AdminOp::Modify,
         RightsOp::SetKey => AdminOp::SetKey,
         RightsOp::List => AdminOp::List,
+        RightsOp::Propagate => AdminOp::Propagate,
     }
 }
 
@@ -36,81 +37,44 @@ fn principal(name: &str, realm: &str) -> Result<String, String> {
     krb5_kdc::lookup_principal_id(&parsed, &in_realm).ok_or_else(refused)
 }
 
-/// Whether one line decides for this actor and target, asked of kerber-rust alone: the line on
-/// its own against the line followed by a catch-all. Equal answers are the line's own.
-fn line_matches(line: &str, realm: &str, actor: &str, target: Option<&str>) -> Option<bool> {
-    let alone = Acl::parse_with_realm(line, realm).ok()?;
-    let caught = Acl::parse_with_realm(&format!("{line}\n* *e"), realm).ok()?;
-    let ask = |acl: &Acl| acl.allows(actor, AdminOp::Inquire, target);
-    Some(ask(&alone) == ask(&caught))
+/// The page's number for a parser line: the built-in line is parsed first, as line 0.
+fn on_page(lineno: usize) -> usize {
+    lineno.saturating_sub(1)
 }
 
-/// The built-in line as line 0, then the text's own lines.
-fn numbered(text: &str, realm: &str) -> Vec<(usize, String)> {
-    let own = text
-        .split('\n')
-        .enumerate()
-        .map(|(at, line)| (at + 1, line.to_owned()));
-    std::iter::once((0, built_in_line(realm)))
-        .chain(own)
-        .collect()
-}
-
-/// A wildcard component, escaped or not: `\*` parses to the same `*`.
-fn has_star(pattern: &str) -> bool {
-    pattern
-        .split(['/', '@'])
-        .any(|component| component.trim_start_matches('\\').starts_with('*'))
-}
-
-/// Errors at their line; when no line fails alone, the whole text's error at line 0.
-fn located(whole: Option<String>, mut lines: Vec<RightsProblem>) -> Vec<RightsProblem> {
-    if let (Some(message), true) = (whole, lines.is_empty()) {
-        lines.push(RightsProblem { line: 0, message });
+/// A line as the parser holds it, and the rights it grants.
+fn view(entry: &AclEntry) -> LineView {
+    let grants = RightsOp::ALL.into_iter().filter(|o| entry.permits(op(*o)));
+    LineView {
+        line: on_page(entry.lineno()),
+        kind: LineKind::Rule,
+        client: entry.client().to_owned(),
+        letters: entry.ops().to_owned(),
+        target: entry.target().map(str::to_owned),
+        restrictions: entry.restrictions_text().unwrap_or_default().to_owned(),
+        grants: Some(grants.collect()),
     }
-    lines
 }
 
-fn wild_target(target: &Option<String>) -> Option<&str> {
-    target.as_deref().filter(|target| *target != "*")
+/// The parser's entries at their lines; comments and blanks as written.
+fn lines(text: &str, acl: Option<&Acl>) -> Vec<LineView> {
+    let entries = acl.map(Acl::entries).unwrap_or_default();
+    let at: HashMap<usize, &AclEntry> = entries.iter().map(|e| (on_page(e.lineno()), e)).collect();
+    let line = |(n, raw): (usize, &str)| match at.get(&(n + 1)) {
+        Some(entry) => view(entry),
+        None => split_line(n + 1, raw),
+    };
+    text.split('\n').enumerate().map(line).collect()
 }
 
-/// The earlier line that always decides first, where that can be proved; else none.
-fn never_reached(
-    view: &LineView,
-    text: &str,
-    earlier: &[(usize, String)],
-    realm: &str,
-) -> Option<usize> {
-    let target = wild_target(&view.target);
-    if has_star(&view.client) || target.is_some_and(has_star) {
-        return earlier.iter().find_map(|(at, line)| {
-            let before = split_line(*at, line);
-            let same = before.kind == LineKind::Rule
-                && before.client == view.client
-                && wild_target(&before.target) == target;
-            same.then_some(*at)
-        });
-    }
-    let actor = principal(&view.client, realm).ok()?;
-    let target = target
-        .map(|target| principal(target, realm))
-        .transpose()
-        .ok()?;
-    if line_matches(text, realm, &actor, target.as_deref()) != Some(true) {
-        return None;
-    }
-    earlier
-        .iter()
-        .find(|(_, line)| line_matches(line, realm, &actor, target.as_deref()) == Some(true))
-        .map(|(at, _)| *at)
-}
-
-fn warnings(text: &str, views: &[LineView], realm: &str) -> Vec<RightsProblem> {
-    let lines = numbered(text, realm);
+fn warnings(acl: &Acl, lines: &[LineView]) -> Vec<RightsProblem> {
+    let hidden: HashMap<usize, usize> = acl
+        .shadowed()
+        .into_iter()
+        .map(|(line, by)| (on_page(line), on_page(by)))
+        .collect();
     let mut found = Vec::new();
-    for view in views.iter().filter(|view| view.kind == LineKind::Rule) {
-        let own = &lines[view.line].1;
+    for view in lines.iter().filter(|view| view.kind == LineKind::Rule) {
         let mut say = |message: String| {
             found.push(RightsProblem {
                 line: view.line,
@@ -130,13 +94,17 @@ fn warnings(text: &str, views: &[LineView], realm: &str) -> Vec<RightsProblem> {
         {
             say(format!("{target} is read as the target, not as a comment"));
         }
-        if view.letters.contains('e') {
+        if view
+            .grants
+            .as_ref()
+            .is_some_and(|grants| grants.contains(&RightsOp::Extract))
+        {
             say("grants e: keys can be taken out of the database".to_owned());
         }
         if view.client == "*" {
             say("applies to every principal: its client is * alone".to_owned());
         }
-        if let Some(first) = never_reached(view, own, &lines[..view.line], realm) {
+        if let Some(first) = hidden.get(&view.line) {
             say(match first {
                 0 => "is never reached: the built-in line decides first".to_owned(),
                 first => format!("is never reached: line {first} decides first"),
@@ -148,32 +116,32 @@ fn warnings(text: &str, views: &[LineView], realm: &str) -> Vec<RightsProblem> {
 
 impl AdminRightsParser for KerberRustRights {
     fn check(&self, text: &str, realm: &str) -> RightsCheck {
-        let lines: Vec<LineView> = text
-            .split('\n')
-            .enumerate()
-            .map(|(at, line)| split_line(at + 1, line))
-            .collect();
+        let full = with_built_in(text, realm);
         let mut errors = text_problems(text);
-        if errors.is_empty()
-            && let Err(whole) = Acl::parse_with_realm(&with_built_in(text, realm), realm)
-        {
-            let alone = text.split('\n').enumerate().filter_map(|(at, line)| {
-                let parsed = Acl::parse_with_realm(&with_built_in(line, realm), realm);
-                parsed.err().map(|e| RightsProblem {
-                    line: at + 1,
-                    message: e.to_string(),
+        if errors.is_empty() {
+            let refused = Acl::check_all(full.as_bytes(), realm).into_iter();
+            errors = refused
+                .map(|e| RightsProblem {
+                    line: on_page(e.lineno()),
+                    message: e.message().unwrap_or("syntax error").to_owned(),
                 })
-            });
-            errors = located(Some(whole.to_string()), alone.collect());
+                .collect();
         }
-        let warnings = match errors.is_empty() {
-            true => warnings(text, &lines, realm),
-            false => Vec::new(),
+        let acl = match errors.is_empty() {
+            true => Acl::parse_with_realm(&full, realm).ok(),
+            false => None,
         };
+        let lines = lines(text, acl.as_ref());
+        let warnings = acl
+            .as_ref()
+            .map(|acl| warnings(acl, &lines))
+            .unwrap_or_default();
+        let built_in = acl.as_ref().and_then(|acl| acl.entries().first()).map(view);
         RightsCheck {
             errors,
             warnings,
             lines,
+            built_in,
         }
     }
 
@@ -193,11 +161,8 @@ impl AdminRightsParser for KerberRustRights {
         let full = with_built_in(text, realm);
         let acl = Acl::parse_with_realm(&full, realm).map_err(|e| e.to_string())?;
         let allowed = acl.allows(&actor, op(asked), target.as_deref());
-        let line = numbered(text, realm)
-            .into_iter()
-            .filter(|(at, line)| split_line(*at, line).kind == LineKind::Rule)
-            .find(|(_, line)| line_matches(line, realm, &actor, target.as_deref()) == Some(true))
-            .map(|(at, _)| at);
+        let deciding = acl.deciding(&actor, target.as_deref());
+        let line = deciding.map(|entry| on_page(entry.lineno()));
         Ok(Decision { allowed, line })
     }
 }
@@ -209,25 +174,79 @@ mod tests {
 
     const REALM: &str = "EXAMPLE.COM";
 
+    fn numbers_a_line(message: &str) -> bool {
+        let after = message.split("line ").skip(1);
+        after
+            .into_iter()
+            .any(|rest| rest.starts_with(|c: char| c.is_ascii_digit()))
+    }
+
     #[test]
     fn test_a_check_names_each_line_the_parser_refuses() {
-        let lines = |text: &str| -> Vec<usize> {
+        let errors = |text: &str| -> Vec<(usize, bool)> {
             KerberRustRights
                 .check(text, REALM)
                 .errors
                 .iter()
-                .map(|e| e.line)
+                .map(|e| (e.line, numbers_a_line(&e.message)))
                 .collect()
         };
         assert_eq!(
             (
-                lines("*/admin@EXAMPLE.COM *\nhelpdesk@EXAMPLE.COM ci"),
-                lines("helpdesk ci\nbad zz\n# comment"),
-                lines("a ci\n# note \\\nb ci"),
-                lines("a c\0i"),
-                lines("a ci\r\nb l"),
+                errors("*/admin@EXAMPLE.COM *\nhelpdesk@EXAMPLE.COM ci"),
+                errors("helpdesk ci\nbad zz\n# comment\nworse qq"),
+                errors("a ci\n# note \\\nb ci"),
+                errors("a c\0i"),
+                errors("a ci\r\nb l"),
             ),
-            (vec![], vec![2], vec![2], vec![1], vec![1])
+            (
+                vec![],
+                vec![(2, false), (4, false)],
+                vec![(2, false)],
+                vec![(1, false)],
+                vec![(1, false)],
+            ),
+            "every refused line at its own number, none of kerber-rust's \"line N\" in the words"
+        );
+    }
+
+    #[test]
+    fn test_each_line_grants_what_kerber_rust_reads_in_its_letters() {
+        use RightsOp::*;
+        let checked = KerberRustRights.check("a D*\nb *D\nc ae\nd xl*\n# note", REALM);
+        let grants: Vec<_> = checked.lines.iter().map(|v| v.grants.clone()).collect();
+        let eight = vec![
+            Create,
+            Delete,
+            ChangePassword,
+            Inquire,
+            Modify,
+            SetKey,
+            List,
+            Propagate,
+        ];
+        let no_delete = vec![
+            Create,
+            ChangePassword,
+            Inquire,
+            Modify,
+            SetKey,
+            List,
+            Propagate,
+        ];
+        assert_eq!(
+            (checked.built_in.and_then(|v| v.grants), grants,),
+            (
+                Some(eight.clone()),
+                vec![
+                    Some(eight.clone()),
+                    Some(no_delete),
+                    Some(vec![Create, Extract]),
+                    Some(eight),
+                    None,
+                ]
+            ),
+            "D* grants delete and *D does not; * and x never e; a comment grants nothing"
         );
     }
 
@@ -277,29 +296,24 @@ mod tests {
                 .check(text, REALM)
                 .warnings
                 .into_iter()
-                .map(|w| (w.line, w.message))
+                .map(|w| (w.line, w.message.split(':').next().unwrap().to_owned()))
                 .collect()
-        };
-        let first = |text: &str| {
-            warned(text)
-                .into_iter()
-                .map(|(line, m)| (line, m.split(':').next().unwrap().to_owned()))
-                .collect::<Vec<_>>()
         };
         let says = |line: usize, what: &str| (line, what.to_owned());
         assert_eq!(
             [
-                first("*/admin@EXAMPLE.COM *\nbackup/admin@EXAMPLE.COM l"),
-                first("admin/admin@EXAMPLE.COM l"),
-                first("helpdesk ci\nhelpdesk l"),
-                first("helpdesk ci alice\nhelpdesk l bob"),
-                first("ops/* l\nops/* i"),
-                first("ops/* l\nops/x l"),
-                first("ops/* l alice\nops/x l *1"),
-                first("  # all admins"),
-                first("ops l #note"),
-                first("ops e"),
-                first("* l"),
+                warned("*/admin@EXAMPLE.COM *\nbackup/admin@EXAMPLE.COM l"),
+                warned("admin/admin@EXAMPLE.COM l"),
+                warned("helpdesk ci\nhelpdesk l"),
+                warned("helpdesk ci alice\nhelpdesk l bob"),
+                warned("ops/* l\nops/* i"),
+                warned("ops/* l\nops/x l"),
+                warned("ops/* l alice\nops/x l *1"),
+                warned("  # all admins"),
+                warned("ops l #note"),
+                warned("ops e"),
+                warned("ops eE"),
+                warned("* l"),
             ],
             [
                 vec![says(2, "is never reached")],
@@ -312,46 +326,9 @@ mod tests {
                 vec![says(1, "is a rule, not a comment")],
                 vec![says(1, "#note is read as the target, not as a comment")],
                 vec![says(1, "grants e")],
+                vec![],
                 vec![says(1, "applies to every principal")],
             ]
-        );
-    }
-
-    #[test]
-    fn test_a_text_that_fails_only_as_a_whole_is_refused_at_line_0() {
-        let line = |n: usize| RightsProblem {
-            line: n,
-            message: "m".to_owned(),
-        };
-        assert_eq!(
-            (
-                located(Some("whole".to_owned()), vec![]),
-                located(Some("whole".to_owned()), vec![line(2)]),
-                located(None, vec![]),
-            ),
-            (
-                vec![RightsProblem {
-                    line: 0,
-                    message: "whole".to_owned()
-                }],
-                vec![line(2)],
-                vec![],
-            )
-        );
-        assert!(has_star("\\*/admin@EXAMPLE.COM") && !has_star("ops/admin"));
-    }
-
-    #[test]
-    fn test_never_reached_says_nothing_when_a_line_does_not_match_its_own_fields() {
-        let earlier = numbered("helpdesk ci", REALM);
-        let disagreeing = split_line(2, "carl l");
-        assert_eq!(
-            (
-                never_reached(&disagreeing, "dave l", &earlier, REALM),
-                never_reached(&split_line(2, "helpdesk l"), "helpdesk l", &earlier, REALM),
-            ),
-            (None, Some(1)),
-            "the probe must first confirm that the line matches its own client and target"
         );
     }
 }

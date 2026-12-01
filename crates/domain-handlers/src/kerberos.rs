@@ -302,6 +302,7 @@ pub trait KerberosSync: Send + Sync {
     fn facts(&self) -> Option<KerberosFacts> {
         None
     }
+    fn rights_saved(&self) {}
     async fn create_device(
         &self,
         _service: &str,
@@ -334,10 +335,11 @@ pub struct KerberosFacts {
     pub renew_lifetime: u64,
     /// Whether `kerberos_options.kadmin_acl` names a file beside the built-in admin line.
     pub admin_rights_file: bool,
-    /// The saved version this realm opened with; none: the file, or the built-in line alone.
+    /// The saved version kadmind serves; none: the file, or the built-in line alone.
     pub admin_rights_in_effect: Option<i64>,
-    /// Why a saved text did not serve at the start; the built-in line alone serves then.
+    /// Why a newer saved text does not serve: it did not parse.
     pub admin_rights_problem: Option<String>,
+    pub admin_rights_live: bool,
     pub admin_rights_file_text: Option<String>,
 }
 
@@ -895,6 +897,9 @@ pub trait KerberosStore: Send + Sync {
     /// The newest saved admin rights, read at start: version and text; none never saved.
     fn admin_rights(&self) -> Result<Option<(i64, String)>, KerberosStoreError> {
         Ok(None)
+    }
+    fn admin_rights_version(&self) -> Result<Option<i64>, KerberosStoreError> {
+        Ok(self.admin_rights()?.map(|(version, _)| version))
     }
     /// Each `kerberos_devices` row's name and issued key version; none without directory rows.
     fn device_records(&self) -> Result<Vec<(String, Option<u32>)>, KerberosStoreError> {

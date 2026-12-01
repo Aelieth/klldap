@@ -1,4 +1,4 @@
-use crate::sql_admin_rights::newest as newest_rights;
+use crate::sql_admin_rights::{newest as newest_rights, newest_version as newest_rights_version};
 use crate::sql_backend_handler::SqlBackendHandler;
 use crate::sql_delete_marks::{clear_delete_mark, delete_marks};
 use crate::sql_kerberos_devices::{device_records, write_device};
@@ -107,6 +107,7 @@ enum Job {
     Marks(oneshot::Sender<Result<Vec<String>, KerberosStoreError>>),
     Devices(oneshot::Sender<DeviceRecords>),
     Rights(oneshot::Sender<Result<Option<(i64, String)>, KerberosStoreError>>),
+    RightsVersion(oneshot::Sender<Result<Option<i64>, KerberosStoreError>>),
     Shutdown(oneshot::Sender<()>),
 }
 
@@ -198,6 +199,14 @@ impl KerberosStore for CommitterStore {
         let (tx, rx) = oneshot::channel();
         self.tx
             .blocking_send(Job::Rights(tx))
+            .map_err(|_| stopped())?;
+        rx.blocking_recv().map_err(|_| stopped())?
+    }
+
+    fn admin_rights_version(&self) -> Result<Option<i64>, KerberosStoreError> {
+        let (tx, rx) = oneshot::channel();
+        self.tx
+            .blocking_send(Job::RightsVersion(tx))
             .map_err(|_| stopped())?;
         rx.blocking_recv().map_err(|_| stopped())?
     }
@@ -472,6 +481,18 @@ async fn run(
                     || KerberosStoreError::Failed(late(timings.step)),
                     async {
                         newest_rights(&pool)
+                            .await
+                            .map_err(|err| KerberosStoreError::Failed(err.to_string()))
+                    },
+                );
+                let _ = reply.send(read.await);
+            }
+            Incoming::Job(Job::RightsVersion(reply)) => {
+                let read = within(
+                    timings.step,
+                    || KerberosStoreError::Failed(late(timings.step)),
+                    async {
+                        newest_rights_version(&pool)
                             .await
                             .map_err(|err| KerberosStoreError::Failed(err.to_string()))
                     },
@@ -1955,6 +1976,35 @@ pub(crate) mod tests {
         );
         handle.shutdown().await;
         assert!(!hold(&db.other).await.1);
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn test_the_holder_reads_the_newest_rights_version_alone_then_its_text() {
+        let _restore = Restore;
+        let db = db().await;
+        let every = Duration::from_secs(5);
+        let handle = start_kerberos_committer_for(db.pool.clone(), every, every, every, every);
+        let key = lldap_auth::opaque::server::generate_random_private_key();
+        let handler = crate::sql_backend_handler::SqlBackendHandler::new(key, db.pool.clone());
+        handler.save_rights("helpdesk ci", 0, "ann").await.unwrap();
+        handler
+            .save_rights("helpdesk ci\nops l", 1, "ann")
+            .await
+            .unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let store = kerberos_store();
+            let version = store.admin_rights_version().map_err(|e| e.to_string());
+            let _ = tx.send((version, store.admin_rights().map_err(|e| e.to_string())));
+        });
+        let read = wait_thread(rx).await;
+        handle.shutdown().await;
+        assert_eq!(
+            read,
+            Ok((Ok(Some(2)), Ok(Some((2, "helpdesk ci\nops l".to_owned()))))),
+            "the number through its own job, the text through the start's"
+        );
     }
 
     #[tokio::test]

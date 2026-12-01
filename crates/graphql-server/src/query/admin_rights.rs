@@ -2,11 +2,12 @@ use crate::api::{Context, FullHandler, field_error_callback};
 use chrono::{DateTime, Utc};
 use juniper::{FieldResult, GraphQLEnum, GraphQLObject};
 use lldap_domain_handlers::admin_rights::{
-    DiffLine, LineKind, RightsOp, RightsProblem, VERSION_MOVED, admin_rights_parser, built_in_line,
-    line_diff,
+    DiffLine, LineKind, LineView, RightsOp, RightsProblem, VERSION_MOVED, admin_rights_parser,
+    built_in_line, line_diff,
 };
 use lldap_domain_handlers::handler::KerberosBackendHandler;
 use lldap_domain_handlers::kerberos::kerberos_backend;
+use std::collections::HashMap;
 use tracing::{Instrument, debug_span};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, GraphQLEnum)]
@@ -14,13 +15,13 @@ use tracing::{Instrument, debug_span};
 pub enum GraphQLRightsOp {
     Create,
     Delete,
-    Ktadd,
     ChangePassword,
     Inquire,
     Extract,
     Modify,
     SetKey,
     List,
+    Propagate,
 }
 
 impl From<GraphQLRightsOp> for RightsOp {
@@ -28,13 +29,29 @@ impl From<GraphQLRightsOp> for RightsOp {
         match op {
             GraphQLRightsOp::Create => Self::Create,
             GraphQLRightsOp::Delete => Self::Delete,
-            GraphQLRightsOp::Ktadd => Self::Ktadd,
             GraphQLRightsOp::ChangePassword => Self::ChangePassword,
             GraphQLRightsOp::Inquire => Self::Inquire,
             GraphQLRightsOp::Extract => Self::Extract,
             GraphQLRightsOp::Modify => Self::Modify,
             GraphQLRightsOp::SetKey => Self::SetKey,
             GraphQLRightsOp::List => Self::List,
+            GraphQLRightsOp::Propagate => Self::Propagate,
+        }
+    }
+}
+
+impl From<RightsOp> for GraphQLRightsOp {
+    fn from(op: RightsOp) -> Self {
+        match op {
+            RightsOp::Create => Self::Create,
+            RightsOp::Delete => Self::Delete,
+            RightsOp::ChangePassword => Self::ChangePassword,
+            RightsOp::Inquire => Self::Inquire,
+            RightsOp::Extract => Self::Extract,
+            RightsOp::Modify => Self::Modify,
+            RightsOp::SetKey => Self::SetKey,
+            RightsOp::List => Self::List,
+            RightsOp::Propagate => Self::Propagate,
         }
     }
 }
@@ -58,6 +75,7 @@ pub struct RightsDiffLine {
     /// "kept", "added" or "removed".
     pub change: String,
     pub text: String,
+    pub view: Option<RightsLineView>,
 }
 
 #[derive(GraphQLObject)]
@@ -70,6 +88,8 @@ pub struct KerberosAdminRights {
     pub version: i32,
     pub in_effect_version: Option<i32>,
     pub holds_realm: bool,
+    /// A save applies while the realm runs, within about 30 seconds; false: at its next start.
+    pub applies_live: bool,
     pub start_problem: Option<String>,
     pub history: Vec<RightsSaved>,
 }
@@ -80,6 +100,7 @@ pub struct RightsCheckResponse {
     pub warnings: Vec<RightsLine>,
     pub lines: Vec<RightsLineView>,
     pub diff: Vec<RightsDiffLine>,
+    pub built_in: Option<RightsLineView>,
 }
 
 #[derive(GraphQLObject)]
@@ -101,6 +122,8 @@ pub struct RightsLineView {
     pub letters: String,
     pub target: Option<String>,
     pub restrictions: String,
+    /// What kerber-rust reads the line to grant; none: not a rule it read.
+    pub grants: Option<Vec<GraphQLRightsOp>>,
 }
 
 fn version(v: i64) -> i32 {
@@ -158,6 +181,7 @@ pub(crate) async fn kerberos_admin_rights<Handler: FullHandler>(
         version: saved.first().map_or(0, |newest| version(newest.version)),
         in_effect_version: facts.admin_rights_in_effect.map(version),
         holds_realm,
+        applies_live: !holds_realm || facts.admin_rights_live,
         start_problem: facts.admin_rights_problem,
         history: saved
             .into_iter()
@@ -182,44 +206,57 @@ pub(crate) async fn check_kerberos_admin_rights<Handler: FullHandler>(
             "Unauthorized access to the admin rights",
         ))?;
     let (_, current) = current_text(handler).instrument(span).await?;
-    let check = admin_rights_parser().check(&text, kerberos_backend().realm());
+    let realm = kerberos_backend().realm().to_owned();
+    let check = admin_rights_parser().check(&text, &realm);
+    let before = admin_rights_parser().check(&current, &realm);
+    // Each added or removed rule line with its reading, from the text it belongs to.
+    let read = |text: &str, views: &[LineView]| -> HashMap<String, LineView> {
+        let pairs = text.split('\n').zip(views.iter().cloned());
+        let rules = pairs.filter(|(_, view)| view.kind == LineKind::Rule && view.grants.is_some());
+        rules.map(|(line, view)| (line.to_owned(), view)).collect()
+    };
+    let (now, then) = (read(&text, &check.lines), read(&current, &before.lines));
     let diff = line_diff(&current, &text)
         .into_iter()
         .map(|line| {
-            let (change, text) = match line {
-                DiffLine::Kept(text) => ("kept", text),
-                DiffLine::Added(text) => ("added", text),
-                DiffLine::Removed(text) => ("removed", text),
+            let (change, text, view) = match line {
+                DiffLine::Kept(text) => ("kept", text, None),
+                DiffLine::Added(text) => ("added", text.clone(), now.get(&text).cloned()),
+                DiffLine::Removed(text) => ("removed", text.clone(), then.get(&text).cloned()),
             };
             RightsDiffLine {
                 change: change.to_owned(),
                 text,
+                view: view.map(line_view),
             }
-        })
-        .collect();
-    let views = check
-        .lines
-        .into_iter()
-        .map(|view| RightsLineView {
-            line: i32::try_from(view.line).unwrap_or(i32::MAX),
-            kind: match view.kind {
-                LineKind::Rule => "rule",
-                LineKind::Comment => "comment",
-                LineKind::Blank => "blank",
-            }
-            .to_owned(),
-            client: view.client,
-            letters: view.letters,
-            target: view.target,
-            restrictions: view.restrictions,
         })
         .collect();
     Ok(RightsCheckResponse {
         errors: lines(check.errors),
         warnings: lines(check.warnings),
-        lines: views,
+        lines: check.lines.into_iter().map(line_view).collect(),
         diff,
+        built_in: check.built_in.map(line_view),
     })
+}
+
+fn line_view(view: LineView) -> RightsLineView {
+    RightsLineView {
+        line: i32::try_from(view.line).unwrap_or(i32::MAX),
+        kind: match view.kind {
+            LineKind::Rule => "rule",
+            LineKind::Comment => "comment",
+            LineKind::Blank => "blank",
+        }
+        .to_owned(),
+        client: view.client,
+        letters: view.letters,
+        target: view.target,
+        restrictions: view.restrictions,
+        grants: view
+            .grants
+            .map(|grants| grants.into_iter().map(Into::into).collect()),
+    }
 }
 
 pub(crate) async fn who_may_do_what<Handler: FullHandler>(
@@ -273,6 +310,7 @@ pub(crate) async fn save_kerberos_admin_rights<Handler: FullHandler>(
         .instrument(span)
         .await?;
     let version = saved.ok_or(VERSION_MOVED)?;
+    kerberos_backend().rights_saved();
     Ok(RightsSaved {
         version: self::version(version),
         saved_by: by,

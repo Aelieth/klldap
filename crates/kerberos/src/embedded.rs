@@ -1,4 +1,5 @@
-use crate::boot::{self, OpenRealm, RealmSettings};
+use crate::boot::{self, OpenRealm, RealmSettings, RightsServing};
+use crate::live_rights::LiveRights;
 use crate::rotate;
 pub use crate::seam::Records;
 use crate::seam::{Host, SqlRealm, committing, committing_with, row_name};
@@ -134,6 +135,7 @@ pub struct EmbeddedKerberos {
     write_wait: Duration,
     follower: OnceLock<Arc<dyn CommitFollower>>,
     facts: KerberosFacts,
+    rights: Arc<LiveRights>,
 }
 
 /// The KDC and kadmind threads. A thread that stops on its own stops the other one and
@@ -152,6 +154,7 @@ pub struct Opened {
     realm: String,
     ready: Arc<AtomicBool>,
     serving: String,
+    rights: Arc<LiveRights>,
 }
 
 impl EmbeddedKerberos {
@@ -210,14 +213,14 @@ impl EmbeddedKerberos {
             settings.kadmin_port
         );
         let mut engine = Self::new(open.store.clone(), settings, ready.clone(), host);
-        engine.facts.admin_rights_in_effect = open.rights.version;
-        engine.facts.admin_rights_problem = open.rights.problem.clone();
         engine.facts.admin_rights_file_text = open.rights.file_text.clone();
+        engine.rights = LiveRights::new(&settings.realm, engine.host.clone(), &open.rights);
         let opened = Opened {
             open,
             realm: settings.realm.clone(),
             ready,
             serving,
+            rights: engine.rights.clone(),
         };
         Ok((Arc::new(engine), opened))
     }
@@ -228,6 +231,7 @@ impl EmbeddedKerberos {
         ready: Arc<AtomicBool>,
         host: Arc<dyn Host>,
     ) -> Self {
+        let host_rights = host.clone();
         let engine = Self {
             realm: settings.realm.clone(),
             domain: settings.domain.clone(),
@@ -260,8 +264,10 @@ impl EmbeddedKerberos {
                 admin_rights_file: settings.kadmin_acl.is_some(),
                 admin_rights_in_effect: None,
                 admin_rights_problem: None,
+                admin_rights_live: false,
                 admin_rights_file_text: None,
             },
+            rights: LiveRights::new(&settings.realm, host_rights, &RightsServing::default()),
         };
         engine.host.follow_with(engine.follow());
         engine
@@ -731,7 +737,17 @@ impl KerberosSync for EmbeddedKerberos {
         .await
     }
     fn facts(&self) -> Option<KerberosFacts> {
-        Some(self.facts.clone())
+        let (in_effect, problem, live) = self.rights.serving();
+        Some(KerberosFacts {
+            admin_rights_in_effect: in_effect,
+            admin_rights_problem: problem,
+            admin_rights_live: live,
+            ..self.facts.clone()
+        })
+    }
+
+    fn rights_saved(&self) {
+        self.rights.poke();
     }
     async fn create_device(
         &self,
@@ -815,6 +831,7 @@ impl Opened {
             realm,
             ready,
             serving,
+            rights,
         } = self;
         let shutdown = Shutdown::new();
         let stopping = Arc::new(AtomicBool::new(false));
@@ -879,13 +896,14 @@ impl Opened {
                     return Err(e);
                 }
             };
-            let _ = built_tx.send(Ok(()));
+            let _ = built_tx.send(Ok(server.acl_slot()));
             server
                 .serve(&listeners, &kadmind_stop)
                 .map(drop)
                 .context("kadmind stopped serving")
         })?;
-        let threads = RealmThreads {
+        let rights_stop = shutdown.stop_flag();
+        let mut threads = RealmThreads {
             shutdown,
             stopping,
             handles: vec![kdc, kadmind],
@@ -893,7 +911,16 @@ impl Opened {
             turns: None,
         };
         match built.recv_timeout(KADMIND_START) {
-            Ok(Ok(())) => {}
+            Ok(Ok(slot)) => {
+                rights.set_slot(slot);
+                match rights.run(rights_stop) {
+                    Ok(live) => threads.handles.push(live),
+                    Err(e) => {
+                        threads.stop();
+                        return Err(anyhow!("while starting the krb5-rights thread: {e}"));
+                    }
+                }
+            }
             Ok(Err(cause)) => {
                 threads.stop();
                 return Err(anyhow!(cause));
@@ -4117,6 +4144,72 @@ pub(crate) mod tests {
             (answered > served, code),
             (true, CLIENT_REVOKED),
             "the request sent before the passes is answered after serve, from the new state"
+        );
+    }
+
+    #[test]
+    #[serial]
+    fn test_a_newer_saved_version_serves_without_a_restart_and_a_bad_one_is_told_once() {
+        use krb5_kdc::AdminOp;
+        let guard = LogGuard::install_on_this_thread();
+        let temp = TempRealm::new();
+        let save = |version, text: &str| {
+            *temp.host.rights.lock().unwrap() = Some((version, text.to_owned()));
+        };
+        save(1, "first@EXAMPLE.COM l");
+        let (embedded, opened) = EmbeddedKerberos::open_on(&temp.settings, temp.own()).unwrap();
+        let threads = opened.serve().unwrap();
+        let rights = embedded.rights.clone();
+        let serving = || {
+            let lists = |who: &str| {
+                let acl = rights.current();
+                acl.is_some_and(|acl| {
+                    acl.allows(&format!("{who}@EXAMPLE.COM"), AdminOp::List, None)
+                })
+            };
+            let facts = embedded.facts().unwrap();
+            (
+                lists("first"),
+                lists("second"),
+                facts.admin_rights_in_effect,
+            )
+        };
+        let mut seen = vec![serving()];
+        save(2, "second@EXAMPLE.COM l");
+        rights.pass();
+        seen.push(serving());
+        save(3, "second@EXAMPLE.COM zz");
+        rights.pass();
+        rights.pass();
+        seen.push(serving());
+        let facts = embedded.facts().unwrap();
+        save(4, "first@EXAMPLE.COM l");
+        rights.poke();
+        rights.pass();
+        seen.push(serving());
+        threads.stop();
+        let failures = guard.recorder().take_events().into_iter();
+        let failures = failures.filter(|e| e.kind == LogKind::KerberosAclChange && !e.success);
+        assert_eq!(
+            (
+                seen,
+                failures.count(),
+                facts.admin_rights_problem.is_some(),
+                facts.admin_rights_live
+            ),
+            (
+                vec![
+                    (true, false, Some(1)),
+                    (false, true, Some(2)),
+                    (false, true, Some(2)),
+                    (true, false, Some(4)),
+                ],
+                1,
+                true,
+                true
+            ),
+            "version 2 serves at the next pass; version 3 does not parse: version 2 stays, one \
+             row for two passes; version 4 serves"
         );
     }
 

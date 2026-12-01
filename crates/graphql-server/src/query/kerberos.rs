@@ -69,6 +69,10 @@ pub struct KerberosOverview {
     pub ticket_lifetime_seconds: f64,
     pub renew_lifetime_seconds: f64,
     pub admin_rights_file: bool,
+    /// The newest saved version of the admin rights; 0: never saved.
+    pub admin_rights_version: i32,
+    pub admin_rights_saved_by: Option<String>,
+    pub admin_rights_saved_at: Option<DateTime<Utc>>,
     pub users: i32,
     pub devices: i32,
     pub admin_names: i32,
@@ -203,6 +207,8 @@ pub(super) async fn kerberos_overview<Handler: FullHandler>(
         true => handler.list_kerberos_principals().instrument(span).await?,
         false => Vec::new(),
     };
+    let saved = handler.list_admin_rights().await?;
+    let newest = saved.first();
     let classes: Vec<PrincipalClass> = rows
         .iter()
         .map(|r| {
@@ -227,6 +233,9 @@ pub(super) async fn kerberos_overview<Handler: FullHandler>(
         ticket_lifetime_seconds: facts.ticket_lifetime as f64,
         renew_lifetime_seconds: facts.renew_lifetime as f64,
         admin_rights_file: facts.admin_rights_file,
+        admin_rights_version: newest.map_or(0, |v| i32::try_from(v.version).unwrap_or(i32::MAX)),
+        admin_rights_saved_by: newest.map(|v| v.saved_by.clone()),
+        admin_rights_saved_at: newest.map(|v| v.saved_at.and_utc()),
         users: of(&[PrincipalClass::User]),
         devices: of(&[PrincipalClass::Device]),
         admin_names: of(&[PrincipalClass::AdminName]),

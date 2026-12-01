@@ -10,5 +10,6 @@ mod migrate;
 #[cfg(any(test, not(feature = "test-admission")))]
 mod otp;
 mod policy;
+pub mod rights;
 mod rotate;
 mod seam;

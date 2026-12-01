@@ -7,7 +7,9 @@ use krb5_crypto::EncryptionType;
 use krb5_kdc::host::{HostPaths, KerberosStore};
 use krb5_kdc::{Acl, AdminSpec, Error as StoreError, PrincipalStore, SharedDump};
 use krb5_types::PrincipalName;
+use lldap_domain_handlers::admin_rights::{built_in_line, text_problems};
 use lldap_domain_handlers::kerberos::{CauseClass, Classed};
+use lldap_domain_handlers::logging::{LogKind, record_failure};
 use minijinja::{Environment, context};
 use std::fs;
 use std::io;
@@ -72,10 +74,20 @@ pub fn parse_enctypes(names: &[String]) -> Result<Vec<EncryptionType>> {
     Ok(etypes)
 }
 
+/// The saved admin rights the realm opened with, or why a saved text did not serve.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct RightsServing {
+    pub version: Option<i64>,
+    pub problem: Option<String>,
+    /// The configured file's text, while nothing is saved.
+    pub file_text: Option<String>,
+}
+
 pub(crate) struct OpenRealm {
     pub store: SharedDump,
     pub profile: ProfileSet,
     pub acl: Acl,
+    pub rights: RightsServing,
     pub kdc_udp: Vec<UdpSocket>,
     pub kdc_tcp: Vec<TcpListener>,
     pub kadmin: TcpListener,
@@ -168,9 +180,15 @@ pub(crate) fn open(settings: &RealmSettings, host: Arc<dyn Host>) -> Result<Open
                 settings.kadmin_host, settings.kadmin_port
             ))
         })?;
+    let (acl, rights) = acl(
+        &settings.realm,
+        settings.kadmin_acl.as_deref(),
+        host.as_ref(),
+    )?;
     Ok(OpenRealm {
         store: krb5_kdc::shared_dump(store),
-        acl: acl(&settings.realm, settings.kadmin_acl.as_deref())?,
+        acl,
+        rights,
         profile,
         kdc_udp,
         kdc_tcp,
@@ -377,15 +395,61 @@ pub(crate) fn profile(settings: &RealmSettings) -> ProfileSet {
     ProfileSet::from_structs(&settings.realm, krb5, Some(kdc))
 }
 
-fn acl(realm: &str, extra: Option<&Path>) -> Result<Acl> {
-    let mut text = format!("admin/admin@{realm} *\n");
-    if let Some(path) = extra {
-        text.push_str(&fs::read_to_string(path).with_context(|| {
-            CauseClass::KdcStart.said(format!("while reading {}", path.display()))
-        })?);
+/// The built-in line, then the newest saved text, else the configured file as before. A saved
+/// text that does not parse leaves the built-in line alone: fewer rights, the realm serves.
+fn acl(realm: &str, extra: Option<&Path>, host: &dyn Host) -> Result<(Acl, RightsServing)> {
+    let built_in = format!("{}\n", built_in_line(realm));
+    let stored = host.admin_rights().map_err(|e| {
+        anyhow!(CauseClass::KdcStart.said(format!("while reading the saved admin rights: {e}")))
+    })?;
+    if let Some((version, text)) = stored {
+        if extra.is_some() {
+            info!(
+                "🎟️ The kadmin rights come from the database (version {version}); \
+                 kerberos_options.kadmin_acl is no longer read"
+            );
+        }
+        let parsed = Acl::parse_with_realm(&format!("{built_in}{text}"), realm);
+        let why = match (text_problems(&text).first(), parsed) {
+            (None, Ok(acl)) => {
+                let serving = RightsServing {
+                    version: Some(version),
+                    ..Default::default()
+                };
+                return Ok((acl, serving));
+            }
+            (Some(problem), _) => format!("line {}: {}", problem.line, problem.message),
+            (None, Err(e)) => e.to_string(),
+        };
+        let problem = format!(
+            "the saved admin rights (version {version}) do not parse ({why}); the built-in line \
+             alone serves until a text that parses is saved and the realm starts again"
+        );
+        warn!("{problem}");
+        record_failure(LogKind::KerberosAclChange, None, &problem);
+        let acl =
+            Acl::parse_with_realm(&built_in, realm).context("while parsing the built-in line")?;
+        let serving = RightsServing {
+            problem: Some(problem),
+            ..Default::default()
+        };
+        return Ok((acl, serving));
     }
+    let file_text = extra
+        .map(|path| {
+            fs::read_to_string(path).with_context(|| {
+                CauseClass::KdcStart.said(format!("while reading {}", path.display()))
+            })
+        })
+        .transpose()?;
+    let text = format!("{built_in}{}", file_text.as_deref().unwrap_or_default());
     let parsing = CauseClass::KdcStart.said("while parsing the kadmin ACL");
-    Acl::parse_with_realm(&text, realm).context(parsing)
+    let acl = Acl::parse_with_realm(&text, realm).context(parsing)?;
+    let serving = RightsServing {
+        file_text,
+        ..Default::default()
+    };
+    Ok((acl, serving))
 }
 
 fn write_client_config(settings: &RealmSettings) -> Result<()> {
@@ -519,6 +583,60 @@ fn create_parent(path: &Path) -> Result<()> {
 mod tests {
     use super::*;
     use crate::embedded::tests::TempRealm;
+
+    #[test]
+    fn test_the_saved_rights_serve_first_and_a_bad_one_leaves_the_built_in_line() {
+        use krb5_kdc::AdminOp;
+        use lldap_domain_handlers::logging::LogKind;
+        use lldap_test_utils::recording_log::LogGuard;
+        let guard = LogGuard::install_on_this_thread();
+        let temp = TempRealm::new();
+        let realm = "EXAMPLE.COM";
+        let file = temp.settings.data_dir.with_file_name("kadm5.acl");
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(&file, "fromfile@EXAMPLE.COM l\n").unwrap();
+        let host = temp.own();
+        let serves = || {
+            let (rights, serving) = acl(realm, Some(&file), host.as_ref()).unwrap();
+            let lists = |who: &str| rights.allows(&format!("{who}@{realm}"), AdminOp::List, None);
+            (
+                lists("fromfile"),
+                lists("saved"),
+                lists("admin/admin"),
+                serving.version,
+                serving.problem.is_some(),
+                serving.file_text.is_some(),
+            )
+        };
+        let from_file = serves();
+        *temp.host.rights.lock().unwrap() = Some((3, "saved@EXAMPLE.COM l".to_owned()));
+        let saved = serves();
+        *temp.host.rights.lock().unwrap() = Some((4, "saved@EXAMPLE.COM zz".to_owned()));
+        let broken = serves();
+        *temp.host.rights.lock().unwrap() = Some((5, "saved@EXAMPLE.COM l \\".to_owned()));
+        let continued = serves();
+        let failures = guard
+            .recorder()
+            .take_events()
+            .into_iter()
+            .filter(|e| e.kind == LogKind::KerberosAclChange && !e.success)
+            .count();
+        assert_eq!(
+            failures, 2,
+            "one failure row for each saved text that did not serve"
+        );
+        assert_eq!(
+            [from_file, saved, broken, continued],
+            [
+                (true, false, true, None, false, true),
+                (false, true, true, Some(3), false, false),
+                (false, false, true, None, true, false),
+                (false, false, true, None, true, false),
+            ],
+            "the file until a text is saved; then the newest text, the file unread; a saved text \
+             that does not parse, or ends a line in a backslash, leaves the built-in line alone"
+        );
+    }
     use krb5_kdc::host::{HostChange, KerberosStoreError, LoadedRealm, PrincipalRow, RealmBatch};
     use pretty_assertions::assert_eq;
 

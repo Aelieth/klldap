@@ -1,3 +1,4 @@
+use crate::sql_admin_rights::newest as newest_rights;
 use crate::sql_backend_handler::SqlBackendHandler;
 use crate::sql_delete_marks::{clear_delete_mark, delete_marks};
 use crate::sql_kerberos_devices::{device_records, write_device};
@@ -105,6 +106,7 @@ enum Job {
     ),
     Marks(oneshot::Sender<Result<Vec<String>, KerberosStoreError>>),
     Devices(oneshot::Sender<DeviceRecords>),
+    Rights(oneshot::Sender<Result<Option<(i64, String)>, KerberosStoreError>>),
     Shutdown(oneshot::Sender<()>),
 }
 
@@ -188,6 +190,14 @@ impl KerberosStore for CommitterStore {
         let (tx, rx) = oneshot::channel();
         self.tx
             .blocking_send(Job::Marks(tx))
+            .map_err(|_| stopped())?;
+        rx.blocking_recv().map_err(|_| stopped())?
+    }
+
+    fn admin_rights(&self) -> Result<Option<(i64, String)>, KerberosStoreError> {
+        let (tx, rx) = oneshot::channel();
+        self.tx
+            .blocking_send(Job::Rights(tx))
             .map_err(|_| stopped())?;
         rx.blocking_recv().map_err(|_| stopped())?
     }
@@ -455,6 +465,18 @@ async fn run(
             }
             Incoming::Job(Job::Marks(reply)) => {
                 let _ = reply.send(read_marks(&pool, timings.step).await);
+            }
+            Incoming::Job(Job::Rights(reply)) => {
+                let read = within(
+                    timings.step,
+                    || KerberosStoreError::Failed(late(timings.step)),
+                    async {
+                        newest_rights(&pool)
+                            .await
+                            .map_err(|err| KerberosStoreError::Failed(err.to_string()))
+                    },
+                );
+                let _ = reply.send(read.await);
             }
             Incoming::Job(Job::Devices(reply)) => {
                 let read = within(

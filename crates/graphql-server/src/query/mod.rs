@@ -1,3 +1,4 @@
+pub mod admin_rights;
 pub mod attribute;
 pub mod filters;
 pub mod group;
@@ -260,6 +261,32 @@ impl<Handler: FullHandler + OpaqueHandler> Query<Handler> {
         name: String,
     ) -> FieldResult<Option<kerberos::KerberosPrincipal>> {
         kerberos::kerberos_device(context, name).await
+    }
+
+    async fn kerberos_admin_rights(
+        context: &Context<Handler>,
+    ) -> FieldResult<admin_rights::KerberosAdminRights> {
+        admin_rights::kerberos_admin_rights(context).await
+    }
+
+    /// Errors by line from kerber-rust's own parser, and the difference from the current text.
+    async fn check_kerberos_admin_rights(
+        context: &Context<Handler>,
+        text: String,
+    ) -> FieldResult<admin_rights::RightsCheckResponse> {
+        admin_rights::check_kerberos_admin_rights(context, text).await
+    }
+
+    /// What the rights say for one actor, operation and target; `text`: a draft, else the
+    /// current rights. The directory's own rules and lockdown_keys still apply.
+    async fn who_may_do_what(
+        context: &Context<Handler>,
+        actor: String,
+        operation: admin_rights::GraphQLRightsOp,
+        target: Option<String>,
+        text: Option<String>,
+    ) -> FieldResult<admin_rights::WhoMayResponse> {
+        admin_rights::who_may_do_what(context, actor, operation, target, text).await
     }
 
     async fn keycloak_suggested_config(

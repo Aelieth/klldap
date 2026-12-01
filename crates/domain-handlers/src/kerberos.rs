@@ -334,6 +334,11 @@ pub struct KerberosFacts {
     pub renew_lifetime: u64,
     /// Whether `kerberos_options.kadmin_acl` names a file beside the built-in admin line.
     pub admin_rights_file: bool,
+    /// The saved version this realm opened with; none: the file, or the built-in line alone.
+    pub admin_rights_in_effect: Option<i64>,
+    /// Why a saved text did not serve at the start; the built-in line alone serves then.
+    pub admin_rights_problem: Option<String>,
+    pub admin_rights_file_text: Option<String>,
 }
 
 const NOT_REGISTERED: &str = "Kerberos backend not registered";
@@ -886,6 +891,10 @@ pub trait KerberosStore: Send + Sync {
     /// The principal names a delete left while the realm was closed, read outside any transaction.
     fn delete_marks(&self) -> Result<Vec<String>, KerberosStoreError> {
         Err(KerberosStoreError::NotReady(NO_HOST_ROWS.to_owned()))
+    }
+    /// The newest saved admin rights, read at start: version and text; none never saved.
+    fn admin_rights(&self) -> Result<Option<(i64, String)>, KerberosStoreError> {
+        Ok(None)
     }
     /// Each `kerberos_devices` row's name and issued key version; none without directory rows.
     fn device_records(&self) -> Result<Vec<(String, Option<u32>)>, KerberosStoreError> {

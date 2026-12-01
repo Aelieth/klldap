@@ -13,6 +13,7 @@ use lldap_domain::{
         TotpEnrollmentStart, User, UserAndGroups, UserId,
     },
 };
+use lldap_domain_handlers::admin_rights::RightsVersion;
 use lldap_domain_handlers::handler::{
     BackendHandler, BindRequest, GroupBackendHandler, GroupListerBackendHandler,
     GroupRequestFilter, KerberosBackendHandler, LockoutBackendHandler, LogBackendHandler,
@@ -176,6 +177,8 @@ mockall::mock! {
     impl KerberosBackendHandler for TestBackendHandler {
         async fn list_kerberos_principals(&self) -> Result<Vec<PrincipalListing>>;
         async fn get_kerberos_principal(&self, name: &str) -> Result<Option<PrincipalListing>>;
+        async fn list_admin_rights(&self) -> Result<Vec<RightsVersion>>;
+        async fn save_admin_rights(&self, text: &str, expected: i64, by: &str) -> Result<Option<i64>>;
     }
 }
 

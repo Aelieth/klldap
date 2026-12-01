@@ -61,6 +61,7 @@ enum LogKind {
   COMPUTER_UPDATE
   COMPUTER_DELETE
   KEYTAB_ROTATE
+  KERBEROS_ACL_CHANGE
 }
 
 enum LogProtocol {
@@ -94,6 +95,18 @@ enum PrincipalClass {
   REALM
   ALIAS
   OTHER
+}
+
+enum RightsOperation {
+  CREATE
+  DELETE
+  KTADD
+  CHANGE_PASSWORD
+  INQUIRE
+  EXTRACT
+  MODIFY
+  SET_KEY
+  LIST
 }
 
 input AttributeValueInput {
@@ -336,6 +349,19 @@ type IssuedKeytabResponse {
   keytabBase64: String!
 }
 
+type KerberosAdminRights {
+  "\"database\" once saved here, \"file\" while kerberos_options.kadmin_acl serves, else \"built-in\"."
+  source: String!
+  builtInLine: String!
+  text: String!
+  "The newest saved version; 0: never saved."
+  version: Int!
+  inEffectVersion: Int
+  holdsRealm: Boolean!
+  startProblem: String
+  history: [RightsSaved!]!
+}
+
 type KerberosInfo {
   enabled: Boolean!
   realm: String!
@@ -357,6 +383,10 @@ type KerberosOverview {
   ticketLifetimeSeconds: Float!
   renewLifetimeSeconds: Float!
   adminRightsFile: Boolean!
+  "The newest saved version of the admin rights; 0: never saved."
+  adminRightsVersion: Int!
+  adminRightsSavedBy: String
+  adminRightsSavedAt: DateTime
   users: Int!
   devices: Int!
   adminNames: Int!
@@ -489,6 +519,8 @@ type Mutation {
   setKerberosDeviceEnabled(name: String!, enabled: Boolean!): Success!
   setKerberosDeviceNote(name: String!, note: String): Success!
   deleteKerberosDevice(name: String!, confirmName: String!): Success!
+  "Saves the rights as the next version, if `expected_version` is still the newest."
+  saveKerberosAdminRights(text: String!, expectedVersion: Int!): RightsSaved!
   testKeycloakConnection(input: TestKeycloakConnectionInput!): TestKeycloakConnectionResponse!
   saveKeycloakConfig(input: SaveKeycloakConfigInput!): SaveKeycloakConfigResponse!
   pushRealmToKeycloak(input: PushRealmToKeycloakInput!): PushRealmResponse!
@@ -584,6 +616,14 @@ type Query {
   "The principals of one class, or of every class when `class` is null."
   kerberosPrincipals(class: PrincipalClass): [KerberosPrincipal!]!
   kerberosDevice(name: String!): KerberosPrincipal
+  kerberosAdminRights: KerberosAdminRights!
+  "Errors by line from kerber-rust's own parser, and the difference from the current text."
+  checkKerberosAdminRights(text: String!): RightsCheckResponse!
+  """
+    What the rights say for one actor, operation and target; `text`: a draft, else the
+    current rights. The directory's own rules and lockdown_keys still apply.
+  """
+  whoMayDoWhat(actor: String!, operation: RightsOperation!, target: String, text: String): WhoMayResponse!
   keycloakSuggestedConfig: KeycloakSuggestedConfig!
   keycloakConfig: KeycloakConfigResponse!
   listOus: [String!]!
@@ -605,6 +645,42 @@ type Query {
     failures since that success.
   """
   logActivity(actor: String!, kinds: [LogKind!], since: DateTime): LogActivity!
+}
+
+type RightsCheckResponse {
+  errors: [RightsLine!]!
+  warnings: [RightsLine!]!
+  lines: [RightsLineView!]!
+  diff: [RightsDiffLine!]!
+}
+
+type RightsDiffLine {
+  "\"kept\", \"added\" or \"removed\"."
+  change: String!
+  text: String!
+}
+
+type RightsLine {
+  "The line of the text as saved, from 1; 0: the text as a whole."
+  line: Int!
+  message: String!
+}
+
+"A line's fields as written: shown and edited, never used to match."
+type RightsLineView {
+  line: Int!
+  "\"rule\", \"comment\" or \"blank\"."
+  kind: String!
+  client: String!
+  letters: String!
+  target: String
+  restrictions: String!
+}
+
+type RightsSaved {
+  version: Int!
+  savedBy: String!
+  savedAt: DateTime!
 }
 
 type SaveKeycloakConfigResponse {
@@ -667,4 +743,14 @@ type User {
   attributes: [AttributeValue!]!
   "The groups to which this user belongs."
   groups: [Group!]!
+}
+
+type WhoMayResponse {
+  "What the ACL says; the directory's own rules and lockdown_keys still apply."
+  allowed: Boolean!
+  """
+    The line that decided, as kerber-rust's matcher finds it (0: the built-in line); none:
+    no line matched.
+  """
+  line: Int
 }

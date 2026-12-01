@@ -54,7 +54,8 @@ the dump (`DELETE FROM system_config;`), or the insert stops on the duplicate
 The script also dumps `policies`, `ou_policies`, `kerberos_policies`,
 `kerberos_realm`, `kerberos_principals`, `kerberos_delete_marks` (the principals of synced
 users deleted while the realm was closed, which its next opening removes), `kerberos_devices`
-(what the Kerberos page records of each device it made), `login_lockouts`,
+(what the Kerberos page records of each device it made), `kerberos_admin_rights` (each version
+of the kadmin rights saved from the page), `login_lockouts`,
 `user_activity` (each user's last successful sign-in and re-enable, for `inactivity-days`) and
 `mfa_windows` (the windows a second factor opened for Kerberos). It leaves out `totp_steps`,
 `mfa_used_proofs`, `used_registration_starts` and `used_login_starts`: their rows live minutes, and a moved

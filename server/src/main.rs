@@ -526,6 +526,9 @@ async fn set_up_server(
     policy_cache().set_trusted_proxies(proxies);
     let realm = config.kerberos_realm();
     set_kerberos_backend(Arc::new(NoopKerberos::new(realm.clone())));
+    lldap_domain_handlers::admin_rights::set_admin_rights_parser(Arc::new(
+        lldap_kerberos::rights::KerberRustRights,
+    ));
     tokio::task::spawn_blocking(lldap_graphql_server::warm_transport_key);
     let private_key_info = config.get_private_key_info();
     let force_update_private_key = config.force_update_private_key;

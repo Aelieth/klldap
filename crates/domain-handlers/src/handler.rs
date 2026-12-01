@@ -253,6 +253,10 @@ pub trait KerberosBackendHandler: Send + Sync {
         &self,
         name: &str,
     ) -> Result<Option<crate::kerberos::PrincipalListing>>;
+    /// Every saved version of the kadmin rights, newest first.
+    async fn list_admin_rights(&self) -> Result<Vec<crate::admin_rights::RightsVersion>>;
+    /// The next version if `expected` is still the newest (0: never saved); None: it is not.
+    async fn save_admin_rights(&self, text: &str, expected: i64, by: &str) -> Result<Option<i64>>;
 }
 
 #[async_trait]

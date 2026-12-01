@@ -157,6 +157,10 @@ pub(crate) trait Host: KerberosStore {
     fn synced_statuses(&self) -> Result<Vec<(UserId, SyncedStatus)>, KerberosStoreError>;
     fn directory_users(&self, users: &[UserId]) -> Result<Vec<UserId>, KerberosStoreError>;
     fn delete_marks(&self) -> Result<Vec<String>, KerberosStoreError>;
+    /// The newest saved admin rights, version and text; none where nothing was saved.
+    fn admin_rights(&self) -> Result<Option<(i64, String)>, KerberosStoreError> {
+        Ok(None)
+    }
     /// Each device record's row name and the key version last issued here; none where the
     /// host keeps no directory rows.
     fn device_records(&self) -> Result<Vec<(String, Option<u32>)>, KerberosStoreError> {
@@ -786,6 +790,10 @@ impl Host for SqlRealm {
 
     fn device_records(&self) -> Result<Vec<(String, Option<u32>)>, KerberosStoreError> {
         self.store.device_records().map_err(store_error)
+    }
+
+    fn admin_rights(&self) -> Result<Option<(i64, String)>, KerberosStoreError> {
+        self.store.admin_rights().map_err(store_error)
     }
 
     fn start_pass_committed(&self) {
@@ -6599,6 +6607,7 @@ mod tests {
             ("migrate.rs", include_str!("migrate.rs")),
             ("otp.rs", include_str!("otp.rs")),
             ("policy.rs", include_str!("policy.rs")),
+            ("rights.rs", include_str!("rights.rs")),
             ("rotate.rs", include_str!("rotate.rs")),
             ("seam.rs", include_str!("seam.rs")),
         ];

@@ -247,6 +247,15 @@ pub(crate) enum KerberosDeleteMarks {
 }
 
 #[derive(DeriveIden, Clone, Copy)]
+pub(crate) enum KerberosAdminRights {
+    Table,
+    Version,
+    Text,
+    SavedBy,
+    SavedAt,
+}
+
+#[derive(DeriveIden, Clone, Copy)]
 pub(crate) enum KerberosDevices {
     Table,
     Name,
@@ -2108,6 +2117,7 @@ pub(crate) async fn ensure_v13_additions(pool: &DbConnection) -> Result<(), DbEr
     ensure_mfa_changed_at(&transaction, backend).await?;
     ensure_kerberos_delete_marks(&transaction, backend).await?;
     ensure_kerberos_devices(&transaction, backend).await?;
+    ensure_kerberos_admin_rights(&transaction, backend).await?;
     transaction.commit().await
 }
 
@@ -2521,6 +2531,43 @@ async fn ensure_kerberos_delete_marks(
                     .col(
                         ColumnDef::new(KerberosDeleteMarks::DeletedAt)
                             .big_integer()
+                            .not_null(),
+                    ),
+            ),
+        )
+        .await?;
+    Ok(())
+}
+
+/// Each version of the kadmin rights saved from the Kerberos page; the newest serves.
+async fn ensure_kerberos_admin_rights(
+    transaction: &DatabaseTransaction,
+    backend: sea_orm::DbBackend,
+) -> Result<(), DbErr> {
+    let table = KerberosAdminRights::Table;
+    if !relation_missing(transaction, backend, table.into_iden()).await? {
+        return Ok(());
+    }
+    transaction
+        .execute(
+            backend.build(
+                Table::create()
+                    .table(table)
+                    .if_not_exists()
+                    .col(
+                        ColumnDef::new(KerberosAdminRights::Version)
+                            .big_integer()
+                            .not_null()
+                            .primary_key(),
+                    )
+                    .col(ColumnDef::new(KerberosAdminRights::Text).text().not_null())
+                    .col(
+                        ColumnDef::new(KerberosAdminRights::SavedBy)
+                            .string_len(255)
+                            .not_null(),
+                    )
+                    .col(
+                        fractional_time(ColumnDef::new(KerberosAdminRights::SavedAt), backend)
                             .not_null(),
                     ),
             ),

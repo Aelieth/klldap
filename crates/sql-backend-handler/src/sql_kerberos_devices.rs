@@ -1,6 +1,7 @@
 use crate::sql_backend_handler::SqlBackendHandler;
 use crate::sql_migrations::{KerberosDevices, KerberosPrincipals};
 use async_trait::async_trait;
+use lldap_domain_handlers::admin_rights::RightsVersion;
 use lldap_domain_handlers::handler::KerberosBackendHandler;
 use lldap_domain_handlers::instant::to_naive;
 use lldap_domain_handlers::kerberos::{DeviceChange, DeviceRecord, PrincipalListing};
@@ -227,6 +228,19 @@ impl KerberosBackendHandler for SqlBackendHandler {
 
     async fn get_kerberos_principal(&self, name: &str) -> DomainResult<Option<PrincipalListing>> {
         Ok(get_principal(&self.read_pool, name).await?)
+    }
+
+    async fn list_admin_rights(&self) -> DomainResult<Vec<RightsVersion>> {
+        Ok(crate::sql_admin_rights::versions(&self.read_pool).await?)
+    }
+
+    async fn save_admin_rights(
+        &self,
+        text: &str,
+        expected: i64,
+        by: &str,
+    ) -> DomainResult<Option<i64>> {
+        Ok(self.save_rights(text, expected, by).await?)
     }
 }
 

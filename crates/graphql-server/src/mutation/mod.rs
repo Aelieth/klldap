@@ -750,6 +750,16 @@ impl<Handler: FullHandler + OpaqueHandler> Mutation<Handler> {
         kerberos::delete_kerberos_device(context, name, confirm_name).await
     }
 
+    /// Saves the rights as the next version, if `expected_version` is still the newest.
+    async fn save_kerberos_admin_rights(
+        context: &Context<Handler>,
+        text: String,
+        expected_version: i32,
+    ) -> FieldResult<crate::query::admin_rights::RightsSaved> {
+        crate::query::admin_rights::save_kerberos_admin_rights(context, text, expected_version)
+            .await
+    }
+
     async fn test_keycloak_connection(
         context: &Context<Handler>,
         input: TestKeycloakConnectionInput,

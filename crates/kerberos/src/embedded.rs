@@ -209,7 +209,10 @@ impl EmbeddedKerberos {
             settings.kadmin_host,
             settings.kadmin_port
         );
-        let engine = Self::new(open.store.clone(), settings, ready.clone(), host);
+        let mut engine = Self::new(open.store.clone(), settings, ready.clone(), host);
+        engine.facts.admin_rights_in_effect = open.rights.version;
+        engine.facts.admin_rights_problem = open.rights.problem.clone();
+        engine.facts.admin_rights_file_text = open.rights.file_text.clone();
         let opened = Opened {
             open,
             realm: settings.realm.clone(),
@@ -255,6 +258,9 @@ impl EmbeddedKerberos {
                 ticket_lifetime: settings.ticket_lifetime,
                 renew_lifetime: settings.renew_lifetime,
                 admin_rights_file: settings.kadmin_acl.is_some(),
+                admin_rights_in_effect: None,
+                admin_rights_problem: None,
+                admin_rights_file_text: None,
             },
         };
         engine.host.follow_with(engine.follow());
@@ -804,6 +810,7 @@ impl Opened {
                     kdc_udp,
                     kdc_tcp,
                     kadmin,
+                    rights: _,
                 },
             realm,
             ready,
@@ -1985,6 +1992,7 @@ pub(crate) mod tests {
         marks: std::sync::Mutex<Vec<String>>,
         marks_unread: AtomicBool,
         pub(crate) devices: std::sync::Mutex<Vec<(String, Option<u32>)>>,
+        pub(crate) rights: std::sync::Mutex<Option<(i64, String)>>,
     }
 
     /// The realm's first commit, once: refused, or written with its answer lost.
@@ -2221,6 +2229,10 @@ pub(crate) mod tests {
 
         fn device_records(&self) -> Result<Vec<(String, Option<u32>)>, KerberosStoreError> {
             Ok(self.devices.lock().unwrap().clone())
+        }
+
+        fn admin_rights(&self) -> Result<Option<(i64, String)>, KerberosStoreError> {
+            Ok(self.rights.lock().unwrap().clone())
         }
 
         fn delete_marks(&self) -> Result<Vec<String>, KerberosStoreError> {

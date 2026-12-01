@@ -262,6 +262,10 @@ mod tests {
             format!(r#"mutation {{ setKerberosDeviceEnabled(name: "{device}", enabled: false) {{ ok }} }}"#),
             format!(r#"mutation {{ setKerberosDeviceNote(name: "{device}", note: "x") {{ ok }} }}"#),
             format!(r#"mutation {{ deleteKerberosDevice(name: "{device}", confirmName: "{device}") {{ ok }} }}"#),
+            "{ kerberosAdminRights { version } }".to_owned(),
+            r#"{ checkKerberosAdminRights(text: "a l") { errors { line } } }"#.to_owned(),
+            r#"{ whoMayDoWhat(actor: "a", operation: LIST) { allowed } }"#.to_owned(),
+            r#"mutation { saveKerberosAdminRights(text: "a l", expectedVersion: 0) { version } }"#.to_owned(),
         ];
         for call in calls {
             let refused = errors(&call, &context).await;

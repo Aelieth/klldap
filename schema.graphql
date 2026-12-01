@@ -6,9 +6,9 @@ schema {
 enum AttributeType {
   STRING
   INTEGER
-  AVATAR
+  JPEG_PHOTO
   DATE_TIME
-  JPEG_PHOTO @deprecated(reason: "Legacy alias for AVATAR")
+  AVATAR @deprecated(reason: "Accepted alias for JPEG_PHOTO")
 }
 
 enum LogDimension {

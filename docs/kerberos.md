@@ -986,7 +986,10 @@ Every server on one database needs the same `kerberos_options.enabled`. A
 server started with Kerberos disabled on a database whose realm is marked
 open logs one warning at start that says so. Beside a holder, its
 `lldap_disabled` changes, deletes and sync changes reach the realm's
-principals through the holder's 60-second status pass. On a lone server the
+principals through the holder's 60-second status pass. It changes the
+password of a user without `kerberosSync`, and deletes one, in a transaction
+that reads the sync again: a sync turned on meanwhile refuses the change ("the
+user's Kerberos sync changed; try again"), as on a directory-only server. On a lone server the
 warning is harmless: the last server with Kerberos stopped without closing the
 realm; start once with Kerberos enabled, wait out the watch and stop cleanly
 to close it.

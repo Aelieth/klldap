@@ -68,7 +68,7 @@ async fn test_the_refresh_and_a_tokens_use_admit_inside_and_refuse_outside_with_
     ];
     let mut answers = Vec::new();
     for meta in metas {
-        let (refresh, _) = handler.create_refresh_token(&user).await.unwrap();
+        let (refresh, _) = handler.create_refresh_token(&user, true).await.unwrap();
         let asked = with_request(meta, async {
             let request = actix_web::test::TestRequest::get()
                 .insert_header(("refresh-token", format!("{refresh}+e5http")))

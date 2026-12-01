@@ -765,8 +765,8 @@ impl SqlBackendHandler {
         Ok(kerberos_sync_enabled(&user.attributes))
     }
 
-    /// The delete of a user read without sync in directory-only: the user's row is written first,
-    /// then `sync_still_off`, then the delete, in one transaction. The rows deleted.
+    /// The delete of a user read without sync in directory-only or with Kerberos disabled: the
+    /// user's row is written first, then `sync_still_off`, then the delete, in one transaction.
     async fn delete_with_sync_off(&self, user_id: &UserId) -> Result<u64> {
         let user = user_id.clone();
         let deleted = self
@@ -879,7 +879,7 @@ impl SqlBackendHandler {
                     }
                     return done.map(|()| None);
                 }
-                let deleted = match closed {
+                let deleted = match closed || (disabled && !synced) {
                     true => self.delete_with_sync_off(user_id).await?,
                     false => {
                         let res = model::User::delete_by_id(user_id.clone())
@@ -2957,6 +2957,39 @@ mod tests {
             };
             assert_eq!(got, want, "{name}, synced {synced}");
         }
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn test_with_kerberos_disabled_a_plain_write_is_rolled_back_where_sync_was_turned_on() {
+        use lldap_opaque_handler::{OpaqueHandler, prepare_registration};
+        let fixture = TestFixture::new().await;
+        let accepting = RecordingGuard::install();
+        let on = sync_request("bob", 1);
+        fixture.handler.update_user(on).await.unwrap();
+        drop(accepting);
+        assert_eq!(kerberos_state(), KerberosState::Disabled);
+        let mut got = Vec::new();
+        for name in ["bob", "John"] {
+            let user = UserId::new(name);
+            let registration =
+                prepare_registration(&fixture.handler, user.clone(), b"Plain-Pass-1");
+            let (record, request) = registration.await.unwrap();
+            let finished = fixture.handler.registration_finish(request).await;
+            let row = model::User::find_by_id(user.clone())
+                .one(&fixture.handler.sql_pool)
+                .await
+                .unwrap();
+            let stored = row.and_then(|row| row.password_hash) == Some(record);
+            got.push((finished.map(drop).map_err(|e| e.to_string()), stored));
+        }
+        let changed = format!("Internal error: `{SYNC_CHANGED}`");
+        assert_eq!(
+            got,
+            vec![(Err(changed), false), (Ok(()), true)],
+            "beside a realm's holder, a user read without sync whose sync was turned on \
+             meanwhile keeps the password it had; one still without sync gets the new one"
+        );
     }
 
     #[tokio::test]

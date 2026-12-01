@@ -19,7 +19,7 @@ use lldap_domain::types::{UserId, Uuid};
 use lldap_domain_model::error::{DomainError, Result};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::IpAddr;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::RecvTimeoutError;
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError, RwLock};
 use std::time::{Duration, Instant};
@@ -49,6 +49,8 @@ pub const QUEUE_LIMIT: usize = 65_536;
 pub const BATCH_LIMIT: usize = 256;
 pub const SUCCESS_BUDGET: Duration = Duration::from_secs(2);
 pub const NOT_READ_YET: &str = "the lockout's state is not read yet";
+/// Refreshes given up in a row before the lockout refuses as unread until one reads (E2).
+pub const REFRESHES_BEFORE_CLOSED: u32 = 3;
 const REREAD_MARGIN_SECS: i64 = 60;
 
 pub fn lock_clock() -> Timestamp {
@@ -727,6 +729,7 @@ pub struct Lockout {
     kdc: RwLock<Option<KdcWriter>>,
     /// A KDC wait for a write lapsed, and no write has landed within `WRITE_BOUND` since.
     past_bound: AtomicBool,
+    failed_refreshes: AtomicU32,
 }
 
 impl Default for Lockout {
@@ -741,6 +744,7 @@ impl Default for Lockout {
             outage: Mutex::new(None),
             kdc: RwLock::new(None),
             past_bound: AtomicBool::new(false),
+            failed_refreshes: AtomicU32::new(0),
         }
     }
 }
@@ -847,7 +851,7 @@ impl Lockout {
         if cache.lockout_off() || !lockout_judges(user) {
             return Ok(None);
         }
-        if cache.lockout_unknown() {
+        if cache.lockout_unknown() || self.refreshes_closed() {
             return Err(DomainError::InternalError(NOT_READ_YET.to_owned()));
         }
         let policy = LockoutPolicy::of(&resolve_items(handler, cache, user).await?);
@@ -1493,12 +1497,32 @@ impl Lockout {
         forgotten.retain(|_, at| *at > previous);
         book.refreshed_at = since;
         book.read_at = Some(read_at);
+        self.failed_refreshes.store(0, Ordering::Release);
         Ok(taken)
     }
 
     pub async fn refresh<S: LockStore + ?Sized>(&self, store: &S) -> Result<usize> {
         let _following = self.following.lock().await;
-        self.reread(store, false).await
+        let read = self.reread(store, false).await;
+        if read.is_err() {
+            self.failed_refreshes.fetch_add(1, Ordering::AcqRel);
+        }
+        read
+    }
+
+    pub fn refreshes_closed(&self) -> bool {
+        self.failed_refreshes.load(Ordering::Acquire) >= REFRESHES_BEFORE_CLOSED
+    }
+
+    /// A pass that stopped before its refresh missed it as well.
+    fn follow_failed(&self, cache: &PolicyCache) {
+        if cache.lockout_live() {
+            self.failed_refreshes.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+
+    fn retry_due(&self, cache: &PolicyCache) -> bool {
+        cache.lockout_live() && self.failed_refreshes.load(Ordering::Acquire) > 0
     }
 
     /// One at a time, one read for every flag, no part stopping another; true when filled.
@@ -1565,6 +1589,7 @@ impl Lockout {
         if !live && !cache.lockout_off() {
             cache.set_lockout_live(false);
             self.forget_all().await;
+            self.failed_refreshes.store(0, Ordering::Release);
         }
         self.set_period(period);
         Ok(false)
@@ -1612,7 +1637,8 @@ impl Lockout {
                     || cache.mfa_item_unknown()
                     || cache.items_unread_besides(INACTIVITY_DAYS)
                     || (pending && !waiting)
-                    || self.stale.load(Ordering::Acquire);
+                    || self.stale.load(Ordering::Acquire)
+                    || self.retry_due(cache);
                 if !due {
                     continue;
                 }
@@ -1620,6 +1646,10 @@ impl Lockout {
                 tried = tokio::time::Instant::now();
                 let refreshed = match self.follow_policies(&*store, cache).await {
                     Ok(false) if cache.lockout_live() => self.refresh(&*store).await.map(drop),
+                    Err(e) => {
+                        self.follow_failed(cache);
+                        Err(e)
+                    }
                     other => other.map(drop),
                 };
                 if let Err(e) = refreshed {
@@ -3341,6 +3371,83 @@ mod tests {
             ),
             "given up at the bound as a failed write: kept, owed and counted as an outage; the \
              next batch stores it"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_refreshes_given_up_in_a_row_close_the_lockout_until_one_reads_keeping_its_counts()
+    {
+        use crate::enforcement::{Refusal, UNREADABLE, admit_at_kdc_with};
+        let user = bob();
+        let counted = row(2, Some(0), None);
+        let given_up = Memory {
+            page_delay: POLICY_READ_WAIT + Duration::from_millis(100),
+            ..Memory::default()
+        };
+        let answering = Memory::default();
+        given_up.put(&user, counted);
+        answering.put(&user, counted);
+        let cache: &'static PolicyCache = Box::leak(Box::new(PolicyCache::new()));
+        cache.set_lockout_live(true);
+        let checks: Vec<Arc<dyn ItemCheck>> = vec![Arc::new(LockoutCheck)];
+        let lockout = Lockout::default();
+        lockout.refresh(&answering).await.unwrap();
+        let attempt = Attempt::new(&user, Door::KerberosAs);
+        let unread = Err(Refusal {
+            item: UNREADABLE,
+            door: Door::KerberosAs,
+            reason: None,
+        });
+        let seen = |read: bool| {
+            let refused = admit_at_kdc_with(cache, &lockout, &attempt, &checks) == unread;
+            (
+                read,
+                lockout.refreshes_closed(),
+                refused,
+                lockout.row(&user),
+            )
+        };
+        let mut rows = Vec::new();
+        for _ in 0..REFRESHES_BEFORE_CLOSED {
+            let read = lockout.refresh(&given_up).await.is_ok();
+            rows.push(seen(read));
+        }
+        let read = lockout.refresh(&answering).await.is_ok();
+        rows.push(seen(read));
+        let open = (false, false, false, Some(counted));
+        assert_eq!(
+            rows,
+            vec![
+                open,
+                open,
+                (false, true, true, Some(counted)),
+                (true, false, false, Some(counted))
+            ],
+            "the third refresh given up in a row closes the lockout, the KDC refused as unread; \
+             the next one read reopens it; the counts held throughout"
+        );
+    }
+
+    #[test]
+    fn test_a_pass_that_stops_before_its_refresh_counts_only_while_the_lockout_is_live() {
+        let cache = PolicyCache::new();
+        let lockout = Lockout::default();
+        lockout.follow_failed(&cache);
+        let off = (lockout.retry_due(&cache), lockout.refreshes_closed());
+        cache.set_lockout_live(true);
+        let mut live = Vec::new();
+        for _ in 0..REFRESHES_BEFORE_CLOSED {
+            lockout.follow_failed(&cache);
+            live.push((lockout.retry_due(&cache), lockout.refreshes_closed()));
+        }
+        assert_eq!(
+            (off, live),
+            (
+                (false, false),
+                vec![(true, false), (true, false), (true, true)]
+            ),
+            "with the lockout off nothing counts; live, each missed pass makes the next due at \
+             once and the third closes it"
         );
     }
 

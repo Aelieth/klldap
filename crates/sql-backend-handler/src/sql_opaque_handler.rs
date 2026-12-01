@@ -12,7 +12,8 @@ use lldap_domain_handlers::enforcement::{Attempt, Door, admit, before_credential
 use lldap_domain_handlers::handler::{BindRequest, LoginHandler};
 use lldap_domain_handlers::instant::Timestamp;
 use lldap_domain_handlers::kerberos::{
-    LDAP_ADMINS_ONLY, kerberos_backend, refusal_while_degraded, require_kdc_ready,
+    KerberosState, LDAP_ADMINS_ONLY, kerberos_backend, kerberos_state, refusal_while_degraded,
+    require_kdc_ready,
 };
 use lldap_domain_handlers::lockout::{LockState, Step, lock_clock};
 use lldap_domain_handlers::logging::{self, LogKind, NO_PASSWORD};
@@ -370,8 +371,8 @@ impl SqlBackendHandler {
         opaque::AuthenticationError::failed_proof().into()
     }
 
-    /// The password of a user read without sync in directory-only: the user's row is written
-    /// first, then `sync_still_off`, in one transaction.
+    /// The password of a user read without sync in directory-only or with Kerberos disabled: the
+    /// user's row is written first, then `sync_still_off`, in one transaction.
     async fn finish_with_sync_off(
         &self,
         user_update: model::users::ActiveModel,
@@ -444,7 +445,7 @@ impl SqlBackendHandler {
         lock: Option<&LockState>,
         door: Door,
         now: Timestamp,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         // Judged without the factor before any answer that only a right password gets.
         self.admit_proved(name, door, false, lock, now).await?;
         match (requirement, code) {
@@ -453,7 +454,7 @@ impl SqlBackendHandler {
                 logging::record_as(Some(name), LogKind::Bind, None, true, None);
                 self.count_success(lock, door, now).await;
                 self.note_activity(name, now).await;
-                Ok(())
+                Ok(false)
             }
             (MfaRequirement::Enrollment, _) => {
                 logging::record_as(
@@ -489,7 +490,7 @@ impl SqlBackendHandler {
                     logging::record_as(Some(name), LogKind::Bind, None, true, Some(&detail));
                     self.count_success(lock, door, now).await;
                     self.note_activity(name, now).await;
-                    Ok(())
+                    Ok(true)
                 }
                 Err(rejection) => {
                     logging::record_as(
@@ -600,6 +601,7 @@ impl SqlBackendHandler {
         Ok(LoginOutcome::Authenticated {
             user_id: username,
             mfa_enrollment_pending,
+            with_code: second_factor,
         })
     }
 }
@@ -608,6 +610,11 @@ impl SqlBackendHandler {
 impl LoginHandler for SqlBackendHandler {
     #[instrument(skip_all, level = "debug", err(level = "debug"))]
     async fn bind(&self, request: BindRequest) -> Result<()> {
+        self.bind_with_code(request).await.map(drop)
+    }
+
+    #[instrument(skip_all, level = "debug", err(level = "debug"))]
+    async fn bind_with_code(&self, request: BindRequest) -> Result<bool> {
         let BindRequest { name, password } = request;
         if without_password(&password) {
             logging::record_as(Some(&name), LogKind::Bind, None, false, Some(NO_PASSWORD));
@@ -875,9 +882,13 @@ impl OpaqueHandler for SqlOpaqueHandler {
             modified_date: ActiveValue::Set(now),
             ..Default::default()
         };
-        match kerberos_backend().directory_only() {
-            Some(_) => self.finish_with_sync_off(user_update, &username).await?,
-            None => {
+        // No realm lock holds a sync change off in directory-only, nor with Kerberos disabled
+        // beside the realm's holder (owed 11): the write's transaction reads it.
+        let unheld = kerberos_backend().directory_only().is_some()
+            || kerberos_state() == KerberosState::Disabled;
+        match unheld {
+            true => self.finish_with_sync_off(user_update, &username).await?,
+            false => {
                 user_update.update(&self.sql_pool).await?;
             }
         }
@@ -1453,6 +1464,7 @@ mod tests {
                     LoginOutcome::Authenticated {
                         user_id: bob.clone(),
                         mfa_enrollment_pending: true,
+                        with_code: false,
                     }
                 );
                 let seed = enroll(&handler, "bob", AT).await;
@@ -1474,6 +1486,7 @@ mod tests {
                     LoginOutcome::Authenticated {
                         user_id: bob.clone(),
                         mfa_enrollment_pending: false,
+                        with_code: true,
                     }
                 );
             },
@@ -1512,6 +1525,7 @@ mod tests {
                     LoginOutcome::Authenticated {
                         user_id: bob.clone(),
                         mfa_enrollment_pending: true,
+                        with_code: false,
                     }
                 );
                 let seed = enroll(&handler, "bob", AT).await;
@@ -2436,6 +2450,7 @@ mod tests {
         let signed_in = LoginOutcome::Authenticated {
             user_id: UserId::new("e0webcode"),
             mfa_enrollment_pending: false,
+            with_code: true,
         };
         assert_eq!(
             (answered, rows, seen),
@@ -3019,6 +3034,7 @@ mod tests {
         let pending = LoginOutcome::Authenticated {
             user_id: UserId::new(USER),
             mfa_enrollment_pending: true,
+            with_code: false,
         };
         let detail = |text: &str| Some(text.to_owned());
         assert_eq!(
@@ -3428,6 +3444,7 @@ mod tests {
         Ok(LoginOutcome::Authenticated {
             user_id: UserId::new(user),
             mfa_enrollment_pending: false,
+            with_code: false,
         })
     }
 

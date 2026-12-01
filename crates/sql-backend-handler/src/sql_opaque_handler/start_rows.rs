@@ -40,6 +40,7 @@ fn signed_in(user: &str) -> Result<LoginOutcome, &'static str> {
     Ok(LoginOutcome::Authenticated {
         user_id: UserId::new(user),
         mfa_enrollment_pending: false,
+        with_code: false,
     })
 }
 
@@ -328,6 +329,7 @@ async fn test_a_remembered_miss_refuses_the_bind_and_is_not_asked_once_a_proof_v
     let confined = LoginOutcome::Authenticated {
         user_id: UserId::new("r1late"),
         mfa_enrollment_pending: true,
+        with_code: false,
     };
     assert_eq!(
         (

@@ -2246,6 +2246,7 @@ pub(crate) mod tests {
         let signed_in = |user: &str, pending| LoginOutcome::Authenticated {
             user_id: UserId::new(user),
             mfa_enrollment_pending: pending,
+            with_code: false,
         };
         assert_eq!(
             (strict, plain),
@@ -2618,6 +2619,7 @@ pub(crate) mod tests {
         let signed_in = LoginOutcome::Authenticated {
             user_id: user.clone(),
             mfa_enrollment_pending: false,
+            with_code: false,
         };
         let free = [
             with_request(ldap, doors::bind(h, name, doors::RIGHT)).await,

@@ -151,6 +151,7 @@ pub struct Props {
     pub username: String,
     pub enrollment_required: bool,
     pub on_enrolled: Callback<()>,
+    pub on_session_ended: Callback<()>,
     pub on_logged_out: Callback<()>,
 }
 
@@ -167,6 +168,8 @@ pub enum Msg {
     EnrollmentExpired,
     ExpiredLogoutRequested,
     ExpiredLogoutCompleted(Result<()>),
+    EnrolledLogoutCompleted(Result<()>),
+    SignInAgain,
 }
 
 impl CommonComponent<RegisterMfa> for RegisterMfa {
@@ -360,6 +363,12 @@ impl CommonComponent<RegisterMfa> for RegisterMfa {
                     }
                     self.phase = Phase::Complete;
                     ctx.props().on_enrolled.emit(());
+                    // The session was made without the new code: it ends here (Addendum AA).
+                    self.common.call_backend(
+                        ctx,
+                        HostService::logout(),
+                        Msg::EnrolledLogoutCompleted,
+                    );
                     Ok(true)
                 }
                 Err(e) if e.to_string().contains(TOTP_ENROLLMENT_EXPIRED) => {
@@ -382,9 +391,17 @@ impl CommonComponent<RegisterMfa> for RegisterMfa {
             Msg::ExpiredLogoutCompleted(res) => {
                 res?;
                 self.modal.hide();
-                delete_cookie("user_id")?;
-                delete_cookie("is_admin")?;
-                delete_cookie("mfa_exempt")?;
+                forget_session()?;
+                ctx.props().on_logged_out.emit(());
+                Ok(false)
+            }
+            Msg::EnrolledLogoutCompleted(res) => {
+                res?;
+                forget_session()?;
+                ctx.props().on_session_ended.emit(());
+                Ok(true)
+            }
+            Msg::SignInAgain => {
                 ctx.props().on_logged_out.emit(());
                 Ok(false)
             }
@@ -394,6 +411,15 @@ impl CommonComponent<RegisterMfa> for RegisterMfa {
     fn mut_common(&mut self) -> &mut CommonComponentParts<Self> {
         &mut self.common
     }
+}
+
+const SIGN_IN_AGAIN: &str =
+    "This session has ended. Sign in again with your password and your new code.";
+
+fn forget_session() -> Result<()> {
+    delete_cookie("user_id")?;
+    delete_cookie("is_admin")?;
+    delete_cookie("mfa_exempt")
 }
 
 impl Component for RegisterMfa {
@@ -671,17 +697,21 @@ impl RegisterMfa {
     }
 
     fn view_complete(&self, ctx: &Context<Self>) -> Html {
+        let link = ctx.link();
         html! {
           <>
             <div class="alert alert-success mt-4">
-              {"Two-factor authentication is enabled."}
+              <p class="mb-0">{"Two-factor authentication is enabled."}</p>
+              <p class="mb-0">{SIGN_IN_AGAIN}</p>
             </div>
-            <Link
-              classes="btn btn-primary"
-              to={AppRoute::UserDetails{user_id: ctx.props().username.clone()}}>
-              <i class="bi-arrow-return-left me-2"></i>
-              {"Back to profile"}
-            </Link>
+            <button
+              type="button"
+              class="btn btn-primary"
+              disabled={self.common.is_task_running()}
+              onclick={link.callback(|_| Msg::SignInAgain)}>
+              <i class="bi-box-arrow-in-right me-2"></i>
+              {"Sign in"}
+            </button>
           </>
         }
     }

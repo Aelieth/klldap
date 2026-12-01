@@ -3,7 +3,9 @@ use sea_orm::{
     sea_query::{ColumnDef, ForeignKey, ForeignKeyAction, Table},
 };
 
+use lldap_sql_backend_handler::sql_migrations::add_column_if_missing;
 pub use lldap_sql_backend_handler::{sql_migrations::Users, sql_tables::DbConnection};
+use sea_orm::sea_query::IntoIden;
 
 /// Contains the refresh tokens for a given user.
 #[derive(DeriveIden)]
@@ -12,6 +14,7 @@ pub enum JwtRefreshStorage {
     RefreshTokenHash,
     UserId,
     ExpiryDate,
+    WithCode,
 }
 
 /// Contains the blacklisted JWT that haven't expired yet.
@@ -31,6 +34,15 @@ pub enum PasswordResetTokens {
     Token,
     UserId,
     ExpiryDate,
+}
+
+/// A row from before 0.8.3 reads false: not made with a code (Addendum AA).
+fn with_code() -> ColumnDef {
+    ColumnDef::new(JwtRefreshStorage::WithCode)
+        .boolean()
+        .not_null()
+        .default(false)
+        .to_owned()
 }
 
 /// This needs to be initialized after the domain tables are.
@@ -58,6 +70,7 @@ pub async fn init_table(pool: &DbConnection) -> std::result::Result<(), sea_orm:
                         .date_time()
                         .not_null(),
                 )
+                .col(with_code())
                 .foreign_key(
                     ForeignKey::create()
                         .name("JwtRefreshStorageUserForeignKey")
@@ -69,6 +82,8 @@ pub async fn init_table(pool: &DbConnection) -> std::result::Result<(), sea_orm:
         ),
     )
     .await?;
+    let (table, column) = (JwtRefreshStorage::Table, JwtRefreshStorage::WithCode);
+    add_column_if_missing(pool, table.into_iden(), column.into_iden(), with_code()).await?;
 
     pool.execute(
         builder.build(

@@ -113,7 +113,7 @@ directory's doors follow the user's value:
 |---|---|---|
 | LDAP bind, `/auth/simple/login` | `password:code` | refused, *MFA enrollment required* |
 | Web login | the code step | admitted only to enroll (`mfaEnrollmentRequired`) |
-| Token refresh and use | as the session was made ([mfa.md](mfa.md#modes)) | confined to reading their own user and enrolling |
+| Token refresh and use | a refresh needs a session made with the code; a token is used until it expires ([mfa.md](mfa.md#modes)) | confined to reading their own user and enrolling; a password is set for their own user only |
 | kinit, renewals, service tickets | the code at kinit (`kinit -l 5m`, then `kinit -T`) for a user who turned it on, or a ticket within the user's window (`mfa-proof-window-seconds`, or `mfa_proof_window` set server-wide) of a sign-in with the code ([kerberos.md](kerberos.md#a-second-factor-and-kinit)); judged after the password | refused (error 12) before the password until the user enrols, which opens the window |
 
 A user whose value is `off` gives no code and cannot enroll (*MFA is disabled for this
@@ -277,9 +277,12 @@ attempts it sees exactly, the servers agree within 30 seconds, and a guesser who
 attempts over N servers gets at most N times the threshold before every server refuses. A
 table that cannot be read refuses the attempt (`policy: unreadable`). A server reads the rows
 the others wrote 500 users at a time, each read given up after 2 seconds; one given up leaves
-the server judging with the rows it read before until its next read, about 30 seconds later,
-and the server log says
-`The lockout view was not refreshed: the database did not answer in time`.
+the server judging with the rows it read before, the server log says
+`The lockout view was not refreshed: the database did not answer in time`, and the next read
+starts about a second later instead of 30. A pass whose policy read fails before it reaches
+the rows counts the same. After three in a row, every door the lockout judges refuses
+(`policy: unreadable`), the KDC included, until a read succeeds; the counts the server holds
+are kept.
 
 ## Password length
 

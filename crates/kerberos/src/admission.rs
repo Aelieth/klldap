@@ -3399,6 +3399,50 @@ pub(crate) mod tests {
         );
     }
 
+    #[tokio::test]
+    #[serial]
+    #[cfg_attr(feature = "test-admission", ignore = "a row of the default build")]
+    async fn test_a_served_kdc_with_the_address_tie_admits_a_kinit_from_the_proving_address() {
+        let (near, far) = ("c26near", "c26far");
+        let temp = TempRealm::new();
+        let (embedded, _store) = temp.embedded();
+        for user in [near, far] {
+            synced(&embedded, &UserId::new(user), PASSWORD)
+                .await
+                .unwrap();
+            temp.host.set_sync(user, true);
+        }
+        temp.host.set_directory(Some(&[]));
+        drop(embedded);
+        let handler = SqlBackendHandler::new(generate_random_private_key(), memory_pool().await)
+            .with_mfa_setting(Some(MfaPolicy::Always))
+            .with_proofs(Some(proofs(true)));
+        for user in [near, far] {
+            directory_user(&handler, user, "people").await;
+        }
+        let _guard = EnforcementGuard::none();
+        let cache = lldap_domain_handlers::enforcement::policy_cache();
+        fill_policy_cache(&handler, cache).await.unwrap();
+        let now = Utc::now().timestamp();
+        for (user, from) in [(near, "127.0.0.1"), (far, "198.51.100.9")] {
+            let meta = RequestMeta::http(from.parse().ok(), None);
+            assert!(with_request(meta, handler.note_proof(&UserId::new(user), now)).await);
+        }
+        let (_engine, opened) = EmbeddedKerberos::open_on(&temp.settings, temp.own()).unwrap();
+        let kdc = opened.kdc_udp();
+        let threads = opened.serve().unwrap();
+        let asked = [near, far].map(|user| ask(kdc, user, PASSWORD));
+        let codes = asked.map(|asked| asked.join().unwrap().1);
+        threads.stop();
+        drop(handler.with_mfa_setting(None).with_proofs(None));
+        assert_eq!(
+            codes,
+            [0, PROOF_CODE],
+            "with the tie on, a served KDC admits the kinit from the address the proof came from \
+             (the loopback peer) and refuses one whose proof came from elsewhere"
+        );
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     #[serial]
     async fn test_kinit_counts_in_the_one_table_and_s4u2self_is_refused_but_never_counts() {

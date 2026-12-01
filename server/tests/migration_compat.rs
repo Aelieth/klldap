@@ -320,8 +320,8 @@ fn test_stock_lldap_database_migrates_data() {
         assert!(type_of("firstname").is_some());
         assert_eq!(
             type_of("fixturejpeg"),
-            Some(json!("AVATAR")),
-            "custom JpegPhoto attributes must migrate to Avatar"
+            Some(json!("JPEG_PHOTO")),
+            "custom JpegPhoto attributes keep the photo type, listed as JPEG_PHOTO"
         );
 
         // A new password is the way back in, over the API and then over LDAP.

@@ -60,6 +60,7 @@ pub struct App {
     mfa_enrollment_pending: bool,
     domain: Option<String>,
     login_hours_timezone: Option<String>,
+    session_ended: bool,
 }
 
 // Session state the routes need, kept together so dispatch_route keeps a readable signature.
@@ -77,6 +78,7 @@ pub enum Msg {
     SettingsReceived(anyhow::Result<Options>),
     SessionRefreshed(anyhow::Result<(String, bool, bool)>),
     MfaEnrolled,
+    SessionEnded,
 }
 
 impl Component for App {
@@ -104,6 +106,7 @@ impl Component for App {
             mfa_enrollment_pending: false,
             domain: None,
             login_hours_timezone: None,
+            session_ended: false,
         };
         ctx.link()
             .send_future(async move { Msg::SettingsReceived(HostService::get_settings().await) });
@@ -139,6 +142,7 @@ impl Component for App {
             }
             Msg::Logout => {
                 keep_signed_in_key(None);
+                self.session_ended = false;
                 self.user_info = None;
                 self.redirect_to = None;
                 self.mfa_enrollment_pending = false;
@@ -164,6 +168,9 @@ impl Component for App {
             Msg::MfaEnrolled => {
                 self.mfa_enrollment_pending = false;
             }
+            Msg::SessionEnded => {
+                self.session_ended = true;
+            }
         }
         true
     }
@@ -182,7 +189,9 @@ impl Component for App {
         };
         html! {
           <div>
-            <Banner is_admin={is_admin} username={username} on_logged_out={link.callback(|_| Msg::Logout)} />
+            { if self.session_ended { html! {} } else { html! {
+              <Banner is_admin={is_admin} username={username} on_logged_out={link.callback(|_| Msg::Logout)} />
+            } } }
             { if is_admin { html! { <KerberosNotice /> } } else { html! {} } }
             <div class="container py-3">
               <div class="row justify-content-center app-content">
@@ -390,6 +399,7 @@ impl App {
                         username={user_id.clone()}
                         enrollment_required={mfa_enrollment_pending}
                         on_enrolled={link.callback(|_| Msg::MfaEnrolled)}
+                        on_session_ended={link.callback(|_| Msg::SessionEnded)}
                         on_logged_out={link.callback(|_| Msg::Logout)} />
                 },
                 // Enrollment is always the caller's own: another user's page goes back.

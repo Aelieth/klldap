@@ -1722,6 +1722,19 @@ async fn ensure_column(
     Ok(())
 }
 
+/// A column a table made outside these migrations lacks, added in its own transaction.
+pub async fn add_column_if_missing(
+    pool: &DbConnection,
+    table: DynIden,
+    column: DynIden,
+    definition: ColumnDef,
+) -> Result<(), DbErr> {
+    let transaction = pool.begin().await?;
+    let backend = transaction.get_database_backend();
+    ensure_column(&transaction, backend, table, column, definition).await?;
+    transaction.commit().await
+}
+
 // Table via the same probe as ensure_column. Indexes are try-created: MySQL's builder
 // drops IF NOT EXISTS, so a duplicate name is success and a later start can still add one.
 async fn ensure_logs(

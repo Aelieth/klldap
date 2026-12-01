@@ -42,6 +42,18 @@ fn on_page(lineno: usize) -> usize {
     lineno.saturating_sub(1)
 }
 
+/// The whole text after no line was refused: its error at line 0 if it still fails, so a save
+/// never rests on `check_all` and the parse agreeing.
+fn whole(parsed: Result<Acl, String>, errors: &mut Vec<RightsProblem>) -> Option<Acl> {
+    match parsed {
+        Ok(acl) => Some(acl),
+        Err(message) => {
+            errors.push(RightsProblem { line: 0, message });
+            None
+        }
+    }
+}
+
 /// A line as the parser holds it, and the rights it grants.
 fn view(entry: &AclEntry) -> LineView {
     let grants = RightsOp::ALL.into_iter().filter(|o| entry.permits(op(*o)));
@@ -128,7 +140,10 @@ impl AdminRightsParser for KerberRustRights {
                 .collect();
         }
         let acl = match errors.is_empty() {
-            true => Acl::parse_with_realm(&full, realm).ok(),
+            true => {
+                let parsed = Acl::parse_with_realm(&full, realm).map_err(|e| e.to_string());
+                whole(parsed, &mut errors)
+            }
             false => None,
         };
         let lines = lines(text, acl.as_ref());
@@ -207,6 +222,22 @@ mod tests {
                 vec![(1, false)],
             ),
             "every refused line at its own number, none of kerber-rust's \"line N\" in the words"
+        );
+    }
+
+    #[test]
+    fn test_a_whole_text_refused_with_no_line_found_is_refused_at_line_0() {
+        let (mut refused, mut kept) = (Vec::new(), Vec::new());
+        let failed = whole(Err("ACL parse: m".to_owned()), &mut refused);
+        let parsed = Acl::parse_with_realm("a@EXAMPLE.COM l", REALM).map_err(|e| e.to_string());
+        let served = whole(parsed, &mut kept);
+        let at_0 = RightsProblem {
+            line: 0,
+            message: "ACL parse: m".to_owned(),
+        };
+        assert_eq!(
+            (failed.is_none(), refused, served.is_some(), kept),
+            (true, vec![at_0], true, vec![])
         );
     }
 

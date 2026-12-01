@@ -691,17 +691,21 @@ fn test_mfa_always_gates_api_and_doors() {
         .0,
         0
     );
-    let refreshed: Value = client
+    // Made before the factor, the session no longer refreshes: the next sign-in gives the code.
+    let refreshed = client
         .get(format!("{url}/auth/refresh"))
         .header("refresh-token", &refresh_token)
         .send()
-        .expect("refresh send")
-        .json()
-        .expect("refresh json");
-    assert!(
-        refreshed.get("mfaEnrollmentRequired").is_none(),
-        "{refreshed}"
-    );
+        .expect("refresh send");
+    assert_eq!(refreshed.status(), StatusCode::UNAUTHORIZED);
+    let code_first = "second factor required: sign in again with the code";
+    let refused = [(
+        admin_name.as_str(),
+        "TOKEN_REFRESH",
+        false,
+        Some(code_first),
+    )];
+    wait_for_rows(&client, &url, &admin, "TOKEN_REFRESH", &refused);
 
     let body = gql(&client, &url, &admin, RESET_USER, json!({"u": admin_name}));
     assert!(has_error(&body, "Cannot reset your own MFA"), "{body}");

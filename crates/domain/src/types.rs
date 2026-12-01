@@ -584,6 +584,8 @@ pub enum LoginOutcome {
     Authenticated {
         user_id: UserId,
         mfa_enrollment_pending: bool,
+        /// The sign-in verified a second factor's code.
+        with_code: bool,
     },
     /// The password verified; the code is still to come.
     TotpRequired { user_id: UserId },

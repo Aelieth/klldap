@@ -1698,11 +1698,13 @@ where
 
 fn unread_item(
     cache: &PolicyCache,
+    lockout: &Lockout,
     attempt: &Attempt<'_>,
     checks: &[Arc<dyn ItemCheck>],
 ) -> Option<&'static str> {
     let unread = |check: &&Arc<dyn ItemCheck>| {
-        cache.item_unread(check.key()) || (!check.loaded() && check.live(cache))
+        let closed = check.key() == lockout::THRESHOLD && lockout.refreshes_closed();
+        cache.item_unread(check.key()) || ((closed || !check.loaded()) && check.live(cache))
     };
     let judging = checks.iter().filter(|check| judges_attempt(check, attempt));
     judging.filter(unread).map(|check| check.key()).next()
@@ -1714,7 +1716,7 @@ fn not_read_yet(
     attempt: &Attempt<'_>,
     checks: &[Arc<dyn ItemCheck>],
 ) -> Option<Refusal> {
-    unread_item(cache, attempt, checks).map(|_| Refusal {
+    unread_item(cache, lockout(), attempt, checks).map(|_| Refusal {
         item: UNREADABLE,
         door: attempt.door,
         reason: None,
@@ -1811,7 +1813,7 @@ pub fn admit_at_kdc_with(
         door: attempt.door,
         reason: None,
     };
-    match unread_item(cache, attempt, checks) {
+    match unread_item(cache, lockout, attempt, checks) {
         Some(lockout::THRESHOLD) => return Err(refused(UNREADABLE)),
         Some(_) => {
             cache.poke_fill();

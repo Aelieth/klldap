@@ -187,7 +187,7 @@ fn test_lldap_cli_operation_sequence() {
         .iter()
         .find(|a| a["name"] == "clijpegattr")
         .expect("clijpegattr missing from schema");
-    assert_eq!(jpeg_attr["attributeType"], "AVATAR");
+    assert_eq!(jpeg_attr["attributeType"], "JPEG_PHOTO");
 
     gql(
         &client,

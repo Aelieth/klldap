@@ -20,7 +20,7 @@ server-wide spellings still work: `false` is `off`, `true` is `enabled`.
 |---|---|
 | `off` (the built-in default) | Off. Enrollment is refused (*MFA is disabled for this user*) and nothing is ever split: a password that happens to end in `:123456` is the whole password, though `:123456` alone is refused as no password given at LDAP simple bind and `/auth/simple/login`. |
 | `enabled` | Users may enroll an authenticator; only enrolled users must present a code. |
-| `always` | Every user must enroll. Until they do, the web login admits them flagged `mfaEnrollmentRequired` and the API is confined to reading their own user and enrolling, while `/auth/simple/login` and LDAP bind refuse them with *MFA enrollment required*. |
+| `always` | Every user must enroll. Until they do, the web login admits them flagged `mfaEnrollmentRequired` and the API is confined to reading their own user and enrolling (`/auth/opaque/register` sets only their own password), while `/auth/simple/login` and LDAP bind refuse them with *MFA enrollment required*. |
 
 **Which value a user has.** One resolution path decides, in this order:
 1. the server-wide value, if one is set: it overrides every OU;
@@ -31,11 +31,15 @@ Set means written in the file, the environment or the command line; the template
 commented line is not set. An install that writes `enable_mfa = false` therefore has an
 explicit `off`, and its OUs cannot turn the factor on until the line is removed. Everything
 on this page follows the user's value: every door, whether enrollment is open, one's own
-reset, the token refresh and use, and what the web app shows. A session made before the
-value applied runs to its expiry, as one does when a user enrolls (a user with a factor gives
-the code at the next sign-in, and one without is confined to enrolling from the next
-request), and an administrator who must stop such a session sooner adds the user to
-`lldap_disabled`, which refuses its every request and refresh while the user is a member.
+reset, the token refresh and use, and what the web app shows. A session made without a code
+does not refresh while its user must give one, as after an enrollment or once the value
+applies to a user with a factor: the refresh is refused (*second factor required: sign in
+again with the code*), and the session's access token runs to its expiry, at most a day. A
+refresh whose user's value cannot be read is refused as well. The web app ends the session
+that enrolled and asks for a sign-in with the new code. A user without a factor is confined
+to enrolling from the next request. An administrator who must stop a session sooner adds the
+user to `lldap_disabled`, which refuses its every request and refresh while the user is a
+member.
 
 KLLDAP creates the group `lldap_mfa_disabled` the first time a value is known to turn the
 factor on: at startup when the server-wide value is `enabled` or `always`; otherwise when a
@@ -296,7 +300,8 @@ enrollment, a 90-second replay window, five attempts per step, issuer `KLLDAP` â
   users.
 - A user who turned on the code at kinit and whose value later becomes `off`, or who becomes
   exempt, gets a code prompt that refuses at an armored kinit until they turn it off.
-- Sessions and refresh tokens minted before an enrollment stay valid until they expire.
+- An access token minted before an enrollment stays valid until it expires, at most a day;
+  its refresh token no longer refreshes.
 - Administrators can exempt themselves through `lldap_mfa_disabled` â€” the deliberate
   break-glass, for the second factor only; the OU's other items still judge them.
 - Turning a user's value back to `off` strands the combined format: the whole string is the

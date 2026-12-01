@@ -53,7 +53,7 @@ fn refused(kind: LogKind, detail: &str) -> Row {
 
 async fn refreshed_by(handler: &SqlBackendHandler, state: &State, user: &str) -> HttpResponse {
     let (refresh, _) = handler
-        .create_refresh_token(&UserId::new(user))
+        .create_refresh_token(&UserId::new(user), true)
         .await
         .unwrap();
     let request = actix_web::test::TestRequest::get()

@@ -10,18 +10,17 @@ use lldap_opaque_handler::OpaqueHandler;
 use lldap_schema::{AttributeSchema as SchemaAttributeSchema, PublicSchema};
 use serde::{Deserialize, Serialize};
 
-// GraphQL-facing projection of lldap_schema::AttributeType. The shared enum doubles as a
-// sea-orm value, so the deprecated JPEG_PHOTO alias lives only here and never becomes a
-// legal DB value; output conversion never emits it.
+// GraphQL-facing projection of lldap_schema::AttributeType, whose photo type is stored as
+// Avatar: listed as JPEG_PHOTO, as LLDAP lists it; AVATAR is an accepted alias (owed 6).
 #[derive(PartialEq, Eq, Debug, Clone, Copy, juniper::GraphQLEnum)]
 #[graphql(name = "AttributeType")]
 pub enum GraphQLAttributeType {
     String,
     Integer,
-    Avatar,
-    DateTime,
-    #[graphql(deprecated = "Legacy alias for AVATAR")]
     JpegPhoto,
+    DateTime,
+    #[graphql(deprecated = "Accepted alias for JPEG_PHOTO")]
+    Avatar,
 }
 
 impl From<GraphQLAttributeType> for lldap_domain::types::AttributeType {
@@ -41,7 +40,7 @@ impl From<lldap_domain::types::AttributeType> for GraphQLAttributeType {
         match t {
             AttributeType::String => Self::String,
             AttributeType::Integer => Self::Integer,
-            AttributeType::Avatar => Self::Avatar,
+            AttributeType::Avatar => Self::JpegPhoto,
             AttributeType::DateTime => Self::DateTime,
         }
     }

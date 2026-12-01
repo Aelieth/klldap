@@ -133,8 +133,21 @@ impl KerberosDeviceDetails {
     }
 }
 
+/// After a change has answered, the details are read again (J2).
+fn fetches_again(msg: &Msg) -> bool {
+    match msg {
+        Msg::NoteSaved(answer) => answer.is_ok(),
+        Msg::Rotated(answer) => answer.is_ok(),
+        Msg::Enabled(answer, _) => answer.is_ok(),
+        _ => false,
+    }
+}
+
 impl CommonComponent<KerberosDeviceDetails> for KerberosDeviceDetails {
     fn handle_msg(&mut self, ctx: &Context<Self>, msg: Msg) -> Result<bool> {
+        if fetches_again(&msg) {
+            self.fetch(ctx);
+        }
         match msg {
             Msg::Loaded(response) => {
                 let data = (*response)?;
@@ -487,6 +500,39 @@ impl KerberosDeviceDetails {
               </div>
             </div>
           </div>
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_the_details_are_read_again_once_a_change_has_answered() {
+        let ok = serde_json::json!({"ok": true, "warnings": []});
+        let note: set_kerberos_device_note::ResponseData =
+            serde_json::from_value(serde_json::json!({"setKerberosDeviceNote": ok})).unwrap();
+        let status: set_kerberos_device_enabled::ResponseData =
+            serde_json::from_value(serde_json::json!({"setKerberosDeviceEnabled": ok})).unwrap();
+        let keys = serde_json::json!({"rotateKerberosDeviceKeys": {
+            "principal": "nfs/nas.example.com@EXAMPLE.COM", "kvno": 2,
+            "enctypes": ["aes256-cts-hmac-sha1-96"], "keytabBase64": ""}});
+        let rotated: rotate_kerberos_device_keys::ResponseData =
+            serde_json::from_value(keys).unwrap();
+        let failed = || anyhow::anyhow!("refused");
+        let rows = [
+            ("a note saved", Msg::NoteSaved(Ok(note)), true),
+            ("a rotate", Msg::Rotated(Ok(rotated)), true),
+            ("a suspend", Msg::Enabled(Ok(status), false), true),
+            ("a note refused", Msg::NoteSaved(Err(failed())), false),
+            ("a rotate refused", Msg::Rotated(Err(failed())), false),
+            ("a resume refused", Msg::Enabled(Err(failed()), true), false),
+            ("the keytab put away", Msg::KeytabDone, false),
+            ("a note typed", Msg::Note("x".to_owned()), false),
+        ];
+        for (label, msg, again) in rows {
+            assert_eq!(fetches_again(&msg), again, "{label}");
         }
     }
 }

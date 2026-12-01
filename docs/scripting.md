@@ -36,8 +36,12 @@ is not supported.
 
 The community CLI [Zepmann/lldap-cli](https://github.com/Zepmann/lldap-cli) works
 against KLLDAP unmodified (its exact request shapes are replayed in the test suite).
-The one visible difference is that the `JPEG_PHOTO` attribute type is displayed as
-`AVATAR`; both names are accepted as input.
+The photo type is listed as `JPEG_PHOTO`, as LLDAP lists it, and `AVATAR` is accepted as
+input too. The built-in names differ: KLLDAP lists `displayname`, `firstname` and
+`lastname`, and takes `display_name`, `first_name` and `last_name` only as aliases. So
+`user attribute values <user> display_name` prints nothing, `user update set <user>
+display_name <value>` sets the value but reports that the name is not part of the user
+schema, and `user update clear <user> last_name` is refused as unset. Use the listed names.
 
 ## GraphQL
 

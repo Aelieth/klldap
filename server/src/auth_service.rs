@@ -65,6 +65,7 @@ type SignedToken = Token<jwt::token::Signed>;
 
 /// A session's access token lives a day; a reset token, and its cookie, as long as its page.
 const SESSION_TOKEN_SECS: i64 = 86_400;
+const CODE_FIRST: &str = "second factor required: sign in again with the code";
 const RESET_TOKEN_SECS: i64 = 300;
 const INVALID_JWT: &str = "Invalid JWT";
 const RESET_TOKEN_ELSEWHERE: &str = "a reset token is taken only to set its user's password";
@@ -151,8 +152,8 @@ where
 {
     let (refresh_token_hash, user) = get_refresh_token(request)?;
     let handler = data.get_tcp_handler();
-    let found = door_read(handler.check_token(refresh_token_hash, &user)).await?;
-    if !found {
+    let found = door_read(handler.refresh_with_code(refresh_token_hash, &user)).await?;
+    let Some(with_code) = found else {
         logging::record_as(
             Some(&user),
             LogKind::TokenRefresh,
@@ -163,14 +164,16 @@ where
         return Err(TcpError::DomainError(DomainError::AuthenticationError(
             "Invalid refresh token".to_string(),
         )));
-    }
-    logging::proved(refresh_found(data, user)).await
+    };
+    logging::proved(refresh_found(data, user, with_code)).await
 }
 
-/// The refresh once its token was found.
+/// The refresh once its token was found. A session made without a code does not refresh
+/// while its user must give one (Addendum AA); an unreadable requirement refuses it as well.
 async fn refresh_found<Backend>(
     data: web::Data<AppState<Backend>>,
     user: UserId,
+    with_code: bool,
 ) -> TcpResult<HttpResponse>
 where
     Backend: TcpBackendHandler + BackendHandler + 'static,
@@ -202,6 +205,16 @@ where
     admit_refresh(handler, &user).await?;
     let mfa = data.get_mfa_handler();
     let mfa_enrollment_pending = match mfa.mfa_requirement(&user).await {
+        Ok(MfaRequirement::Totp) if !with_code => {
+            logging::record_as(
+                Some(&user),
+                LogKind::TokenRefresh,
+                None,
+                false,
+                Some(CODE_FIRST),
+            );
+            return Err(refresh_refused(&user));
+        }
         Ok(requirement) => requirement == MfaRequirement::Enrollment,
         Err(e) => {
             mfa_unreadable(&user, Door::Refresh, &e);
@@ -573,6 +586,7 @@ async fn get_login_successful_response<Backend>(
     name: &UserId,
     mfa_enrollment_pending: bool,
     enrollment_proof: Option<String>,
+    with_code: bool,
 ) -> TcpResult<HttpResponse>
 where
     Backend: TcpBackendHandler + BackendHandler,
@@ -580,7 +594,10 @@ where
     // The authentication was successful, we need to fetch the groups to create the JWT
     // token.
     let groups = door_read(data.get_readonly_handler().get_user_groups(name)).await?;
-    let (refresh_token, max_age) = data.get_tcp_handler().create_refresh_token(name).await?;
+    let (refresh_token, max_age) = data
+        .get_tcp_handler()
+        .create_refresh_token(name, with_code)
+        .await?;
     let token = create_jwt(data.get_tcp_handler(), &data.jwt_key, name, groups, false).await?;
     let refresh_token_plus_name = refresh_token + "+" + name.as_str();
     let mut path = data.server_url.path().to_string();
@@ -648,6 +665,7 @@ where
         LoginOutcome::Authenticated {
             user_id,
             mfa_enrollment_pending,
+            with_code,
         } => {
             let enrollment_proof = if ask {
                 data.get_mfa_handler()
@@ -667,7 +685,8 @@ where
                     }),
                 );
             }
-            get_login_successful_response(&data, &user_id, mfa_enrollment_pending, enrollment_proof)
+            let pending = mfa_enrollment_pending;
+            get_login_successful_response(&data, &user_id, pending, enrollment_proof, with_code)
                 .await
         }
         // The password verified; the client sends the code with a new login.
@@ -710,7 +729,10 @@ where
         name: username.clone(),
         password,
     };
-    data.get_login_handler().bind(bind_request).await?;
+    let with_code = data
+        .get_login_handler()
+        .bind_with_code(bind_request)
+        .await?;
     let enrollment_proof = if enrollment_proof == Some(true) {
         data.get_mfa_handler()
             .seal_enrollment_proof(&username)
@@ -718,7 +740,7 @@ where
     } else {
         None
     };
-    get_login_successful_response(&data, &username, false, enrollment_proof).await
+    get_login_successful_response(&data, &username, false, enrollment_proof, with_code).await
 }
 
 async fn simple_login_handler<Backend>(
@@ -734,6 +756,7 @@ where
 }
 
 const NOT_AUTHORIZED: &str = "Not authorized to change the user's password";
+const ENROL_FIRST: &str = "mfa enrollment required";
 
 /// The bearer's validation, who it presents, and its token's hash, by which a reset token ends.
 async fn password_bearer<Backend>(
@@ -794,6 +817,9 @@ where
         );
         return Err(TcpError::UnauthorizedError(NOT_AUTHORIZED.to_string()));
     }
+    if *user_id != validation_result.user {
+        owes_no_factor(data, &validation_result.user, user_id).await?;
+    }
     start_answer(
         data.get_password_handler(),
         registration_start_request,
@@ -802,6 +828,29 @@ where
         public_key_der_base64,
     )
     .await
+}
+
+/// A session whose user still owes a second factor sets its own user's password only (owed
+/// 36); the start binds the finish to this session. An unreadable value refuses.
+async fn owes_no_factor<Backend: BackendHandler>(
+    data: &AppState<Backend>,
+    actor: &UserId,
+    user: &UserId,
+) -> TcpResult<()> {
+    let refused = || TcpError::UnauthorizedError(NOT_AUTHORIZED.to_string());
+    let (_, pending) = session_mfa(data, actor).await.map_err(|_| refused())?;
+    if !pending {
+        return Ok(());
+    }
+    let target = Some(user.as_str());
+    logging::record_as(
+        Some(actor),
+        LogKind::AccessDenied,
+        target,
+        false,
+        Some(ENROL_FIRST),
+    );
+    Err(refused())
 }
 
 async fn start_answer(
@@ -2321,6 +2370,7 @@ pub(crate) mod tests {
         async fn create_refresh_token(
             &self,
             _: &UserId,
+            _: bool,
         ) -> DomainResult<(String, chrono::Duration)> {
             unimplemented!()
         }
@@ -2329,6 +2379,9 @@ pub(crate) mod tests {
         }
         async fn check_token(&self, _: u64, _: &UserId) -> DomainResult<bool> {
             Ok(true)
+        }
+        async fn refresh_with_code(&self, _: u64, _: &UserId) -> DomainResult<Option<bool>> {
+            Ok(Some(true))
         }
         async fn blacklist_jwts(&self, _: &UserId) -> DomainResult<HashSet<u64>> {
             Ok(HashSet::new())
@@ -3456,12 +3509,16 @@ pub(crate) mod tests {
     }
 
     fn session_token(key: &Hmac<Sha512>, user: &str) -> String {
+        session_token_in(key, user, &[])
+    }
+
+    fn session_token_in(key: &Hmac<Sha512>, user: &str, groups: &[&str]) -> String {
         let claims = JWTClaims {
             exp: Utc::now() + chrono::Duration::hours(1),
             iat: Utc::now(),
             jti: Uuid::new_v4(),
             user: user.to_owned(),
-            groups: HashSet::new(),
+            groups: groups.iter().map(|group| (*group).to_owned()).collect(),
             password_reset: false,
         };
         let header = jwt::Header {
@@ -3732,7 +3789,7 @@ pub(crate) mod tests {
         let handler = sql_handler_with(&[("e6refresh", "e6refresh-pass-1")]).await;
         idle_after(&handler, "30").await;
         let user = UserId::new("e6refresh");
-        let (refresh, _) = handler.create_refresh_token(&user).await.unwrap();
+        let (refresh, _) = handler.create_refresh_token(&user, true).await.unwrap();
         let state = app_state(handler.clone());
         let stored = async || handler.read_activity(Some(&user)).await.unwrap().len();
         let token = session_token(&state.jwt_key, "e6refresh");
@@ -3748,6 +3805,64 @@ pub(crate) mod tests {
             (used, after_use, refreshed, after_refresh),
             (true, 0, 200, 1),
             "a token's use writes nothing; the refresh writes the success"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_a_session_made_without_a_code_does_not_refresh_while_its_user_must_give_one() {
+        use lldap_test_utils::recording_log::LogGuard;
+        let _backend = ONE_BACKEND.lock().await;
+        let _guard = EnforcementGuard::none();
+        let (handler, _clock, _code) = doors_directory().await;
+        let state = app_state(handler.clone());
+        let log = LogGuard::install_on_this_thread();
+        let mut answers = Vec::new();
+        for (user, with_code) in [("e3code", true), ("e3code", false), ("e3plain", false)] {
+            let id = UserId::new(user);
+            let (token, _) = handler.create_refresh_token(&id, with_code).await.unwrap();
+            let request = actix_web::test::TestRequest::get()
+                .insert_header(("refresh-token", format!("{token}+{user}")))
+                .to_http_request();
+            let status = get_refresh_handler(state.clone(), request).await.status();
+            answers.push(status.as_u16());
+        }
+        let events = log.recorder().take_events().into_iter();
+        let refused = events
+            .filter(|e| e.detail.as_deref() == Some(CODE_FIRST))
+            .count();
+        assert_eq!(
+            (answers, refused),
+            (vec![200, 401, 200], 1),
+            "a user with a factor: made with a code refreshes, made without is refused with one \
+             row; a user without a factor refreshes either way"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_a_refresh_token_from_before_0_8_3_reads_as_made_without_a_code() {
+        use sea_orm::ConnectionTrait;
+        let mut options = sea_orm::ConnectOptions::new("sqlite::memory:".to_owned());
+        options.max_connections(1);
+        let pool = sea_orm::Database::connect(options).await.unwrap();
+        lldap_sql_backend_handler::sql_tables::init_table(&pool)
+            .await
+            .unwrap();
+        let before = [
+            "CREATE TABLE jwt_refresh_storage (refresh_token_hash BIGINT NOT NULL PRIMARY KEY, \
+             user_id VARCHAR(255) NOT NULL, expiry_date DATETIME NOT NULL)",
+            "INSERT INTO jwt_refresh_storage VALUES (7, 'p2old', '2099-01-01 00:00:00')",
+        ];
+        for statement in before {
+            pool.execute_unprepared(statement).await.unwrap();
+        }
+        crate::jwt_sql_tables::init_table(&pool).await.unwrap();
+        let key = opaque::server::generate_random_private_key();
+        let handler = lldap_sql_backend_handler::SqlBackendHandler::new(key, pool);
+        let user = UserId::new("p2old");
+        assert_eq!(
+            handler.refresh_with_code(7, &user).await.unwrap(),
+            Some(false),
+            "a row from before the column reads as made without a code"
         );
     }
 
@@ -3777,7 +3892,7 @@ pub(crate) mod tests {
             ("no token", None, 401, false),
         ];
         for (label, presented, status, acts) in rows {
-            let (held, _) = handler.create_refresh_token(&ann).await.unwrap();
+            let (held, _) = handler.create_refresh_token(&ann, true).await.unwrap();
             let ann_jwt = create_jwt(&handler, &state.jwt_key, &ann, HashSet::new(), false).await;
             let ben_jwt = create_jwt(&handler, &state.jwt_key, &ben, HashSet::new(), false).await;
             let jwts = [ann_jwt, ben_jwt].map(|token| default_hash(token.unwrap().as_str()));
@@ -4458,7 +4573,7 @@ pub(crate) mod tests {
         let _guard = EnforcementGuard::none();
         let handler = sql_handler_with(&[("r1mint", "r1mint-pass-1")]).await;
         let user = UserId::new("r1mint");
-        let (refresh, _) = handler.create_refresh_token(&user).await.unwrap();
+        let (refresh, _) = handler.create_refresh_token(&user, true).await.unwrap();
         let backend = handler.pool().get_database_backend();
         let gone = Statement::from_string(backend, "DROP TABLE jwt_storage".to_owned());
         handler.pool().execute(gone).await.unwrap();
@@ -4608,6 +4723,66 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn test_a_session_that_owes_a_second_factor_starts_a_password_for_its_own_user_only() {
+        use lldap_domain_handlers::handler::{GroupBackendHandler, UserBackendHandler};
+        use lldap_test_utils::recording_log::LogGuard;
+        let _backend = ONE_BACKEND.lock().await;
+        let _guard = EnforcementGuard::none();
+        let users = [("c36admin", "c36admin-pass-1"), ("c36bob", "c36bob-pass-1")];
+        let handler = sql_handler_with(&users).await;
+        let handler = handler.with_mfa_policy(MfaPolicy::Always);
+        let admins = lldap_domain::requests::CreateGroupRequest {
+            display_name: "lldap_admin".into(),
+            ..Default::default()
+        };
+        let admins = handler.create_group(admins).await.unwrap();
+        let admin = UserId::new("c36admin");
+        handler.add_user_to_group(&admin, admins).await.unwrap();
+        let state = app_state(handler);
+        let log = LogGuard::install_on_this_thread();
+        let bearer = session_token_in(&state.jwt_key, "c36admin", &["lldap_admin"]);
+        let own = start_answered(&state, &bearer, "c36admin").await.0;
+        let other = start_answered(&state, &bearer, "c36bob").await.0;
+        let events = log.recorder().take_events().into_iter();
+        let refused = events.filter(|e| !e.success);
+        let refused: Vec<_> = refused.map(|e| (e.kind, e.target, e.detail)).collect();
+        let row = (
+            LogKind::AccessDenied,
+            Some("c36bob".to_owned()),
+            Some(ENROL_FIRST.to_owned()),
+        );
+        assert_eq!(
+            (own, other, refused),
+            (200, 401, vec![row]),
+            "owing a second factor, an admin's session starts its own password and not another's"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_an_unreadable_mfa_value_refuses_a_password_start_for_another_user() {
+        use lldap_test_utils::recording_log::LogGuard;
+        let _backend = ONE_BACKEND.lock().await;
+        let _guard = EnforcementGuard::none();
+        let mut mock = MockTestBackendHandler::new();
+        mock.expect_get_user_groups()
+            .returning(|_| Ok(in_group("lldap_admin")));
+        mock.expect_mfa_mode()
+            .returning(|_| Err(DomainError::InternalError("not read yet".to_owned())));
+        let state = app_state(mock);
+        let log = LogGuard::install_on_this_thread();
+        let bearer = session_token_in(&state.jwt_key, "c36admin", &["lldap_admin"]);
+        let status = start_answered(&state, &bearer, "c36bob").await.0;
+        let events = log.recorder().take_events().into_iter();
+        let refused: Vec<_> = events.filter(|e| !e.success).map(|e| e.detail).collect();
+        assert_eq!(
+            (status, refused),
+            (401, vec![Some("policy: unreadable".to_owned())]),
+            "an admin's start for another user: the MFA read failed, and a failed read never \
+             admits"
+        );
+    }
+
+    #[tokio::test]
     async fn test_a_reset_ends_its_token_and_the_users_sessions_when_its_password_is_set() {
         const ANN: &str = "p1ann";
         let _backend = ONE_BACKEND.lock().await;
@@ -4620,7 +4795,7 @@ pub(crate) mod tests {
             token.await.unwrap().as_str().to_owned()
         };
         let (reset, session) = (mint(true).await, mint(false).await);
-        let (refresh, _) = handler.create_refresh_token(&ann).await.unwrap();
+        let (refresh, _) = handler.create_refresh_token(&ann, true).await.unwrap();
         let refresh = default_hash(&refresh);
         let refreshes = async || handler.check_token(refresh, &ann).await.unwrap();
         let ended = async || {

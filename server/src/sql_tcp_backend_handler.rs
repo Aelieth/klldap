@@ -41,7 +41,11 @@ impl TcpBackendHandler for SqlBackendHandler {
     }
 
     #[instrument(skip_all, level = "debug")]
-    async fn create_refresh_token(&self, user: &UserId) -> Result<(String, chrono::Duration)> {
+    async fn create_refresh_token(
+        &self,
+        user: &UserId,
+        with_code: bool,
+    ) -> Result<(String, chrono::Duration)> {
         debug!(?user);
         // TODO: Initialize the rng only once. Maybe Arc<Cell>?
         let refresh_token = gen_random_string(100);
@@ -57,6 +61,7 @@ impl TcpBackendHandler for SqlBackendHandler {
             refresh_token_hash: refresh_token_hash as i64,
             user_id: user.clone(),
             expiry_date: chrono::Utc::now().naive_utc() + duration,
+            with_code,
         }
         .into_active_model();
         new_token.insert(self.pool()).await?;
@@ -92,6 +97,19 @@ impl TcpBackendHandler for SqlBackendHandler {
                 .await?
                 .is_some(),
         )
+    }
+
+    #[instrument(skip_all, level = "debug")]
+    async fn refresh_with_code(
+        &self,
+        refresh_token_hash: u64,
+        user: &UserId,
+    ) -> Result<Option<bool>> {
+        let found = model::JwtRefreshStorage::find_by_id(refresh_token_hash as i64)
+            .filter(JwtRefreshStorageColumn::UserId.eq(user))
+            .one(self.pool())
+            .await?;
+        Ok(found.map(|row| row.with_code))
     }
 
     #[instrument(skip_all, level = "debug")]

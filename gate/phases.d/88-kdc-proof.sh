@@ -13,8 +13,10 @@ MK_SHORT="$CONTAINER-mfakdc1m" MK_SVOL="klldap-gate-mfakdc1m-$RUNID"
 MK_SKVOL="klldap-gate-mfakdc1m-kdc-$RUNID"
 MK_EXPL="$CONTAINER-mfakdc1me" MK_EVOL="klldap-gate-mfakdc1me-$RUNID"
 MK_EKVOL="klldap-gate-mfakdc1me-kdc-$RUNID"
-EXTRA_CONTAINERS+=("$MK_SIDE" "$MK_SHORT" "$MK_EXPL")
-EXTRA_VOLUMES+=("$MK_VOL" "$MK_KVOL" "$MK_SVOL" "$MK_SKVOL" "$MK_EVOL" "$MK_EKVOL")
+MK_OU="$CONTAINER-mfakdcou" MK_OVOL="klldap-gate-mfakdcou-$RUNID"
+MK_OKVOL="klldap-gate-mfakdcou-kdc-$RUNID"
+EXTRA_CONTAINERS+=("$MK_SIDE" "$MK_SHORT" "$MK_EXPL" "$MK_OU")
+EXTRA_VOLUMES+=("$MK_VOL" "$MK_KVOL" "$MK_SVOL" "$MK_SKVOL" "$MK_EVOL" "$MK_EKVOL" "$MK_OVOL" "$MK_OKVOL")
 MK_PASS="GateKdcPass2026!"
 MK_SVC="${MK_RUN}svc/gate.test"
 MK_ALWAYS="${MK_RUN}always" MK_ENABLED="${MK_RUN}enabled"
@@ -356,6 +358,19 @@ mk_side_setup() {
             >"$D/armor.log" 2>&1
 }
 
+# Nothing set server-wide. The OU sets enable-mfa and a 60 s proof window.
+# shellcheck disable=SC2016
+mk_ou_setup() {
+    local id ou="${MK_RUN}ou"
+    mk_gql 'mutation($n: String!) { createOu(name: $n) { ok } }' '{"n": "'"$ou"'"}' >/dev/null || return 1
+    id="$(mk_gql 'mutation($n: String!, $i: [PolicyItemInput!]) { createPolicy(name: $n, items: $i) { id } }' \
+        '{"n": "'"$ou"'", "i": [{"key": "enable-mfa", "value": "enabled"}, {"key": "mfa-proof-window-seconds", "value": "60"}]}' | json_get createPolicy.id)" &&
+        [ -n "$id" ] || return 1
+    mk_gql 'mutation($o: String!, $p: Int!) { setOuPolicy(ou: $o, policyId: $p) { ok } }' \
+        '{"o": "'"$ou"'", "p": '"$id"'}' >/dev/null || return 1
+    mk_user "${MK_RUN}u" "$ou" && mk_ready "$MK_OU" "${MK_RUN}u"
+}
+
 # The one-minute server: one user in an OU at enabled, enrolled now.
 mk_short_setup() {
     mk_link "$MK_ENABLED" enabled && mk_user "${MK_RUN}w" "$MK_ENABLED" &&
@@ -375,10 +390,11 @@ mk_main_setup() {
 }
 
 mk_rows() {
-    local h1 l1 k1 got mark secret wsecret esecret msecret dn moved=""
+    local h1 l1 k1 got mark secret wsecret esecret ousecret msecret dn moved=""
     read -r h1 l1 k1 <<<"$MK_SIDE_PORTS"
     read -r MK_S2_HTTP MK_S2_LDAP _ <<<"$MK_SHORT_PORTS"
     read -r MK_S3_HTTP MK_S3_LDAP _ <<<"$MK_EXPL_PORTS"
+    read -r MK_OU_HTTP MK_OU_LDAP _ <<<"$MK_OU_PORTS"
     mk_on "$h1" "$l1" "$MK_SIDE_TOKEN"
     got="$(mk_kinit old "$MK_SIDE" "${MK_RUN}o" /tmp/mk-old)"
     mk_main
@@ -390,6 +406,11 @@ mk_rows() {
     MK_WIN_AT="$(date +%s)"
     got="$([ -n "$wsecret" ] && mk_kinit window-open "$MK_SHORT" "${MK_RUN}w" /tmp/mk-win)"
     mk_row window-open "$got" ok "one-minute server: enrolled just now, the enrolment's proof opens kinit, a ticket in the cache"
+    mk_on "$MK_OU_HTTP" "$MK_OU_LDAP" "$MK_OU_TOKEN"
+    ousecret="$(mk_enrol "${MK_RUN}u")"
+    MK_OU_AT="$(date +%s)"
+    got="$([ -n "$ousecret" ] && mk_kinit ou-window-open "$MK_OU" "${MK_RUN}u" /tmp/mk-ou)"
+    mk_row ou-window-open "$got" ok "nothing set server-wide, the OU's window is 60 s: enrolled just now, kinit gets a ticket"
     mk_on "$MK_S3_HTTP" "$MK_S3_LDAP" "$MK_EXPL_TOKEN"
     esecret="$(mk_enrol "${MK_RUN}e")"
     MK_EXPL_AT="$(date +%s)"
@@ -426,11 +447,17 @@ mk_rows() {
     mk_row service-ticket "$got" ok "and a service ticket for $MK_SVC on that ticket" "(see kvno-service.log)"
     mk_wait "$MK_WIN_AT" 62
     mk_wait "$MK_EXPL_AT" 62
+    mk_wait "$MK_OU_AT" 62
     mk_wait "$MK_OLD_AT" 62
     mk_on "$MK_S2_HTTP" "$MK_S2_LDAP" "$MK_SHORT_TOKEN"
     mark="$(log_mark)"
     got="$(mk_kinit window-ended "$MK_SHORT" "${MK_RUN}w" /tmp/mk-win)"
     mk_refused window-ended "$got" LOGIN "${MK_RUN}w" "$mark" "one-minute server, 62 s after the proof: kinit refused, error 12" "(see kinit-window-ended.log)"
+    mk_on "$MK_OU_HTTP" "$MK_OU_LDAP" "$MK_OU_TOKEN"
+    mark="$(log_mark)"
+    got="$(mk_kinit ou-window-ended "$MK_OU" "${MK_RUN}u" /tmp/mk-ou)"
+    mk_refused ou-window-ended "$got" LOGIN "${MK_RUN}u" "$mark" "nothing set server-wide, 62 s after the OU's 60 s window: kinit refused, error 12" "(see kinit-ou-window-ended.log)"
+    mk_on "$MK_S2_HTTP" "$MK_S2_LDAP" "$MK_SHORT_TOKEN"
     dn="$(mk_dn "${MK_RUN}w")"
     got="$([ -n "$dn" ] && [ -n "$wsecret" ] && mk_hush mk_docs_bind "$dn" "$wsecret" && echo bound)"
     mk_row docs-bind "$got" bound "the docs' helper, first line: ldapwhoami -x -H <ldap> -D <dn> -W, the password, a colon and the code typed at the prompt" "(see docs-bind.out)"
@@ -964,9 +991,10 @@ mk_down() {
     side_down "$MK_SIDE" "$MK_VOL" "$D/side.log"
     side_down "$MK_SHORT" "$MK_SVOL" "$D/short.log"
     side_down "$MK_EXPL" "$MK_EVOL" "$D/explicit.log"
+    side_down "$MK_OU" "$MK_OVOL" "$D/ou-window.log"
     side_down "$MC_ZERO" "$MC_ZVOL" "$D/zero.log"
     docker rm -fv "$MC_TWO" >/dev/null 2>&1 || true
-    docker volume rm "$MK_KVOL" "$MK_SKVOL" "$MK_EKVOL" "$MC_ZKVOL" "$MC_TWO_VOL" >/dev/null 2>&1 || true
+    docker volume rm "$MK_KVOL" "$MK_SKVOL" "$MK_EKVOL" "$MK_OKVOL" "$MC_ZKVOL" "$MC_TWO_VOL" >/dev/null 2>&1 || true
     mk_main
     if [ "$MC_MAIN_MADE" = 1 ]; then
         # shellcheck disable=SC2016
@@ -1006,9 +1034,12 @@ mk_up_side() {
     fi
 }
 
-MK_SIDE_PORTS="" MK_SHORT_PORTS="" MK_EXPL_PORTS="" MK_SIDE_TOKEN="" MK_SHORT_TOKEN="" MK_EXPL_TOKEN=""
+MK_SIDE_PORTS="" MK_SHORT_PORTS="" MK_EXPL_PORTS="" MK_OU_PORTS=""
+MK_SIDE_TOKEN="" MK_SHORT_TOKEN="" MK_EXPL_TOKEN="" MK_OU_TOKEN="" MK_OU_AT=0
 if mk_up_side "$MK_SIDE" MK_SIDE_PORTS MK_SIDE_TOKEN mk_side_setup "Kerberos side server" \
     "$MK_VOL" "$MK_KVOL" &&
+    mk_up_side "$MK_OU" MK_OU_PORTS MK_OU_TOKEN mk_ou_setup "OU-window side server" \
+        "$MK_OVOL" "$MK_OKVOL" &&
     mk_up_side "$MK_SHORT" MK_SHORT_PORTS MK_SHORT_TOKEN mk_short_setup "one-minute side server" \
         "$MK_SVOL" "$MK_SKVOL" -e LLDAP_KERBEROS_OPTIONS__MFA_PROOF_WINDOW=1m &&
     mk_up_side "$MK_EXPL" MK_EXPL_PORTS MK_EXPL_TOKEN mk_expl_setup "explicit one-minute side server" \

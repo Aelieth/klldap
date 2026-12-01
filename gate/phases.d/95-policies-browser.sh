@@ -272,6 +272,59 @@ p3_run() {
     BROWSER_PID=$!
 }
 
+# A server that sets the two proof keys. The lines are read from the catalog, as an admin.
+# Kerberos stays on: proof_settings() is none when the realm is off, so the catalog
+# then has no proof serverWide and the page has no proof line.
+p3_proof_side() {
+    local name="$CONTAINER-p3proof" vol="klldap-gate-p3proof-$RUNID"
+    local kvol="klldap-gate-p3proof-kdc-$RUNID" ctn="$BROWSER_CTN-proof"
+    local out="$D/proof-lines.out" line
+    EXTRA_CONTAINERS+=("$name" "$ctn")
+    EXTRA_VOLUMES+=("$vol" "$kvol")
+    mkdir -p "$D/proof-browser"
+    if ! side_up_kdc "$name" "$vol" "$kvol" \
+        -e LLDAP_ENABLE_MFA=true \
+        -e LLDAP_KERBEROS_OPTIONS__MFA_PROOF_WINDOW=300 \
+        -e LLDAP_KERBEROS_OPTIONS__MFA_PROOF_SAME_ADDRESS=true \
+        >/dev/null 2>"$D/proof-side.err"; then
+        docker logs "$name" >>"$D/proof-side.err" 2>&1 || true
+        p_bad "the server with the proof keys set did not become healthy (see proof-side.err)"
+        return
+    fi
+    (
+        export BROWSER_ADMIN_PASS="$ADMIN_PASS"
+        timeout 180 docker run --rm --name "$ctn" \
+            --network "$NET" \
+            --init \
+            --shm-size=1g \
+            --user "$(id -u):$(id -g)" \
+            --entrypoint node \
+            -v "$GATE_ROOT/lib/browser-policies.mjs:/work/browser-policies.mjs:ro" \
+            -v "$D:/out" \
+            -e HOME=/tmp/home \
+            -e BROWSER_OUT=/out/proof-browser \
+            -e BROWSER_URL="http://${name}:17170" \
+            -e BROWSER_ADMIN_PASS \
+            -e BROWSER_LINES_ONLY=1 \
+            -e BROWSER_PRIMARY="p3w${TAG}" \
+            -e BROWSER_CHILD="p3d${TAG}" \
+            -e BROWSER_SERVER_WIDE=enabled \
+            -e BROWSER_PROOF_WINDOW=300 \
+            -e BROWSER_PROOF_ADDRESS=true \
+            "$BROWSER_IMAGE" /work/browser-policies.mjs \
+            >"$out" 2>"$D/proof-lines.err"
+    )
+    for line in override-line proof-lines; do
+        if grep -q "^ROW ${line} PASS" "$out" 2>/dev/null; then
+            p_ok "proof server: $line"
+        else
+            p_bad "proof server: $line (see proof-lines.out)"
+        fi
+    done
+    docker rm -f "$name" >/dev/null 2>&1 || true
+    docker volume rm "$vol" "$kvol" >/dev/null 2>&1 || true
+}
+
 if ! docker image inspect "$BROWSER_IMAGE" >/dev/null 2>&1; then
     p_skip "browser image absent: ${BROWSER_IMAGE}"
     p3_summary
@@ -357,6 +410,7 @@ PY
         p3_judge no-save-warning "no save warning after the five saves and the delete on the child, which holds no admin"
         p3_notice
         p3_judge override-line "the main server's explicit enable_mfa is said to override the OUs' enable-mfa"
+        p3_judge proof-lines "the main server sets no proof key, so those lines are absent"
         p3_judge empty-name "refuses an empty name"
         p3_judge invalid-int "refuses a lockout threshold of 101"
         p3_judge invalid-string "refuses a bad login-hours and a bad CIDR"
@@ -364,6 +418,7 @@ PY
         p3_judge readonly "what a read-only admin is shown"
         p3_judge save-warning "a phase admin's own list that refuses it: the save stands with its warning and the way back, then the refused refetch is said in words, with no red alert"
         p3_cleanup
+        p3_proof_side
     fi
     p3_summary
     docker rm -f "$BROWSER_CTN" >/dev/null 2>&1 || true

@@ -26,6 +26,8 @@ const otherName = process.env.BROWSER_OTHER || "";
 const badIntName = process.env.BROWSER_BADINT || "";
 const badHoursName = process.env.BROWSER_BADHOURS || "";
 const serverWide = process.env.BROWSER_SERVER_WIDE || "";
+const proofWindow = process.env.BROWSER_PROOF_WINDOW || "";
+const proofAddress = process.env.BROWSER_PROOF_ADDRESS || "";
 const unenforcedKeys = (process.env.BROWSER_UNENFORCED || "")
   .split(",")
   .map((key) => key.trim())
@@ -715,13 +717,18 @@ async function notice() {
   }
 }
 
-// Where the server sets enable_mfa, the page says it overrides every OU's enable-mfa.
-async function overrideLine() {
-  const text = await evalValue(`(() => {
+async function mutedLine(needle) {
+  return evalValue(`(() => {
     const span = [...document.querySelectorAll("span.small.text-muted")].find((node) =>
-      node.textContent.includes("The server sets enable_mfa"));
+      node.textContent.includes(${JSON.stringify(needle)}));
     return span ? span.textContent.replace(/\\s+/g, " ").trim() : "";
   })()`);
+}
+
+// Where the server sets enable_mfa, the page says it overrides every OU's enable-mfa.
+// The two proof lines come from the catalog's serverWide, and only when those keys are set.
+async function overrideLine() {
+  const text = await mutedLine("The server sets enable_mfa");
   const expected = serverWide
     ? `The server sets enable_mfa = ${serverWide} for every user: it overrides the OUs' enable-mfa.`
     : "";
@@ -729,6 +736,19 @@ async function overrideLine() {
     row("override-line", "PASS", text || "no server-wide value, no line");
   } else {
     row("override-line", "FAIL", text || "missing");
+  }
+  const windowText = await mutedLine("mfa_proof_window");
+  const addressText = await mutedLine("mfa_proof_same_address");
+  const wantWindow = proofWindow
+    ? `The server sets mfa_proof_window = ${proofWindow} seconds for every user: it overrides the OUs' mfa-proof-window-seconds.`
+    : "";
+  const wantAddress = proofAddress
+    ? `The server sets mfa_proof_same_address = ${proofAddress} for every user: it overrides the OUs' mfa-proof-address.`
+    : "";
+  if (windowText === wantWindow && addressText === wantAddress) {
+    row("proof-lines", "PASS", windowText || "no proof key set, no line");
+  } else {
+    row("proof-lines", "FAIL", `window=${windowText || "missing"} address=${addressText || "missing"}`);
   }
 }
 
@@ -926,9 +946,16 @@ const steps = [
 
 let failed = false;
 try {
-  if (!primary || !CHILD || !frontName || !editedName || !otherName || !badIntName || !badHoursName) {
+  if (process.env.BROWSER_LINES_ONLY === "1") {
+    if (!primary || !CHILD) throw fail("BROWSER_PRIMARY", "unset");
+    await connect();
+    await adminLogin();
+    await createOu();
+    await openPolicies();
+    await overrideLine();
+  } else if (!primary || !CHILD || !frontName || !editedName || !otherName || !badIntName || !badHoursName) {
     throw fail("BROWSER_PRIMARY", "unset");
-  }
+  } else {
   await connect();
   for (const [name, fn] of steps) {
     currentStep = name;
@@ -947,6 +974,7 @@ try {
       await screenshot(name);
       await writeConsole(name);
     }
+  }
   }
 } catch (err) {
   failed = true;

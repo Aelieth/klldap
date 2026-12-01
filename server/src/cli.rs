@@ -274,7 +274,7 @@ pub struct RunOpts {
     #[clap(
         long,
         env = "LLDAP_HTTP_URL",
-        help = "URL of the server, for password reset links"
+        help = "URL of the server, for password reset links. Default: http://localhost"
     )]
     pub http_url: Option<Url>,
 

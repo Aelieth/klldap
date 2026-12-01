@@ -273,16 +273,17 @@ impl Component for KerberosDevices {
             </TableActionBar>
             {self.view_table(ctx, &rows)}
             <div class="row justify-content-start mt-3">
-              <div class="col-auto">
-                <DeleteDevice
-                  selected={self.bulk_selection.selected.clone()}
-                  keycloak={keycloak}
-                  realm={self.realm.clone()}
-                  disabled={!self.ready}
-                  on_deleted={link.callback(Msg::Deleted)}
-                  on_error={link.callback(Msg::OnError)} />
+                <div class="col-auto">
+                  <DeleteDevice
+                    selected={self.bulk_selection.selected.clone()}
+                    keycloak={keycloak}
+                    realm={self.realm.clone()}
+                    disabled={!self.ready}
+                  hide_button={rows.is_empty()}
+                    on_deleted={link.callback(Msg::Deleted)}
+                    on_error={link.callback(Msg::OnError)} />
+                </div>
               </div>
-            </div>
             { match &self.common.error {
                 Some(e) => html! { <div class="alert alert-danger">{"Error: "}{e.to_string()}</div> },
                 None => html! {},
@@ -381,6 +382,9 @@ pub struct DeleteDeviceProps {
     pub realm: String,
     #[prop_or_default]
     pub disabled: bool,
+    /// The dialog stays mounted; only the button is not drawn.
+    #[prop_or_default]
+    pub hide_button: bool,
     pub on_deleted: Callback<String>,
     pub on_error: Callback<Error>,
 }
@@ -499,12 +503,14 @@ impl Component for DeleteDevice {
         let keycloak = props.keycloak.contains(&name);
         html! {
           <>
-            <button class="btn btn-danger"
+            { if props.hide_button { html! {} } else { html! {
+              <button class="btn btn-danger"
               disabled={self.common.is_task_running() || count == 0 || props.disabled}
               onclick={link.callback(|_| DeleteMsg::Clicked)}>
               <i class="bi-x-circle-fill me-2" aria-label="Remove the selected devices" />
               {label}
             </button>
+            }}}
             <div class="modal fade" id="deleteDevicesModal" tabindex="-1"
               aria-labelledby="deleteDevicesModalLabel" aria-hidden="true"
               ref={self.modal.node_ref()}>

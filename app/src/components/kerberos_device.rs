@@ -426,7 +426,10 @@ impl KerberosDeviceDetails {
                 true,
             ),
             Asking::Rotate => {
-                let (life, renew) = (hours(self.lifetime.0), hours(self.lifetime.1));
+                let (life, grace) = (
+                    hours(self.lifetime.0),
+                    hours(self.lifetime.0 + self.lifetime.1),
+                );
                 let choice = |id: &'static str, value: Rotate, text: String| {
                     html! {
                       <div class="form-check mb-2">
@@ -441,14 +444,20 @@ impl KerberosDeviceDetails {
                     "Rotate this device's keys?",
                     html! {
                       <>
+                        <p>
+                          {"Install the new keytab on the device right away. Until it is installed, \
+                            new tickets for this device cannot be read by it, and the device cannot \
+                            sign in with its old keytab."}
+                        </p>
                         {choice("rotate-now", Rotate::Now, format!(
-                            "The keytab may have leaked: the old key stops now. People already using \
-                             this device may be refused until their ticket runs out (up to {life}) or \
-                             they sign in again."
+                            "The keytab may have leaked: the old key stops now. Once the new keytab \
+                             is installed, people holding a ticket from before are refused until it \
+                             runs out (up to {life}) or they sign in again."
                         ))}
                         {choice("rotate-routine", Rotate::Routine, format!(
-                            "Routine change: the old key keeps working until tickets run out (about \
-                             {life}, renewable to {renew}), then is removed. Nobody is interrupted."
+                            "Routine change: the new keytab holds the old key too, so tickets from \
+                             before keep working once it is installed. The old key is removed after \
+                             about {grace}."
                         ))}
                         {not_https_warning()}
                       </>

@@ -58,6 +58,11 @@ pub fn keytab_panel(props: &Props) -> Html {
         <div class="card-body">
           <h5 class="card-title">{title}</h5>
           <p><b>{"This is the only time this keytab can be downloaded."}</b></p>
+          { if props.rotated { html! {
+            <p class="text-warning">
+              {"Install it now: until then, new tickets for this device cannot be read by it."}
+            </p>
+          }} else { html! {} }}
           <p>
             <a class="btn btn-primary me-3" href={href} download={name.clone()} onclick={on_download}>
               <i class="bi-download me-2"></i>

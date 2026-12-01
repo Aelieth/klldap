@@ -208,6 +208,9 @@ impl SqlBackendHandler {
         let Some(settings) = self.proofs else {
             return true;
         };
+        if settings.window == Some(0) {
+            return true;
+        }
         let terms = match settings.server_decides() {
             true => settings.for_user(&[]),
             false => match resolve_items(self, self.policy_cache, user).await {
@@ -817,6 +820,52 @@ pub(crate) mod tests {
             ),
             "unset server keys: the OU's 300 s tied to the door's address; no item: 600 s from any \
              address; the OU's policy unreadable: no proof stored, never the defaults"
+        );
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn test_a_server_wide_key_beats_the_ous_item_and_a_window_of_0_reads_none() {
+        use lldap_domain_handlers::kdc_proof::{PROOF_ADDRESS, PROOF_WINDOW};
+        let _clock = pin_clock(NOW);
+        let h = doors::handler().await.with_mfa_policy(MfaPolicy::Enrolled);
+        doors::user_in(&h, "e2kbeat", "e2kbeatou").await;
+        let items = [(PROOF_WINDOW, "300"), (PROOF_ADDRESS, "same-address")];
+        doors::policy_on(&h, "e2kbeatou", &items).await;
+        let from = RequestMeta::http("192.0.2.7".parse().ok(), None);
+        let user = UserId::new("e2kbeat");
+        let sql = |text: &str| Statement::from_string(DbBackend::Sqlite, text.to_owned());
+        let mut seen = Vec::new();
+        for (window, tie, unreadable) in [
+            (Some(60), Some(false), false),
+            (Some(60), None, false),
+            (Some(0), None, true),
+        ] {
+            if unreadable {
+                let gone = sql("ALTER TABLE ou_policies RENAME TO ou_policies_gone");
+                h.sql_pool.execute(gone).await.unwrap();
+            }
+            // A server of its own, its memory empty: its door reads the OU from the database.
+            let other = SqlBackendHandler::new(generate_random_private_key(), h.sql_pool.clone());
+            let other = doors::own(other).with_mfa_policy(MfaPolicy::Enrolled);
+            let other = other.with_proofs(Some(ProofSettings::server_wide(window, tie, 3600)));
+            let noted = with_request(from.clone(), other.note_proof(&user, NOW)).await;
+            seen.push((noted, spans(&h.sql_pool, "e2kbeat").await));
+            h.sql_pool
+                .execute(sql("DELETE FROM mfa_windows"))
+                .await
+                .unwrap();
+        }
+        assert_eq!(
+            seen,
+            [
+                (true, vec![(NOW, NOW + 60, String::new())]),
+                (true, vec![(NOW, NOW + 60, "192.0.2.7".to_owned())]),
+                (true, vec![]),
+            ],
+            "both keys server-wide beat the OU's 300 s and same-address; the window alone \
+             server-wide leaves the tie to the OU; a server-wide 0 stores nothing and reads no \
+             item, so an unreadable policy changes nothing"
         );
     }
 

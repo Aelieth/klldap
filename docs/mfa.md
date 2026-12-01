@@ -87,7 +87,8 @@ one with `"enrollmentProof": true`, at `/auth/simple/login` or at
 needs `currentCode` instead. `resetOwnMfa` needs, besides the session and the current code, a
 fresh proof of the password: a finish at `/auth/opaque/login/finish` that asks with
 `"mfaResetProof": true` (and `"session": false`) answers with `mfaResetProof` once the password
-verified, for a user who has a factor, beside its `"mfaRequired": true`. The proof names the
+verified, for a user who has a factor, beside its `"mfaRequired": true`. Only the OPAQUE
+sign-in's finish mints it: `/auth/simple/login` carries the password itself and gives none. The proof names the
 user, lives five minutes, and is spent before the code is judged, so each try needs a new
 password check; a missing, expired, used or another user's proof is refused (*Password proof
 required*, one `mfa_reset` row `proof: refused`). Until 0.8.3 the call took the code alone.

@@ -570,6 +570,7 @@ type PolicyCatalogItem {
   defaultValue: String!
   enforced: Boolean!
   description: String!
+  serverWide: String
 }
 
 type PolicyItem {

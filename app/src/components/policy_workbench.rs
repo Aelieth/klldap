@@ -155,31 +155,25 @@ struct PendingUpdate {
 #[derive(Properties, PartialEq)]
 pub struct Props {
     pub domain: Option<String>,
-    /// One line for each key the server sets for every user.
-    #[prop_or_default]
-    pub server_wide: Vec<String>,
     #[prop_or_default]
     pub login_hours_timezone: Option<String>,
 }
 
-/// A line for each key the server sets for every user, overriding the OUs' item.
-pub fn server_wide_lines(options: &lldap_frontend_options::Options) -> Vec<String> {
-    let line = |key: &str, value: String, item: &str| {
-        format!("The server sets {key} = {value} for every user: it overrides the OUs' {item}.")
+/// A line for each catalog item the server sets for every user: `(item, value)` pairs.
+pub fn server_wide_lines<'a>(set: impl IntoIterator<Item = (&'a str, &'a str)>) -> Vec<String> {
+    let named = |item: &str, value: &str| match item {
+        "enable-mfa" => Some(("enable_mfa", value.to_owned())),
+        "mfa-proof-window-seconds" => Some(("mfa_proof_window", format!("{value} seconds"))),
+        "mfa-proof-address" => Some(("mfa_proof_same_address", value.to_owned())),
+        _ => None,
     };
-    let window = options.mfa_proof_window.map(|w| format!("{w} seconds"));
-    [
-        ("enable_mfa", options.mfa_server_wide.clone(), "enable-mfa"),
-        ("mfa_proof_window", window, "mfa-proof-window-seconds"),
-        (
-            "mfa_proof_same_address",
-            options.mfa_proof_same_address.map(|tie| tie.to_string()),
-            "mfa-proof-address",
-        ),
-    ]
-    .into_iter()
-    .filter_map(|(key, value, item)| value.map(|value| line(key, value, item)))
-    .collect()
+    let line = |(item, value): (&str, &str)| {
+        let (key, value) = named(item, value)?;
+        Some(format!(
+            "The server sets {key} = {value} for every user: it overrides the OUs' {item}."
+        ))
+    };
+    set.into_iter().filter_map(line).collect()
 }
 
 pub struct PolicyWorkbench {
@@ -1160,7 +1154,11 @@ impl PolicyWorkbench {
             .filter(|row| !row.enforced)
             .map(|row| self.item_label(&row.key))
             .collect();
-        let server_wide = ctx.props().server_wide.clone();
+        let rows = self.catalog_rows();
+        let set = rows
+            .iter()
+            .filter_map(|row| Some((row.key.as_str(), row.server_wide.as_deref()?)));
+        let server_wide = server_wide_lines(set);
         html! {
             <div class="d-flex flex-column gap-2">
                 <div class="text-muted small text-uppercase">{"Current OU policy"}</div>
@@ -1513,21 +1511,14 @@ mod tests {
 
     #[test]
     fn test_each_key_the_server_sets_gets_its_line() {
-        let options = |mfa: Option<&str>, window, tie| lldap_frontend_options::Options {
-            password_reset_enabled: false,
-            mfa_enabled: true,
-            mfa_required: false,
-            mfa_server_wide: mfa.map(str::to_owned),
-            mfa_proof_window: window,
-            mfa_proof_same_address: tie,
-            domain: String::new(),
-            login_hours_timezone: String::new(),
-        };
+        let set = [
+            ("enable-mfa", "always"),
+            ("mfa-proof-window-seconds", "300"),
+            ("mfa-proof-address", "true"),
+            ("login-hours", "unknown here"),
+        ];
         assert_eq!(
-            (
-                server_wide_lines(&options(None, None, None)),
-                server_wide_lines(&options(Some("always"), Some(300), Some(true))),
-            ),
+            (server_wide_lines([]), server_wide_lines(set)),
             (
                 Vec::<String>::new(),
                 vec![

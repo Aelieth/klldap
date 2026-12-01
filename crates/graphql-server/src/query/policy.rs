@@ -3,6 +3,9 @@ use crate::mutation::policy::require_registered_ou;
 use anyhow::anyhow;
 use juniper::{FieldResult, GraphQLObject};
 use lldap_access_control::PolicyReadBackendHandler;
+use lldap_domain_handlers::enforcement::policy_cache;
+use lldap_domain_handlers::kdc_proof::{PROOF_ADDRESS, PROOF_WINDOW, ProofSettings};
+use lldap_domain_handlers::mfa::{ENABLE_MFA, MfaPolicy};
 use lldap_domain_handlers::policies::{
     EffectiveItem, OuPolicyState, POLICY_ITEM_CATALOG, Policy, PolicyId, PolicyItemSpec,
     PolicyScope, canonical_ou_key, resolve_effective_items,
@@ -99,6 +102,7 @@ pub struct GraphQLPolicyCatalogItem {
     pub default_value: String,
     pub enforced: bool,
     pub description: String,
+    pub server_wide: Option<String>,
 }
 
 #[derive(GraphQLObject)]
@@ -160,7 +164,18 @@ impl From<&PolicyItemSpec> for GraphQLPolicyCatalogItem {
             default_value: spec.default_value.to_owned(),
             enforced: spec.enforced,
             description: spec.description.to_owned(),
+            server_wide: None,
         }
+    }
+}
+
+/// The value the server sets for every user, overriding the OUs' item; none: the OUs decide.
+fn server_wide(key: &str, mfa: Option<MfaPolicy>, proofs: Option<ProofSettings>) -> Option<String> {
+    match key {
+        ENABLE_MFA => mfa.map(|policy| policy.item().to_owned()),
+        PROOF_WINDOW => proofs?.window.map(|window| window.to_string()),
+        PROOF_ADDRESS => proofs?.same_address.map(|tie| tie.to_string()),
+        _ => None,
     }
 }
 
@@ -230,7 +245,12 @@ pub(super) fn policy_item_catalog<Handler: FullHandler + OpaqueHandler>(
     context
         .get_policy_read_handler()
         .ok_or_else(field_error_callback(&span, "Unauthorized to read policies"))?;
-    Ok(POLICY_ITEM_CATALOG.iter().map(Into::into).collect())
+    let (mfa, proofs) = (policy_cache().mfa_policy(), policy_cache().proofs());
+    let item = |spec: &PolicyItemSpec| GraphQLPolicyCatalogItem {
+        server_wide: server_wide(spec.key, mfa, proofs),
+        ..spec.into()
+    };
+    Ok(POLICY_ITEM_CATALOG.iter().map(item).collect())
 }
 
 pub(super) async fn effective_policy_items<Handler: FullHandler + OpaqueHandler>(
@@ -275,6 +295,27 @@ pub(super) async fn ou_policy_states<Handler: FullHandler + OpaqueHandler>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_a_catalog_item_says_the_value_the_server_sets_for_every_user() {
+        let proofs = Some(ProofSettings::server_wide(Some(300), None, 3600));
+        let keys = [ENABLE_MFA, PROOF_WINDOW, PROOF_ADDRESS, "login-hours"];
+        let seen = keys.map(|key| server_wide(key, Some(MfaPolicy::Always), proofs));
+        let unset = keys.map(|key| server_wide(key, None, None));
+        assert_eq!(
+            (seen, unset),
+            (
+                [
+                    Some("always".to_owned()),
+                    Some("300".to_owned()),
+                    None,
+                    None
+                ],
+                [None, None, None, None]
+            ),
+            "the server's explicit keys only; an item left to the OUs has none"
+        );
+    }
     use lldap_domain_handlers::policies::PolicyScope;
     use pretty_assertions::assert_eq;
     use strum::IntoEnumIterator;

@@ -186,14 +186,11 @@ async fn wasm_handler_compressed<Backend>(
 }
 
 async fn get_settings<Backend>(data: web::Data<AppState<Backend>>) -> HttpResponse {
-    let proofs = policy_cache().proofs();
     HttpResponse::Ok().json(lldap_frontend_options::Options {
         password_reset_enabled: data.mail_options.enable_password_reset,
         mfa_enabled: mfa_can_be_on(data.mfa_policy, policy_cache()),
         mfa_required: data.mfa_policy == Some(MfaPolicy::Always),
         mfa_server_wide: data.mfa_policy.map(|policy| policy.item().to_owned()),
-        mfa_proof_window: proofs.and_then(|proofs| proofs.window),
-        mfa_proof_same_address: proofs.and_then(|proofs| proofs.same_address),
         domain: data.domain.clone(),
         login_hours_timezone: policy_cache()
             .login_hours_zone()

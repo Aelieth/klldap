@@ -492,6 +492,18 @@ mod tests {
             &[("require-mfa", "always")],
             "'require-mfa' is now 'enable-mfa'",
         );
+        err(&[("mfa-proof-window-seconds", "-1")], "between");
+        err(&[("mfa-proof-window-seconds", "2147483648")], "between");
+        err(&[("mfa-proof-window-seconds", "ten")], "base-10");
+        err(&[("mfa-proof-address", "both")], "must be one of");
+        ok(&[
+            ("mfa-proof-window-seconds", "0"),
+            ("mfa-proof-address", "same-address"),
+        ]);
+        ok(&[
+            ("mfa-proof-window-seconds", "2147483647"),
+            ("mfa-proof-address", "any-address"),
+        ]);
         err(&[("lockout-threshold", "x")], "base-10");
         err(&[("lockout-threshold", "101")], "between");
         err(&[("lockout-threshold", "-1")], "between");

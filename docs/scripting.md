@@ -99,6 +99,9 @@ user with `kerberosSync` the envelope's OAEP label is
 the start answered it, so an envelope opens only for its own start; a Rust client gets the
 whole finish from `lldap_auth::kerberos_envelope::finish_with_envelope`.
 
+A user's own reset of their second factor (`resetOwnMfa`) needs a proof of the password that
+only the OPAQUE sign-in's finish mints, asked with `"mfaResetProof": true` ([mfa.md](mfa.md)).
+
 `lldap_set_password` given `--admin-password` signs in at `/auth/opaque/login/start` and
 `/finish` as the web login does, so the admin's password does not reach the server; for an
 admin with a second factor it takes the code from the environment variable

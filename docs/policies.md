@@ -114,7 +114,7 @@ directory's doors follow the user's value:
 | LDAP bind, `/auth/simple/login` | `password:code` | refused, *MFA enrollment required* |
 | Web login | the code step | admitted only to enroll (`mfaEnrollmentRequired`) |
 | Token refresh and use | as the session was made ([mfa.md](mfa.md#modes)) | confined to reading their own user and enrolling |
-| kinit, renewals, service tickets | the code at kinit (`kinit -l 5m`, then `kinit -T`) for a user who turned it on, or a ticket within `mfa_proof_window` of a sign-in with the code ([kerberos.md](kerberos.md#a-second-factor-and-kinit)); judged after the password | refused (error 12) before the password until the user enrols, which opens the window |
+| kinit, renewals, service tickets | the code at kinit (`kinit -l 5m`, then `kinit -T`) for a user who turned it on, or a ticket within the user's window (`mfa-proof-window-seconds`, or `mfa_proof_window` set server-wide) of a sign-in with the code ([kerberos.md](kerberos.md#a-second-factor-and-kinit)); judged after the password | refused (error 12) before the password until the user enrols, which opens the window |
 
 A user whose value is `off` gives no code and cannot enroll (*MFA is disabled for this
 user*); one whose value is `always` cannot reset their own factor. Where the server-wide
@@ -155,8 +155,9 @@ Two more items set what a sign-in with the code opens at the KDC
 `kerberos_options.mfa_proof_window` and `mfa_proof_same_address`, where set, override every
 OU's, and the policy page says so. A window's length is fixed when the sign-in stores it; a
 change to `0` or to `same-address` applies at once to the windows already kept. When the KDC
-does not hold a user's policy yet and nothing is set server-wide, that kinit is refused and
-the user is read again, so the next kinit is judged on the user's own items.
+knows a user to need a proof but does not hold that user's policy items yet, and nothing is set
+server-wide, that kinit is refused and the user is read again, so the next kinit is judged on
+the user's own items. A user the KDC holds nothing for is not asked, as before.
 
 ## Lockout
 

@@ -17,7 +17,7 @@ use crate::{
         kerberos_notice::KerberosNotice,
         kerberos_page::KerberosOverview,
         login::LoginForm,
-        policy_workbench::{PolicyWorkbench, server_wide_lines},
+        policy_workbench::PolicyWorkbench,
         register_mfa::RegisterMfa,
         reset_own_mfa::ResetOwnMfaForm,
         reset_password_step1::ResetPasswordStep1Form,
@@ -58,7 +58,6 @@ pub struct App {
     password_reset_enabled: Option<bool>,
     mfa_enabled: Option<bool>,
     mfa_enrollment_pending: bool,
-    server_wide: Vec<String>,
     domain: Option<String>,
     login_hours_timezone: Option<String>,
 }
@@ -68,7 +67,6 @@ struct SessionRouting {
     user: Option<String>,
     mfa_enabled: Option<bool>,
     mfa_enrollment_pending: bool,
-    server_wide: Vec<String>,
     domain: Option<String>,
     login_hours_timezone: Option<String>,
 }
@@ -104,7 +102,6 @@ impl Component for App {
             password_reset_enabled: None,
             mfa_enabled: None,
             mfa_enrollment_pending: false,
-            server_wide: Vec::new(),
             domain: None,
             login_hours_timezone: None,
         };
@@ -150,7 +147,6 @@ impl Component for App {
             Msg::SettingsReceived(Ok(settings)) => {
                 self.password_reset_enabled = Some(settings.password_reset_enabled);
                 self.mfa_enabled = Some(settings.mfa_enabled);
-                self.server_wide = server_wide_lines(&settings);
                 self.domain = Some(settings.domain).filter(|d| !d.is_empty());
                 self.login_hours_timezone =
                     Some(settings.login_hours_timezone).filter(|zone| !zone.is_empty());
@@ -181,7 +177,6 @@ impl Component for App {
             user: username.clone(),
             mfa_enabled: self.mfa_enabled,
             mfa_enrollment_pending: self.mfa_enrollment_pending,
-            server_wide: self.server_wide.clone(),
             domain: self.domain.clone(),
             login_hours_timezone: self.login_hours_timezone.clone(),
         };
@@ -335,7 +330,6 @@ impl App {
             AppRoute::ListPolicies => html! {
                 <PolicyWorkbench
                     domain={domain.clone()}
-                    server_wide={session.server_wide.clone()}
                     login_hours_timezone={session.login_hours_timezone.clone()} />
             },
             AppRoute::ListUserSchema => html! {

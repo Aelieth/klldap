@@ -27,7 +27,11 @@ use crate::{
         user_schema_table::ListUserSchema,
         user_table::UserTable,
     },
-    infra::{api::HostService, cookies::get_cookie, opaque::keep_signed_in_key},
+    infra::{
+        api::HostService,
+        cookies::{delete_cookie, get_cookie},
+        opaque::keep_signed_in_key,
+    },
 };
 
 use gloo_console::error;
@@ -164,6 +168,12 @@ impl Component for App {
             }
             Msg::SessionRefreshed(Err(err)) => {
                 error!(err.to_string());
+                if refresh_refused(&err) {
+                    for name in ["user_id", "is_admin", "mfa_exempt"] {
+                        let _ = delete_cookie(name);
+                    }
+                    ctx.link().send_message(Msg::Logout);
+                }
             }
             Msg::MfaEnrolled => {
                 self.mfa_enrollment_pending = false;
@@ -464,9 +474,36 @@ impl App {
     }
 }
 
+/// The server refused the refresh, as against a failure to reach it: the session is over (J3).
+fn refresh_refused(error: &anyhow::Error) -> bool {
+    error.to_string().contains("[401 ")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_only_a_refused_refresh_ends_the_session() {
+        let rows = [
+            (
+                "Could not start authentication: [401 Unauthorized]: for user \"bob\"",
+                true,
+            ),
+            ("TypeError: Failed to fetch", false),
+            (
+                "Could not start authentication: [500 Internal Server Error]: ",
+                false,
+            ),
+            (
+                "Could not start authentication: [503 Service Unavailable]: ",
+                false,
+            ),
+        ];
+        for (said, ends) in rows {
+            assert_eq!(refresh_refused(&anyhow::anyhow!(said)), ends, "{said}");
+        }
+    }
 
     #[test]
     fn test_a_user_id_in_a_route_is_percent_decoded() {

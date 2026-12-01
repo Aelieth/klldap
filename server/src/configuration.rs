@@ -63,6 +63,9 @@ pub struct MailOptions {
     pub smtp_encryption: SmtpEncryption,
     #[builder(default)]
     pub tls_root_cert_file: Option<String>,
+    /// Seconds between two reset requests of one user that send mail; 0: no interval.
+    #[builder(default = "300")]
+    pub reset_request_interval_seconds: u32,
     /// Deprecated.
     #[debug(skip)]
     #[serde(skip)]
@@ -1573,6 +1576,7 @@ mod tests {
             assert_eq!(config.log_options.retention_days, 30);
             assert_eq!(config.log_options.max_entries, 50000);
             assert_eq!(config.log_options.bind_coalesce_seconds, 300);
+            assert_eq!(config.smtp_options.reset_request_interval_seconds, 300);
             assert_eq!(config.mfa_policy(), None);
 
             jail.create_file(
@@ -1965,28 +1969,63 @@ mod tests {
     }
 
     #[test]
+    fn test_the_reset_request_interval_is_300_seconds_unless_set_and_0_turns_it_off() {
+        for (set, want) in [(None, 300), (Some("0"), 0), (Some("60"), 60)] {
+            Jail::expect_with(|jail| {
+                jail.clear_env();
+                jail.set_env("LLDAP_JWT_SECRET", "secret");
+                if let Some(value) = set {
+                    jail.set_env("LLDAP_SMTP_OPTIONS__RESET_REQUEST_INTERVAL_SECONDS", value);
+                }
+                let config = init(default_run_opts()).unwrap();
+                assert_eq!(
+                    config.smtp_options.reset_request_interval_seconds, want,
+                    "{set:?}"
+                );
+                Ok(())
+            });
+        }
+    }
+
+    #[test]
     fn test_the_proof_window_and_the_address_tie() {
-        type Want = std::result::Result<Option<(i64, bool, i64)>, &'static str>;
+        type Want = std::result::Result<Option<(Option<i64>, Option<bool>, i64)>, &'static str>;
         let week = 7 * 86_400 + 3600;
-        let rows: [(&[(&str, &str)], Want); 10] = [
-            (&[], Ok(Some((600, false, week)))),
-            (&[("MFA_PROOF_WINDOW", "1h")], Ok(Some((3600, false, week)))),
-            (&[("MFA_PROOF_WINDOW", "90")], Ok(Some((90, false, week)))),
+        let rows: [(&[(&str, &str)], Want); 11] = [
+            (&[], Ok(Some((None, None, week)))),
+            (
+                &[("MFA_PROOF_WINDOW", "1h")],
+                Ok(Some((Some(3600), None, week))),
+            ),
+            (
+                &[("MFA_PROOF_WINDOW", "90")],
+                Ok(Some((Some(90), None, week))),
+            ),
             (
                 &[("MFA_PROOF_SAME_ADDRESS", "true")],
-                Ok(Some((600, true, week))),
+                Ok(Some((None, Some(true), week))),
+            ),
+            (
+                &[("MFA_PROOF_SAME_ADDRESS", "false")],
+                Ok(Some((None, Some(false), week))),
             ),
             (
                 &[("RENEW_LIFETIME", "1d")],
-                Ok(Some((600, false, 86_400 + 3600))),
+                Ok(Some((None, None, 86_400 + 3600))),
             ),
             (&[("ENABLED", "false")], Ok(None)),
             (
                 &[("TICKET_LIFETIME", "10d"), ("RENEW_LIFETIME", "1d")],
-                Ok(Some((600, false, 10 * 86_400 + 3600))),
+                Ok(Some((None, None, 10 * 86_400 + 3600))),
             ),
-            (&[("MFA_PROOF_WINDOW", "0")], Ok(Some((0, false, week)))),
-            (&[("MFA_PROOF_WINDOW", "0s")], Ok(Some((0, false, week)))),
+            (
+                &[("MFA_PROOF_WINDOW", "0")],
+                Ok(Some((Some(0), None, week))),
+            ),
+            (
+                &[("MFA_PROOF_WINDOW", "0s")],
+                Ok(Some((Some(0), None, week))),
+            ),
             (&[("MFA_PROOF_WINDOW", "-1m")], Err("mfa_proof_window")),
         ];
         for (env, expected) in rows {

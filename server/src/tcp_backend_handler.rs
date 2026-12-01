@@ -4,6 +4,17 @@ use lldap_domain::types::UserId;
 use lldap_domain_model::error::Result;
 use std::collections::HashSet;
 
+/// What a reset request did.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ResetStart {
+    /// A new token, to be mailed.
+    Token(String),
+    /// No such user, or a disabled one.
+    Refused,
+    /// Inside the interval or with a token open: nothing stored; `noted` once an interval.
+    Limited { noted: bool },
+}
+
 #[async_trait]
 pub trait TcpBackendHandler: Sync {
     async fn get_jwt_blacklist(&self) -> anyhow::Result<HashSet<u64>>;
@@ -22,9 +33,18 @@ pub trait TcpBackendHandler: Sync {
     /// Ends every refresh token of `user`, so none of its sessions makes a new access token.
     async fn delete_refresh_tokens(&self, user: &UserId) -> Result<()>;
 
-    /// Request a token to reset a user's password.
-    /// If the user doesn't exist, returns `Ok(None)`, otherwise `Ok(Some(token))`.
-    async fn start_password_reset(&self, user: &UserId) -> Result<Option<String>>;
+    /// A token to reset a user's password, unless the user is gone or disabled, or the request
+    /// falls inside the reset interval (`interval` seconds; 0: no interval).
+    async fn start_password_reset(&self, user: &UserId, interval: u32) -> Result<ResetStart>;
+
+    /// A reset whose mail was not sent: its token goes, and the next request may send again.
+    /// True when its failure row is due: once in `interval` seconds, always without one.
+    async fn release_password_reset(
+        &self,
+        user: &UserId,
+        token: &str,
+        interval: u32,
+    ) -> Result<bool>;
 
     /// Get the user ID associated with a password reset token.
     async fn get_user_id_for_password_reset_token(&self, token: &str) -> Result<UserId>;

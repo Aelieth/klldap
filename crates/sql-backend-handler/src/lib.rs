@@ -17,6 +17,7 @@ pub(crate) mod sql_opaque_handler;
 pub(crate) mod sql_policy_handler;
 pub(crate) mod sql_policy_read;
 pub(crate) mod sql_posix_backend_handler;
+pub(crate) mod sql_reset_requests;
 pub(crate) mod sql_schema_backend_handler;
 pub(crate) mod sql_totp_steps;
 pub(crate) mod sql_used_proofs;
@@ -38,5 +39,6 @@ pub use sql_log_handler::{LogRetention, LogWriterHandle, enforce_log_retention, 
 #[cfg(feature = "test-clock")]
 pub use sql_mfa_handler::set_enrollment_clock;
 pub use sql_policy_handler::{UNLINKED_BY_TOOL, unlink_ou_policy_on};
+pub use sql_reset_requests::ResetClaim;
 pub mod sql_migrations;
 pub mod sql_tables;

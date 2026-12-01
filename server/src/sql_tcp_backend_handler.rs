@@ -1,4 +1,4 @@
-use crate::tcp_backend_handler::TcpBackendHandler;
+use crate::tcp_backend_handler::{ResetStart, TcpBackendHandler};
 use async_trait::async_trait;
 use chrono::NaiveDateTime;
 use lldap_domain::types::UserId;
@@ -6,7 +6,7 @@ use lldap_domain_model::{
     error::*,
     model::{self, JwtRefreshStorageColumn, JwtStorageColumn, PasswordResetTokensColumn},
 };
-use lldap_sql_backend_handler::SqlBackendHandler;
+use lldap_sql_backend_handler::{ResetClaim, SqlBackendHandler};
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, EntityTrait, IntoActiveModel, QueryFilter, QuerySelect,
     sea_query::{Cond, Expr},
@@ -148,7 +148,7 @@ impl TcpBackendHandler for SqlBackendHandler {
     }
 
     #[instrument(skip_all, level = "debug")]
-    async fn start_password_reset(&self, user: &UserId) -> Result<Option<String>> {
+    async fn start_password_reset(&self, user: &UserId, interval: u32) -> Result<ResetStart> {
         debug!(?user);
         if model::User::find_by_id(user.clone())
             .one(self.pool())
@@ -156,11 +156,18 @@ impl TcpBackendHandler for SqlBackendHandler {
             .is_none()
         {
             debug!("User not found");
-            return Ok(None);
+            return Ok(ResetStart::Refused);
         }
         if self.is_user_disabled(user).await? {
             debug!("Password reset denied for disabled user");
-            return Ok(None);
+            return Ok(ResetStart::Refused);
+        }
+        let now = chrono::Utc::now().naive_utc();
+        if interval > 0
+            && let ResetClaim::Limited { noted } =
+                self.claim_password_reset(user, now, interval).await?
+        {
+            return Ok(ResetStart::Limited { noted });
         }
 
         let token = gen_random_string(100);
@@ -169,11 +176,25 @@ impl TcpBackendHandler for SqlBackendHandler {
         let new_token = model::password_reset_tokens::Model {
             token: token.clone(),
             user_id: user.clone(),
-            expiry_date: chrono::Utc::now().naive_utc() + duration,
+            expiry_date: now + duration,
         }
         .into_active_model();
         new_token.insert(self.pool()).await?;
-        Ok(Some(token))
+        Ok(ResetStart::Token(token))
+    }
+
+    #[instrument(skip_all, level = "debug")]
+    async fn release_password_reset(
+        &self,
+        user: &UserId,
+        token: &str,
+        interval: u32,
+    ) -> Result<bool> {
+        model::PasswordResetTokens::delete_by_id(token.to_owned())
+            .exec(self.pool())
+            .await?;
+        let now = chrono::Utc::now().naive_utc();
+        Ok(self.release_reset_claim(user, now, interval).await?)
     }
 
     #[instrument(skip_all, level = "debug", ret)]

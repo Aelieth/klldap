@@ -69,6 +69,7 @@ const RESET_TOKEN_SECS: i64 = 300;
 const INVALID_JWT: &str = "Invalid JWT";
 const RESET_TOKEN_ELSEWHERE: &str = "a reset token is taken only to set its user's password";
 const WRONG_RESET_TOKEN: &str = "wrong or expired reset token";
+const RESET_LIMITED: &str = "inside the reset interval: no token, no mail";
 const GROUPS_UNREADABLE: &str = "groups: unreadable";
 const RESET_TOKEN_UNREADABLE: &str = "reset token: unreadable";
 
@@ -282,22 +283,34 @@ where
         ));
     }
     let user = &user_results[0].user;
+    let interval = data.mail_options.reset_request_interval_seconds;
+    let refused = |detail| {
+        let target = Some(user.user_id.as_str());
+        logging::record_as(
+            None,
+            LogKind::PasswordResetRequest,
+            target,
+            false,
+            Some(detail),
+        );
+    };
+    // A limited request answers as one whose mail was sent.
     let token = match data
         .get_tcp_handler()
-        .start_password_reset(&user.user_id)
+        .start_password_reset(&user.user_id, interval)
         .await?
     {
-        None => {
-            logging::record_as(
-                None,
-                LogKind::PasswordResetRequest,
-                Some(user.user_id.as_str()),
-                false,
-                Some("account disabled"),
-            );
+        ResetStart::Refused => {
+            refused("account disabled");
             return Ok(());
         }
-        Some(token) => token,
+        ResetStart::Limited { noted } => {
+            if noted {
+                refused(RESET_LIMITED);
+            }
+            return Ok(());
+        }
+        ResetStart::Token(token) => token,
     };
     if let Err(e) = super::mail::send_password_reset_email(
         user.display_name
@@ -313,13 +326,17 @@ where
     {
         warn_limited!("Error sending email: {:#?}", e);
         debug!("Reset token: {}", token);
-        logging::record_as(
-            None,
-            LogKind::PasswordResetRequest,
-            Some(user.user_id.as_str()),
-            false,
-            Some("could not send email"),
-        );
+        let released =
+            data.get_tcp_handler()
+                .release_password_reset(&user.user_id, &token, interval);
+        // One failed-send row per user an interval, however often SMTP is retried.
+        let due = released.await.unwrap_or_else(|e| {
+            warn_limited!("The unsent reset of {} was not released: {e}", user.user_id);
+            true
+        });
+        if due {
+            refused("could not send email");
+        }
         return Err(TcpError::InternalServerError(format!(
             "Could not send email: {e}"
         )));
@@ -2303,7 +2320,10 @@ pub(crate) mod tests {
         async fn delete_refresh_tokens(&self, _: &UserId) -> DomainResult<()> {
             Ok(())
         }
-        async fn start_password_reset(&self, _: &UserId) -> DomainResult<Option<String>> {
+        async fn start_password_reset(&self, _: &UserId, _: u32) -> DomainResult<ResetStart> {
+            unimplemented!()
+        }
+        async fn release_password_reset(&self, _: &UserId, _: &str, _: u32) -> DomainResult<bool> {
             unimplemented!()
         }
         async fn get_user_id_for_password_reset_token(&self, _: &str) -> DomainResult<UserId> {
@@ -4408,13 +4428,68 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn test_a_limited_reset_request_answers_as_a_mailed_one_with_one_row_an_interval() {
+        use actix_web::test::TestRequest;
+        use lldap_test_utils::recording_log::LogGuard;
+        use sea_orm::{EntityTrait, PaginatorTrait};
+        let _backend = ONE_BACKEND.lock().await;
+        let _guard = EnforcementGuard::none();
+        let handler = sql_handler_with(&[("p3limit", "p3limit-pass-1")]).await;
+        let state = app_state(handler.clone());
+        let user = UserId::new("p3limit");
+        let tokens =
+            || lldap_domain_model::model::PasswordResetTokens::find().count(handler.pool());
+        let Ok(ResetStart::Token(open)) = handler.start_password_reset(&user, 0).await else {
+            panic!("no token");
+        };
+        let log = LogGuard::install_on_this_thread();
+        let mut answers = Vec::new();
+        for _ in 0..3 {
+            let asked = TestRequest::post()
+                .param("user_id", "p3limit")
+                .to_http_request();
+            let status = get_password_reset_step1_handler(state.clone(), asked)
+                .await
+                .status();
+            answers.push(status.as_u16());
+        }
+        let limited = log.recorder().take_events().into_iter();
+        let limited = limited.filter(|e| e.detail.as_deref() == Some(RESET_LIMITED));
+        let held = tokens().await.unwrap();
+        handler
+            .release_password_reset(&user, &open, 300)
+            .await
+            .unwrap();
+        let released = tokens().await.unwrap();
+        let again = handler.start_password_reset(&user, 300).await.unwrap();
+        assert_eq!(
+            (
+                answers,
+                limited.count(),
+                held,
+                released,
+                matches!(again, ResetStart::Token(_))
+            ),
+            (vec![200, 200, 200], 1, 1, 0, true),
+            "with a reset link open, requests send nothing: each answered as a mailed one, one \
+             row between them, no new token; a send that failed releases its token and claim, so \
+             the next request takes a new one at once"
+        );
+    }
+
+    #[tokio::test]
     async fn test_a_reset_token_lives_as_long_as_its_cookie() {
         let _backend = ONE_BACKEND.lock().await;
         let _guard = EnforcementGuard::none();
         let handler = sql_handler_with(&[("p1life", "p1life-pass-1")]).await;
         let state = app_state(handler.clone());
-        let mailed = handler.start_password_reset(&UserId::new("p1life")).await;
-        let request = actix_web::test::TestRequest::get().param("token", mailed.unwrap().unwrap());
+        let mailed = handler
+            .start_password_reset(&UserId::new("p1life"), 300)
+            .await;
+        let Ok(ResetStart::Token(mailed)) = mailed else {
+            panic!("{mailed:?}");
+        };
+        let request = actix_web::test::TestRequest::get().param("token", mailed);
         let response = get_password_reset_step2_handler(state.clone(), request.to_http_request());
         let response = response.await;
         let cookie = response.cookies().find(|c| c.name() == "token");

@@ -240,6 +240,15 @@ pub(crate) enum MfaWindows {
 }
 
 #[derive(DeriveIden, Clone, Copy)]
+pub(crate) enum PasswordResetRequests {
+    Table,
+    UserId,
+    RequestedAt,
+    LimitedAt,
+    FailedAt,
+}
+
+#[derive(DeriveIden, Clone, Copy)]
 pub(crate) enum KerberosDeleteMarks {
     Table,
     PrincipalName,
@@ -2111,6 +2120,7 @@ pub(crate) async fn ensure_v13_additions(pool: &DbConnection) -> Result<(), DbEr
     ensure_renamed_items(&transaction, backend).await?;
     ensure_kerberos(&transaction, backend).await?;
     ensure_login_lockouts(&transaction, backend).await?;
+    ensure_password_reset_requests(&transaction, backend).await?;
     ensure_user_activity(&transaction, backend).await?;
     ensure_totp_steps(&transaction, backend).await?;
     ensure_mfa_used_proofs(&transaction, backend).await?;
@@ -2321,6 +2331,53 @@ async fn ensure_login_lockouts(
             ),
         )
         .await?;
+    Ok(())
+}
+
+/// The e-mail reset's interval, per user, in Unix seconds: the last request that stored a
+/// token, and the last limited and failed-send ones written to the log.
+async fn ensure_password_reset_requests(
+    transaction: &DatabaseTransaction,
+    backend: sea_orm::DbBackend,
+) -> Result<(), DbErr> {
+    let table = PasswordResetRequests::Table;
+    if !relation_missing(transaction, backend, table.into_iden()).await? {
+        return Ok(());
+    }
+    let create = Table::create()
+        .table(table)
+        .if_not_exists()
+        .col(
+            ColumnDef::new(PasswordResetRequests::UserId)
+                .string_len(255)
+                .not_null()
+                .primary_key(),
+        )
+        .col(
+            ColumnDef::new(PasswordResetRequests::RequestedAt)
+                .big_integer()
+                .not_null(),
+        )
+        .col(
+            ColumnDef::new(PasswordResetRequests::LimitedAt)
+                .big_integer()
+                .null(),
+        )
+        .col(
+            ColumnDef::new(PasswordResetRequests::FailedAt)
+                .big_integer()
+                .null(),
+        )
+        .foreign_key(
+            ForeignKey::create()
+                .name("PasswordResetRequestsUserForeignKey")
+                .from(table, PasswordResetRequests::UserId)
+                .to(Users::Table, Users::UserId)
+                .on_delete(ForeignKeyAction::Cascade)
+                .on_update(ForeignKeyAction::Cascade),
+        )
+        .to_owned();
+    transaction.execute(backend.build(&create)).await?;
     Ok(())
 }
 

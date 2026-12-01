@@ -17,8 +17,11 @@ AR_OTHER="$CONTAINER-arother"
 AR_HVOL="klldap-gate-arhold-$RUNID"
 AR_HKVOL="klldap-gate-arhold-kdc-$RUNID"
 AR_OVOL="klldap-gate-arother-$RUNID"
-EXTRA_CONTAINERS+=("$AR_PG" "$AR_HOLD" "$AR_OTHER" "$CONTAINER-arbrowser")
-EXTRA_VOLUMES+=("$AR_HVOL" "$AR_HKVOL" "$AR_OVOL")
+AR_FILE="$CONTAINER-aclfile"
+AR_FVOL="klldap-gate-aclfile-$RUNID"
+AR_FKVOL="klldap-gate-aclfile-kdc-$RUNID"
+EXTRA_CONTAINERS+=("$AR_PG" "$AR_HOLD" "$AR_OTHER" "$CONTAINER-arbrowser" "$AR_FILE")
+EXTRA_VOLUMES+=("$AR_HVOL" "$AR_HKVOL" "$AR_OVOL" "$AR_FVOL" "$AR_FKVOL")
 
 ar_state() {
     graphql '{ kerberosAdminRights { version inEffectVersion holdsRealm appliesLive } }' '{}' 2>"$D/state.err" |
@@ -329,9 +332,94 @@ ar_other_server() {
     docker volume rm "$AR_HVOL" "$AR_HKVOL" "$AR_OVOL" >/dev/null 2>&1 || true
 }
 
+# $1 json, $2 source, $3 version. The text has to equal the file byte for byte.
+ar_file_match() {
+    python3 - "$1" "$D/gate-acl" "$2" "$3" <<'PY'
+import json, pathlib, sys
+got = json.load(open(sys.argv[1]))["kerberosAdminRights"]
+want = pathlib.Path(sys.argv[2]).read_text()
+source, version = sys.argv[3], int(sys.argv[4])
+same = got["text"] == want
+open(sys.argv[1] + ".check", "w").write(
+    "source=%s version=%s bytes=%s want=%s same=%s\n"
+    % (got["source"], got["version"], len(got["text"]), len(want), same)
+)
+sys.exit(0 if got["source"] == source and got["version"] == version and same else 1)
+PY
+}
+
+ar_file_down() {
+    docker rm -f "$AR_FILE" >/dev/null 2>&1 || true
+    docker volume rm "$AR_FVOL" "$AR_FKVOL" >/dev/null 2>&1 || true
+}
+
+# A first save while kadmin_acl names a file stores that file's lines unchanged.
+ar_file_save() {
+    local ports http ldap text
+    printf '%s\n' '# gate file line' "filecheck@${REALM} i" >"$D/gate-acl"
+    if ! ports="$(side_up_kdc "$AR_FILE" "$AR_FVOL" "$AR_FKVOL" \
+        -v "$D/gate-acl:/data/gate-acl:ro" \
+        -e LLDAP_KERBEROS_OPTIONS__KADMIN_ACL=/data/gate-acl \
+        2>"$D/file-boot.err")"; then
+        docker logs "$AR_FILE" >>"$D/file-boot.err" 2>&1 || true
+        p_bad "the server with a kadmin_acl file did not become healthy"
+        ar_file_down
+        return
+    fi
+    read -r http ldap _ <<<"$ports"
+    if ! side_use "$http" "$ldap"; then
+        side_back
+        p_bad "could not log in to the server with a kadmin_acl file"
+        ar_file_down
+        return
+    fi
+    if ! graphql '{ kerberosAdminRights { source text version } }' '{}' \
+        >"$D/file-before.json" 2>"$D/file-before.err"; then
+        side_back
+        p_bad "the file's rights could not be read before the save"
+        ar_file_down
+        return
+    fi
+    if ! ar_file_match "$D/file-before.json" file 0; then
+        side_back
+        p_bad "before the save the tab was not the file at version 0 ($(head -1 "$D/file-before.json.check" 2>/dev/null))"
+        ar_file_down
+        return
+    fi
+    text="$(cat "$D/gate-acl"; printf x)"
+    text="${text%x}"
+    if ! ar_saved_version "$text" 0 >"$D/file-save.json" 2>"$D/file-save.err"; then
+        side_back
+        p_bad "the first save of the file's lines was refused"
+        ar_file_down
+        return
+    fi
+    if ! grep -q '"version": 1' "$D/file-save.json"; then
+        side_back
+        p_bad "the first save of the file's lines did not return version 1"
+        ar_file_down
+        return
+    fi
+    if ! graphql '{ kerberosAdminRights { source text version } }' '{}' \
+        >"$D/file-after.json" 2>"$D/file-after.err"; then
+        side_back
+        p_bad "the rights could not be read after the first save"
+        ar_file_down
+        return
+    fi
+    if ar_file_match "$D/file-after.json" database 1; then
+        p_ok "a first save with a kadmin_acl file stores the file's lines unchanged"
+    else
+        p_bad "the first save did not store the file's lines unchanged ($(head -1 "$D/file-after.json.check" 2>/dev/null))"
+    fi
+    side_back
+    ar_file_down
+}
+
 gexec cat /etc/os-release >"$D/os-release.txt" 2>&1 || true
 gexec rpm -q krb5-libs krb5-workstation krb5-server >"$D/krb5-rpms.txt" 2>&1 || true
 
 ar_browser
 ar_holder_save
 ar_other_server
+ar_file_save

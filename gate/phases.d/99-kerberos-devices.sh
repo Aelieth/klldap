@@ -209,6 +209,42 @@ k8_take_ticket() {
     fi
 }
 
+# A ticket asked for after the routine rotate is made with the new key. The keytab
+# from before that rotate does not read it.
+k8_new_ticket_old_keytab() {
+    local principal="${K8_PRINC[made]:-}"
+    local cc="/tmp/gate_cc_k8_new"
+    local log="$D/kvno-new.log"
+    local readlog="$D/kvno-new-oldkt.log"
+    local kvno=""
+    K8_JUDGED[ticket-new]=1
+    if [ -z "$principal" ] || [ ! -f "$D/made.keytab" ]; then
+        p_bad "new service ticket: no keytab from before the rotate"
+        return
+    fi
+    if ! gexec sh -c 'KRB5CCNAME="$1" kinit -k -t /data/kadm5.keytab "$2" && KRB5CCNAME="$1" kvno "$3"' \
+        _ "$cc" "admin/admin@${REALM}" "$principal" >"$log" 2>&1; then
+        p_bad "new service ticket: kvno did not get a ticket ($(head -1 "$log"))"
+        return
+    fi
+    kvno="$(sed -n 's/.*kvno = \([0-9][0-9]*\).*/\1/p' "$log" | head -1)"
+    if [ -z "$kvno" ] || [ "$kvno" != "${K8_KVNO[routine]:-}" ]; then
+        p_bad "new service ticket: kvno ${kvno:-none}, the new key is ${K8_KVNO[routine]:-unset}"
+        return
+    fi
+    docker cp "$D/made.keytab" "$CONTAINER:/tmp/k8-made.keytab" >/dev/null \
+        || { p_bad "new service ticket: could not copy the old keytab"; return; }
+    gexec sh -c 'KRB5CCNAME="$1" kvno -k "$2" "$3"' \
+        _ "$cc" /tmp/k8-made.keytab "$principal" >"$readlog" 2>&1 || true
+    if grep -qF "kvno = ${kvno}, keytab entry valid" "$readlog"; then
+        p_bad "the old keytab read the new service ticket"
+    elif grep -Eq "keytab entry invalid|No key table entry|Key table entry not found|Cannot find" "$readlog"; then
+        p_ok "a new service ticket is not read with the old keytab"
+    else
+        p_bad "the old keytab's reading of the new ticket was $(head -1 "$readlog")"
+    fi
+}
+
 # want is valid or invalid. The printed kvno has to be the one cached before the rotate.
 k8_read_ticket() {
     local tag="$1"
@@ -253,6 +289,7 @@ k8_on_wait() {
         k8_kinit routine ok routine
         k8_klist_versions routine "${K8_KVNO[made]}" "${K8_KVNO[routine]}"
         k8_read_ticket routine valid
+        k8_new_ticket_old_keytab
         ;;
     now)
         k8_kinit made fail after-now
@@ -496,6 +533,7 @@ else
     k8_missed klist-routine "klist -kt of the routine keytab"
     k8_missed ticket-before "a service ticket taken before the rotate"
     k8_missed kvno-routine "kvno -k of that ticket with the routine keytab"
+    k8_missed ticket-new "a new service ticket is not read with the old keytab"
     k8_missed kinit-after-now "kinit -k with the issued keytab after replace now"
     k8_missed kinit-routine-after-now "kinit -k with the routine keytab after replace now"
     k8_missed kinit-now "kinit -k with the replace-now keytab"
@@ -506,6 +544,39 @@ else
     k8_missed kinit-spare "kinit -k with the second device"
     k8_missed kinit-removed "kinit -k after remove"
 fi
+
+# The guide's host-keytab commands, inside containers. Nothing is written to the host's keytab.
+k8_guide() {
+    local out="$D/guide-kadmin.txt"
+    local listed="$D/guide-klist.txt"
+    local princ="host/client1.example.com"
+    gexec kadmin -k -t /data/kadm5.keytab -p admin/admin \
+        -q "addprinc -randkey ${princ}" >"$out" 2>&1 || true
+    gexec kadmin -k -t /data/kadm5.keytab -p admin/admin \
+        -q "ktadd -k /data/client1.keytab ${princ}" >>"$out" 2>&1 || true
+    if ! gexec test -s /data/client1.keytab; then
+        p_bad "the guide's kadmin did not write a keytab (see guide-kadmin.txt)"
+        return
+    fi
+    docker cp "$CONTAINER:/data/client1.keytab" "$D/client1.keytab" >/dev/null \
+        || { p_bad "could not copy the guide's keytab out of the container"; return; }
+    gexec rm -f /data/client1.keytab || true
+    chmod 600 "$D/client1.keytab" 2>/dev/null || true
+    if ! docker run --rm --user root \
+        -v "$D/client1.keytab:/tmp/client1.keytab:ro" \
+        --entrypoint bash "$GATE_IMAGE" \
+        -c 'install -o root -g root -m 0600 /tmp/client1.keytab /etc/krb5.keytab && stat -c %a:%U /etc/krb5.keytab && klist -kt /etc/krb5.keytab' \
+        >"$listed" 2>&1; then
+        p_bad "install and klist of the guide's keytab failed (see guide-klist.txt)"
+        return
+    fi
+    if grep -q '^600:root$' "$listed" && grep -qF "$princ" "$listed"; then
+        p_ok "the guide's kadmin, install and klist -kt work in a container"
+    else
+        p_bad "the installed keytab was not mode 600 root or did not list ${princ}"
+    fi
+}
+k8_guide
 
 # The log-grep haystack is the server log and the logs table, not the keytab files.
 if compgen -G "$D/*.keytab" >/dev/null; then

@@ -42,5 +42,6 @@ ignore = [
     { id = "RUSTSEC-2024-0370", reason = "proc-macro-error: unmaintained, build-time only in the browser app; as upstream" },
     { id = "RUSTSEC-2023-0071", reason = "sqlx-mysql's client copy; KLLDAP's own use is on rsa 0.10" },
     { id = "RUSTSEC-2026-0543", reason = "chrono: unmaintained, no upgrade offered; through juniper, sqlx, cron and tracing-forest and in our own code" },
+    { id = "RUSTSEC-2026-0620", reason = "curve25519-dalek 4.1.3 through opaque-ke 4, voprf, ed25519-dalek and lldap_auth; the advisory: for 4.0.0-4.1.3 'the crate must be compiled with nightly and the CPU it's being run on must have avx512ifma and avx512vl', and KLLDAP builds on stable; kerber-rust's line is on 5.1.0; moves when opaque-ke does" },
     { id = "RUSTSEC-2026-0594", reason = "cookie 0.16 through actix-web 4, which asks for no newer; only private (encrypted) cookies are affected and that jar is not compiled (cookie's private feature is off, no aes-gcm in the lock); the server sets plain cookies only" },
 ]

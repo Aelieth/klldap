@@ -1224,9 +1224,9 @@ dependencies = [
 
 [[package]]
 name = "curve25519-dalek"
-version = "5.0.0"
+version = "5.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b5eed333089e2e1c1ac8c6c0398e5e2497b4c9926ca6d0365ed1e099afa5bc23"
+checksum = "94c1aa5a9b7626ed65ac0cf5ea9d4f1547af89017fbac20bd4de40022fff516f"
 dependencies = [
  "cfg-if",
  "cpufeatures 0.3.0",
@@ -2908,8 +2908,8 @@ dependencies = [
 
 [[package]]
 name = "krb5-admin"
-version = "1.2.4"
-source = "git+https://github.com/Aelieth/kerber-rust?tag=v1.2.4#dd143f491ef62c812ba8e34fd2b5cfa53ecce554"
+version = "1.3.0"
+source = "git+https://github.com/Aelieth/kerber-rust?tag=v1.3.0-rc.1#a6108663a79da94027d63164d610578caaefc300"
 dependencies = [
  "bytes",
  "chrono",
@@ -2933,8 +2933,8 @@ dependencies = [
 
 [[package]]
 name = "krb5-asn1"
-version = "1.2.4"
-source = "git+https://github.com/Aelieth/kerber-rust?tag=v1.2.4#dd143f491ef62c812ba8e34fd2b5cfa53ecce554"
+version = "1.3.0"
+source = "git+https://github.com/Aelieth/kerber-rust?tag=v1.3.0-rc.1#a6108663a79da94027d63164d610578caaefc300"
 dependencies = [
  "krb5-log",
  "krb5-types",
@@ -2944,8 +2944,8 @@ dependencies = [
 
 [[package]]
 name = "krb5-brainpool"
-version = "1.2.4"
-source = "git+https://github.com/Aelieth/kerber-rust?tag=v1.2.4#dd143f491ef62c812ba8e34fd2b5cfa53ecce554"
+version = "1.3.0"
+source = "git+https://github.com/Aelieth/kerber-rust?tag=v1.3.0-rc.1#a6108663a79da94027d63164d610578caaefc300"
 dependencies = [
  "ecdsa 0.17.0",
  "elliptic-curve 0.14.3",
@@ -2956,8 +2956,8 @@ dependencies = [
 
 [[package]]
 name = "krb5-cli"
-version = "1.2.4"
-source = "git+https://github.com/Aelieth/kerber-rust?tag=v1.2.4#dd143f491ef62c812ba8e34fd2b5cfa53ecce554"
+version = "1.3.0"
+source = "git+https://github.com/Aelieth/kerber-rust?tag=v1.3.0-rc.1#a6108663a79da94027d63164d610578caaefc300"
 dependencies = [
  "nix",
  "thiserror 2.0.18",
@@ -2966,8 +2966,8 @@ dependencies = [
 
 [[package]]
 name = "krb5-client"
-version = "1.2.4"
-source = "git+https://github.com/Aelieth/kerber-rust?tag=v1.2.4#dd143f491ef62c812ba8e34fd2b5cfa53ecce554"
+version = "1.3.0"
+source = "git+https://github.com/Aelieth/kerber-rust?tag=v1.3.0-rc.1#a6108663a79da94027d63164d610578caaefc300"
 dependencies = [
  "krb5-asn1",
  "krb5-cli",
@@ -2983,8 +2983,8 @@ dependencies = [
 
 [[package]]
 name = "krb5-config"
-version = "1.2.4"
-source = "git+https://github.com/Aelieth/kerber-rust?tag=v1.2.4#dd143f491ef62c812ba8e34fd2b5cfa53ecce554"
+version = "1.3.0"
+source = "git+https://github.com/Aelieth/kerber-rust?tag=v1.3.0-rc.1#a6108663a79da94027d63164d610578caaefc300"
 dependencies = [
  "dns-lookup",
  "getrandom 0.2.17",
@@ -2995,13 +2995,13 @@ dependencies = [
 
 [[package]]
 name = "krb5-crypto"
-version = "1.2.4"
-source = "git+https://github.com/Aelieth/kerber-rust?tag=v1.2.4#dd143f491ef62c812ba8e34fd2b5cfa53ecce554"
+version = "1.3.0"
+source = "git+https://github.com/Aelieth/kerber-rust?tag=v1.3.0-rc.1#a6108663a79da94027d63164d610578caaefc300"
 dependencies = [
  "aes",
  "camellia",
  "cmac",
- "curve25519-dalek 5.0.0",
+ "curve25519-dalek 5.1.0",
  "des",
  "getrandom 0.2.17",
  "hmac 0.13.0",
@@ -3021,8 +3021,8 @@ dependencies = [
 
 [[package]]
 name = "krb5-gss"
-version = "1.2.4"
-source = "git+https://github.com/Aelieth/kerber-rust?tag=v1.2.4#dd143f491ef62c812ba8e34fd2b5cfa53ecce554"
+version = "1.3.0"
+source = "git+https://github.com/Aelieth/kerber-rust?tag=v1.3.0-rc.1#a6108663a79da94027d63164d610578caaefc300"
 dependencies = [
  "getrandom 0.2.17",
  "krb5-asn1",
@@ -3036,8 +3036,8 @@ dependencies = [
 
 [[package]]
 name = "krb5-kdc"
-version = "1.2.4"
-source = "git+https://github.com/Aelieth/kerber-rust?tag=v1.2.4#dd143f491ef62c812ba8e34fd2b5cfa53ecce554"
+version = "1.3.0"
+source = "git+https://github.com/Aelieth/kerber-rust?tag=v1.3.0-rc.1#a6108663a79da94027d63164d610578caaefc300"
 dependencies = [
  "getrandom 0.2.17",
  "krb5-asn1",
@@ -3058,8 +3058,8 @@ dependencies = [
 
 [[package]]
 name = "krb5-log"
-version = "1.2.4"
-source = "git+https://github.com/Aelieth/kerber-rust?tag=v1.2.4#dd143f491ef62c812ba8e34fd2b5cfa53ecce554"
+version = "1.3.0"
+source = "git+https://github.com/Aelieth/kerber-rust?tag=v1.3.0-rc.1#a6108663a79da94027d63164d610578caaefc300"
 dependencies = [
  "getrandom 0.2.17",
  "krb5-types",
@@ -3071,8 +3071,8 @@ dependencies = [
 
 [[package]]
 name = "krb5-protocol"
-version = "1.2.4"
-source = "git+https://github.com/Aelieth/kerber-rust?tag=v1.2.4#dd143f491ef62c812ba8e34fd2b5cfa53ecce554"
+version = "1.3.0"
+source = "git+https://github.com/Aelieth/kerber-rust?tag=v1.3.0-rc.1#a6108663a79da94027d63164d610578caaefc300"
 dependencies = [
  "bytes",
  "getrandom 0.2.17",
@@ -3091,8 +3091,8 @@ dependencies = [
 
 [[package]]
 name = "krb5-s2k"
-version = "1.2.4"
-source = "git+https://github.com/Aelieth/kerber-rust?tag=v1.2.4#dd143f491ef62c812ba8e34fd2b5cfa53ecce554"
+version = "1.3.0"
+source = "git+https://github.com/Aelieth/kerber-rust?tag=v1.3.0-rc.1#a6108663a79da94027d63164d610578caaefc300"
 dependencies = [
  "aes",
  "hmac 0.13.0",
@@ -3104,8 +3104,8 @@ dependencies = [
 
 [[package]]
 name = "krb5-types"
-version = "1.2.4"
-source = "git+https://github.com/Aelieth/kerber-rust?tag=v1.2.4#dd143f491ef62c812ba8e34fd2b5cfa53ecce554"
+version = "1.3.0"
+source = "git+https://github.com/Aelieth/kerber-rust?tag=v1.3.0-rc.1#a6108663a79da94027d63164d610578caaefc300"
 dependencies = [
  "bp256",
  "bp384",
@@ -4846,7 +4846,7 @@ dependencies = [
 [[package]]
 name = "rasn"
 version = "0.28.14"
-source = "git+https://github.com/Aelieth/kerber-rust?tag=v1.2.4#dd143f491ef62c812ba8e34fd2b5cfa53ecce554"
+source = "git+https://github.com/Aelieth/kerber-rust?tag=v1.3.0-rc.1#a6108663a79da94027d63164d610578caaefc300"
 dependencies = [
  "bitvec",
  "bitvec-nom2",

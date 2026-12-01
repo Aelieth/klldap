@@ -176,8 +176,8 @@ version = "2.0.0"
 default-features = false
 
 [workspace.dependencies.strum]
-version = "0.26.3"
-features = ["derive", "std"]
+version = "0.28"
+features = ["derive"]
 
 [workspace.dependencies.thiserror]
 version = "2"

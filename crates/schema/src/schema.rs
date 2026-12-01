@@ -1,6 +1,6 @@
 use derive_more::Display;
 use serde::{Deserialize, Serialize};
-use strum::{EnumIter, EnumString, IntoStaticStr};
+use strum::{EnumString, IntoStaticStr};
 
 #[derive(
     Clone,
@@ -11,7 +11,7 @@ use strum::{EnumIter, EnumString, IntoStaticStr};
     Serialize,
     Deserialize,
     sea_orm::DeriveActiveEnum,
-    EnumIter,
+    sea_orm::EnumIter,
     EnumString,
     IntoStaticStr,
     Display,

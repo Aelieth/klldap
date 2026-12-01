@@ -226,7 +226,7 @@ impl CommonComponent<LoginForm> for LoginForm {
                             .emit((user_id, is_admin, mfa_enrollment_required));
                         Ok(true)
                     }
-                    Ok(LoginOutcome::MfaRequired) if !code_step => {
+                    Ok(LoginOutcome::MfaRequired { .. }) if !code_step => {
                         let Credentials {
                             username, password, ..
                         } = credentials;

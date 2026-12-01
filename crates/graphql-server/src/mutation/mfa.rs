@@ -40,6 +40,7 @@ pub(super) async fn reset_user_mfa<Handler: FullHandler + OpaqueHandler>(
 pub(super) async fn reset_own_mfa<Handler: FullHandler + OpaqueHandler>(
     context: &Context<Handler>,
     code: String,
+    password_proof: String,
 ) -> FieldResult<Success> {
     let span = debug_span!("[GraphQL mutation] reset_own_mfa");
     let user_id = &context.validation_result.user;
@@ -50,7 +51,7 @@ pub(super) async fn reset_own_mfa<Handler: FullHandler + OpaqueHandler>(
     }
     context
         .get_mfa_self_handler()
-        .reset_own_mfa(user_id, &code)
+        .reset_own_mfa(user_id, &code, &password_proof)
         .await?;
     Ok(Success::new())
 }

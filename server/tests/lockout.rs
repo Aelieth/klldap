@@ -116,6 +116,7 @@ fn failing_finish(client: &Client, base_url: &str) -> reqwest::StatusCode {
             credential_finalization: finalization,
             totp_code: None,
             enrollment_proof: None,
+            mfa_reset_proof: None,
             session: None,
         })
         .send()

@@ -546,7 +546,7 @@ impl SqlBackendHandler {
                         Some("totp code required"),
                     );
                     self.lockout.carry(self, &username, split).await;
-                    return Ok(LoginOutcome::TotpRequired);
+                    return Ok(LoginOutcome::TotpRequired { user_id: username });
                 }
                 Some(code) => match self.verify_user_totp(&username, code).await? {
                     Ok(()) => (Some("totp"), false),
@@ -783,6 +783,7 @@ impl OpaqueHandler for SqlOpaqueHandler {
             credential_finalization,
             totp_code,
             enrollment_proof: _,
+            mfa_reset_proof: _,
             session: _,
         } = request;
         let login::ServerData {
@@ -992,6 +993,7 @@ mod tests {
             credential_finalization: login_finish.message,
             totp_code: totp_code.map(str::to_owned),
             enrollment_proof: None,
+            mfa_reset_proof: None,
             session,
         });
         match session {
@@ -1057,6 +1059,7 @@ mod tests {
                         credential_finalization: finish.message,
                         totp_code: None,
                         enrollment_proof: None,
+                        mfa_reset_proof: None,
                         session: None,
                     };
                     let outcome = handler.login_finish(request).await;
@@ -1456,7 +1459,9 @@ mod tests {
                 let (fresh, wrong) = fresh_and_wrong(&seed, AT);
                 assert_eq!(
                     attempt_login(&handler, "bob", "bob00", None).await.unwrap(),
-                    LoginOutcome::TotpRequired
+                    LoginOutcome::TotpRequired {
+                        user_id: UserId::new("bob")
+                    }
                 );
                 let err = attempt_login(&handler, "bob", "bob00", Some(&wrong))
                     .await
@@ -1515,7 +1520,9 @@ mod tests {
                     attempt_login_with(&handler, "bob", "bob00", None, check)
                         .await
                         .unwrap(),
-                    LoginOutcome::TotpRequired
+                    LoginOutcome::TotpRequired {
+                        user_id: UserId::new("bob")
+                    }
                 );
                 attempt_login_with(&handler, "bob", "bob00", Some(&wrong), check)
                     .await
@@ -1891,6 +1898,7 @@ mod tests {
                     credential_finalization: finish.message,
                     totp_code: None,
                     enrollment_proof: None,
+                    mfa_reset_proof: None,
                     session: None,
                 })
                 .await
@@ -2029,6 +2037,7 @@ mod tests {
                 credential_finalization: finish.message,
                 totp_code: None,
                 enrollment_proof: None,
+                mfa_reset_proof: None,
                 session: None,
             })
             .await
@@ -2810,7 +2819,7 @@ mod tests {
         assert_eq!(
             inside,
             (
-                (code.clone(), code, Some(Ok(LoginOutcome::TotpRequired))),
+                (code.clone(), code, Some(Ok(totp_required(USER)))),
                 vec![
                     row(LogKind::Bind, asked),
                     row(LogKind::Bind, asked),
@@ -2933,10 +2942,16 @@ mod tests {
         (invalid.clone(), invalid, None)
     }
 
+    fn totp_required(user: &str) -> LoginOutcome {
+        LoginOutcome::TotpRequired {
+            user_id: UserId::new(user),
+        }
+    }
+
     fn code_asked(user: &str) -> Doors {
         let asked = format!(r#"{TOTP_CODE_REQUIRED} for user "{user}""#);
         let asked = Err(said(DomainError::AuthenticationError(asked)));
-        (asked.clone(), asked, Some(Ok(LoginOutcome::TotpRequired)))
+        (asked.clone(), asked, Some(Ok(totp_required(user))))
     }
 
     #[tokio::test]
@@ -3080,7 +3095,7 @@ mod tests {
             first,
             (
                 asked,
-                Ok(LoginOutcome::TotpRequired),
+                Ok(totp_required(USER)),
                 vec![
                     row(LogKind::Bind, "totp code required"),
                     row(LogKind::Login, "totp code required")
@@ -3449,7 +3464,7 @@ mod tests {
                 "d1code",
                 coded,
                 with_wrong,
-                Ok(LoginOutcome::TotpRequired),
+                Ok(totp_required("d1code")),
                 asked,
             ),
             (

@@ -97,7 +97,8 @@ mockall::mock! {
         async fn seal_enrollment_proof(&self, user_id: &UserId) -> Result<Option<String>>;
         async fn finish_totp_enrollment(&self, user_id: &UserId, state: &str, code: &str) -> Result<()>;
         async fn reset_user_mfa(&self, user_id: &UserId, reason: MfaResetReason) -> Result<()>;
-        async fn reset_own_mfa(&self, user_id: &UserId, code: &str) -> Result<()>;
+        async fn seal_reset_proof(&self, user_id: &UserId) -> Result<Option<String>>;
+        async fn reset_own_mfa(&self, user_id: &UserId, code: &str, proof: &str) -> Result<()>;
         async fn set_code_at_kinit(&self, user_id: &UserId, on: bool) -> Result<()>;
     }
     #[async_trait]

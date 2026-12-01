@@ -741,7 +741,7 @@ pub(crate) mod tests {
                 alone,
                 before,
                 refused,
-                matches!(stopped, Ok(LoginOutcome::TotpRequired))
+                matches!(stopped, Ok(LoginOutcome::TotpRequired { .. }))
             ),
             (true, vec![], [false, false], true)
         );

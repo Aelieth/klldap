@@ -19,8 +19,24 @@ pub enum LoginOutcome {
     },
     Verified {
         enrollment_proof: Option<String>,
+        mfa_reset_proof: Option<String>,
     },
-    MfaRequired,
+    MfaRequired {
+        mfa_reset_proof: Option<String>,
+    },
+}
+
+impl LoginOutcome {
+    /// The proof for the user's own factor reset, when the finish asked for one.
+    pub fn reset_proof(self) -> Option<String> {
+        match self {
+            LoginOutcome::Verified {
+                mfa_reset_proof, ..
+            }
+            | LoginOutcome::MfaRequired { mfa_reset_proof } => mfa_reset_proof,
+            LoginOutcome::Success { .. } => None,
+        }
+    }
 }
 
 // The success bodies of the login finish endpoint, told apart by a key only each one has:
@@ -165,11 +181,14 @@ impl HostService {
         .await?
         {
             LoginServerResponse::MfaRequired(response) if response.mfa_required => {
-                Ok(LoginOutcome::MfaRequired)
+                Ok(LoginOutcome::MfaRequired {
+                    mfa_reset_proof: response.mfa_reset_proof,
+                })
             }
             LoginServerResponse::Verified(response) if response.verified => {
                 Ok(LoginOutcome::Verified {
                     enrollment_proof: response.enrollment_proof,
+                    mfa_reset_proof: response.mfa_reset_proof,
                 })
             }
             LoginServerResponse::MfaRequired(_) | LoginServerResponse::Verified(_) => {

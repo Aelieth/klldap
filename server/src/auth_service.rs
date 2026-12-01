@@ -613,6 +613,21 @@ where
 }
 
 #[instrument(skip_all, level = "debug")]
+/// After the password verified, and only when asked: none for a user without a factor.
+async fn reset_proof<Backend>(
+    data: &web::Data<AppState<Backend>>,
+    user_id: &UserId,
+    asked: bool,
+) -> TcpResult<Option<String>>
+where
+    Backend: TcpBackendHandler + BackendHandler + OpaqueHandler + 'static,
+{
+    match asked {
+        true => Ok(data.get_mfa_handler().seal_reset_proof(user_id).await?),
+        false => Ok(None),
+    }
+}
+
 async fn opaque_login_finish<Backend>(
     data: web::Data<AppState<Backend>>,
     request: web::Json<login::ClientLoginFinishRequest>,
@@ -622,6 +637,7 @@ where
 {
     let request = request.into_inner();
     let ask = request.enrollment_proof == Some(true);
+    let ask_reset = request.mfa_reset_proof == Some(true);
     let session = request.session != Some(false);
     let finish = data.get_opaque_handler().login_finish(request);
     let outcome = match session {
@@ -641,11 +657,13 @@ where
                 None
             };
             if !session {
+                let mfa_reset_proof = reset_proof(&data, &user_id, ask_reset).await?;
                 return Ok(
                     HttpResponse::Ok().json(&login::ServerLoginVerifiedResponse {
                         verified: true,
                         mfa_enrollment_required: mfa_enrollment_pending.then_some(true),
                         enrollment_proof,
+                        mfa_reset_proof,
                     }),
                 );
             }
@@ -653,8 +671,12 @@ where
                 .await
         }
         // The password verified; the client sends the code with a new login.
-        LoginOutcome::TotpRequired => {
-            Ok(HttpResponse::Ok().json(&login::ServerMfaRequiredResponse { mfa_required: true }))
+        LoginOutcome::TotpRequired { user_id } => {
+            let mfa_reset_proof = reset_proof(&data, &user_id, ask_reset).await?;
+            Ok(HttpResponse::Ok().json(&login::ServerMfaRequiredResponse {
+                mfa_required: true,
+                mfa_reset_proof,
+            }))
         }
     }
 }
@@ -3037,6 +3059,7 @@ pub(crate) mod tests {
             credential_finalization: finish.message,
             totp_code: None,
             enrollment_proof: None,
+            mfa_reset_proof: None,
             session: None,
         }
     }
@@ -3132,6 +3155,15 @@ pub(crate) mod tests {
         )
         .unwrap()
         .message;
+        let (other, other_started) = login_started(&state, "q1kim", KIM_PASS).await;
+        let crossed_kim = opaque::client::login::finish_login(
+            other,
+            KIM_PASS.as_bytes(),
+            other_started.credential_response,
+            &mut rand::rngs::OsRng,
+        )
+        .unwrap()
+        .message;
         let check = |request: login::ClientLoginFinishRequest| login::ClientLoginFinishRequest {
             session: Some(false),
             ..request
@@ -3157,6 +3189,34 @@ pub(crate) mod tests {
                 check(login_finish_request(&state, "q1kim", KIM_PASS).await),
                 200,
                 json!({"mfaRequired": true}),
+            ),
+            (
+                "a reset proof asked, no factor: none",
+                login::ClientLoginFinishRequest {
+                    mfa_reset_proof: Some(true),
+                    ..check(login_finish_request(&state, "q1bob", BOB_PASS).await)
+                },
+                200,
+                json!({"verified": true}),
+            ),
+            (
+                "second factor required, a reset proof asked",
+                login::ClientLoginFinishRequest {
+                    mfa_reset_proof: Some(true),
+                    ..check(login_finish_request(&state, "q1kim", KIM_PASS).await)
+                },
+                200,
+                json!({"mfaRequired": true, "mfaResetProof": "<proof>"}),
+            ),
+            (
+                "refused at the password, a reset proof asked",
+                login::ClientLoginFinishRequest {
+                    credential_finalization: crossed_kim,
+                    mfa_reset_proof: Some(true),
+                    ..check(login_finish_request(&state, "q1kim", KIM_PASS).await)
+                },
+                401,
+                json!(null),
             ),
             (
                 "refused at the second factor",
@@ -3196,8 +3256,10 @@ pub(crate) mod tests {
                 .await
                 .unwrap();
             let mut body: serde_json::Value = serde_json::from_slice(&bytes).unwrap_or_default();
-            if body["enrollmentProof"].is_string() {
-                body["enrollmentProof"] = json!("<proof>");
+            for proof in ["enrollmentProof", "mfaResetProof"] {
+                if body[proof].is_string() {
+                    body[proof] = json!("<proof>");
+                }
             }
             assert_eq!(
                 (got_status, cookies, minted(&pool).await),
@@ -3238,6 +3300,9 @@ pub(crate) mod tests {
                 row("q1bob", true, Some("no session")),
                 row("q1bob", true, Some("no session")),
                 row("q1kim", false, Some("totp code required; no session")),
+                row("q1bob", true, Some("no session")),
+                row("q1kim", false, Some("totp code required; no session")),
+                row("q1kim", false, Some("invalid credentials; no session")),
                 row("q1kim", false, Some("invalid totp; no session")),
                 row("q1bob", false, Some("invalid credentials; no session")),
                 row("q1kim", true, Some("totp; no session")),

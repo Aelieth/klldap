@@ -5,13 +5,33 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{MfaError, Result};
 use crate::sealing::{decode_exact, derive_sealing_key};
-use crate::types::ENROLLMENT_PROOF_KEY_INFO;
+use crate::types::{ENROLLMENT_PROOF_KEY_INFO, RESET_PROOF_KEY_INFO};
 
 pub const ENROLLMENT_PROOF_PURPOSE: &str = "mfa-enroll";
+pub const RESET_PROOF_PURPOSE: &str = "mfa-reset-self";
 pub const ENROLLMENT_PROOF_TTL_SECS: i64 = 5 * 60;
 /// Servers that share a database may disagree on the time by this much.
 pub const ENROLLMENT_PROOF_CLOCK_TOLERANCE_SECS: i64 = 60;
 const PROOF_KIND: u8 = 2;
+const RESET_PROOF_KIND: u8 = 3;
+
+/// A proof's own key, kind and purpose: no proof opens as another.
+struct Kind {
+    info: &'static [u8],
+    kind: u8,
+    purpose: &'static str,
+}
+
+const ENROLLMENT: Kind = Kind {
+    info: ENROLLMENT_PROOF_KEY_INFO,
+    kind: PROOF_KIND,
+    purpose: ENROLLMENT_PROOF_PURPOSE,
+};
+const RESET: Kind = Kind {
+    info: RESET_PROOF_KEY_INFO,
+    kind: RESET_PROOF_KIND,
+    purpose: RESET_PROOF_PURPOSE,
+};
 
 #[derive(Serialize, Deserialize)]
 pub struct EnrollmentProof {
@@ -26,28 +46,45 @@ fn latest_expiry(now_unix: i64) -> i64 {
     now_unix + ENROLLMENT_PROOF_TTL_SECS + ENROLLMENT_PROOF_CLOCK_TOLERANCE_SECS
 }
 
-pub fn seal_enrollment_proof(ikm: &[u8], user_id: &str, now_unix: i64) -> Result<String> {
+fn seal(of: &Kind, ikm: &[u8], user_id: &str, now_unix: i64) -> Result<String> {
     let mut id = [0u8; 16];
     rand::rngs::OsRng.fill_bytes(&mut id);
     let proof = EnrollmentProof {
-        kind: PROOF_KIND,
+        kind: of.kind,
         user_id: user_id.to_owned(),
-        purpose: ENROLLMENT_PROOF_PURPOSE.to_owned(),
+        purpose: of.purpose.to_owned(),
         expiry_unix: now_unix + ENROLLMENT_PROOF_TTL_SECS,
         id,
     };
-    let key = derive_sealing_key(ikm, ENROLLMENT_PROOF_KEY_INFO)?;
+    let key = derive_sealing_key(ikm, of.info)?;
     let sealed = aead::seal(&key, &bincode::serialize(&proof)?)?;
     Ok(STANDARD.encode(sealed))
 }
 
+pub fn seal_enrollment_proof(ikm: &[u8], user_id: &str, now_unix: i64) -> Result<String> {
+    seal(&ENROLLMENT, ikm, user_id, now_unix)
+}
+
+/// A fresh proof of the password, for the user's own reset of the second factor.
+pub fn seal_reset_proof(ikm: &[u8], user_id: &str, now_unix: i64) -> Result<String> {
+    seal(&RESET, ikm, user_id, now_unix)
+}
+
 pub fn open_enrollment_proof(ikm: &[u8], sealed: &str, now_unix: i64) -> Result<EnrollmentProof> {
-    let key = derive_sealing_key(ikm, ENROLLMENT_PROOF_KEY_INFO)?;
+    open(&ENROLLMENT, ikm, sealed, now_unix)
+}
+
+pub fn open_reset_proof(ikm: &[u8], sealed: &str, now_unix: i64) -> Result<EnrollmentProof> {
+    open(&RESET, ikm, sealed, now_unix)
+}
+
+fn open(of: &Kind, ikm: &[u8], sealed: &str, now_unix: i64) -> Result<EnrollmentProof> {
+    let key = derive_sealing_key(ikm, of.info)?;
     let blob = STANDARD
         .decode(sealed.as_bytes())
         .map_err(|_| MfaError::InvalidSealedFormat)?;
     let proof: EnrollmentProof = decode_exact(&aead::open(&key, &blob)?)?;
-    if proof.kind != PROOF_KIND || proof.purpose != ENROLLMENT_PROOF_PURPOSE {
+    if proof.kind != of.kind || proof.purpose != of.purpose {
         return Err(MfaError::InvalidSealedFormat);
     }
     if proof.expiry_unix <= now_unix {
@@ -85,6 +122,44 @@ mod tests {
     fn seal_under(info: &[u8], plain: &[u8]) -> String {
         let key = derive_sealing_key(IKM, info).unwrap();
         STANDARD.encode(aead::seal(&key, plain).unwrap())
+    }
+
+    #[test]
+    fn test_a_reset_proof_and_an_enrollment_proof_never_open_as_each_other() {
+        let now = 1_700_000_000;
+        let reset = seal_reset_proof(IKM, "bob", now).unwrap();
+        let enroll = seal_enrollment_proof(IKM, "bob", now).unwrap();
+        let opened = open_reset_proof(IKM, &reset, now).map(|p| (p.user_id, p.expiry_unix));
+        let plain = |kind, purpose: &str| {
+            let proof = EnrollmentProof {
+                kind,
+                purpose: purpose.to_owned(),
+                ..proof_plain(now + 60)
+            };
+            seal_under(RESET_PROOF_KEY_INFO, &bincode::serialize(&proof).unwrap())
+        };
+        assert_eq!(
+            (
+                opened.ok(),
+                open_reset_proof(IKM, &enroll, now).is_err(),
+                open_enrollment_proof(IKM, &reset, now).is_err(),
+                open_reset_proof(IKM, &plain(PROOF_KIND, RESET_PROOF_PURPOSE), now).is_err(),
+                open_reset_proof(IKM, &plain(RESET_PROOF_KIND, ENROLLMENT_PROOF_PURPOSE), now)
+                    .is_err(),
+                open_reset_proof(IKM, &plain(RESET_PROOF_KIND, RESET_PROOF_PURPOSE), now).is_ok(),
+                open_reset_proof(IKM, &reset, now + ENROLLMENT_PROOF_TTL_SECS).is_err(),
+            ),
+            (
+                Some(("bob".to_owned(), now + ENROLLMENT_PROOF_TTL_SECS)),
+                true,
+                true,
+                true,
+                true,
+                true,
+                true
+            ),
+            "each opens under its own key, kind and purpose only, and not at its expiry"
+        );
     }
 
     #[test]

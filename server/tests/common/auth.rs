@@ -42,7 +42,8 @@ pub fn opaque_login(
     password: &str,
     totp_code: Option<&str>,
 ) -> (StatusCode, Value) {
-    opaque_login_finish(client, base_url, username, password, totp_code, false, None)
+    let asked = Asked::default();
+    opaque_login_finish(client, base_url, username, password, totp_code, asked)
 }
 
 // The same ceremony, asking the finish for an enrollment proof.
@@ -53,7 +54,11 @@ pub fn opaque_login_for_proof(
     password: &str,
     totp_code: Option<&str>,
 ) -> (StatusCode, Value) {
-    opaque_login_finish(client, base_url, username, password, totp_code, true, None)
+    let asked = Asked {
+        enrollment_proof: true,
+        ..Asked::default()
+    };
+    opaque_login_finish(client, base_url, username, password, totp_code, asked)
 }
 
 // A page's password check: the finish asks for no session.
@@ -64,15 +69,33 @@ pub fn opaque_check(
     password: &str,
     enrollment_proof: bool,
 ) -> (StatusCode, Value) {
-    opaque_login_finish(
-        client,
-        base_url,
-        username,
-        password,
-        None,
+    let asked = Asked {
         enrollment_proof,
-        Some(false),
-    )
+        session: Some(false),
+        ..Asked::default()
+    };
+    opaque_login_finish(client, base_url, username, password, None, asked)
+}
+
+// The reset page's password check: the proof `resetOwnMfa` asks for.
+pub fn reset_proof(client: &Client, base_url: &str, username: &str, password: &str) -> String {
+    let asked = Asked {
+        reset_proof: true,
+        session: Some(false),
+        ..Asked::default()
+    };
+    let (status, body) = opaque_login_finish(client, base_url, username, password, None, asked);
+    match (status, body["mfaResetProof"].as_str()) {
+        (StatusCode::OK, Some(proof)) => proof.to_owned(),
+        _ => panic!("no reset proof: {status} {body}"),
+    }
+}
+
+#[derive(Default)]
+struct Asked {
+    enrollment_proof: bool,
+    reset_proof: bool,
+    session: Option<bool>,
 }
 
 fn opaque_login_finish(
@@ -81,8 +104,7 @@ fn opaque_login_finish(
     username: &str,
     password: &str,
     totp_code: Option<&str>,
-    enrollment_proof: bool,
-    session: Option<bool>,
+    asked: Asked,
 ) -> (StatusCode, Value) {
     let mut rng = rand::rngs::OsRng;
     let start = opaque::client::login::start_login(password, &mut rng).expect("login start");
@@ -111,8 +133,9 @@ fn opaque_login_finish(
             server_data: start_response.server_data,
             credential_finalization: finish.message,
             totp_code: totp_code.map(str::to_owned),
-            enrollment_proof: enrollment_proof.then_some(true),
-            session,
+            enrollment_proof: asked.enrollment_proof.then_some(true),
+            mfa_reset_proof: asked.reset_proof.then_some(true),
+            session: asked.session,
         })
         .send()
         .expect("login finish send");

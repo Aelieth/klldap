@@ -61,6 +61,8 @@ pub(crate) const ENROLLMENT_KEY_INFO: &[u8] = b"lldap-totp-enrollment-key-v1";
 #[cfg(feature = "seal")]
 pub(crate) const ENROLLMENT_PROOF_KEY_INFO: &[u8] = b"lldap-mfa-enrollment-proof-v1";
 #[cfg(feature = "seal")]
+pub(crate) const RESET_PROOF_KEY_INFO: &[u8] = b"lldap-mfa-reset-proof-v1";
+#[cfg(feature = "seal")]
 const NONCE_INFO_PREFIX: &[u8] = b"lldap-totp-nonce-v1";
 
 #[cfg(feature = "seal")]

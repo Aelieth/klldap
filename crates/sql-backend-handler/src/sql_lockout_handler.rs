@@ -809,6 +809,7 @@ pub(crate) mod tests {
             credential_finalization: finished.message,
             totp_code: code.map(str::to_owned),
             enrollment_proof: None,
+            mfa_reset_proof: None,
             session: None,
         })
     }
@@ -1076,7 +1077,9 @@ pub(crate) mod tests {
             let first = finish_request(start(&a, &user, RIGHT).await, RIGHT, None);
             assert_eq!(
                 b.login_finish(first.unwrap()).await.unwrap(),
-                LoginOutcome::TotpRequired,
+                LoginOutcome::TotpRequired {
+                    user_id: UserId::new(&user)
+                },
                 "{case}: code required on the second server"
             );
             let ([code, _], _) = codes(&seed, at);
@@ -1115,7 +1118,9 @@ pub(crate) mod tests {
         let first = finish_request(start(&a, "e1between", RIGHT).await, RIGHT, None);
         assert_eq!(
             b.login_finish(first.unwrap()).await.unwrap(),
-            LoginOutcome::TotpRequired
+            LoginOutcome::TotpRequired {
+                user_id: UserId::new("e1between")
+            }
         );
         assert_eq!(web(&a, "e1between", "nope", None).await, Err("client"));
         b.lockout.write_all_now(&b).await;
@@ -1991,7 +1996,12 @@ pub(crate) mod tests {
         let step_one = web(&h, "e1two1", RIGHT, None).await;
         assert_eq!(
             (step_one, judged(&h, "e1two1")),
-            (Ok(LoginOutcome::TotpRequired), 0)
+            (
+                Ok(LoginOutcome::TotpRequired {
+                    user_id: UserId::new("e1two1")
+                }),
+                0
+            )
         );
         let ([code, _], _) = codes(&seeds[0], at);
         let step_two = web(&h, "e1two1", RIGHT, Some(&code)).await;
@@ -2002,7 +2012,9 @@ pub(crate) mod tests {
         assert_eq!(web(&h, "e1two2", "nope", None).await, Err("client"));
         assert_eq!(
             web(&h, "e1two2", RIGHT, None).await,
-            Ok(LoginOutcome::TotpRequired)
+            Ok(LoginOutcome::TotpRequired {
+                user_id: UserId::new("e1two2")
+            })
         );
         let ([code, _], _) = codes(&seeds[1], at);
         let step_two = web(&h, "e1two2", RIGHT, Some(&code)).await;
@@ -2078,7 +2090,9 @@ pub(crate) mod tests {
         ));
         assert_eq!(
             web(&h, "e1coded", RIGHT, None).await,
-            Ok(LoginOutcome::TotpRequired)
+            Ok(LoginOutcome::TotpRequired {
+                user_id: UserId::new("e1coded")
+            })
         );
         h.lockout.write_all_now(&h).await;
         assert_eq!(

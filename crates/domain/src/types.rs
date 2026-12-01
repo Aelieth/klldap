@@ -585,7 +585,8 @@ pub enum LoginOutcome {
         user_id: UserId,
         mfa_enrollment_pending: bool,
     },
-    TotpRequired,
+    /// The password verified; the code is still to come.
+    TotpRequired { user_id: UserId },
 }
 
 #[derive(

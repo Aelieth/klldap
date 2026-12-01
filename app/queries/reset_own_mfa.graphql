@@ -1,5 +1,5 @@
-mutation ResetOwnMfa($code: String!) {
-  resetOwnMfa(code: $code) {
+mutation ResetOwnMfa($code: String!, $passwordProof: String!) {
+  resetOwnMfa(code: $code, passwordProof: $passwordProof) {
     ok
   }
 }

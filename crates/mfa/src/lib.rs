@@ -17,7 +17,8 @@ pub use error::{MfaError, Result};
 #[cfg(feature = "seal")]
 pub use proof::{
     ENROLLMENT_PROOF_CLOCK_TOLERANCE_SECS, ENROLLMENT_PROOF_PURPOSE, ENROLLMENT_PROOF_TTL_SECS,
-    open_enrollment_proof, seal_enrollment_proof,
+    RESET_PROOF_PURPOSE, open_enrollment_proof, open_reset_proof, seal_enrollment_proof,
+    seal_reset_proof,
 };
 #[cfg(feature = "seal")]
 pub use sealing::{decode_exact, derive_sealing_key};

@@ -166,6 +166,7 @@ pub mod login {
             credential_finalization: finish.message,
             totp_code: None,
             enrollment_proof: None,
+            mfa_reset_proof: None,
             session: None,
         };
         Ok((request, key))
@@ -184,6 +185,12 @@ pub mod login {
             rename = "enrollmentProof"
         )]
         pub enrollment_proof: Option<bool>,
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            rename = "mfaResetProof"
+        )]
+        pub mfa_reset_proof: Option<bool>,
         /// `false`: check the password and mint no session. Absent: a session, as before.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub session: Option<bool>,
@@ -247,6 +254,12 @@ pub mod login {
             rename = "enrollmentProof"
         )]
         pub enrollment_proof: Option<String>,
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            rename = "mfaResetProof"
+        )]
+        pub mfa_reset_proof: Option<String>,
     }
 
     /// Missing TOTP after a right password: retry with `password:123456`.
@@ -254,6 +267,12 @@ pub mod login {
     pub struct ServerMfaRequiredResponse {
         #[serde(rename = "mfaRequired")]
         pub mfa_required: bool,
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            rename = "mfaResetProof"
+        )]
+        pub mfa_reset_proof: Option<String>,
     }
 }
 

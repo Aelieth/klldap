@@ -172,14 +172,20 @@ pub enum FinishFor {
     PasswordCheck,
     /// The same check, answered with a first-enrollment proof.
     EnrollmentProof,
+    /// The same check, answered with a proof for the user's own factor reset.
+    ResetProof,
 }
 
+/// The code, and what is asked: an enrollment proof, a reset proof, a session.
+type Fields = (Option<String>, Option<bool>, Option<bool>, Option<bool>);
+
 impl FinishFor {
-    fn fields(self) -> (Option<String>, Option<bool>, Option<bool>) {
+    fn fields(self) -> Fields {
         match self {
-            FinishFor::SignIn(totp_code) => (totp_code, None, None),
-            FinishFor::PasswordCheck => (None, None, Some(false)),
-            FinishFor::EnrollmentProof => (None, Some(true), Some(false)),
+            FinishFor::SignIn(totp_code) => (totp_code, None, None, None),
+            FinishFor::PasswordCheck => (None, None, None, Some(false)),
+            FinishFor::EnrollmentProof => (None, Some(true), None, Some(false)),
+            FinishFor::ResetProof => (None, None, Some(true), Some(false)),
         }
     }
 }
@@ -196,10 +202,11 @@ pub fn finish_login(
     let mut rng = rand::rngs::OsRng;
     let (request, bound_key) = login::finish_bound(state, password.as_bytes(), response, &mut rng)
         .context("Invalid username or password")?;
-    let (totp_code, enrollment_proof, session) = finish_for.fields();
+    let (totp_code, enrollment_proof, mfa_reset_proof, session) = finish_for.fields();
     let request = login::ClientLoginFinishRequest {
         totp_code,
         enrollment_proof,
+        mfa_reset_proof,
         session,
         ..request
     };
@@ -432,10 +439,14 @@ mod tests {
     fn test_only_a_sign_in_asks_for_a_session() {
         let code = || Some("123456".to_owned());
         let rows = [
-            (FinishFor::SignIn(None), (None, None, None)),
-            (FinishFor::SignIn(code()), (code(), None, None)),
-            (FinishFor::PasswordCheck, (None, None, Some(false))),
-            (FinishFor::EnrollmentProof, (None, Some(true), Some(false))),
+            (FinishFor::SignIn(None), (None, None, None, None)),
+            (FinishFor::SignIn(code()), (code(), None, None, None)),
+            (FinishFor::PasswordCheck, (None, None, None, Some(false))),
+            (
+                FinishFor::EnrollmentProof,
+                (None, Some(true), None, Some(false)),
+            ),
+            (FinishFor::ResetProof, (None, None, Some(true), Some(false))),
         ];
         for (finish_for, expected) in rows {
             let label = format!("{finish_for:?}");

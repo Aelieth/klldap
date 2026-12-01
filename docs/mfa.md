@@ -80,11 +80,17 @@ else renders until it completes.
 
 Over GraphQL the same steps are `startMfaEnrollment(currentCode, enrollmentProof)` (the
 `otpauth://` URI, the base32 secret and a `state` string valid for five minutes),
-`finishMfaEnrollment(state, code)`, `resetOwnMfa(code)` and the administrative
+`finishMfaEnrollment(state, code)`, `resetOwnMfa(code, passwordProof)` and the administrative
 `resetUserMfa(userId)`. A first enrollment needs `enrollmentProof`: a login that asks for
 one with `"enrollmentProof": true`, at `/auth/simple/login` or at
 `/auth/opaque/login/finish`, returns it as `enrollmentProof` in its answer. A replacement
-needs `currentCode` instead.
+needs `currentCode` instead. `resetOwnMfa` needs, besides the session and the current code, a
+fresh proof of the password: a finish at `/auth/opaque/login/finish` that asks with
+`"mfaResetProof": true` (and `"session": false`) answers with `mfaResetProof` once the password
+verified, for a user who has a factor, beside its `"mfaRequired": true`. The proof names the
+user, lives five minutes, and is spent before the code is judged, so each try needs a new
+password check; a missing, expired, used or another user's proof is refused (*Password proof
+required*, one `mfa_reset` row `proof: refused`). Until 0.8.3 the call took the code alone.
 
 ### The code at kinit
 
@@ -173,7 +179,7 @@ confirmation is not attempt-limited; it confirms a seed the client already holds
 |---|---|---|
 | Admin (`resetUserMfa`) | any user; themselves only when their own value is not `always` | no |
 | Password manager (`resetUserMfa`) | non-admin users, never themselves | no |
-| The user (`resetOwnMfa`) | themselves, when their value is `enabled` | yes |
+| The user (`resetOwnMfa`) | themselves, when their value is `enabled` | yes, and a fresh password proof |
 
 Three more paths clear a factor. A **password reset by e-mail** clears it once the new
 password is committed (abandoning the reset keeps it). `--force-ldap-user-pass-reset=true`,

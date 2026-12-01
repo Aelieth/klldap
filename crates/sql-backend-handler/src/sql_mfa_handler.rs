@@ -25,7 +25,7 @@ use lldap_domain_model::{
 use lldap_mfa::{
     MfaError, PASSWORD_PROOF_REQUIRED, TOTP_CODE_ALREADY_USED, TOTP_CURRENT_CODE_REQUIRED,
     TOTP_ENROLLMENT_EXPIRED, TOTP_STEP_SECS, TOTP_TOO_MANY_ATTEMPTS, open_enrollment_proof,
-    seal_enrollment_proof,
+    open_reset_proof, seal_enrollment_proof, seal_reset_proof,
 };
 use sea_orm::{
     ActiveModelTrait, ActiveValue, ColumnTrait, ConnectionTrait, DbBackend, EntityTrait,
@@ -74,37 +74,63 @@ pub(crate) fn now_unix() -> i64 {
     lldap_domain_handlers::instant::Timestamp::now().as_second()
 }
 
-fn refuse_proof(user_id: &UserId) -> DomainError {
-    logging::record_failure(
-        LogKind::MfaEnroll,
-        Some(user_id.as_str()),
-        "password proof required",
-    );
+/// What a password proof is taken for: each opens only its own kind.
+#[derive(Clone, Copy)]
+enum ProofUse {
+    Enroll,
+    ResetOwn,
+}
+
+impl ProofUse {
+    fn kind(self) -> LogKind {
+        match self {
+            ProofUse::Enroll => LogKind::MfaEnroll,
+            ProofUse::ResetOwn => LogKind::MfaReset,
+        }
+    }
+}
+
+fn refuse_proof(used: ProofUse, user_id: &UserId) -> DomainError {
+    let detail = match used {
+        ProofUse::Enroll => "password proof required",
+        ProofUse::ResetOwn => "proof: refused",
+    };
+    logging::record_failure(used.kind(), Some(user_id.as_str()), detail);
     DomainError::AuthenticationError(PASSWORD_PROOF_REQUIRED.to_string())
 }
 
 impl SqlBackendHandler {
-    /// A first enrollment's proof: it opens, names this user, and was never used on any server.
-    async fn take_proof(&self, user_id: &UserId, token: Option<&str>, now: i64) -> Result<()> {
+    /// A password proof: it opens as its kind, names this user, and was never used on any server.
+    async fn take_proof(
+        &self,
+        used: ProofUse,
+        user_id: &UserId,
+        token: Option<&str>,
+        now: i64,
+    ) -> Result<()> {
         let Some(token) = token.filter(|token| !token.is_empty()) else {
-            return Err(refuse_proof(user_id));
+            return Err(refuse_proof(used, user_id));
         };
-        let Ok(proof) = open_enrollment_proof(&self.sealing_key(), token, now) else {
-            return Err(refuse_proof(user_id));
+        let opened = match used {
+            ProofUse::Enroll => open_enrollment_proof(&self.sealing_key(), token, now),
+            ProofUse::ResetOwn => open_reset_proof(&self.sealing_key(), token, now),
+        };
+        let Ok(proof) = opened else {
+            return Err(refuse_proof(used, user_id));
         };
         if proof.user_id != user_id.as_str() {
-            return Err(refuse_proof(user_id));
+            return Err(refuse_proof(used, user_id));
         }
         match take_proof_id(&self.sql_pool, &proof.id, proof.expiry_unix).await {
             Ok(true) => {
                 self.note_codes_written();
                 Ok(())
             }
-            Ok(false) => Err(refuse_proof(user_id)),
+            Ok(false) => Err(refuse_proof(used, user_id)),
             Err(e) => {
-                warn!("The used enrollment proofs could not be read or written for {user_id}: {e}");
+                warn!("The used password proofs could not be read or written for {user_id}: {e}");
                 let target = Some(user_id.as_str());
-                logging::record_failure(LogKind::MfaEnroll, target, "proof: unreadable");
+                logging::record_failure(used.kind(), target, "proof: unreadable");
                 Err(DomainError::AuthenticationError(format!(
                     "Password proof unreadable for {user_id}"
                 )))
@@ -429,9 +455,25 @@ impl MfaBackendHandler for SqlBackendHandler {
         Ok(())
     }
 
+    async fn seal_reset_proof(&self, user_id: &UserId) -> Result<Option<String>> {
+        let status = self.mfa_enrollment_status(user_id).await?;
+        if !status.as_ref().is_some_and(|status| status.enrolled) {
+            return Ok(None);
+        }
+        let sealed = seal_reset_proof(&self.sealing_key(), user_id.as_str(), now_unix());
+        let sealed = sealed.map_err(|e| {
+            DomainError::InternalError(format!("Could not seal the reset proof: {e}"))
+        })?;
+        Ok(Some(sealed))
+    }
+
+    /// The proof is spent before the code is judged: each try needs a fresh password check.
     #[instrument(skip_all, level = "debug", err(level = "debug"))]
-    async fn reset_own_mfa(&self, user_id: &UserId, code: &str) -> Result<()> {
+    async fn reset_own_mfa(&self, user_id: &UserId, code: &str, proof: &str) -> Result<()> {
         let target = Some(user_id.as_str());
+        let now = now_unix();
+        self.take_proof(ProofUse::ResetOwn, user_id, Some(proof), now)
+            .await?;
         if let Err(rejection) = self.verify_user_totp(user_id, code).await? {
             logging::record_failure(LogKind::MfaReset, target, rejection.detail());
             return Err(rejection.into_error(user_id));
@@ -484,7 +526,8 @@ impl MfaBackendHandler for SqlBackendHandler {
         let stored = stored.totp_secret.filter(|_| replaces_existing);
         if !replaces_existing {
             let token = enrollment_proof.as_deref();
-            self.take_proof(user_id, token, now_unix()).await?;
+            self.take_proof(ProofUse::Enroll, user_id, token, now_unix())
+                .await?;
         }
         // Replacing a factor needs the old one, so a stolen session cannot rebind it.
         if replaces_existing {
@@ -1040,6 +1083,61 @@ pub(crate) mod tests {
         );
     }
 
+    async fn reset_proof(handler: &SqlBackendHandler, user: &UserId) -> String {
+        handler.seal_reset_proof(user).await.unwrap().unwrap()
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn test_the_own_reset_spends_a_fresh_proof_of_this_users_password_before_the_code() {
+        let _clock = pin_clock(AT);
+        let guard = LogGuard::install_on_this_thread();
+        let (setup, handler) = setup_handler().await;
+        let (bob, seed, _, current) = enroll_user(&handler, &setup, "bob").await;
+        let (eve, ..) = enroll_user(&handler, &setup, "eve").await;
+        insert_user_no_password(&handler, "ann").await;
+        let eves = reset_proof(&handler, &eve).await;
+        let enrolment = seal_enrollment_proof(&ikm(&setup), "bob", now_unix()).unwrap();
+        let spent = reset_proof(&handler, &bob).await;
+        let wrong = handler
+            .reset_own_mfa(&bob, &wrong_code(&seed), &spent)
+            .await;
+        let refused = |r: Result<()>| {
+            r.err()
+                .map(|e| e.to_string().contains(PASSWORD_PROOF_REQUIRED))
+        };
+        let rows = [
+            refused(handler.reset_own_mfa(&bob, &current, "").await),
+            refused(handler.reset_own_mfa(&bob, &current, &eves).await),
+            refused(handler.reset_own_mfa(&bob, &current, &enrolment).await),
+            refused(handler.reset_own_mfa(&bob, &current, &spent).await),
+        ];
+        let kept = get_mfa_columns(&handler, "bob").await.0.is_some();
+        let none = handler.seal_reset_proof(&UserId::new("ann")).await.unwrap();
+        let fresh = reset_proof(&handler, &bob).await;
+        handler.reset_own_mfa(&bob, &current, &fresh).await.unwrap();
+        let events = guard.recorder().take_events().into_iter();
+        let proof_rows = events
+            .filter(|e| {
+                e.kind == LogKind::MfaReset && e.detail.as_deref() == Some("proof: refused")
+            })
+            .count();
+        assert_eq!(
+            (
+                wrong.is_err(),
+                rows,
+                kept,
+                none,
+                proof_rows,
+                get_mfa_columns(&handler, "bob").await
+            ),
+            (true, [Some(true); 4], true, None, 4, (None, None)),
+            "none, another user's, an enrolment proof, and one spent on a wrong code are refused \
+             with a row each and the factor kept; a user with no factor gets none; a fresh proof \
+             and the code reset"
+        );
+    }
+
     #[tokio::test]
     async fn test_reset_own_and_user_mfa() {
         let _clock = pin_clock(AT);
@@ -1047,14 +1145,26 @@ pub(crate) mod tests {
         let (user_id, seed, _, current) = enroll_user(&handler, &setup, "bob").await;
 
         let err = handler
-            .reset_own_mfa(&user_id, &wrong_code(&seed))
+            .reset_own_mfa(
+                &user_id,
+                &wrong_code(&seed),
+                &reset_proof(&handler, &user_id).await,
+            )
             .await
             .unwrap_err();
         assert!(matches!(err, DomainError::AuthenticationError(_)));
         assert!(get_mfa_columns(&handler, "bob").await.0.is_some());
-        handler.reset_own_mfa(&user_id, &current).await.unwrap();
+        let proof = reset_proof(&handler, &user_id).await;
+        handler
+            .reset_own_mfa(&user_id, &current, &proof)
+            .await
+            .unwrap();
         assert_eq!(get_mfa_columns(&handler, "bob").await, (None, None));
-        let err = handler.reset_own_mfa(&user_id, &current).await.unwrap_err();
+        let proof = seal_reset_proof(&ikm(&setup), "bob", now_unix()).unwrap();
+        let err = handler
+            .reset_own_mfa(&user_id, &current, &proof)
+            .await
+            .unwrap_err();
         assert!(err.to_string().contains("not enrolled"));
 
         let (user_id, ..) = enroll_user(&handler, &setup, "eve").await;
@@ -1095,7 +1205,8 @@ pub(crate) mod tests {
         seen.push(("turned on", code_at_kinit(&handler, &bob).await));
         handler.set_code_at_kinit(&bob, true).await.unwrap();
         seen.push(("on again", code_at_kinit(&handler, &bob).await));
-        handler.reset_own_mfa(&bob, &next).await.unwrap();
+        let proof = reset_proof(&handler, &bob).await;
+        handler.reset_own_mfa(&bob, &next, &proof).await.unwrap();
         seen.push(("the user's own reset", code_at_kinit(&handler, &bob).await));
         let (sealed, totp) = factor("v1.first");
         handler.write_mfa_columns(&bob, sealed, totp).await.unwrap();
@@ -1911,13 +2022,15 @@ pub(crate) mod tests {
         with_request(meta, async {
             let (setup, handler) = setup_handler().await;
             let (bob, seed, _, next) = enroll_user(&handler, &setup, "bob").await;
+            let proof = reset_proof(&handler, &bob).await;
             assert!(
                 handler
-                    .reset_own_mfa(&bob, &wrong_code(&seed))
+                    .reset_own_mfa(&bob, &wrong_code(&seed), &proof)
                     .await
                     .is_err()
             );
-            handler.reset_own_mfa(&bob, &next).await.unwrap();
+            let proof = reset_proof(&handler, &bob).await;
+            handler.reset_own_mfa(&bob, &next, &proof).await.unwrap();
             handler
                 .reset_user_mfa(&bob, MfaResetReason::Administrative)
                 .await

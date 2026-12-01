@@ -327,6 +327,7 @@ impl CommonComponent<RegisterMfa> for RegisterMfa {
                     self.ask_proof = false;
                     let LoginOutcome::Verified {
                         enrollment_proof: Some(proof),
+                        ..
                     } = outcome
                     else {
                         bail!("The server did not return an enrollment proof");

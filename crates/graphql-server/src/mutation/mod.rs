@@ -822,8 +822,12 @@ impl<Handler: FullHandler + OpaqueHandler> Mutation<Handler> {
         mfa::reset_user_mfa(context, user_id).await
     }
 
-    async fn reset_own_mfa(context: &Context<Handler>, code: String) -> FieldResult<Success> {
-        mfa::reset_own_mfa(context, code).await
+    async fn reset_own_mfa(
+        context: &Context<Handler>,
+        code: String,
+        password_proof: String,
+    ) -> FieldResult<Success> {
+        mfa::reset_own_mfa(context, code, password_proof).await
     }
 
     async fn start_mfa_enrollment(
@@ -2577,7 +2581,8 @@ mod tests {
     const START_MFA: &str = r#"mutation { startMfaEnrollment { otpauthUri secretBase32 state } }"#;
     const FINISH_MFA: &str =
         r#"mutation { finishMfaEnrollment(state: "sealed", code: "123456") { ok } }"#;
-    const RESET_OWN_MFA: &str = r#"mutation { resetOwnMfa(code: "123456") { ok } }"#;
+    const RESET_OWN_MFA: &str =
+        r#"mutation { resetOwnMfa(code: "123456", passwordProof: "proof") { ok } }"#;
     const SET_CODE_AT_KINIT: &str = r#"mutation { setCodeAtKinit(on: true) { ok } }"#;
 
     fn expect_mfa_reset(mock: &mut MockTestBackendHandler, user: &str) {
@@ -2774,9 +2779,11 @@ mod tests {
             .times(1)
             .returning(|_, _, _| Ok(()));
         mock.expect_reset_own_mfa()
-            .withf(|user, code| user == &UserId::new("bob") && code == "123456")
+            .withf(|user, code, proof| {
+                user == &UserId::new("bob") && code == "123456" && proof == "proof"
+            })
             .times(1)
-            .returning(|_, _| Ok(()));
+            .returning(|_, _, _| Ok(()));
         mock.expect_set_code_at_kinit()
             .withf(|user, on| user == &UserId::new("bob") && *on)
             .times(1)

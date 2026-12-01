@@ -72,7 +72,7 @@ async fn bind(h: &SqlBackendHandler, meta: RequestMeta, user: &str, password: &s
 /// The web login with `password` and no code.
 async fn web(h: &SqlBackendHandler, meta: RequestMeta, user: &str, password: &str) -> String {
     match with_request(meta, doors::web(h, user, password, None)).await {
-        Ok(LoginOutcome::TotpRequired) => "totp required".to_owned(),
+        Ok(LoginOutcome::TotpRequired { .. }) => "totp required".to_owned(),
         Ok(_) => "ok".to_owned(),
         Err(step) => step.to_owned(),
     }

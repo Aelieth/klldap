@@ -531,7 +531,7 @@ type Mutation {
   reassignUserLoginshells: PosixSettingsResponse!
   reassignGidNumbers: PosixSettingsResponse!
   resetUserMfa(userId: String!): Success!
-  resetOwnMfa(code: String!): Success!
+  resetOwnMfa(code: String!, passwordProof: String!): Success!
   startMfaEnrollment(currentCode: String, enrollmentProof: String): MfaEnrollmentStart!
   finishMfaEnrollment(state: String!, code: String!): Success!
   setCodeAtKinit(on: Boolean!): Success!

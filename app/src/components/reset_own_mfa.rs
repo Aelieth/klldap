@@ -99,7 +99,7 @@ impl CommonComponent<ResetOwnMfaForm> for ResetOwnMfaForm {
                 let Some((state, password, code)) = held else {
                     bail!("Invalid state");
                 };
-                let (request, _) = finish_login(*state, &password, *res, FinishFor::PasswordCheck)
+                let (request, _) = finish_login(*state, &password, *res, FinishFor::ResetProof)
                     .map_err(|e| {
                         error!(&format!("Invalid password: {:#}", e));
                         anyhow!("Invalid password")
@@ -113,15 +113,21 @@ impl CommonComponent<ResetOwnMfaForm> for ResetOwnMfaForm {
                 Ok(true)
             }
             Msg::LoginFinishResponse(res) => {
-                // Verified, or verified with a code asked for: the code goes to resetOwnMfa.
+                // The password verified: its proof and the code go to resetOwnMfa.
                 let pending_code = self.pending_code.take();
-                let _ = res.context("Password verification failed")?;
+                let outcome = res.context("Password verification failed")?;
+                let Some(password_proof) = outcome.reset_proof() else {
+                    bail!("The server did not return a password proof");
+                };
                 let Some(code) = pending_code else {
                     bail!("Invalid state");
                 };
                 self.common.call_graphql::<ResetOwnMfa, _>(
                     ctx,
-                    reset_own_mfa::Variables { code },
+                    reset_own_mfa::Variables {
+                        code,
+                        password_proof,
+                    },
                     Msg::ResetResponse,
                     "Error resetting two-factor authentication",
                 );

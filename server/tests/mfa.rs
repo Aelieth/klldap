@@ -1,7 +1,7 @@
 use crate::common::{
     auth::{
         get_token, get_token_for, opaque_check, opaque_login, opaque_login_for_proof,
-        register_password_over_http,
+        register_password_over_http, reset_proof,
     },
     env,
     fixture::{LLDAPFixture, User, create_lldap_command, exec_sql, spawn_and_wait_healthy},
@@ -16,7 +16,8 @@ mod common;
 const START: &str = "mutation($c: String, $p: String) { startMfaEnrollment(currentCode: $c, enrollmentProof: $p) { otpauthUri secretBase32 state } }";
 const FINISH: &str =
     "mutation($s: String!, $c: String!) { finishMfaEnrollment(state: $s, code: $c) { ok } }";
-const RESET_OWN: &str = "mutation($c: String!) { resetOwnMfa(code: $c) { ok } }";
+const RESET_OWN: &str =
+    "mutation($c: String!, $p: String!) { resetOwnMfa(code: $c, passwordProof: $p) { ok } }";
 const RESET_USER: &str = "mutation($u: String!) { resetUserMfa(userId: $u) { ok } }";
 const USERS: &str = "{ users { id } }";
 const SCHEMA: &str = "{ schema { userSchema { attributes { name } } } }";
@@ -434,7 +435,22 @@ fn test_mfa_enrollment_over_graphql() {
     let body = start_enrollment(&client, &url, &bob, None, None);
     assert!(has_error(&body, "Current TOTP code required"), "{body}");
 
-    let body = gql(&client, &url, &bob, RESET_OWN, json!({"c": next}));
+    let body = gql(
+        &client,
+        &url,
+        &bob,
+        RESET_OWN,
+        json!({"c": next, "p": "junk"}),
+    );
+    assert!(has_error(&body, "Password proof required"), "{body}");
+    let proof = reset_proof(&client, &url, "bob", "bobpass1");
+    let body = gql(
+        &client,
+        &url,
+        &bob,
+        RESET_OWN,
+        json!({"c": next, "p": proof}),
+    );
     assert_eq!(body["data"]["resetOwnMfa"]["ok"], true, "{body}");
     assert_eq!(mfa_enrolled(&client, &url, &bob, "bob"), false);
 
@@ -753,13 +769,26 @@ fn test_enrolment_and_ones_own_reset_follow_each_users_resolved_value() {
     );
 
     let (_, next) = fresh_codes(&bob_secret);
-    let body = gql(&client, &url, &bob, RESET_OWN, json!({"c": next}));
+    let body = gql(
+        &client,
+        &url,
+        &bob,
+        RESET_OWN,
+        json!({"c": next, "p": "unread"}),
+    );
     assert!(has_error(&body, "MFA is required"), "{body}");
     let body = gql(&client, &url, &admin, RESET_USER, json!({"u": admin_name}));
     assert!(has_error(&body, "Cannot reset your own MFA"), "{body}");
     assert_eq!(mfa_enrolled(&client, &url, &admin, "bob"), true);
     let (_, next) = fresh_codes(&kim_secret);
-    let body = gql(&client, &url, &kim, RESET_OWN, json!({"c": next}));
+    let proof = reset_proof(&client, &url, "kim", "kimpass1");
+    let body = gql(
+        &client,
+        &url,
+        &kim,
+        RESET_OWN,
+        json!({"c": next, "p": proof}),
+    );
     assert_eq!(body["data"]["resetOwnMfa"]["ok"], true, "enabled: {body}");
     let body = gql(&client, &url, &admin, RESET_USER, json!({"u": "bob"}));
     assert_eq!(

@@ -255,7 +255,9 @@ async fn test_an_enrolled_user_refused_when_the_sign_in_starts_is_asked_for_no_c
                 vec![row("f5coded", "policy: login-hours")],
                 vec![(Door::WebLogin, false)]
             ),
-            Ok(LoginOutcome::TotpRequired)
+            Ok(LoginOutcome::TotpRequired {
+                user_id: UserId::new("f5coded")
+            })
         ),
         "refused when it starts: a wrong password's answer and its one row, no code asked; \
          admitted: the code step"

@@ -173,6 +173,7 @@ fn try_login(
         credential_finalization: login_finish.message,
         totp_code: None,
         enrollment_proof: None,
+        mfa_reset_proof: None,
         session: None,
     };
     let response = client

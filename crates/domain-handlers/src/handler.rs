@@ -302,7 +302,9 @@ pub trait MfaBackendHandler: Send + Sync {
     async fn finish_totp_enrollment(&self, user_id: &UserId, state: &str, code: &str)
     -> Result<()>;
     async fn reset_user_mfa(&self, user_id: &UserId, reason: MfaResetReason) -> Result<()>;
-    async fn reset_own_mfa(&self, user_id: &UserId, code: &str) -> Result<()>;
+    /// Seals a proof of the password for the user's own reset. `None` without a factor.
+    async fn seal_reset_proof(&self, user_id: &UserId) -> Result<Option<String>>;
+    async fn reset_own_mfa(&self, user_id: &UserId, code: &str, proof: &str) -> Result<()>;
     /// The user's own choice that kinit asks the code; only with a factor.
     async fn set_code_at_kinit(&self, user_id: &UserId, on: bool) -> Result<()>;
 }

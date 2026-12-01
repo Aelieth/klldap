@@ -90,7 +90,7 @@ fn test_policy_lifecycle_over_graphql() {
     let items = catalog["data"]["policyItemCatalog"]
         .as_array()
         .expect("catalog");
-    assert_eq!(items.len(), 7, "{catalog}");
+    assert_eq!(items.len(), 9, "{catalog}");
     let enforced: Vec<&str> = items
         .iter()
         .filter(|i| i["enforced"] == true)
@@ -100,6 +100,8 @@ fn test_policy_lifecycle_over_graphql() {
         enforced,
         [
             "enable-mfa",
+            "mfa-proof-window-seconds",
+            "mfa-proof-address",
             "lockout-threshold",
             "lockout-duration-seconds",
             "password-min-length",

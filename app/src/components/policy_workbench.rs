@@ -155,16 +155,31 @@ struct PendingUpdate {
 #[derive(Properties, PartialEq)]
 pub struct Props {
     pub domain: Option<String>,
+    /// One line for each key the server sets for every user.
     #[prop_or_default]
-    pub mfa_server_wide: Option<String>,
+    pub server_wide: Vec<String>,
     #[prop_or_default]
     pub login_hours_timezone: Option<String>,
 }
 
-pub fn server_wide_line(value: &str) -> String {
-    format!(
-        "The server sets enable_mfa = {value} for every user: it overrides the OUs' enable-mfa."
-    )
+/// A line for each key the server sets for every user, overriding the OUs' item.
+pub fn server_wide_lines(options: &lldap_frontend_options::Options) -> Vec<String> {
+    let line = |key: &str, value: String, item: &str| {
+        format!("The server sets {key} = {value} for every user: it overrides the OUs' {item}.")
+    };
+    let window = options.mfa_proof_window.map(|w| format!("{w} seconds"));
+    [
+        ("enable_mfa", options.mfa_server_wide.clone(), "enable-mfa"),
+        ("mfa_proof_window", window, "mfa-proof-window-seconds"),
+        (
+            "mfa_proof_same_address",
+            options.mfa_proof_same_address.map(|tie| tie.to_string()),
+            "mfa-proof-address",
+        ),
+    ]
+    .into_iter()
+    .filter_map(|(key, value, item)| value.map(|value| line(key, value, item)))
+    .collect()
 }
 
 pub struct PolicyWorkbench {
@@ -1145,12 +1160,12 @@ impl PolicyWorkbench {
             .filter(|row| !row.enforced)
             .map(|row| self.item_label(&row.key))
             .collect();
-        let server_wide = ctx.props().mfa_server_wide.as_deref().map(server_wide_line);
+        let server_wide = ctx.props().server_wide.clone();
         html! {
             <div class="d-flex flex-column gap-2">
                 <div class="text-muted small text-uppercase">{"Current OU policy"}</div>
                 {body}
-                { server_wide.map_or_else(|| html! {}, |line| html! {
+                { for server_wide.into_iter().map(|line| html! {
                     <span class="small text-muted">{line}</span>
                 }) }
                 { if unenforced.is_empty() { html! {} } else {
@@ -1495,6 +1510,40 @@ impl PolicyWorkbench {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_each_key_the_server_sets_gets_its_line() {
+        let options = |mfa: Option<&str>, window, tie| lldap_frontend_options::Options {
+            password_reset_enabled: false,
+            mfa_enabled: true,
+            mfa_required: false,
+            mfa_server_wide: mfa.map(str::to_owned),
+            mfa_proof_window: window,
+            mfa_proof_same_address: tie,
+            domain: String::new(),
+            login_hours_timezone: String::new(),
+        };
+        assert_eq!(
+            (
+                server_wide_lines(&options(None, None, None)),
+                server_wide_lines(&options(Some("always"), Some(300), Some(true))),
+            ),
+            (
+                Vec::<String>::new(),
+                vec![
+                    "The server sets enable_mfa = always for every user: it overrides the OUs' \
+                     enable-mfa."
+                        .to_owned(),
+                    "The server sets mfa_proof_window = 300 seconds for every user: it overrides \
+                     the OUs' mfa-proof-window-seconds."
+                        .to_owned(),
+                    "The server sets mfa_proof_same_address = true for every user: it overrides \
+                     the OUs' mfa-proof-address."
+                        .to_owned(),
+                ]
+            )
+        );
+    }
 
     #[test]
     fn test_each_policy_write_hands_its_warnings_to_the_page() {

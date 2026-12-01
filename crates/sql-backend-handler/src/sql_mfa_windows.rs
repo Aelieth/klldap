@@ -3,7 +3,8 @@ use crate::sql_lockout_handler::numbered;
 use crate::sql_tables::DbConnection;
 use crate::sql_totp_steps::lock_conflict;
 use lldap_domain::types::UserId;
-use lldap_domain_handlers::kdc_proof::{ProofSettings, ProofWindow};
+use lldap_domain_handlers::enforcement::resolve_items;
+use lldap_domain_handlers::kdc_proof::ProofWindow;
 use lldap_domain_handlers::logging;
 use lldap_domain_handlers::warn_limited;
 use lldap_domain_model::error::Result;
@@ -200,14 +201,30 @@ pub(crate) fn with_proof(detail: &str, stored: bool) -> String {
 }
 
 impl SqlBackendHandler {
-    /// A password and a code proven at a directory door open Kerberos for the window. After
-    /// the sign-in, outside any transaction; false when the write failed.
+    /// A password and a code proven at a directory door open Kerberos for the user's window.
+    /// After the sign-in, outside any transaction; false when the OU's terms could not be read
+    /// or the write failed.
     pub async fn note_proof(&self, user: &UserId, now: i64) -> bool {
-        let Some(settings) = self.proofs.filter(ProofSettings::opens) else {
+        let Some(settings) = self.proofs else {
             return true;
         };
-        let peer = settings.peer_of(logging::current_request().peer);
-        let until = now.saturating_add(settings.window);
+        let terms = match settings.server_decides() {
+            true => settings.for_user(&[]),
+            false => match resolve_items(self, self.policy_cache, user).await {
+                Ok(items) => settings.for_user(&items),
+                Err(e) => {
+                    warn_limited!(
+                        r#"The second factor's proof for "{user}" was not stored: its terms were not read: {e}"#
+                    );
+                    return false;
+                }
+            },
+        };
+        if !terms.opens() {
+            return true;
+        }
+        let peer = terms.peer_of(logging::current_request().peer);
+        let until = now.saturating_add(terms.window);
         match note_window(&self.sql_pool, user, &peer, now, until).await {
             Ok(()) => {
                 self.note_codes_written();
@@ -522,6 +539,36 @@ pub(crate) mod tests {
 
     #[tokio::test]
     #[serial]
+    async fn test_enable_mfa_server_wide_and_the_keys_unset_an_enrolment_admits_kinit_after_a_fill()
+    {
+        use lldap_domain_handlers::kdc_proof::PROOF_WINDOW;
+        let _clock = pin_clock(NOW);
+        let unset = ProofSettings::server_wide(None, None, 3600);
+        let h = doors::handler().await.with_mfa_policy(MfaPolicy::Enrolled);
+        let h = h.with_proofs(Some(unset));
+        let cache = h.policy_cache;
+        doors::policy_on(&h, "e2kshutou", &[(PROOF_WINDOW, "0")]).await;
+        let users = [("e2kunset", "e2kunsetou"), ("e2kshut", "e2kshutou")];
+        for (name, ou) in users {
+            doors::user_in(&h, name, ou).await;
+            doors::enroll(&h, name, NOW as u64).await;
+        }
+        fill_policy_cache(&h, cache).await.unwrap();
+        let held = |name: &str| {
+            let user = UserId::new(name);
+            let windows = cache.get().windows_of(&user).len();
+            (windows, proof_at_as(cache, &user, NOW, None))
+        };
+        assert_eq!(
+            users.map(|(name, _)| held(name)),
+            [(1, ProofVerdict::Admitted), (0, ProofVerdict::NoFreshProof)],
+            "the default install's path: the enrolment's window of the catalog's 600 s, filled and \
+             admitted; an OU's window of 0 stores none and admits none"
+        );
+    }
+
+    #[tokio::test]
+    #[serial]
     async fn test_a_factor_reset_ends_the_writers_kinit_admission_at_once_without_a_fill() {
         let _clock = pin_clock(NOW);
         let h = doors::handler().await.with_proofs(Some(settings()));
@@ -715,6 +762,61 @@ pub(crate) mod tests {
             ),
             (true, vec![]),
             "where Kerberos is off, nothing is written"
+        );
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn test_with_the_keys_unset_a_proof_takes_its_users_ou_window_and_tie() {
+        use lldap_domain_handlers::kdc_proof::{PROOF_ADDRESS, PROOF_WINDOW};
+        let _clock = pin_clock(NOW);
+        let unset = ProofSettings::server_wide(None, None, 3600);
+        let h = doors::handler().await.with_mfa_policy(MfaPolicy::Enrolled);
+        let h = h.with_proofs(Some(unset));
+        for (user, ou) in [
+            ("e2kterms", "e2ktermsou"),
+            ("e2kplain", "e2kplainou"),
+            ("e2kunread", "e2kplainou"),
+        ] {
+            doors::user_in(&h, user, ou).await;
+        }
+        let items = [(PROOF_WINDOW, "300"), (PROOF_ADDRESS, "same-address")];
+        doors::policy_on(&h, "e2ktermsou", &items).await;
+        let from = RequestMeta::http("192.0.2.7".parse().ok(), None);
+        let note = |user: &'static str| {
+            let (from, h) = (from.clone(), &h);
+            async move { with_request(from, h.note_proof(&UserId::new(user), NOW)).await }
+        };
+        let noted = [note("e2kterms").await, note("e2kplain").await];
+        // A second server on the database, its memory empty, so its door must read the OU.
+        let other = SqlBackendHandler::new(generate_random_private_key(), h.sql_pool.clone());
+        let other = doors::own(other).with_mfa_policy(MfaPolicy::Enrolled);
+        let other = other.with_proofs(Some(unset));
+        let gone = "ALTER TABLE ou_policies RENAME TO ou_policies_gone".to_owned();
+        h.sql_pool
+            .execute(Statement::from_string(DbBackend::Sqlite, gone))
+            .await
+            .unwrap();
+        let unread_user = UserId::new("e2kunread");
+        let unread = other.note_proof(&unread_user, NOW);
+        let unread = with_request(from.clone(), unread).await;
+        assert_eq!(
+            (
+                noted,
+                spans(&h.sql_pool, "e2kterms").await,
+                spans(&h.sql_pool, "e2kplain").await,
+                unread,
+                spans(&h.sql_pool, "e2kunread").await
+            ),
+            (
+                [true, true],
+                vec![(NOW, NOW + 300, "192.0.2.7".to_owned())],
+                vec![(NOW, NOW + 600, String::new())],
+                false,
+                vec![]
+            ),
+            "unset server keys: the OU's 300 s tied to the door's address; no item: 600 s from any \
+             address; the OU's policy unreadable: no proof stored, never the defaults"
         );
     }
 

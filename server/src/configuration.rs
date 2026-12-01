@@ -185,11 +185,13 @@ pub struct KerberosOptions {
     pub client_config: PathBuf,
     #[builder(default = "true")]
     pub client_case_fold: bool,
-    #[builder(default = r#"String::from("10m")"#)]
-    #[serde(deserialize_with = "deserialize_lifetime")]
-    pub mfa_proof_window: String,
-    #[builder(default = "false")]
-    pub mfa_proof_same_address: bool,
+    /// Unset: each user's OU decides (`mfa-proof-window-seconds`, by default 10 minutes).
+    #[builder(default)]
+    #[serde(default, deserialize_with = "deserialize_some_lifetime")]
+    pub mfa_proof_window: Option<String>,
+    /// Unset: each user's OU decides (`mfa-proof-address`, by default any address).
+    #[builder(default)]
+    pub mfa_proof_same_address: Option<bool>,
     #[builder(default)]
     pub on_realm_failure: OnRealmFailure,
 }
@@ -244,6 +246,17 @@ impl KerberosOptions {
             client_case_fold: self.client_case_fold,
         })
     }
+}
+
+/// An unset value, written as none by the serialized defaults, stays none.
+fn deserialize_some_lifetime<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    struct Lifetime(#[serde(deserialize_with = "deserialize_lifetime")] String);
+    let lifetime = Option::<Lifetime>::deserialize(deserializer)?;
+    Ok(lifetime.map(|Lifetime(value)| value))
 }
 
 fn deserialize_lifetime<'de, D>(deserializer: D) -> Result<String, D::Error>
@@ -438,11 +451,12 @@ impl Configuration {
     /// What a second factor proven at a directory door opens at the KDC; none without a realm.
     pub fn proof_settings(&self) -> Result<Option<ProofSettings>> {
         let options = &self.kerberos_options;
-        let window = seconds("mfa_proof_window", &options.mfa_proof_window)?;
+        let window = options.mfa_proof_window.as_deref();
+        let window = window.map(|w| seconds("mfa_proof_window", w)).transpose()?;
         let renew = seconds("renew_lifetime", &options.renew_lifetime)?;
         let ticket = seconds("ticket_lifetime", &options.ticket_lifetime)?;
         let longest = ticket.max(renew);
-        let settings = ProofSettings::new(window, options.mfa_proof_same_address, longest);
+        let settings = ProofSettings::server_wide(window, options.mfa_proof_same_address, longest);
         Ok(options.enabled.then_some(settings))
     }
 

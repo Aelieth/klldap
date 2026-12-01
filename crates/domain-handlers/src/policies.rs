@@ -64,6 +64,27 @@ pub static POLICY_ITEM_CATALOG: &[PolicyItemSpec] = &[
         description: "Whether users in this OU present TOTP (off / enabled / always); an explicit server-wide enable_mfa overrides it.",
     },
     PolicyItemSpec {
+        key: "mfa-proof-window-seconds",
+        scope: PolicyScope::User,
+        value_type: PolicyValueType::Int {
+            min: 0,
+            max: 2147483647,
+        },
+        default_value: "600",
+        enforced: true,
+        description: "How long a password and code given at a directory door let a user who must give a second factor get Kerberos tickets, in seconds; 0 lets none. An explicit server-wide kerberos_options.mfa_proof_window overrides it.",
+    },
+    PolicyItemSpec {
+        key: "mfa-proof-address",
+        scope: PolicyScope::User,
+        value_type: PolicyValueType::Enum {
+            allowed: &["any-address", "same-address"],
+        },
+        default_value: "any-address",
+        enforced: true,
+        description: "Whether that kinit must come from the address the code was given from (any-address / same-address); an explicit server-wide kerberos_options.mfa_proof_same_address overrides it.",
+    },
+    PolicyItemSpec {
         key: "lockout-threshold",
         scope: PolicyScope::User,
         value_type: PolicyValueType::Int { min: 0, max: 100 },
@@ -793,7 +814,7 @@ mod tests {
 
     #[test]
     fn test_catalog_v1_shape() {
-        assert_eq!(POLICY_ITEM_CATALOG.len(), 7);
+        assert_eq!(POLICY_ITEM_CATALOG.len(), 9);
         assert!(
             POLICY_ITEM_CATALOG
                 .iter()
@@ -808,6 +829,8 @@ mod tests {
             enforced,
             [
                 "enable-mfa",
+                "mfa-proof-window-seconds",
+                "mfa-proof-address",
                 "lockout-threshold",
                 "lockout-duration-seconds",
                 "password-min-length",

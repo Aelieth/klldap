@@ -188,8 +188,8 @@ A user who must give a second factor at the directory's doors gets a Kerberos ti
 of two ways. With the code at kinit turned on (above), `kinit -l 5m` with the password gives a
 five-minute ticket good only as armor, and `kinit -T` with that ticket and the code alone gives
 the real ticket, marked `mfa` (OTP pre-authentication, RFC 6560, inside FAST). Or, for every
-client, within a window (default 10 minutes, `kerberos_options.mfa_proof_window`; `"0"` opens
-none) after a sign-in at a directory door with the password and a code, or after finishing an
+client, within a window (default 10 minutes; the OU's `mfa-proof-window-seconds`, or
+`kerberos_options.mfa_proof_window` server-wide; `0` opens none) after a sign-in at a directory door with the password and a code, or after finishing an
 enrolment or a replacement, kinit with the password alone gets a ticket. Otherwise kinit is
 refused with error 12 after the password, and a text that says what to do. SSSD's Kerberos
 logins and Keycloak's Kerberos federation are kinit with the password here: they use the window.
@@ -228,9 +228,10 @@ no detail — the actor says who). A reset that finds no factor to clear records
 ```
 
 `LLDAP_ENABLE_MFA=enabled` (or `off`, `always`) in the environment, `--enable-mfa` on the
-command line. Where Kerberos is on, `kerberos_options.mfa_proof_window` (default `"10m"`)
-and `kerberos_options.mfa_proof_same_address` (default `false`) set what a sign-in with the
-code opens at the KDC ([kerberos.md](kerberos.md#a-second-factor-and-kinit)). The
+command line. Where Kerberos is on, the OU items `mfa-proof-window-seconds` (default `600`)
+and `mfa-proof-address` (default `any-address`) set what a sign-in with the code opens at the
+KDC; `kerberos_options.mfa_proof_window` and `mfa_proof_same_address`, where set, override
+them for every user ([kerberos.md](kerberos.md#a-second-factor-and-kinit)). The
 parameters — SHA-1, six digits, 30 seconds, ±1 step, a five-minute
 enrollment, a 90-second replay window, five attempts per step, issuer `KLLDAP` — are fixed.
 

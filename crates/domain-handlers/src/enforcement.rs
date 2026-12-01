@@ -7,7 +7,9 @@ use crate::inactivity::{
     forget_writes, idle_past_limit, read_activity_rows, read_user_activity, settle_activity,
 };
 use crate::instant::{Timestamp, from_naive};
-use crate::kdc_proof::{ProofSettings, ProofWindow, Reread, WindowReader};
+use crate::kdc_proof::{
+    PROOF_ADDRESS, PROOF_WINDOW, ProofSettings, ProofWindow, Reread, WindowReader,
+};
 use crate::kdc_proof::{fill_windows, forget_rereads, proofs_live, take_user_windows};
 use crate::kerberos::{CommitError, HostRow};
 use crate::lockout::{self, LockRow, Lockout, LockoutCheck, lockout};
@@ -391,6 +393,10 @@ pub struct MfaItemCheck;
 impl ItemCheck for MfaItemCheck {
     fn key(&self) -> &'static str {
         ENABLE_MFA
+    }
+
+    fn also_enforces(&self) -> &'static [&'static str] {
+        &[PROOF_WINDOW, PROOF_ADDRESS]
     }
 
     fn live(&self, cache: &PolicyCache) -> bool {
@@ -2026,12 +2032,14 @@ mod tests {
                 "lockout-threshold",
                 "lockout-duration-seconds",
                 "enable-mfa",
+                "mfa-proof-window-seconds",
+                "mfa-proof-address",
                 "inactivity-days",
                 "login-hours",
                 "allowed-networks"
             ]),
             "the lockout, enable-mfa, inactivity-days, allowed-networks and login-hours are enforced \
-             at sign-in"
+             at sign-in; the proof's window and tie at the KDC, with enable-mfa"
         );
         let at_password_doors = crate::password::PASSWORD_MIN_LENGTH_ITEM;
         for spec in POLICY_ITEM_CATALOG {

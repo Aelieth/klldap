@@ -148,6 +148,16 @@ refused for it; where Kerberos is on, the memory described above is still kept f
 At start the server warns once with the number of OUs that set `enable-mfa` to `enabled` or
 `always` while nothing is set server-wide; the warning names no OU.
 
+Two more items set what a sign-in with the code opens at the KDC
+([kerberos.md](kerberos.md#a-second-factor-and-kinit)), on the same resolution path:
+`mfa-proof-window-seconds` (0 to 2147483647, default `600`; `0` opens no window) and
+`mfa-proof-address` (`any-address`, the default, or `same-address`). The server-wide
+`kerberos_options.mfa_proof_window` and `mfa_proof_same_address`, where set, override every
+OU's, and the policy page says so. A window's length is fixed when the sign-in stores it; a
+change to `0` or to `same-address` applies at once to the windows already kept. When the KDC
+does not hold a user's policy yet and nothing is set server-wide, that kinit is refused and
+the user is read again, so the next kinit is judged on the user's own items.
+
 ## Lockout
 
 `lockout-threshold` (0 turns it off) and `lockout-duration-seconds` (0 holds a lock until an

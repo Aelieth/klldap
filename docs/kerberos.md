@@ -608,13 +608,14 @@ A directory user who must give a second factor at the directory's doors (their r
 
 - **The code at kinit**, for a user who turned it on for themselves: two `kinit` commands,
   the password and then the code, both inside Kerberos. Nothing is installed on the client.
-- **A window**, for every such user and every client: within `mfa_proof_window` (default 10
+- **A window**, for every such user and every client: within the user's window (the OU's
+  `mfa-proof-window-seconds`, or `mfa_proof_window` where set server-wide; default 10
   minutes) after a sign-in at a directory door with the password and a code (an LDAP bind
   or `/auth/simple/login` with `password:code`, the web login with its code step, or the
   finish of an enrolment or of a replacement of the factor), kinit with the password alone
   gets a ticket. Nothing else opens the window: not the password alone, a token refresh, a
-  ticket, or a code given at kinit. `mfa_proof_window = "0"` opens none
-  ([Configuration](#configuration)).
+  ticket, or a code given at kinit. A window of `0` opens none
+  ([Configuration](#configuration), [policies.md](policies.md#second-factor)).
 
 Every other user's kinit is unchanged, and nothing is read for them.
 
@@ -721,7 +722,8 @@ and each one writes its `login` row.
   S4U2Proxy) is not asked: the user is not there to give a code. A request made with a
   directory user's own ticket is judged as the ticket's renewals are.
 - **The window is a stated limit:** inside it, the password alone gets a ticket.
-- **The address:** with `mfa_proof_same_address = true` the kinit must come from the address
+- **The address:** with `same-address` (the OU's `mfa-proof-address`, or
+  `mfa_proof_same_address = true` server-wide) the kinit must come from the address
   the code was given from, the one on that sign-in's log row. An IPv4 address seen over IPv6
   (`::ffff:192.0.2.7`) counts as the IPv4 address. A short ask from another address inside
   the window is still armor, and armor never passes without the code.
@@ -814,8 +816,8 @@ realm with KLLDAP as an LDAP + Kerberos user-federation provider. See
 | `renew_lifetime` | `7d` |
 | `forwardable` | `true` |
 | `client_case_fold` | `true` |
-| `mfa_proof_window` | `10m` |
-| `mfa_proof_same_address` | `false` |
+| `mfa_proof_window` | unset: each OU's `mfa-proof-window-seconds` (default `600`) |
+| `mfa_proof_same_address` | unset: each OU's `mfa-proof-address` (default `any-address`) |
 | `supported_enctypes` | `aes256-cts-hmac-sha1-96` |
 | `kdc_host` / `kdc_port` | `0.0.0.0` / `1088` |
 | `kadmin_host` / `kadmin_port` | `127.0.0.1` / `1749` |
@@ -835,6 +837,8 @@ option off, names match exactly.
 itself. Their `_FILE` forms, in the environment or the file, stop the start
 and name the key.
 
+`mfa_proof_window` and `mfa_proof_same_address`, where set, apply to every user and override
+the OUs' items ([policies.md](policies.md#second-factor)); unset, each user's OU decides.
 `mfa_proof_window` takes a Kerberos duration or a bare number of seconds, as the lifetimes
 below. `"0"` opens no window: a sign-in with the code at a directory door then opens nothing
 at the KDC, and a window already kept admits nothing. A user who must give a second factor

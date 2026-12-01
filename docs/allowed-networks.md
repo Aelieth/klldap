@@ -128,7 +128,7 @@ the server's own log row:
 None of the nine is the client's address. A client on the same Docker network as the server,
 talking to the container's own address, is seen as itself.
 
-The same holds for `mfa_proof_same_address` ([kerberos.md](kerberos.md#a-second-factor-and-kinit)): behind published ports
+The same holds for `same-address` (`mfa-proof-address`, or `mfa_proof_same_address`) ([kerberos.md](kerberos.md#a-second-factor-and-kinit)): behind published ports
 the directory's sign-in and the kinit both come from the gateway, so the two addresses are then
 always equal. With `mfa_proof_same_address` on and a reverse proxy in front, the window's address
 is the proxy's.

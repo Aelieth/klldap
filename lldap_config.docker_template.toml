@@ -256,8 +256,11 @@ key_seed = "RanD0m STR1ng"
 ## enrolment or of a replacement of the factor). A Kerberos
 ## duration ("10m", "1h") or a bare number of seconds ("600"). "0" opens no window: such
 ## a user's kinit then needs the code (kinit -l 5m, then kinit -T). A negative is refused.
+## Unset, each OU's policy item mfa-proof-window-seconds decides (default 600); set, this
+## overrides every OU.
 #mfa_proof_window = "10m"
-## Ask that kinit come from the address the code was given from.
+## Ask that kinit come from the address the code was given from. Unset, each OU's
+## mfa-proof-address decides (default any-address); set, this overrides every OU.
 #mfa_proof_same_address = false
 ## Session and long-term keys. Accepts aes256-cts-hmac-sha1-96,
 ## aes128-cts-hmac-sha1-96, aes256-cts-hmac-sha384-192 and

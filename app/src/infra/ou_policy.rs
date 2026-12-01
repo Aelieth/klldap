@@ -163,6 +163,16 @@ pub fn catalog_text(key: &str) -> Option<CatalogText> {
             "Must users show a TOTP code to log in? off, enabled (who enrolled), always",
             "",
         ),
+        "mfa-proof-window-seconds" => (
+            "Kerberos after a code (seconds)",
+            "How long a password and code given at a directory door let kinit through; 0: never",
+            "",
+        ),
+        "mfa-proof-address" => (
+            "Kerberos after a code: from where",
+            "same-address: kinit only from the address the code was given from",
+            "",
+        ),
         "lockout-threshold" => ("Failed logins before lockout", "0 turns lockout off", ""),
         "lockout-duration-seconds" => (
             "Lockout duration (seconds)",
@@ -250,6 +260,8 @@ pub fn format_item_value(key: &str, value: &str) -> String {
         "lockout-threshold" if value == "0" => "off".to_owned(),
         "lockout-threshold" => format!("{value} tries"),
         "lockout-duration-seconds" => format!("{value} s"),
+        "mfa-proof-window-seconds" if value == "0" => "never".to_owned(),
+        "mfa-proof-window-seconds" => format!("{value} s"),
         "password-min-length" => format!("{value} {PASSWORD_LENGTH_UNIT}"),
         _ => value.to_owned(),
     }
@@ -445,6 +457,10 @@ mod tests {
             catalog_text("login-hours").unwrap().placeholder,
             "mon-fri 08:00-18:00"
         );
+        assert_eq!(
+            catalog_text("mfa-proof-window-seconds").unwrap().label,
+            "Kerberos after a code (seconds)"
+        );
         assert!(catalog_text("future-key").is_none(), "unknown key → None");
     }
 
@@ -586,6 +602,14 @@ mod tests {
                 "10.0.0.0/8",
             ),
             ("zero inactivity is off", "inactivity-days", "0", "off"),
+            ("no window", "mfa-proof-window-seconds", "0", "never"),
+            ("a window", "mfa-proof-window-seconds", "600", "600 s"),
+            (
+                "the tie verbatim",
+                "mfa-proof-address",
+                "same-address",
+                "same-address",
+            ),
             ("inactivity gets a unit", "inactivity-days", "90", "90 days"),
             ("zero threshold is off", "lockout-threshold", "0", "off"),
             ("threshold gets tries", "lockout-threshold", "5", "5 tries"),

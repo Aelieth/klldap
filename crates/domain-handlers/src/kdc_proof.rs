@@ -4,7 +4,7 @@ use crate::enforcement::{
 };
 use crate::handler::{PolicyBackendHandler, UserBackendHandler};
 use crate::mfa::{MfaEnrollmentStatus, MfaPolicy, MfaRequirement, mfa_requirement};
-use crate::policies::{EffectiveItem, POLICY_READ_WAIT};
+use crate::policies::{EffectiveItem, POLICY_READ_WAIT, Setting, resolve};
 use crate::warn_limited;
 use lldap_domain::types::UserId;
 use lldap_domain_model::error::Result;
@@ -19,26 +19,75 @@ pub const OPENING_ALLOWANCE: i64 = 60;
 pub const KEPT_MARGIN: i64 = 3600;
 pub const REREAD_EVERY: Duration = Duration::from_secs(1);
 
+pub const PROOF_WINDOW: &str = "mfa-proof-window-seconds";
+pub const PROOF_ADDRESS: &str = "mfa-proof-address";
+
+/// Stored values that do not parse read strictly: no window, the address tie.
+pub struct ProofWindowItem;
+
+impl Setting for ProofWindowItem {
+    type Value = i64;
+    const KEY: &'static str = PROOF_WINDOW;
+    fn parse(value: &str) -> i64 {
+        value.parse().ok().filter(|w: &i64| *w >= 0).unwrap_or(0)
+    }
+}
+
+pub struct ProofAddressItem;
+
+impl Setting for ProofAddressItem {
+    type Value = bool;
+    const KEY: &'static str = PROOF_ADDRESS;
+    fn parse(value: &str) -> bool {
+        value != "any-address"
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ProofSettings {
-    /// Seconds a proof opens Kerberos for.
-    pub window: i64,
-    pub same_address: bool,
+    /// The explicit server-wide window in seconds; none: the user's OU decides.
+    pub window: Option<i64>,
+    /// The explicit server-wide address tie; none: the user's OU decides.
+    pub same_address: Option<bool>,
     /// Seconds a window is kept past its end: the longest renewable life and a margin.
     pub kept: i64,
 }
 
 impl ProofSettings {
     pub fn new(window: u64, same_address: bool, longest_life: u64) -> Self {
+        Self::server_wide(Some(window), Some(same_address), longest_life)
+    }
+
+    pub fn server_wide(window: Option<u64>, same_address: Option<bool>, longest_life: u64) -> Self {
         let seconds = |value: u64| i64::try_from(value).unwrap_or(i64::MAX);
         Self {
-            window: seconds(window),
+            window: window.map(seconds),
             same_address,
             kept: seconds(longest_life).saturating_add(KEPT_MARGIN),
         }
     }
 
-    /// `mfa_proof_window = "0"`: a proof opens nothing, and no kept window admits.
+    /// Both keys set server-wide: no OU's item is read.
+    pub fn server_decides(&self) -> bool {
+        self.window.is_some() && self.same_address.is_some()
+    }
+
+    pub fn for_user(&self, items: &[EffectiveItem]) -> ProofTerms {
+        ProofTerms {
+            window: resolve::<ProofWindowItem>(self.window, items).0,
+            same_address: resolve::<ProofAddressItem>(self.same_address, items).0,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ProofTerms {
+    pub window: i64,
+    pub same_address: bool,
+}
+
+impl ProofTerms {
+    /// A window of 0: a proof opens nothing, and no kept window admits.
     pub fn opens(&self) -> bool {
         self.window > 0
     }
@@ -101,10 +150,11 @@ pub fn proofs_live(cache: &PolicyCache) -> bool {
     cache.proofs().is_some() && mfa_can_be_on(cache.mfa_policy(), cache)
 }
 
+/// Unknown items refuse while an OU may decide; the refusal's re-read brings them.
 fn judge(
     cache: &PolicyCache,
     user: &UserId,
-    admits: impl Fn(&ProofSettings, &ProofWindow) -> bool,
+    admits: impl Fn(&ProofTerms, &ProofWindow) -> bool,
 ) -> ProofVerdict {
     let Some(settings) = cache.proofs().filter(|_| proofs_live(cache)) else {
         return ProofVerdict::NotAsked;
@@ -113,8 +163,14 @@ fn judge(
     if !known_required(cache, &entries, user) {
         return ProofVerdict::NotAsked;
     }
+    let items = match (entries.items_of(user), settings.server_decides()) {
+        (Some(items), _) => items,
+        (None, true) => &[],
+        (None, false) => return ProofVerdict::NoFreshProof,
+    };
+    let terms = settings.for_user(items);
     let windows = entries.windows_of(user);
-    match settings.opens() && windows.iter().any(|w| admits(&settings, w)) {
+    match terms.opens() && windows.iter().any(|w| admits(&terms, w)) {
         true => ProofVerdict::Admitted,
         false => ProofVerdict::NoFreshProof,
     }
@@ -127,9 +183,9 @@ pub fn proof_at_as(
     now: i64,
     peer: Option<IpAddr>,
 ) -> ProofVerdict {
-    judge(cache, user, |settings, window| {
-        let from = settings.peer_of(peer);
-        let placed = !settings.same_address || (!from.is_empty() && window.peer == from);
+    judge(cache, user, |terms, window| {
+        let from = terms.peer_of(peer);
+        let placed = !terms.same_address || (!from.is_empty() && window.peer == from);
         window.covers(now) && placed
     })
 }
@@ -447,11 +503,15 @@ mod tests {
         }
         let kept = settings(false);
         assert_eq!(
-            (kept.window, kept.kept, kept.peer_of(PEER.parse().ok())),
-            (600, 7 * 86_400 + 3600, String::new()),
+            (
+                kept.window,
+                kept.kept,
+                kept.for_user(&[]).peer_of(PEER.parse().ok())
+            ),
+            (Some(600), 7 * 86_400 + 3600, String::new()),
             "the window, the longest renewable life and an hour, and no address without the tie"
         );
-        let tied = settings(true);
+        let tied = settings(true).for_user(&[]);
         assert_eq!(
             (tied.peer_of(PEER.parse().ok()), tied.peer_of(None)),
             (PEER.to_owned(), String::new())
@@ -626,7 +686,7 @@ mod tests {
         let dual = "::ffff:192.0.2.7".parse().ok();
         cache.set_mfa_policy(None);
         cache.set_mfa_item_live(true);
-        let mapped = window(NOW, NOW + 600, &settings(true).peer_of(dual));
+        let mapped = window(NOW, NOW + 600, &settings(true).for_user(&[]).peer_of(dual));
         cache.put_windows(&user, vec![mapped]);
         assert_eq!(
             [
@@ -675,10 +735,169 @@ mod tests {
             assert_eq!(asked, [verdict; 2], "{label}");
         }
         assert_eq!(
-            (zero.opens(), settings(false).opens(), zero.kept),
+            (
+                zero.for_user(&[]).opens(),
+                settings(false).for_user(&[]).opens(),
+                zero.kept
+            ),
             (false, true, 7 * 86_400 + 3600),
             "zero is a setting: present, opening nothing, keeping nothing longer"
         );
+    }
+
+    fn sourced(key: &str, value: &str) -> EffectiveItem {
+        let mut sourced = item(value)[0].clone();
+        sourced.key = key.to_owned();
+        sourced
+    }
+
+    #[test]
+    fn test_a_users_terms_come_from_the_server_then_the_ou_then_the_catalog() {
+        let ou = |window: &str, address: &str| {
+            vec![
+                sourced(PROOF_WINDOW, window),
+                sourced(PROOF_ADDRESS, address),
+            ]
+        };
+        let terms = |window, same_address| ProofTerms {
+            window,
+            same_address,
+        };
+        let rows = [
+            (
+                "both server-wide",
+                (Some(60), Some(true)),
+                ou("300", "any-address"),
+                terms(60, true),
+            ),
+            (
+                "unset: the OU",
+                (None, None),
+                ou("300", "same-address"),
+                terms(300, true),
+            ),
+            (
+                "unset, no item: the catalog",
+                (None, None),
+                vec![],
+                terms(600, false),
+            ),
+            (
+                "one key each",
+                (Some(0), None),
+                ou("300", "same-address"),
+                terms(0, true),
+            ),
+            (
+                "a value that does not parse",
+                (None, None),
+                ou("ten", "both"),
+                terms(0, true),
+            ),
+        ];
+        for (label, (window, tie), items, want) in rows {
+            let settings = ProofSettings::server_wide(window, tie, 3600);
+            assert_eq!(settings.for_user(&items), want, "{label}");
+        }
+        let decides = |window, tie| ProofSettings::server_wide(window, tie, 0).server_decides();
+        assert_eq!(
+            [decides(Some(1), Some(false)), decides(Some(1), None)],
+            [true, false]
+        );
+    }
+
+    #[test]
+    fn test_with_the_keys_unset_the_users_ou_decides_at_the_kdc_and_unknown_items_refuse() {
+        use ProofVerdict::*;
+        let user = UserId::new("e2kuser");
+        let other = "198.51.100.9".parse().ok();
+        let unset = ProofSettings::server_wide(None, None, 3600);
+        let always = || sourced(crate::mfa::ENABLE_MFA, "always");
+        let cache_of = |items: Option<Vec<EffectiveItem>>, proofs, server| {
+            let cache = PolicyCache::new();
+            cache.set_proofs(Some(proofs));
+            cache.set_mfa_policy(server);
+            cache.set_mfa_item_live(true);
+            let mut entries = Entries::default();
+            if let Some(items) = items {
+                entries
+                    .ous_of_users
+                    .insert(user.clone(), "people".to_owned());
+                entries
+                    .items_of_ous
+                    .insert("people".to_owned(), items.into());
+            }
+            entries
+                .facts
+                .insert(user.clone(), facts("e2kuser", true, false));
+            let kept = vec![window(NOW - 100, NOW + 500, PEER)];
+            entries.windows.insert(user.clone(), kept.into());
+            cache.replace(entries);
+            cache
+        };
+        let tied = vec![
+            always(),
+            sourced(PROOF_WINDOW, "300"),
+            sourced(PROOF_ADDRESS, "same-address"),
+        ];
+        let shut = vec![
+            always(),
+            sourced(PROOF_WINDOW, "0"),
+            sourced(PROOF_ADDRESS, "same-address"),
+        ];
+        let rows = [
+            (
+                "the OU's window and tie",
+                Some(tied),
+                unset,
+                None,
+                [Admitted, NoFreshProof, Admitted],
+            ),
+            (
+                "the OU's window of 0",
+                Some(shut.clone()),
+                unset,
+                None,
+                [NoFreshProof; 3],
+            ),
+            (
+                "no proof item: 600 s, any address",
+                Some(vec![always()]),
+                unset,
+                None,
+                [Admitted; 3],
+            ),
+            (
+                "the server's keys beat the OU",
+                Some(shut),
+                ProofSettings::new(600, false, 3600),
+                None,
+                [Admitted; 3],
+            ),
+            (
+                "items unknown, keys unset",
+                None,
+                unset,
+                Some(MfaPolicy::Always),
+                [NoFreshProof; 3],
+            ),
+            (
+                "items unknown, both keys set",
+                None,
+                ProofSettings::new(600, false, 3600),
+                Some(MfaPolicy::Always),
+                [Admitted; 3],
+            ),
+        ];
+        for (label, items, proofs, server, verdicts) in rows {
+            let cache = cache_of(items, proofs, server);
+            let asked = [
+                proof_at_as(&cache, &user, NOW, PEER.parse().ok()),
+                proof_at_as(&cache, &user, NOW, other),
+                proof_at_tgs(&cache, &user, NOW),
+            ];
+            assert_eq!(asked, verdicts, "{label}");
+        }
     }
 
     #[test]

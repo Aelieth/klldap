@@ -1,6 +1,6 @@
 # Changelog
 
-## [0.8.3] - 2026-12-01
+## [0.8.3] - 2026-12-02
 
 0.8.3 is a pre-release: a Kerberos page for admins in the web interface, upstream
 LLDAP's changes, and work on the second factor's policies. It is not merged to `main`, and its

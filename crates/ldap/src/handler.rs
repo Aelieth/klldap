@@ -13,6 +13,7 @@ use crate::{
         make_search_error, make_search_request, make_search_success, root_dse_response,
     },
 };
+use ldap3_proto::control::LdapControl;
 use ldap3_proto::proto::{
     LdapAddRequest, LdapBindCred, LdapBindRequest, LdapBindResponse, LdapCompareRequest,
     LdapExtendedRequest, LdapExtendedResponse, LdapFilter, LdapModifyRequest, LdapOp,
@@ -183,6 +184,8 @@ impl<Backend: BackendHandler + LoginHandler + OpaqueHandler> LdapHandler<Backend
 
     #[instrument(skip_all, level = "debug", fields(dn = %request.dn))]
     pub async fn do_bind(&mut self, request: &LdapBindRequest) -> Vec<LdapOp> {
+        // RFC 4513 4: a Bind moves the session to anonymous; only a successful one leaves it.
+        self.user_info = None;
         let (code, message) = match self.authenticate(request).await {
             Ok(user_id) => {
                 self.user_info = self
@@ -192,12 +195,7 @@ impl<Backend: BackendHandler + LoginHandler + OpaqueHandler> LdapHandler<Backend
                     .ok();
                 (LdapResultCode::Success, "".to_string())
             }
-            Err(err) => {
-                if err.code == LdapResultCode::Unavailable {
-                    self.user_info = None;
-                }
-                (err.code, err.message)
-            }
+            Err(err) => (err.code, err.message),
         };
         vec![LdapOp::BindResponse(LdapBindResponse {
             res: LdapResultOp {
@@ -339,7 +337,7 @@ impl<Backend: BackendHandler + LoginHandler + OpaqueHandler> LdapHandler<Backend
                 vec![make_extended_response(LdapResultCode::Success, authz_id)]
             }
             _ => vec![make_extended_response(
-                LdapResultCode::UnwillingToPerform,
+                LdapResultCode::ProtocolError,
                 format!("Unsupported extended operation: {}", request.name),
             )],
         }
@@ -427,13 +425,57 @@ impl<Backend: BackendHandler + LoginHandler + OpaqueHandler> LdapHandler<Backend
     }
 
     pub async fn handle_ldap_message(&mut self, ldap_op: LdapOp) -> Option<Vec<LdapOp>> {
+        self.handle_request(ldap_op, &[]).await
+    }
+
+    pub async fn handle_request(
+        &mut self,
+        ldap_op: LdapOp,
+        controls: &[LdapControl],
+    ) -> Option<Vec<LdapOp>> {
         let meta = RequestMeta::ldap(self.user_info.as_ref().map(|u| u.user.clone()), self.peer);
+        let refused = refused_control(&ldap_op, controls);
         with_request(meta, async {
-            let response = self.dispatch(ldap_op).await;
+            let response = match refused {
+                Some(oid) => Some(self.refuse(ldap_op, &oid)),
+                None => self.dispatch(ldap_op).await,
+            };
             record_denial(response.as_deref());
             response
         })
         .await
+    }
+
+    /// RFC 4511 4.1.11: not performed, answered unavailableCriticalExtension in its own kind.
+    fn refuse(&mut self, mut ldap_op: LdapOp, oid: &str) -> Vec<LdapOp> {
+        let res = || LdapResultOp {
+            code: LdapResultCode::UnavailableCriticalExtension,
+            matcheddn: String::new(),
+            message: format!("Unsupported critical control: {oid}"),
+            referral: vec![],
+        };
+        let wiped = WipePasswords(&mut ldap_op);
+        match &*wiped.0 {
+            LdapOp::BindRequest(_) => {
+                self.user_info = None;
+                vec![LdapOp::BindResponse(LdapBindResponse {
+                    res: res(),
+                    saslcreds: None,
+                })]
+            }
+            LdapOp::SearchRequest(_) => vec![LdapOp::SearchResultDone(res())],
+            LdapOp::CompareRequest(_) => vec![LdapOp::CompareResult(res())],
+            LdapOp::AddRequest(_) => vec![LdapOp::AddResponse(res())],
+            LdapOp::ModifyRequest(_) => vec![LdapOp::ModifyResponse(res())],
+            LdapOp::DelRequest(_) => vec![LdapOp::DelResponse(res())],
+            LdapOp::ModifyDNRequest(_) => vec![LdapOp::ModifyDNResponse(res())],
+            LdapOp::AbandonRequest(_) => vec![],
+            _ => vec![LdapOp::ExtendedResponse(LdapExtendedResponse {
+                res: res(),
+                name: None,
+                value: None,
+            })],
+        }
     }
 
     async fn dispatch(&mut self, mut ldap_op: LdapOp) -> Option<Vec<LdapOp>> {
@@ -465,9 +507,44 @@ impl<Backend: BackendHandler + LoginHandler + OpaqueHandler> LdapHandler<Backend
                 .do_compare(request)
                 .await
                 .unwrap_or_else(|e: LdapError| vec![make_search_error(e.code, e.message)]),
+            LdapOp::AbandonRequest(_) => vec![],
             op => unsupported(&op),
         })
     }
+}
+
+/// The first control marked critical that this server does not apply. Paged results and
+/// ManageDsaIT are accepted, as are those whose criticality the library drops; an Unbind's
+/// criticality is ignored (RFC 4511 4.1.11).
+fn refused_control(op: &LdapOp, controls: &[LdapControl]) -> Option<String> {
+    if matches!(op, LdapOp::UnbindRequest) {
+        return None;
+    }
+    controls.iter().find_map(|control| {
+        let oid = match control {
+            LdapControl::SyncRequest {
+                criticality: true, ..
+            } => "1.3.6.1.4.1.4203.1.9.1.1",
+            LdapControl::PasswordPolicyRequest { criticality: true } => "1.3.6.1.4.1.42.2.27.8.5.1",
+            LdapControl::SearchOptions {
+                criticality: true, ..
+            } => "1.2.840.113556.1.4.1338",
+            LdapControl::ShowDeleted { criticality: true } => "1.2.840.113556.1.4.417",
+            LdapControl::SdFlags {
+                criticality: true, ..
+            } => "1.2.840.113556.1.4.801",
+            LdapControl::ExtendedDn {
+                criticality: true, ..
+            } => "1.2.840.113556.1.4.529",
+            LdapControl::Unknown {
+                oid,
+                criticality: true,
+                ..
+            } => oid.as_str(),
+            _ => return None,
+        };
+        Some(oid.to_owned())
+    })
 }
 
 fn unsupported(op: &LdapOp) -> Vec<LdapOp> {
@@ -914,5 +991,198 @@ pub mod tests {
         assert_eq!(events[0].kind, LogKind::Bind);
         assert_eq!(events[0].actor.as_deref(), Some("bob"));
         assert_eq!(events[0].detail.as_deref(), Some("ou mismatch"));
+    }
+
+    fn whoami() -> LdapOp {
+        LdapOp::ExtendedRequest(LdapExtendedRequest {
+            name: OID_WHOAMI.to_owned(),
+            value: None,
+        })
+    }
+
+    fn critical() -> Vec<LdapControl> {
+        vec![LdapControl::Unknown {
+            oid: "1.2.3.4".to_owned(),
+            criticality: true,
+            value: None,
+        }]
+    }
+
+    fn result_of_op(op: &LdapOp) -> (&'static str, LdapResultCode, String) {
+        let (kind, res) = match op {
+            LdapOp::BindResponse(r) => ("bind", &r.res),
+            LdapOp::SearchResultDone(r) => ("search", r),
+            LdapOp::CompareResult(r) => ("compare", r),
+            LdapOp::AddResponse(r) => ("add", r),
+            LdapOp::ModifyResponse(r) => ("modify", r),
+            LdapOp::DelResponse(r) => ("del", r),
+            LdapOp::ExtendedResponse(r) => ("extended", &r.res),
+            other => panic!("unexpected answer {other:?}"),
+        };
+        (kind, res.code.clone(), res.message.clone())
+    }
+
+    // #1552: an unapplied critical control leaves the request unperformed: no backend call.
+    #[tokio::test]
+    async fn test_a_request_with_an_unapplied_critical_control_is_refused_in_its_own_kind() {
+        let dn = || "uid=bob,ou=people,dc=example,dc=com".to_owned();
+        let search = make_search_request(&dn(), LdapFilter::Present("cn".into()), vec!["cn"]);
+        let refused = |kind| {
+            let message = "Unsupported critical control: 1.2.3.4".to_owned();
+            vec![(kind, LdapResultCode::UnavailableCriticalExtension, message)]
+        };
+        let rows = [
+            ("search", LdapOp::SearchRequest(search), refused("search")),
+            (
+                "compare",
+                LdapOp::CompareRequest(LdapCompareRequest {
+                    dn: dn(),
+                    atype: "cn".to_owned(),
+                    val: b"bob".to_vec(),
+                }),
+                refused("compare"),
+            ),
+            (
+                "add",
+                LdapOp::AddRequest(LdapAddRequest {
+                    dn: dn(),
+                    attributes: vec![],
+                }),
+                refused("add"),
+            ),
+            (
+                "modify",
+                LdapOp::ModifyRequest(LdapModifyRequest {
+                    dn: dn(),
+                    changes: vec![],
+                }),
+                refused("modify"),
+            ),
+            ("delete", LdapOp::DelRequest(dn()), refused("del")),
+            ("whoami", whoami(), refused("extended")),
+            ("abandon", LdapOp::AbandonRequest(1), vec![]),
+        ];
+        for (label, op, want) in rows {
+            let mut handler = setup_bound_admin_handler(MockTestBackendHandler::new()).await;
+            let got = handler.handle_request(op, &critical()).await.expect(label);
+            assert_eq!(
+                got.iter().map(result_of_op).collect::<Vec<_>>(),
+                want,
+                "{label}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_accepted_and_non_critical_controls_leave_the_request_served() {
+        let rows = [
+            (
+                "paged",
+                LdapControl::SimplePagedResults {
+                    size: 10,
+                    cookie: vec![],
+                },
+            ),
+            (
+                "ManageDsaIT, critical",
+                LdapControl::ManageDsaIT { criticality: true },
+            ),
+            (
+                "AdDirsync, its flag dropped",
+                LdapControl::AdDirsync {
+                    flags: 0,
+                    max_bytes: 0,
+                    cookie: None,
+                },
+            ),
+            (
+                "unknown, not critical",
+                LdapControl::Unknown {
+                    oid: "1.2.3.4".to_owned(),
+                    criticality: false,
+                    value: None,
+                },
+            ),
+            (
+                "password policy, not critical",
+                LdapControl::PasswordPolicyRequest { criticality: false },
+            ),
+        ];
+        let unbound = || {
+            let code = LdapResultCode::InsufficentAccessRights;
+            vec![("extended", code, "No user currently bound".to_owned())]
+        };
+        for (label, control) in rows {
+            let mut handler =
+                LdapHandler::new_for_tests(MockTestBackendHandler::new(), "dc=example,dc=com");
+            let got = handler
+                .handle_request(whoami(), &[control])
+                .await
+                .expect(label);
+            assert_eq!(
+                got.iter().map(result_of_op).collect::<Vec<_>>(),
+                unbound(),
+                "{label}"
+            );
+        }
+    }
+
+    // A refused Bind still ends the identity (#1548 with #1552); an Unbind's criticality is ignored.
+    #[tokio::test]
+    async fn test_a_refused_bind_leaves_the_connection_anonymous_and_an_unbind_is_performed() {
+        let mut handler = setup_bound_admin_handler(MockTestBackendHandler::new()).await;
+        let bind = LdapOp::BindRequest(LdapBindRequest {
+            dn: "uid=test,ou=people,dc=example,dc=com".to_owned(),
+            cred: LdapBindCred::Simple("pass".to_owned()),
+        });
+        let answered = handler.handle_request(bind, &critical()).await.unwrap();
+        let after = handler.handle_ldap_message(whoami()).await.unwrap();
+        let message = "Unsupported critical control: 1.2.3.4".to_owned();
+        let unbound = "No user currently bound".to_owned();
+        assert_eq!(
+            (
+                answered.iter().map(result_of_op).collect::<Vec<_>>(),
+                after.iter().map(result_of_op).collect::<Vec<_>>()
+            ),
+            (
+                vec![(
+                    "bind",
+                    LdapResultCode::UnavailableCriticalExtension,
+                    message
+                )],
+                vec![("extended", LdapResultCode::InsufficentAccessRights, unbound)]
+            )
+        );
+        let mut handler = setup_bound_admin_handler(MockTestBackendHandler::new()).await;
+        assert!(
+            handler
+                .handle_request(LdapOp::UnbindRequest, &critical())
+                .await
+                .is_none()
+        );
+        assert!(handler.user_info.is_none());
+    }
+
+    // #1551 and #1553.
+    #[tokio::test]
+    async fn test_an_abandon_has_no_answer_and_an_unknown_extended_operation_is_a_protocol_error() {
+        let mut handler = setup_bound_admin_handler(MockTestBackendHandler::new()).await;
+        let abandon = handler.handle_ldap_message(LdapOp::AbandonRequest(3)).await;
+        let unknown = LdapOp::ExtendedRequest(LdapExtendedRequest {
+            name: "1.2.3.4".to_owned(),
+            value: None,
+        });
+        let unknown = handler.handle_ldap_message(unknown).await.unwrap();
+        let message = "Unsupported extended operation: 1.2.3.4".to_owned();
+        assert_eq!(
+            (
+                abandon.map(|ops| ops.len()),
+                unknown.iter().map(result_of_op).collect::<Vec<_>>()
+            ),
+            (
+                Some(0),
+                vec![("extended", LdapResultCode::ProtocolError, message)]
+            )
+        );
     }
 }

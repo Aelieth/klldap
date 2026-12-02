@@ -379,8 +379,39 @@ impl<Handler: ReadSchemaBackendHandler + Sync> ReadSchemaBackendHandler
     }
 }
 
+/// #1534: an attribute an admin made and marked not visible is left out for a caller who cannot
+/// read everything. The schema is read only when an entry carries an attribute not built in.
+fn carries_custom<'a>(mut names: impl Iterator<Item = &'a AttributeName>, of_users: bool) -> bool {
+    let builtin = PublicSchema::shared().get_schema();
+    let builtin = if of_users {
+        &builtin.user_attributes
+    } else {
+        &builtin.group_attributes
+    };
+    names.any(|name| !builtin.contains_name_or_alias(name.as_str()))
+}
+
+async fn hidden_custom<Handler: ReadSchemaBackendHandler + Sync>(
+    handler: &Handler,
+    of_users: bool,
+) -> Result<HashSet<AttributeName>> {
+    let schema = handler.get_schema().await?;
+    let schema = schema.get_schema();
+    let list = if of_users {
+        &schema.user_attributes
+    } else {
+        &schema.group_attributes
+    };
+    Ok(list
+        .attributes
+        .iter()
+        .filter(|a| !a.is_visible && !a.is_hardcoded)
+        .map(|a| AttributeName::from(a.name.as_str()))
+        .collect())
+}
+
 #[async_trait]
-impl<Handler: UserListerBackendHandler + Sync> UserListerBackendHandler
+impl<Handler: UserListerBackendHandler + ReadSchemaBackendHandler + Sync> UserListerBackendHandler
     for UserRestrictedListerBackendHandler<'_, Handler>
 {
     async fn list_users(
@@ -398,12 +429,22 @@ impl<Handler: UserListerBackendHandler + Sync> UserListerBackendHandler
             (f, None) => f,
             (Some(f), Some(u)) => Some(UserRequestFilter::And(vec![f, u])),
         };
-        self.handler.list_users(filters, get_groups).await
+        let mut users = self.handler.list_users(filters, get_groups).await?;
+        let carried = users
+            .iter()
+            .flat_map(|u| u.user.attributes.iter().map(|a| &a.name));
+        if self.user_filter.is_some() && carries_custom(carried, true) {
+            let hidden = hidden_custom(self.handler, true).await?;
+            for u in &mut users {
+                u.user.attributes.retain(|a| !hidden.contains(&a.name));
+            }
+        }
+        Ok(users)
     }
 }
 
 #[async_trait]
-impl<Handler: GroupListerBackendHandler + Sync> GroupListerBackendHandler
+impl<Handler: GroupListerBackendHandler + ReadSchemaBackendHandler + Sync> GroupListerBackendHandler
     for UserRestrictedListerBackendHandler<'_, Handler>
 {
     async fn list_groups(&self, filters: Option<GroupRequestFilter>) -> Result<Vec<Group>> {
@@ -417,7 +458,17 @@ impl<Handler: GroupListerBackendHandler + Sync> GroupListerBackendHandler
             (f, None) => f,
             (Some(f), Some(u)) => Some(GroupRequestFilter::And(vec![f, u])),
         };
-        self.handler.list_groups(filters).await
+        let mut groups = self.handler.list_groups(filters).await?;
+        let carried = groups
+            .iter()
+            .flat_map(|g| g.attributes.iter().map(|a| &a.name));
+        if self.user_filter.is_some() && carries_custom(carried, false) {
+            let hidden = hidden_custom(self.handler, false).await?;
+            for g in &mut groups {
+                g.attributes.retain(|a| !hidden.contains(&a.name));
+            }
+        }
+        Ok(groups)
     }
 }
 
@@ -429,8 +480,9 @@ pub trait UserAndGroupListerBackendHandler:
 }
 
 #[async_trait]
-impl<Handler: GroupListerBackendHandler + UserListerBackendHandler + Sync>
-    UserAndGroupListerBackendHandler for UserRestrictedListerBackendHandler<'_, Handler>
+impl<
+    Handler: GroupListerBackendHandler + UserListerBackendHandler + ReadSchemaBackendHandler + Sync,
+> UserAndGroupListerBackendHandler for UserRestrictedListerBackendHandler<'_, Handler>
 {
     fn user_filter(&self) -> &Option<UserId> {
         &self.user_filter

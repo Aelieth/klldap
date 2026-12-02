@@ -39,10 +39,7 @@ pub fn root_dse_response(base_dn: &str) -> LdapOp {
             },
             ldap3_proto::LdapPartialAttribute {
                 atype: "supportedControl".to_string(),
-                vals: vec![
-                    b"1.2.840.113556.1.4.319".to_vec(),
-                    b"1.3.6.1.4.1.4203.1.9.1".to_vec(),
-                ],
+                vals: vec![b"1.2.840.113556.1.4.319".to_vec()],
             },
             ldap3_proto::LdapPartialAttribute {
                 atype: "defaultNamingContext".to_string(),
@@ -147,6 +144,22 @@ mod tests {
         assert_eq!(
             subschema.vals,
             vec![b"cn=Subschema,dc=example,dc=com".to_vec()]
+        );
+    }
+
+    // The sync arc is not offered: the server does not apply it.
+    #[test]
+    fn test_root_dse_offers_only_the_paged_results_control() {
+        let LdapOp::SearchResultEntry(entry) = root_dse_response("dc=example,dc=com") else {
+            panic!("expected SearchResultEntry");
+        };
+        let offered = entry
+            .attributes
+            .iter()
+            .find(|a| a.atype == "supportedControl");
+        assert_eq!(
+            offered.map(|a| a.vals.clone()),
+            Some(vec![b"1.2.840.113556.1.4.319".to_vec()])
         );
     }
 }

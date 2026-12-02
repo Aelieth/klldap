@@ -354,6 +354,7 @@ mod tests {
     use lldap_domain::types::{Attribute, GroupId, User, UserAndGroups, UserId, Uuid};
     use lldap_domain_handlers::handler::UserRequestFilter;
     use lldap_domain_model::error::DomainError;
+    use lldap_schema::{AttributeSchema, AttributeType, PublicSchema};
     use lldap_test_utils::{MockTestBackendHandler, setup_default_ldap_mock};
     use pretty_assertions::assert_eq;
 
@@ -692,5 +693,77 @@ mod tests {
             subschema.vals,
             vec![b"cn=Subschema,dc=example,dc=com".to_vec()]
         );
+    }
+
+    // #1534: an attribute an admin made and marked not visible reaches only a caller who can read
+    // everything, by search and by Compare; a visible one reaches every caller.
+    #[tokio::test]
+    async fn test_a_hidden_custom_attribute_reaches_only_a_caller_who_reads_everything() {
+        let rows = [
+            ("regular", false),
+            ("lldap_strict_readonly", true),
+            ("lldap_admin", true),
+        ];
+        for (group, sees) in rows {
+            let mut mock = MockTestBackendHandler::new();
+            mock.expect_get_schema().returning(|| {
+                let mut schema = PublicSchema::get();
+                for (name, is_visible) in [("secret", false), ("nickname", true)] {
+                    schema.0.user_attributes.attributes.push(AttributeSchema {
+                        is_visible,
+                        is_hardcoded: false,
+                        ..AttributeSchema::editable(name, AttributeType::String)
+                    });
+                }
+                Ok(schema)
+            });
+            setup_default_ldap_mock(&mut mock);
+            mock.expect_list_users().returning(|_, _| {
+                let mut user = user_in("test", "people");
+                for (name, value) in [("secret", "s3"), ("nickname", "nick")] {
+                    let value = value.to_string().into();
+                    user.user.attributes.push(Attribute {
+                        name: name.into(),
+                        value,
+                    });
+                }
+                Ok(vec![user])
+            });
+            mock.expect_list_groups().returning(|_| Ok(vec![]));
+            let handler = setup_bound_handler_with_group(mock, group).await;
+            let dn = "uid=test,ou=people,dc=example,dc=com";
+            let mut search = make_search_request(dn, present_filter(), vec!["*"]);
+            search.scope = LdapSearchScope::Base;
+            let ops = handler.do_search_or_dse(&search).await.unwrap();
+            let mut names: Vec<String> = ops
+                .iter()
+                .filter_map(|op| match op {
+                    LdapOp::SearchResultEntry(e) => Some(e.attributes.iter()),
+                    _ => None,
+                })
+                .flatten()
+                .map(|a| a.atype.to_ascii_lowercase())
+                .filter(|n| n == "secret" || n == "nickname")
+                .collect();
+            names.sort();
+            let compare = ldap3_proto::proto::LdapCompareRequest {
+                dn: dn.to_owned(),
+                atype: "secret".to_owned(),
+                val: b"s3".to_vec(),
+            };
+            let compared = match handler.do_compare(compare).await.unwrap().as_slice() {
+                [LdapOp::CompareResult(r)] => r.code.clone(),
+                other => panic!("{group}: {other:?}"),
+            };
+            let want = match sees {
+                true => (vec!["nickname", "secret"], LdapResultCode::CompareTrue),
+                false => (vec!["nickname"], LdapResultCode::CompareFalse),
+            };
+            assert_eq!(
+                (names, compared),
+                (want.0.iter().map(|s| s.to_string()).collect(), want.1),
+                "{group}"
+            );
+        }
     }
 }

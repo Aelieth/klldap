@@ -47,7 +47,12 @@ where
             | LdapOp::ExtendedRequest(_)
     );
 
-    match session.handle_ldap_message(msg.op).await {
+    // #1513: the paged-results control answers only a request that carried one.
+    let paged = msg
+        .ctrl
+        .iter()
+        .any(|c| matches!(c, LdapControl::SimplePagedResults { .. }));
+    match session.handle_request(msg.op, &msg.ctrl).await {
         None => return Ok(false),
         Some(result) => {
             if result.is_empty() {
@@ -63,7 +68,7 @@ where
             let results: i64 = result.len().try_into().unwrap();
             for response in result.into_iter() {
                 debug!(?response);
-                let controls = if matches!(response, LdapOp::SearchResultDone(_)) {
+                let controls = if paged && matches!(response, LdapOp::SearchResultDone(_)) {
                     vec![LdapControl::SimplePagedResults {
                         size: results - 1,
                         cookie: vec![],
@@ -252,8 +257,24 @@ mod tests {
         }
     }
 
+    type Refusal = (
+        LogKind,
+        Protocol,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+    );
+
+    fn refusals(log: &LogGuard) -> Vec<Refusal> {
+        let events = log.recorder().take_events().into_iter();
+        let failed = events.filter(|e| !e.success);
+        failed
+            .map(|e| (e.kind, e.protocol, e.actor, e.peer, e.detail))
+            .collect()
+    }
+
     #[tokio::test]
-    async fn test_a_failed_bind_keeps_the_connections_identity_and_its_row_names_the_peer() {
+    async fn test_a_failed_bind_leaves_the_connection_anonymous_and_its_row_names_the_peer() {
         let _backend = ONE_BACKEND.lock().await;
         let users = [("e0first", "e0first-pass-1"), ("e0ldap", "e0ldap-pass-1")];
         let handler = sql_handler_with(&users).await;
@@ -295,13 +316,23 @@ mod tests {
             ),
         ];
         for (label, request, code, failure) in rows {
+            let who = match code {
+                LdapResultCode::Success => (LdapResultCode::Success, first.clone()),
+                _ => (
+                    LdapResultCode::InsufficentAccessRights,
+                    "No user currently bound".to_owned(),
+                ),
+            };
             let bound = answered(session.handle_ldap_message(request).await);
+            let bind_rows = refusals(&log);
             let identity = answered(session.handle_ldap_message(whoami.clone()).await);
-            let events = log.recorder().take_events().into_iter();
-            let failed: Vec<_> = events
-                .filter(|e| !e.success)
-                .map(|e| (e.kind, e.protocol, e.actor, e.peer, e.detail))
-                .collect();
+            let whoami_rows = refusals(&log);
+            // Anonymous now, the WhoAmI after a failed bind is a denial of its own.
+            let anonymous = failure.map(|_| {
+                let detail = Some("No user currently bound".to_owned());
+                let peer = Some(peer.to_string());
+                (LogKind::AccessDenied, Protocol::Ldap, None, peer, detail)
+            });
             let row = failure.map(|(actor, detail)| {
                 let actor = Some(actor.to_owned());
                 (
@@ -313,13 +344,14 @@ mod tests {
                 )
             });
             assert_eq!(
-                (bound, identity, failed),
+                (bound, identity, bind_rows, whoami_rows),
                 (
                     (code, String::new()),
-                    (LdapResultCode::Success, first.clone()),
-                    row.into_iter().collect::<Vec<_>>()
+                    who,
+                    row.into_iter().collect::<Vec<_>>(),
+                    anonymous.into_iter().collect::<Vec<_>>()
                 ),
-                "{label}: upstream keeps the earlier identity after a failed bind"
+                "{label}: a failed bind leaves the connection anonymous (RFC 4513 4)"
             );
         }
     }
@@ -540,5 +572,64 @@ mod tests {
             (0, true, BUDGET),
             "200 unknown controls on 100 unbound requests: {loud:?}"
         );
+    }
+
+    // #1513: the paged-results control goes back only to a search that carried one; #1551: an
+    // Abandon is sent nothing.
+    #[tokio::test]
+    async fn test_the_paged_control_answers_only_a_request_that_asked_and_an_abandon_gets_nothing()
+    {
+        use ldap3_proto::proto::{
+            LdapDerefAliases, LdapFilter, LdapSearchRequest, LdapSearchScope,
+        };
+        use lldap_test_utils::MockTestBackendHandler;
+        let info = LdapInfo::new("dc=example,dc=com", Vec::new(), Vec::new()).unwrap();
+        let info: &'static LdapInfo = Box::leak(Box::new(info));
+        let backend = AccessControlledBackendHandler::new(MockTestBackendHandler::new());
+        let mut session = LdapHandler::new(backend, info, Uuid::new_v4(), None);
+        let root_dse = LdapOp::SearchRequest(LdapSearchRequest {
+            base: String::new(),
+            scope: LdapSearchScope::Base,
+            aliases: LdapDerefAliases::Never,
+            sizelimit: 0,
+            timelimit: 0,
+            typesonly: false,
+            filter: LdapFilter::Present("objectClass".to_owned()),
+            attrs: vec![],
+        });
+        let asked = LdapControl::SimplePagedResults {
+            size: 10,
+            cookie: vec![],
+        };
+        let one_page = LdapControl::SimplePagedResults {
+            size: 1,
+            cookie: vec![],
+        };
+        let rows = [
+            (
+                "a search without the control",
+                root_dse.clone(),
+                vec![],
+                vec![vec![]],
+            ),
+            (
+                "a search with it",
+                root_dse,
+                vec![asked],
+                vec![vec![one_page]],
+            ),
+            ("an abandon", LdapOp::AbandonRequest(1), vec![], vec![]),
+        ];
+        for (label, op, ctrl, want) in rows {
+            let mut answers: Vec<LdapMsg> = Vec::new();
+            let msg = LdapMsg { msgid: 2, op, ctrl };
+            let served = handle_ldap_message(Ok(msg), &mut answers, &mut session).await;
+            let done: Vec<Vec<LdapControl>> = answers
+                .into_iter()
+                .filter(|m| !matches!(m.op, LdapOp::SearchResultEntry(_)))
+                .map(|m| m.ctrl)
+                .collect();
+            assert_eq!((served.unwrap(), done), (true, want), "{label}");
+        }
     }
 }

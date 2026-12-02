@@ -50,7 +50,7 @@ runs the SQLite gate on the rootless image.
 
 `make gate` builds that image and runs `gate/run-gate.sh` against it: the real
 container, entrypoint and all, exercised as CLI invocations (`ldapsearch`, `ldapmodify`,
-`kinit`, GraphQL over HTTP) through 35 phases — fresh boot, environment validation,
+`kinit`, GraphQL over HTTP) through 39 phases — fresh boot, environment validation,
 a custom `LLDAP_UID`/`LLDAP_GID` boot, GraphQL auth, OU lifecycle, the OU policies (their API,
 each item at the doors, login hours and inactivity, the lockout, allowed networks), the TOTP
 second factor, Kerberos lifecycle (principal, kinit, disable, re-enable), kadmin on directory
@@ -87,6 +87,28 @@ inside its transaction and a real lldap-cli run. It needs docker, the OpenLDAP c
   [Zepmann/lldap-cli](https://github.com/Zepmann/lldap-cli) somewhere else and set
   `GATE_LLDAP_CLI` to its `lldap-cli` script or to the checkout; the host needs `curl`,
   `jq` and `column`, and the phase gives the tool the image's own `lldap_set_password`.
+
+## The full run
+
+`gate/final-run.sh` is the one full run at a release candidate: the three test images, the
+advisory check on a freshly fetched database, a first-minutes check (the image boots, answers
+LDAP, binds as admin and reports its version), the whole gate on SQLite (with the kill-point
+image, the real lldap-cli and the migration fixture) and on PostgreSQL (with the kill-point
+image), and the PostgreSQL, MySQL and MariaDB lanes. Its steps are a table in the file, each
+with the line it must end with: a `Gate results:` line, the lane counts, or exit 0 with no
+failed row. A revised table is passed as `FINAL_TABLE`. Everything else comes from the
+environment (`FINAL_HEAD`, `FINAL_RESULTS`, `FINAL_LOCK`, `FINAL_FIXTURE_DATA`,
+`FINAL_FIXTURE_KDC`, `FINAL_FIXTURE_BASE_DN`, `FINAL_LLDAP_CLI`, and `FINAL_JQ_DIR` when `jq`
+is not on `PATH`); the header of the file is the full list.
+
+- `gate/final-run.sh prep` checks, for real but without a build or a test, everything the run
+  needs on that commit: the commit and a clean tree, free disk and memory, the tools, the
+  outside images (pulled if absent), the fixture and the lldap-cli checkout, and every row of
+  the table.
+- `gate/final-run.sh go` runs prep, detaches from the terminal, waits for the host's heavy-job
+  lock file, runs the steps in order and writes each step's log, its rows and its containers'
+  logs under `FINAL_RESULTS`. It exits 1 and names the failed steps when any step did not end
+  as its row says.
 
 ## The Kerberos end-to-end test
 

@@ -247,8 +247,10 @@ port to accept connections and the admin keytab to exist; see
 [Health](#health) for what it says of a realm that did not open. Set `enabled`
 to false to run without a realm: no principals are synced.
 
-`admin/admin@REALM *` is always granted. `kadmin_acl` is optional extra
-ACL text, read at boot.
+`admin/admin@REALM *` is always granted, as the first line of the kadmin rights. Further lines come
+from the **Admin rights** tab of the web interface's Kerberos page once an admin has saved them
+there, and until then from the file `kadmin_acl` names, if any. See
+[Admin rights](#admin-rights).
 
 ## Principals
 
@@ -585,8 +587,12 @@ and an `account_unlock` row. These rows have the
 protocol `kadmin`, and the kadmin client is their actor. An admin's refusals
 are each stored. A user's refusals on its own principal coalesce like other
 refusals: past the first 8, into `access_denied_flood` rows (see
-[logging.md](logging.md)). A principal that KLLDAP has not marked, such as
-`HTTP/<host>`, takes kadmin commands as usual, within the name rules above.
+[logging.md](logging.md)). A principal that KLLDAP has not marked, such as `HTTP/<host>`, takes kadmin commands as usual,
+within the name rules above. When its name is a device's ([Devices](#devices)), a kadmin client's
+`addprinc`, `delprinc`, `randkey`, `setkey` and `cpw` that are carried out write the same log rows
+the Kerberos page writes: `computer_create`, `computer_delete` and `keytab_rotate`, with the detail
+`kadmin <operation> by <client>`, protocol `kadmin`, and the client as the actor. A change to
+another unmarked name, such as `carl/admin`, writes no row.
 
 Make these changes in the directory instead:
 
@@ -599,6 +605,191 @@ Make these changes in the directory instead:
   the user.
 - **A principal for a directory user:** turn `kerberosSync` on for the user,
   then set the user's password.
+
+## The Kerberos page
+
+Admins (members of `lldap_admin`) have a **Kerberos** page in the web interface, beside
+Federation. It has three tabs. **Overview** is read-only: the realm and its state, where the KDC
+and kadmin listen, the key types and ticket lifetimes, how many principals there are of each
+kind, where the kadmin rights come from, and the five newest log rows about devices and keytabs.
+**Devices** and **Admin rights** are described below. Every call the page makes is refused for a
+user who is not an admin, and for a session that still owes a second factor.
+
+With `enabled = false` each tab says that Kerberos is disabled and shows nothing else.
+
+### Devices
+
+A device is a host or a service that signs in to Kerberos with a keytab, not with a password a
+person types. Its principal is `host/<host name>` or `<service>/<host name>` in this realm:
+
+- the service is made of letters, digits, `-` and `_`, at most 64 characters, and is none of `K`,
+  `krbtgt`, `kadmin`, `kiprop`, `WELLKNOWN` or `admin`, in any case;
+- the host is a DNS name or an IPv4 address, and is none of `admin`, `changepw` or `history`;
+- the principal is not an alias, not a directory user's principal, and does not carry
+  `lockdown_keys`.
+
+The page lists every principal (the **Show** box chooses devices, users, admin names such as
+`carl/admin`, the realm's own principals, or all), but it changes devices only. Anything else is
+refused with `<name> is not a device's name: a device is host/<host name> or <service>/<host
+name>` and one `access_denied` row. A directory user's row links to the user's page: its keys and
+status stay with the directory ([kadmin and directory users](#kadmin-and-directory-users)). Admin
+names are still made with kadmin.
+
+Devices change only on the server that holds the realm, while the realm is ready. Otherwise the
+list still shows, each action is greyed, and the page says that the realm is not ready, with the
+cause.
+
+**Add device** makes the principal with random keys of the types in `supported_enctypes`, key
+version 1, and answers with its keytab. A note of up to 255 characters can be kept with it.
+The dates and times the page shows are UTC.
+
+**The keytab is given once.** The page offers it as a download, named `<host>.<service>.keytab`,
+at the moment the device is made or its keys are rotated. KLLDAP does not store it and cannot show
+it again; the way to get another is to rotate the keys. No keytab and no key is written to any
+log. A keytab is a secret: serve the web interface over HTTPS. Where the page is not served over
+HTTPS (or at `localhost`), it says so before the device is made and before a rotate is
+confirmed, and makes the keytab all the same.
+
+Install the keytab on the device as `/etc/krb5.keytab`, or at the path its service reads, owned
+by root with mode 0600, and check it there with `klist -kt /etc/krb5.keytab`.
+
+In the list, the **Keytab** column says what the page knows:
+
+| It says | Meaning |
+|---|---|
+| `issued here <date> by <admin> (key N)` | this page issued the device's current keys |
+| `made outside this page (key N)` | the principal was made with kadmin; the page never issued a keytab for it |
+| `keys changed outside this page` | the keys were changed with kadmin after the page last issued a keytab |
+| `Keycloak: server file (key N)` | the principal of the Federation page's keytab export (below) |
+
+**Rotate keys** gives the device new keys and a new keytab. Install the new keytab right away.
+From the rotate until the new keytab is on the device, a ticket a client asks for is made with the
+new key and the device cannot read it, and the device cannot sign in afresh with its old keytab: a
+KDC checks a sign-in against the newest key version only. Tickets clients already hold keep
+working in that time. The page asks which of two things should happen once the new keytab is
+installed, with neither chosen beforehand:
+
+| Choice | Tickets issued before the rotate | The old key |
+|---|---|---|
+| **The keytab may have leaked** | are refused by the device until they run out (at most `ticket_lifetime`) or the client signs in again | is removed from the KDC's database at once, and is not in the new keytab |
+| **Routine change** | keep working: the new keytab holds the old key too | is removed from the KDC's database after `ticket_lifetime` plus `renew_lifetime`, at a start or by the hourly cleanup |
+
+After a leak, choose the first: after a routine change the keytab on the device still holds the
+old key, so the device goes on accepting tickets made with it for as long as that keytab is
+installed, whatever the KDC's database holds. A routine change keeps one old key, never more. The
+cleanup removes a device's old key from the database only while the device's keys are still the
+ones this page issued; a device whose keys were changed with kadmin since keeps what kadmin left.
+
+**Suspend** stops the KDC issuing anything for the device or to it, and **resume** undoes that.
+The keytab stays valid meanwhile. **Remove** deletes the principal with its keys; the page asks
+for the device's name, typed exactly as it is listed. The KDC cannot take back a ticket it has
+issued: after a suspend or a remove, tickets clients already hold for the device run out on their
+own, so delete the keytab on a removed device. A removed device that is added again starts at key
+version 1 with new keys.
+
+**The Keycloak principal.** The principal the [Federation page's keytab export](#keycloak) makes,
+`HTTP/keycloak.<domain>`, appears in the list marked `Keycloak: server file`. Its keys change only
+through that export, which also rewrites the file Keycloak reads: the page refuses to rotate it
+and links to Federation instead. Suspending or removing it stops Keycloak's Kerberos sign-in, and
+the page says so. A server upgraded from 0.8.2 that exported the keytab for another host name
+through the API should export once more, so that the principal is recorded as Keycloak's.
+
+**kadmin** remains the other way to do all of this: `addprinc -randkey`, `ktadd` and `delprinc`
+on a device's name work as before and leave the same kinds of log rows (see
+[kadmin and directory users](#kadmin-and-directory-users)). A `ktadd` changes the keys, so for a
+device this page had issued a keytab for, the page then shows `keys changed outside this page`.
+
+Each change writes one log row ([logging.md](logging.md)), with the admin as the actor and the
+principal as the target:
+
+| Change | Kind | Detail |
+|---|---|---|
+| add | `computer_create` | `keytab issued, key version N` |
+| rotate, the keytab may have leaked | `keytab_rotate` | `keytab issued, key version N; the old key stopped` |
+| rotate, routine | `keytab_rotate` | `keytab issued, key version N; the old key stays until tickets run out` |
+| suspend, resume, note | `computer_update` | `suspended`, `resumed`, `note` (the note's text is not logged) |
+| remove | `computer_delete` | `removed` |
+| a name that is not a device's | `access_denied` | `device <step>: <the refusal>` |
+
+Scripts use the same calls as the page: the GraphQL queries `kerberosOverview`,
+`kerberosPrincipals` and `kerberosDevice`, and the mutations `createKerberosDevice`,
+`rotateKerberosDeviceKeys`, `setKerberosDeviceEnabled`, `setKerberosDeviceNote` and
+`deleteKerberosDevice`. The two that issue a keytab answer it once, base64-encoded.
+
+### Admin rights
+
+The **Admin rights** tab shows and changes who may administer the realm with kadmin: the rights
+MIT calls `kadm5.acl`, in the same syntax
+([kadm5.acl](https://web.mit.edu/kerberos/krb5-latest/doc/admin/conf_files/kadm5_acl.html)).
+
+The first line is always `admin/admin@REALM *`. It is shown locked and cannot be edited, moved or
+removed, so no save can shut the realm's admin out. The lines after it come from one of two
+places:
+
+- **the file** `kadmin_acl` names, read at start, as long as nothing has been saved on the tab;
+- **the database**, from the first save on. The file is then no longer read, and a start that
+  finds both says so in the server's log.
+
+The **Explained** view gives each line as a sentence (`helpdesk may change passwords, look up
+principals, for every principal.`) with the line itself under it. What a line grants is read from
+the parser kadmind uses, letter by letter as kadmind takes them, so the sentence is what kadmind
+will do. The **Text** view holds the same lines for editing as text. Lines can be added and
+edited with a small form, moved and removed; the form sets rights that are granted, and a right
+taken away (an upper-case letter) is written in the Text view.
+
+The order of the lines matters. MIT's rule holds: "The first matching entry will control access
+for an actor principal on a target principal."
+
+**Check** reads the text with kadmind's own parser and marks each error at its line. A text is
+also refused when it holds a NUL character or a carriage return, when a line ends in a backslash
+(a continued line: write it as one line), or when it is longer than 16 KiB or 200 lines.
+
+Some lines are right for the parser and still deserve a second look. The page warns about each,
+and a save asks for a tick beside every warning:
+
+- a line that **grants `e`**, the right to take keys out of the database. In MIT's words, the
+  extract privilege "is not included in the wildcard privilege; it must be explicitly assigned"
+  and "must be handled with great care";
+- a line whose client is **`*` alone**: it applies to every principal;
+- a line that is **never reached**, because the built-in line or an earlier line always decides
+  first. The page says so only where it is certain;
+- a line that **starts with blanks and then `#`**: that is read as a rule, not a comment. A
+  comment's `#` must be the line's first character;
+- a field starting with **`#` after the letters**: it is read as the target.
+
+**Review and save** shows the difference from what is saved, with each added or removed line in
+words, and saves the text as a new version. If another admin saved in the meantime the save is
+refused; the page keeps the text and offers to reload what they saved. A save writes one
+`kerberos_acl_change` row, `version N: lines added A, removed R`.
+
+**A save takes effect while the realm runs.** Saved on the server that holds the realm, it
+applies at once. Saved through another server that shares the database, the holder picks it up
+within about 30 seconds. A kadmin request already under way finishes on the rights it started
+with; the next one is judged on the new ones. The tab's head line says which version is saved and
+whether it is in effect.
+
+A saved text that kadmind's parser refuses cannot come from the page, only from a change made in
+the database. If the holder meets one at start, it opens the realm with the built-in line alone,
+and if it meets one while running it keeps the rights in effect. Either way it writes one failed
+`kerberos_acl_change` row for that version, and the tab shows the cause until a text that parses
+is saved.
+
+**Try it** answers a question about the text on the page, saved or not: may this principal do
+this to that principal? It says `allowed` or `refused`, and by which line. It speaks for the
+kadmin rights only. kadmind also applies rules these lines do not show:
+
+- a principal may always change its own password and look itself up;
+- a principal with `lockdown_keys` refuses key changes and extraction to everyone;
+- on a directory user's principal a kadmin client may change the password and unlock, and
+  nothing else, whatever the rights say
+  ([kadmin and directory users](#kadmin-and-directory-users));
+- a kadmin client's `ktadd` needs `c` and `i`, and `e` as well only with `-norandkey`;
+- kadmin's `getprivs` answers every right whatever these lines say, so it is not a way to check
+  them.
+
+Scripts use the GraphQL query `kerberosAdminRights`, `checkKerberosAdminRights(text)` and
+`whoMayDoWhat(actor, operation, target, text)`, and the mutation
+`saveKerberosAdminRights(text, expectedVersion)`.
 
 ## A second factor and kinit
 
@@ -800,6 +991,8 @@ configurations.
 The Federation tab's **Export keytab** creates `HTTP/<hostname>@REALM` with a
 fresh random key and writes `keycloak_options.keytab` (default
 `keytab/keycloak-http.keytab`, the types in `supported_enctypes`).
+The principal is listed on the Kerberos page's Devices tab, marked as Keycloak's; its keys
+change only through this export ([Devices](#devices)).
 Mount that directory read-only into Keycloak; **Push To Keycloak** creates a
 realm with KLLDAP as an LDAP + Kerberos user-federation provider. See
 [the SSSD guide, section 7](SSSD_LDAP_Kerberos_Setup_Guide.md#7-keycloak-integration--spnego-sso).
@@ -836,6 +1029,8 @@ option off, names match exactly.
 `keycloak_options.keytab` and `keycloak_options.config_file` take the path
 itself. Their `_FILE` forms, in the environment or the file, stop the start
 and name the key.
+`kadmin_acl` is read only until kadmin rights are saved from the Kerberos page's Admin rights
+tab; from then on the rights come from the database ([Admin rights](#admin-rights)).
 
 `mfa_proof_window` and `mfa_proof_same_address`, where set, apply to every user and override
 the OUs' items ([policies.md](policies.md#second-factor)); unset, each user's OU decides.
@@ -1030,7 +1225,7 @@ of the new version.
 
 ## Upgrading from 0.7.2
 
-0.7.2 kept the realm in MIT's db2 format, which 0.8.2 cannot read. 0.8.2 keeps
+0.7.2 kept the realm in MIT's db2 format, which 0.8.3 cannot read. 0.8.3 keeps
 the realm in the directory database.
 
 Docker only, any tag: the script decides from the image itself.
@@ -1038,13 +1233,13 @@ Docker only, any tag: the script decides from the image itself.
 and changes nothing. `scripts/upgrade-0.7.2-to-0.8.0.sh --yes <container>`
 stops 0.7.2, backs up both volumes, writes the dump with the image that
 container runs, and prints the edits in the steps below. It does not pull,
-and it does not start 0.8.2. The script prints the edits for a compose file
-and for a `docker run` command. Start 0.8.2, then
+and it does not start 0.8.3. The script prints the edits for a compose file
+and for a `docker run` command. Start 0.8.3, then
 `scripts/upgrade-0.7.2-to-0.8.0.sh --verify <container> <backup-dir>`.
 Podman follows the steps below. Those steps are what the script does.
 
 1. Stop 0.7.2. Copy both volumes, the data directory and the KDC directory,
-   before the first 0.8.2 start. On MySQL or MariaDB, back up the database as
+   before the first 0.8.3 start. On MySQL or MariaDB, back up the database as
    well: schema changes are not transactional.
 
 2. Write a dump of the 0.7.2 realm into the KDC directory with the 0.7.2 image
@@ -1067,8 +1262,8 @@ Podman follows the steps below. Those steps are what the script does.
    `LLDAP_KERB_REALM_NAME` is ignored; set `LLDAP_KERBEROS_OPTIONS__REALM` to
    that realm, including when 0.7.2's `realm_name` in `kerberos_config.toml`
    was not the name the base DN gives. `LLDAP_KEYCLOAK_ADMIN_PASS` is ignored;
-   set `LLDAP_KEYCLOAK_OPTIONS__ADMIN_PASS`. Name the image `aelieth/klldap:0.8.2`
-   to get 0.8.2. 0.8.2's images are not published to a registry: build that image
+   set `LLDAP_KEYCLOAK_OPTIONS__ADMIN_PASS`. Name the image `aelieth/klldap:0.8.3`
+   to get 0.8.3. 0.8.3's images are not published to a registry: build that image
    first ([install.md](install.md)). `aelieth/klldap:latest` is still 0.7.2.
    A configuration that does not set `kerberos_options.enabled` now starts a
    realm; set `enabled = false` to stay without one. Start the image you built.
@@ -1089,8 +1284,8 @@ Podman follows the steps below. Those steps are what the script does.
    written again from its key. Each key keeps the bytes it had in MIT's dump,
    still encrypted in the master key, so a later dump of the database carries
    the same key bytes as MIT's. A dump the master key cannot open is refused,
-   and nothing is moved. What does not carry over: grants in `kadm5.acl` beyond
-   the admin line (name them in `kadmin_acl`), and MIT's logs.
+   and nothing is moved. What does not carry over: grants in `kadm5.acl` beyond the admin line (save them on the Kerberos page's Admin rights tab,
+or name them in `kadmin_acl`), and MIT's logs.
 
    At each start, KLLDAP takes the principal of each user with `kerberosSync`
    as its own, and only KLLDAP changes it from then on. It clears that

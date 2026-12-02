@@ -279,7 +279,8 @@ key_seed = "RanD0m STR1ng"
 ## kadmin listen address and port, on the container's loopback. Use it with docker exec.
 #kadmin_host = "127.0.0.1"
 #kadmin_port = 1749
-## Extra kadmin ACL lines. admin/admin@REALM * is always granted.
+## Extra kadmin ACL lines, read until kadmin rights are saved on the web interface's Kerberos
+## page (Admin rights); from then on the database's are used. admin/admin@REALM * is always granted.
 #kadmin_acl = "/data/kadm5.acl"
 ## What the server goes on serving when the realm does not open at start
 ## (LLDAP_KERBEROS_OPTIONS__ON_REALM_FAILURE).

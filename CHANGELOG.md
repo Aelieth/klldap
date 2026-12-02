@@ -1,5 +1,144 @@
 # Changelog
 
+## [0.8.3] - 2026-12-01
+
+0.8.3 is a pre-release: a Kerberos page for admins in the web interface, upstream
+LLDAP's changes, and work on the second factor's policies. It is not merged to `main`, and its
+images are not published to a registry. Its KDC and kadmin are kerber-rust v1.3.0.
+Its release run was the whole gate on SQLite and PostgreSQL and the PostgreSQL, MySQL and MariaDB
+lanes; the upgrade from the published 0.7.2 image, the checks of a release tarball and of
+published images, and the durability runs of 0.8.1 were not run for it. Further testing and
+verification come before it is promoted.
+
+### Security
+
+- **`resetOwnMfa` takes a required `passwordProof`.** A user resetting their own second factor
+  must have just proved their password: the proof comes from an OPAQUE sign-in finish that asks
+  for it (`mfaResetProof: true`), lives five minutes and is used once, before the code is judged.
+  The web page does this itself; a script must do the same. `/auth/simple/login` gives no such
+  proof. Before, a session and the current code were enough.
+- **A session made without a code no longer refreshes once its user must give one**: after the
+  user enrolls a second factor, or once a policy asks one of a user who has it. The refresh
+  answers 401 with the row `second factor required: sign in again with the code`, and the session
+  ends with its access token, within a day. The mark is a new column,
+  `jwt_refresh_storage.with_code`, added at start with no schema number. Sessions from before the
+  upgrade count as made without a code, so each such user signs in once more. The page that
+  enrolls a factor now ends its session and asks for a sign-in with the new code, and the web
+  interface goes to the sign-in page whenever a refresh is refused.
+- A session whose user still owes a second factor may start a password change for its own user
+  only; for another user it is refused (`mfa enrollment required`).
+- `[smtp_options] reset_request_interval_seconds` (default 300; 0 turns it off): a user's
+  password-reset request sends mail at most once in that time, and never while a reset link of
+  the user's is still open. A request inside the interval answers as one whose mail was sent,
+  stores nothing and sends nothing, and writes at most one log row per user per interval. A mail
+  that cannot be sent still answers 500; it drops its token so the next request sends again, and
+  its row too is written once per interval. A new table, `password_reset_requests`, made at start
+  with no schema number, holds each user's last request.
+
+### Added
+
+- **A Kerberos page in the web interface, for admins**, beside Federation, with three tabs
+  ([docs/kerberos.md](docs/kerberos.md#the-kerberos-page)). *Overview* shows the realm, its state,
+  where the KDC and kadmin listen, the key types and ticket lifetimes, the principals by kind,
+  where the kadmin rights come from and the newest device changes.
+- **Devices.** The Devices tab adds a host or a service (`host/<host name>` or
+  `<service>/<host name>`) with random keys and hands over its keytab once, as a download; it
+  rotates a device's keys, suspends and resumes it, keeps a note with it, and removes it after the
+  name is typed. The keytab is never stored by KLLDAP and cannot be shown again: the way to get
+  another is to rotate. A rotate asks which of two things should happen to tickets issued before
+  it, with neither chosen beforehand: the old key stops at once (for a keytab that may have
+  leaked), or the new keytab also holds the old key, which is removed from the KDC's database
+  after `ticket_lifetime` plus `renew_lifetime`. Either way the new keytab is to be installed at once: until it is, the device
+  cannot read tickets made with its new key. Devices change only on the server that holds the
+  realm, while it is ready. The page changes devices only: users' principals stay with the
+  directory, the realm's own principals and admin names are listed and not changed, and a name
+  that is not a device's is refused with one `access_denied` row. GraphQL: `kerberosOverview`,
+  `kerberosPrincipals`, `kerberosDevice`, `createKerberosDevice`, `rotateKerberosDeviceKeys`,
+  `setKerberosDeviceEnabled`, `setKerberosDeviceNote`, `deleteKerberosDevice`; `kerberosInfo`
+  gains `realm`. A new table, `kerberos_devices`, made at start with no schema number, records
+  what the page issued.
+- **Admin rights.** The Admin rights tab shows who may administer the realm with kadmin (MIT's
+  `kadm5.acl`), each line as a sentence read from the parser kadmind itself uses, and changes it:
+  lines are added, edited, moved and removed, or the text is edited as text. A check marks each
+  error at its line; a save is reviewed as a difference, asks for a tick beside each warning (a
+  line that grants key extraction, a line for everyone, a line that is never reached), and is
+  refused if another admin saved first. **A save takes effect while the realm runs:** at once on
+  the server that holds the realm, and within about 30 seconds when it was saved through another
+  server on the same database. The built-in line `admin/admin@REALM *` stays first and cannot be
+  changed. A box answers "may this principal do this to that one?" from the text on the page.
+  GraphQL: `kerberosAdminRights`, `checkKerberosAdminRights`, `whoMayDoWhat`,
+  `saveKerberosAdminRights`. A new table, `kerberos_admin_rights`, made at start with no schema
+  number, keeps each saved version.
+- Log kinds `computer_create`, `computer_update`, `computer_delete` and `keytab_rotate`, reserved
+  until now, are written for each device change; `kerberos_acl_change` is new, one row a save
+  ([docs/logging.md](docs/logging.md)). A kadmin client's `addprinc`, `delprinc`, `randkey`,
+  `setkey` and `cpw` of a device's name now write the same kinds, with protocol `kadmin`; before,
+  such a change left no row.
+- Two policy items, `mfa-proof-window-seconds` and `mfa-proof-address` (`any-address` or
+  `same-address`), set per OU how long a sign-in with the code opens kinit and whether the kinit
+  must come from the same address ([docs/policies.md](docs/policies.md)). The catalog has nine
+  items. Each catalog item answers `serverWide`, the value the server sets for every user, to
+  those who may read the catalog, and the policies page says when a server-wide key overrides an
+  OU's item.
+- `gate/final-run.sh`, the release's one full test run and its prep check, for those who build
+  KLLDAP ([docs/testing.md](docs/testing.md#the-full-run)).
+
+### Changed
+
+- **Upgrading from 0.8.2**
+  ([install.md](docs/install.md#upgrading-from-klldap-082)): users who must give a second factor
+  sign in once more (see Security);
+  a script that calls `resetOwnMfa` must send a password proof; a Keycloak keytab exported through
+  the API for another host name than `keycloak` should be exported once more, so that its
+  principal is recorded as Keycloak's and cannot be rotated from the Devices tab by mistake.
+- `kerberos_options.mfa_proof_window` and `mfa_proof_same_address` are now optional. Set, each
+  applies to every user and overrides the OUs' new items; unset, each OU decides, with the same
+  defaults as before (ten minutes, any address). An install that sets them behaves as before.
+- `kerberos_options.kadmin_acl` is read only until kadmin rights are saved on the Admin rights
+  tab; from the first save the rights come from the database, and the start says so in its log.
+- After three rereads of the lockout in a row have failed, every door the lockout judges refuses
+  until one succeeds (`policy: unreadable`), the KDC included; a failed reread is tried again
+  about a second later, not 30 seconds later. Before, the doors went on judging from the last
+  good read. The counts held are kept.
+- A server with Kerberos disabled beside the realm's holder now sets the password of a user
+  without `kerberosSync`, and deletes one, in a transaction that reads the sync again; a sync
+  turned on in the meantime refuses the change, as a directory-only server already did.
+- LDAP: an equality filter on a list attribute (such as `sshPublicKey`) answers error 53,
+  *unwillingToPerform*, as LLDAP now does. Before, it matched only an entry whose list held
+  exactly that one value. A presence filter is unchanged.
+- LDAP ADD keeps every value given for a list attribute, and refuses an attribute named twice
+  (*protocolError*), as LLDAP now does. An unknown attribute given several values is skipped with
+  a warning; it used to be refused.
+- An attribute name can no longer be made both a user attribute and a group attribute with
+  different types; the check ignores case and counts aliases. As LLDAP.
+- A fresh database gets primary keys on `memberships` and `metadata`. An existing database is
+  not changed. As LLDAP.
+- GraphQL lists the photo attribute type as `JPEG_PHOTO`, as LLDAP does; `AVATAR` is still
+  accepted as input. [docs/scripting.md](docs/scripting.md) records the differences lldap-cli
+  still meets.
+- `sudoHost` is shown for a member of `lldap_sudohost` whatever the case of the group's name, as
+  for the other built-in groups.
+- `lldap_set_password` holds a code typed at its prompt to the six-digit rule it already applied
+  to `LLDAP_ADMIN_TOTP_CODE`, and `scripts/bootstrap.sh` hands it the password in the environment.
+- Upstream LLDAP's changes up to its commit `99c510a7` are taken where they apply to KLLDAP (the
+  entries above marked "as LLDAP", example configurations, and dependency moves). Not taken: its
+  change of the default bind address to `::` (KLLDAP still binds `0.0.0.0` by default), and its
+  image and CI files, which KLLDAP does not use.
+
+### Fixed
+
+- A user id that needs percent-encoding in a page's address (a space, for one) now opens the
+  user's pages; before, the encoded form was taken as the id.
+
+### Dependencies
+
+- kerber-rust v1.3.0: its ACL can be read line by line, checked with every error at its line,
+  and replaced in a running kadmind, which the Admin rights tab is built on.
+- curve25519-dalek 5.1.0 on kerber-rust's line, for RUSTSEC-2026-0620. The 4.1.3 copy that
+  opaque-ke 4 needs is affected only when built with a nightly compiler; KLLDAP builds on stable,
+  and `deny.toml` records that.
+- quinn-proto 0.11.19 and quinn-udp 0.5.16, for their advisories. strum 0.28.
+
 ## [0.8.2] - 2026-11-26
 
 0.8.2 is a pre-release: the owner's code review of 0.8.1, and its fixes. It is not merged to `main`,

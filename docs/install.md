@@ -3,22 +3,22 @@
 The Kerberos KDC runs inside the `lldap` process. You run the server from an image you build,
 or from the release tarball on a host.
 
-0.8.2 is a pre-release, and its images are not published to a registry. To run it in a
-container, build the image yourself, at the root of a checkout of the `v0.8.2` tag:
+0.8.3 is a pre-release, and its images are not published to a registry. To run it in a
+container, build the image yourself, at the root of a checkout of the `v0.8.3` tag:
 
 ```sh
-docker build --build-arg VERSION=0.8.2 --tag aelieth/klldap:0.8.2 .
+docker build --build-arg VERSION=0.8.3 --tag aelieth/klldap:0.8.3 .
 ```
 
-`VERSION=0.8.2` sets the image's `version` label (`dev` without it), and `aelieth/klldap:0.8.2`
+`VERSION=0.8.3` sets the image's `version` label (`dev` without it), and `aelieth/klldap:0.8.3`
 is the name the examples on this page use. The build fetches its dependencies, kerber-rust
 v1.3.0 among them from GitHub, so it needs the network. The
 `Dockerfile`'s `rootless` target gives the rootless image; name it
-`aelieth/klldap:0.8.2-rootless`. The image builds for amd64 and arm64; the arm64 image is built
+`aelieth/klldap:0.8.3-rootless`. The image builds for amd64 and arm64; the arm64 image is built
 under emulation and is not tested by us. To install without building, use the
 [release tarball](#install-from-the-release-tarball).
 
-KLLDAP 0.8.2 is 64-bit only (x86_64 and arm64); there is no 32-bit or ARMv7 build.
+KLLDAP 0.8.3 is 64-bit only (x86_64 and arm64); there is no 32-bit or ARMv7 build.
 
 **Set a restart policy. If a Kerberos thread dies, or the server gives the
 Kerberos realm up because its writes stopped reaching the database, the process
@@ -38,6 +38,7 @@ a thirty-five-second watch.**
 - [Upgrading from KLLDAP 0.7.2](#upgrading-from-klldap-072)
 - [Upgrading from KLLDAP 0.8.0](#upgrading-from-klldap-080)
 - [Upgrading from KLLDAP 0.8.1](#upgrading-from-klldap-081)
+- [Upgrading from KLLDAP 0.8.2](#upgrading-from-klldap-082)
 
 ### With Docker
 
@@ -49,7 +50,7 @@ still work, and they win when both names are set. A root start repairs ownership
 `/data`, `/app` and the KDC directory, then `gosu` runs the server as that user.
 `tini` is the init. The rootless image starts as user `lldap` and does not change
 ownership; `/data` must already be writable by that user. `--user` on the standard
-image fails, because `gosu` cannot switch user without root. Use `aelieth/klldap:0.8.2-rootless`,
+image fails, because `gosu` cannot switch user without root. Use `aelieth/klldap:0.8.3-rootless`,
 and the compose `user:` field in place of `UID` and `GID`.
 
 The KDC listens on 1088 and kadmin on `127.0.0.1:1749`. Publish the KDC as `88:1088`
@@ -80,7 +81,7 @@ volumes:
 
 services:
   klldap:
-    image: aelieth/klldap:0.8.2
+    image: aelieth/klldap:0.8.3
     container_name: klldap
     restart: unless-stopped
     ports:
@@ -223,7 +224,7 @@ Moving between database backends is in [database_migration.md](database_migratio
 
 ### Upgrading from KLLDAP 0.7.2
 
-Write a dump of the Kerberos realm with the 0.7.2 image before the first 0.8.2 start; 0.8.2
+Write a dump of the Kerberos realm with the 0.7.2 image before the first 0.8.3 start; 0.8.3
 loads it and keeps the MIT files: [kerberos.md](kerberos.md#upgrading-from-072).
 
 At each start, a principal of a directory user without `kerberosSync`, a migrated one
@@ -232,7 +233,7 @@ turn `kerberosSync` on for the user, then change the user's password: the passwo
 what brings kinit back. Or remove the principal with kadmin.
 
 On MySQL and MariaDB schema changes are not transactional (the server commits at each DDL
-statement), so take a backup before the first 0.8.2 start; if a start is interrupted
+statement), so take a backup before the first 0.8.3 start; if a start is interrupted
 mid-migration the next start completes it.
 
 **A 0.7.2 compose file that publishes `88:88` must publish `88:1088`, or the KDC is
@@ -279,3 +280,63 @@ upgrade which you want:
 
 A running server that loses its realm exits, as before. See
 [When the realm cannot open](kerberos.md#when-the-realm-cannot-open).
+
+### Upgrading from KLLDAP 0.8.2
+
+Nothing has to be set before the first start. The database gains its new tables and one new
+column at that start, with no schema number change. Three things are worth knowing before you
+upgrade, and a few more may touch a script or a client.
+
+**Users who must give a second factor sign in once more.** From this release a session made
+without a code no longer refreshes once its user must give one. Sessions from before the upgrade
+count as made without a code, so each user with a factor is asked to sign in again when their
+access token runs out, at most a day after the upgrade. Users without a factor notice nothing.
+
+**A script that resets its own second factor must prove its password.** `resetOwnMfa` now takes a
+required `passwordProof` beside the code. The proof comes from an OPAQUE sign-in: send
+`"mfaResetProof": true` in the body of `/auth/opaque/login/finish`, and the answer carries
+`mfaResetProof`, for a user who has a factor. It is valid for five minutes and used once.
+`/auth/simple/login` gives no such proof. The web page does all this itself. See
+[mfa.md](mfa.md).
+
+**If you exported the Keycloak keytab through the API for a host name other than `keycloak`,
+export it once more.** The web interface's new Kerberos page lists that principal among the
+devices. The export now records it as Keycloak's, so the page will not rotate its keys behind
+Keycloak's back. The Federation page's own **Export keytab** button always used `keycloak`, and
+that principal is recognised without a new export.
+
+Also changed:
+
+- **Password-reset mails are limited per user.** A user's reset request sends mail at most once
+  in `smtp_options.reset_request_interval_seconds` (300 by default), and never while a reset link
+  of the user's is still open. A second request inside that time answers exactly as the first and
+  sends nothing. Tell a helpdesk that asks a user to "request it again" to wait five minutes, or
+  set the option; `0` turns the limit off.
+- **`kerberos_options.kadmin_acl`** is read as before until an admin saves kadmin rights on the
+  Kerberos page's Admin rights tab. From that first save the rights come from the database and
+  the file is no longer read; the start says so in its log. To move to the page, open the tab,
+  which shows the file's lines, and save.
+- **`kerberos_options.mfa_proof_window` and `mfa_proof_same_address`** are now optional. A
+  configuration that sets them behaves as before, for every user. Left unset, each OU's policy
+  may set its own window and address rule (`mfa-proof-window-seconds`, `mfa-proof-address`), with
+  the old defaults where it does not.
+- **LDAP clients.** An equality filter on a list attribute, such as
+  `(sshPublicKey=ssh-ed25519 …)`, now answers error 53 where it used to match only an entry whose
+  list held exactly that one value; a presence filter (`sshPublicKey=*`) is unchanged. An ADD
+  keeps every value given for a list attribute and refuses an attribute named twice.
+- **GraphQL and lldap-cli.** The photo attribute's type is listed as `JPEG_PHOTO`; `AVATAR` is
+  still accepted as input. A script that looks for `AVATAR` in a schema listing must look for
+  `JPEG_PHOTO`.
+- **A session that still owes a second factor** (`always`, not yet enrolled) may set its own
+  user's password and no one else's.
+- **The lockout.** When the server cannot reread the lockout three times in a row, the doors the
+  lockout judges refuse sign-ins until a reread succeeds; before, they went on judging from the
+  last good read.
+
+Kerberos tickets, keytabs and principals carry over untouched.
+
+**Going back to 0.8.2.** The schema number is the same, so a 0.8.2 binary starts on the
+database without complaint. It does not read the new tables, and it skips log rows of the kinds
+it does not know. Refresh tokens it makes carry no mark, so after the next upgrade the users who
+must give a second factor sign in once more, as at the first. Going back is not part of this
+release's tests.

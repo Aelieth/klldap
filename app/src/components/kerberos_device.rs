@@ -467,11 +467,7 @@ impl KerberosDeviceDetails {
                              is installed, people holding a ticket from before are refused until it \
                              runs out (up to {life}) or they sign in again."
                         ))}
-                        {choice("rotate-routine", Rotate::Routine, format!(
-                            "Routine change: the new keytab holds the old key too, so tickets from \
-                             before keep working once it is installed. The old key is removed after \
-                             about {grace}."
-                        ))}
+                        {choice("rotate-routine", Rotate::Routine, routine_words(&grace))}
                         {not_https_warning()}
                       </>
                     },
@@ -504,9 +500,25 @@ impl KerberosDeviceDetails {
     }
 }
 
+/// The routine rotate: the old key leaves the KDC's database after the grace; a keytab keeps it (L4).
+fn routine_words(grace: &str) -> String {
+    format!(
+        "Routine change: the new keytab holds the old key too, so tickets from before keep working \
+         once it is installed. The old key is removed from the KDC's database after about {grace}."
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_the_routine_rotate_says_the_old_key_leaves_the_kdcs_database() {
+        assert!(
+            routine_words("8 days")
+                .ends_with("The old key is removed from the KDC's database after about 8 days.")
+        );
+    }
 
     #[test]
     fn test_the_details_are_read_again_once_a_change_has_answered() {

@@ -214,7 +214,7 @@ version: "3"
 
 services:
   lldap:
-    image: aelieth/klldap:0.8.2
+    image: aelieth/klldap:0.8.3
     volumes:
       - ./bootstrap:/bootstrap
     ports:
@@ -258,7 +258,7 @@ spec:
       restartPolicy: OnFailure
       containers:
         - name: lldap-bootstrap
-          image: aelieth/klldap:0.8.2
+          image: aelieth/klldap:0.8.3
 
           command:
             - /app/bootstrap.sh

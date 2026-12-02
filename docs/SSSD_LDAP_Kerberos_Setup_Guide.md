@@ -254,6 +254,45 @@ filter_groups = root,bin,daemon,sys,adm,disk,mem,kmem,wheel
 - Use a dedicated bind user with minimal privileges (a member of `lldap_strict_readonly`).
 - Consider changing `access_provider` to `ldap` for group-based access control.
 
+### 4.1 The host keytab
+
+`krb5_validate = true` needs a keytab for this host. sssd-krb5(5) describes the option: "Verify
+with the help of krb5_keytab that the TGT obtained has not been spoofed."
+
+Make the host's principal and keytab on KLLDAP's Kerberos page ([kerberos.md](kerberos.md#devices)):
+
+1. Sign in to the web interface as an admin, over HTTPS, and open **Kerberos**, then **Devices**.
+2. **Add device**: kind **Host**, and the host's full name as its clients and the KDC know it
+   (`client1.example.com`). The page shows the name it will make, `host/client1.example.com@EXAMPLE.COM`.
+3. Download the keytab. This is the only time it is offered.
+4. Copy it to the host as `/etc/krb5.keytab`, owned by root with mode 0600, and delete the
+   downloaded copy. This replaces the file: on a host whose keytab already holds other
+   principals (an `nfs/` service beside `host/`, for one), merge the new entries into it with
+   `ktutil` (`rkt` each file, then `wkt`) instead.
+
+   ```bash
+   sudo install -o root -g root -m 0600 client1.example.com.host.keytab /etc/krb5.keytab
+   sudo klist -kt /etc/krb5.keytab
+   ```
+
+5. Set `krb5_validate = true` and restart SSSD.
+
+To change the host's keys later, use **Rotate keys** on the device's page and install the new
+keytab at once. Between the rotate and the install the host cannot read tickets made with its new
+key, so logins that validate fail on that host until the new keytab is in place. Choose **Routine
+change** unless the old keytab may have leaked.
+
+An admin can do the same with kadmin inside the container; the page then shows the device as
+made outside it:
+
+```bash
+docker exec klldap kadmin -k -t /data/kadm5.keytab -p admin/admin \
+  -q 'addprinc -randkey host/client1.example.com'
+docker exec klldap kadmin -k -t /data/kadm5.keytab -p admin/admin \
+  -q 'ktadd -k /data/client1.keytab host/client1.example.com'
+docker cp klldap:/data/client1.keytab . && docker exec klldap rm /data/client1.keytab
+```
+
 ---
 
 ## 5. SELinux Configuration
@@ -440,7 +479,7 @@ curl -v --negotiate -u : http://keycloak.example.com:8080/realms/your-realm/acco
 | `Permission denied` on LDAP connect         | SELinux blocking non-standard port        | Run `semanage port -a -t ldap_port_t -p tcp 3890` |
 | Encryption type error (`AES256`)            | Keytab missing strong encryption types    | Regenerate keytab with `aes256-cts-hmac-sha1-96` |
 | SPNEGO not working in browser               | Wrong hostname or Browser not configured  | Use matching hostname + configure Firefox `trusted-uris` |
-| `krb5_validate = true` breaks login         | No host keytab or incorrect permissions   | Create host keytab or set `krb5_validate = false` |
+| `krb5_validate = true` breaks login         | No host keytab or incorrect permissions   | Create the host keytab ([4.1](#41-the-host-keytab)); after a key rotation, install the new keytab; or set `krb5_validate = false` |
 | User lookup works but authentication fails  | Kerberos misconfiguration, or the user has no principal (`kerberosSync` off, or no password set since) | Verify `krb5.conf` and `krb5_server`; `docker exec klldap kadmin -k -t /data/kadm5.keytab -p admin/admin -q listprincs` |
 | Keytab changes not picked up by Keycloak    | Keycloak cached old path / permissions    | Restart Keycloak after updating keytab |
 | `groups: cannot find name for group ID`     | Group not present in LDAP or caching      | Create matching group in LDAP + clear cache |
@@ -477,7 +516,8 @@ klist
 - Deploy a **host keytab** and enable `krb5_validate = true`.
 - Use dedicated, low-privilege bind accounts.
 - Keep `enumerate = false` for performance.
-- Regularly rotate Kerberos keys and service keytabs.
+- Rotate service keytabs from the Kerberos page's Devices tab, and install each new keytab at
+  once ([kerberos.md](kerberos.md#devices)).
 - Document your custom LDAP port usage clearly.
 - Prefer `access_provider = ldap` over `permit` when possible for better access
   control.
@@ -504,7 +544,7 @@ sssctl domain-status klldap && getent passwd testuser && klist
 ```yaml
 services:
   klldap:
-    image: aelieth/klldap:0.8.2
+    image: aelieth/klldap:0.8.3
     volumes:
       - ./data:/data
       - ./krb5kdc:/var/kerberos/krb5kdc

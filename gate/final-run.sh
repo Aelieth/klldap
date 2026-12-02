@@ -24,8 +24,9 @@
 #             lane as P+P+P (passed per cargo run, each with 0 failed), or `rc0` (exit 0 and no
 #             [FAIL] row). A step without one is refused at prep. A changed count goes in a
 #             revised table file, never in this one during a run.
-# The groups that wait for D and Phil (the 0.7.2 upgrade, the tarball, arm64, the durability
-# runs) are rows to add as kinds of their own once ordered; prep refuses a kind it does not know.
+# 0.8.3's one full run is this base run (Phil 12-01 06:13): the 0.7.2 upgrade, the tarball and
+# image checks and the durability runs are not in it, and their helpers are not rebuilt. Such a
+# step would be a kind of its own; prep refuses a kind it does not know.
 set -uo pipefail
 
 TABLE_BUILTIN='

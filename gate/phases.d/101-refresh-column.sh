@@ -68,7 +68,7 @@ rc_postgres() {
     local i=0
     docker rm -f "$RC_PG" >/dev/null 2>&1 || true
     if ! docker image inspect postgres:16 >/dev/null 2>&1; then
-        p_bad "[RC.postgres] postgres:16 is not present"
+        p_skip "[RC.postgres] postgres:16 is not present"
         return
     fi
     docker run -d --name "$RC_PG" --network "$NET" \
@@ -100,7 +100,7 @@ rc_mysql() {
     local i=0
     docker rm -f "$RC_MY" >/dev/null 2>&1 || true
     if ! docker image inspect "$RC_MY_IMAGE" >/dev/null 2>&1; then
-        p_bad "[RC.mysql] the MySQL image is not present"
+        p_skip "[RC.mysql] the MySQL image is not present: ${RC_MY_IMAGE}"
         return
     fi
     docker run -d --name "$RC_MY" --network "$NET" \

@@ -96,7 +96,7 @@ ar_browser() {
     local out="$D/browser.out"
     mkdir -p "$D/browser"
     if ! docker image inspect "$AR_BROWSER" >/dev/null 2>&1; then
-        p_bad "browser image absent"
+        p_skip "browser image absent: ${AR_BROWSER}"
         return
     fi
     (
@@ -357,9 +357,11 @@ ar_file_down() {
 ar_file_save() {
     local ports http ldap text
     printf '%s\n' '# gate file line' "filecheck@${REALM} i" >"$D/gate-acl"
+    # Outside /data: the entrypoint chowns /data, which a read-only file of another uid stops.
+    chmod 644 "$D/gate-acl"
     if ! ports="$(side_up_kdc "$AR_FILE" "$AR_FVOL" "$AR_FKVOL" \
-        -v "$D/gate-acl:/data/gate-acl:ro" \
-        -e LLDAP_KERBEROS_OPTIONS__KADMIN_ACL=/data/gate-acl \
+        -v "$D/gate-acl:/etc/gate-acl:ro" \
+        -e LLDAP_KERBEROS_OPTIONS__KADMIN_ACL=/etc/gate-acl \
         2>"$D/file-boot.err")"; then
         docker logs "$AR_FILE" >>"$D/file-boot.err" 2>&1 || true
         p_bad "the server with a kadmin_acl file did not become healthy"

@@ -2,8 +2,8 @@ name: Rust
 
 on:
   push:
-    # 0.8.1, 0.8.2 and 0.8.3 are the development lines; drop them when this tree lands on main.
-    branches: [ main, 0.8.1, 0.8.2, 0.8.3 ]
+    # 0.8.1, 0.8.2, 0.8.3 and 0.8.4 are the development lines; drop them when this tree lands on main.
+    branches: [ main, 0.8.1, 0.8.2, 0.8.3, 0.8.4 ]
   pull_request:
     types: [opened, reopened, synchronize]
   workflow_dispatch:

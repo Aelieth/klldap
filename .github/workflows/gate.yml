@@ -21,6 +21,10 @@ concurrency:
   group: gate-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
+# S6: the token reads only, unless a job says otherwise.
+permissions:
+  contents: read
+
 jobs:
   gate:
     name: container gate (${{ matrix.db }})
@@ -31,11 +35,11 @@ jobs:
         db: [sqlite, postgres]
     steps:
       - name: Checkout sources
-        uses: actions/checkout@v6.0.2
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v4
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
       - name: Build the test image
-        uses: docker/build-push-action@v7
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
         with:
           context: .
           file: Dockerfile
@@ -45,7 +49,7 @@ jobs:
           cache-from: type=gha
           cache-to: type=gha,mode=max
       - name: Build the test image with the gate's hooks
-        uses: docker/build-push-action@v7
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
         with:
           context: .
           file: Dockerfile
@@ -60,11 +64,17 @@ jobs:
           cache-to: type=gha,mode=max,scope=kill
       - name: Install gate client tools
         run: sudo apt-get update && sudo apt-get install -y ldap-utils jq
+      - name: Pull the images the gate pins
+        # The same digests as gate/final-run.sh: phases 100 and 101 need them, and the browser
+        # phases run their rows only when the browser image is present.
+        run: |
+          docker pull mysql:9.7@sha256:df90258da46f6e7ff8574ff84f17618aba0765cac749928299c69fd4e7cb8ad8
+          docker pull mcr.microsoft.com/playwright@sha256:766137e2d9caad4744187e53cdc89320ba6f2eb57cff097374020944b44dd0a9
       - name: Run the gate
         run: GATE_DB=${{ matrix.db }} GATE_KILL_IMAGE=klldap-test-kill gate/run-gate.sh
       - name: Upload gate results
         if: failure()
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: gate-results-${{ matrix.db }}
           path: gate/results/

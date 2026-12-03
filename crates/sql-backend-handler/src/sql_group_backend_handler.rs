@@ -1,6 +1,6 @@
 use crate::sql_backend_handler::{
     SqlBackendHandler, attribute_value_to_db_bytes, bool_to_expr, describe_changes,
-    get_repeated_filter, is_backend_writable_readonly_attribute,
+    get_repeated_filter, is_backend_writable_readonly_attribute, like, lower_value_text,
 };
 use async_trait::async_trait;
 use lldap_domain::{
@@ -24,9 +24,10 @@ use lldap_domain_model::{
     error::{DomainError, Result},
     model::{self, GroupColumn, MembershipColumn, codec},
 };
+use sea_orm::DbBackend;
 use sea_orm::{
-    ActiveModelTrait, ColumnTrait, DatabaseTransaction, EntityTrait, PaginatorTrait, QueryFilter,
-    QueryOrder, QuerySelect, QueryTrait, Set, TransactionTrait,
+    ActiveModelTrait, ColumnTrait, ConnectionTrait, DatabaseTransaction, EntityTrait,
+    PaginatorTrait, QueryFilter, QueryOrder, QuerySelect, QueryTrait, Set, TransactionTrait,
     sea_query::{Alias, Cond, Expr, Func, IntoCondition, OnConflict, SimpleExpr},
 };
 use tracing::instrument;
@@ -48,34 +49,40 @@ fn attribute_condition(name: AttributeName, value: Option<&AttributeValue>) -> C
     .into_condition()
 }
 
-fn attribute_substring_condition(name: AttributeName, filter: &SubStringFilter) -> Cond {
-    let like_pattern = filter.to_sql_filter();
+fn attribute_substring_condition(
+    name: AttributeName,
+    filter: &SubStringFilter,
+    backend: DbBackend,
+) -> Cond {
     Expr::in_subquery(
         Expr::col(GroupColumn::GroupId.as_column_ref()),
         model::GroupAttributes::find()
             .select_only()
             .column(model::GroupAttributesColumn::GroupId)
             .filter(model::GroupAttributesColumn::AttributeName.eq(name.clone()))
-            .filter(
-                SimpleExpr::FunctionCall(Func::lower(Expr::col(
-                    model::GroupAttributesColumn::Value,
-                )))
-                .like(like_pattern),
-            )
+            .filter(like(
+                lower_value_text(model::GroupAttributesColumn::Value, backend),
+                filter,
+                backend,
+            ))
             .into_query(),
     )
     .into_condition()
 }
 
-fn get_group_filter_expr(filter: GroupRequestFilter) -> Cond {
+fn get_group_filter_expr(filter: GroupRequestFilter, backend: DbBackend) -> Cond {
     use GroupRequestFilter::*;
     let group_table = Alias::new("groups");
     match filter {
         True => bool_to_expr(true),
         False => bool_to_expr(false),
-        And(fs) => get_repeated_filter(fs, Cond::all(), true, get_group_filter_expr),
-        Or(fs) => get_repeated_filter(fs, Cond::any(), false, get_group_filter_expr),
-        Not(f) => get_group_filter_expr(*f).not(),
+        And(fs) => {
+            get_repeated_filter(fs, Cond::all(), true, |f| get_group_filter_expr(f, backend))
+        }
+        Or(fs) => get_repeated_filter(fs, Cond::any(), false, |f| {
+            get_group_filter_expr(f, backend)
+        }),
+        Not(f) => get_group_filter_expr(*f, backend).not(),
         DisplayName(name) => GroupColumn::LowercaseDisplayName
             .eq(name.as_str().to_lowercase())
             .into_condition(),
@@ -90,12 +97,11 @@ fn get_group_filter_expr(filter: GroupRequestFilter) -> Cond {
                     .into_query(),
             )
             .into_condition(),
-        DisplayNameSubString(filter) => SimpleExpr::FunctionCall(Func::lower(Expr::col((
-            group_table,
-            GroupColumn::LowercaseDisplayName,
-        ))))
-        .like(filter.to_sql_filter())
-        .into_condition(),
+        DisplayNameSubString(filter) => like(
+            Func::lower(Expr::col((group_table, GroupColumn::LowercaseDisplayName))).into(),
+            &filter,
+            backend,
+        ),
         AttributeEquality(name, value) => attribute_condition(name, Some(&value)),
         CustomAttributePresent(name) => attribute_condition(name, None),
 
@@ -139,27 +145,7 @@ fn get_group_filter_expr(filter: GroupRequestFilter) -> Cond {
                 }
             }
         }
-        AttributeGreaterOrEqual(name, value) => Expr::in_subquery(
-            Expr::col(GroupColumn::GroupId.as_column_ref()),
-            model::GroupAttributes::find()
-                .select_only()
-                .column(model::GroupAttributesColumn::GroupId)
-                .filter(model::GroupAttributesColumn::AttributeName.eq(name))
-                .filter(model::GroupAttributesColumn::Value.gte(value))
-                .into_query(),
-        )
-        .into_condition(),
-        AttributeLessOrEqual(name, value) => Expr::in_subquery(
-            Expr::col(GroupColumn::GroupId.as_column_ref()),
-            model::GroupAttributes::find()
-                .select_only()
-                .column(model::GroupAttributesColumn::GroupId)
-                .filter(model::GroupAttributesColumn::AttributeName.eq(name))
-                .filter(model::GroupAttributesColumn::Value.lte(value))
-                .into_query(),
-        )
-        .into_condition(),
-        AttributeSubString(name, filter) => attribute_substring_condition(name, &filter),
+        AttributeSubString(name, filter) => attribute_substring_condition(name, &filter, backend),
     }
 }
 
@@ -167,6 +153,7 @@ fn get_group_filter_expr(filter: GroupRequestFilter) -> Cond {
 impl GroupListerBackendHandler for SqlBackendHandler {
     #[instrument(skip(self), level = "debug", ret, err)]
     async fn list_groups(&self, filters: Option<GroupRequestFilter>) -> Result<Vec<Group>> {
+        let backend = self.sql_pool.get_database_backend();
         let filters = filters
             .map(|f| {
                 GroupColumn::GroupId
@@ -175,7 +162,7 @@ impl GroupListerBackendHandler for SqlBackendHandler {
                             .find_also_linked(model::memberships::GroupToUser)
                             .select_only()
                             .column(GroupColumn::GroupId)
-                            .filter(get_group_filter_expr(f))
+                            .filter(get_group_filter_expr(f, backend))
                             .into_query(),
                     )
                     .into_condition()

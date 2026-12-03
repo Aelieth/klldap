@@ -63,7 +63,8 @@ pub(super) async fn create_ou<Handler: FullHandler + OpaqueHandler>(
         .get_admin_handler()
         .ok_or_else(field_error_callback(&span, "Unauthorized OU creation"))?;
     let name_lower = name.trim().to_lowercase();
-    if name_lower.is_empty() || ["all", "people", "groups"].contains(&name_lower.as_str()) {
+    let reserved = ["all", "people", "groups", "sudoers"];
+    if name_lower.is_empty() || reserved.contains(&name_lower.as_str()) {
         return Err("Invalid OU name (cannot be empty or built-in)".into());
     }
     let (primary, secondary) = match name.split_once('\\') {

@@ -722,6 +722,7 @@ async fn set_up_server(
             }
         }
     };
+    warn_of_a_sudoers_ou(&backend_handler).await;
     let server_builder = ldap_server::build_ldap_server(
         &config,
         backend_handler.clone(),
@@ -819,6 +820,17 @@ enum Ended {
     Served(Result<()>),
     Died(String),
     Lost,
+}
+
+/// An admin's own OU named sudoers wins: the sudo rules are not served under it (plan-084 4.2).
+async fn warn_of_a_sudoers_ou<H: lldap_domain_handlers::handler::SystemConfigBackendHandler>(
+    handler: &H,
+) {
+    let sudoers = lldap_ldap::SUDOERS_OU;
+    let ous = handler.get_allowed_ous().await.unwrap_or_default();
+    if ous.iter().any(|ou| ou.eq_ignore_ascii_case(sudoers)) {
+        warn!("An OU named {sudoers} exists, so the sudo rules are not served under ou={sudoers}");
+    }
 }
 
 fn loopback(host: &str) -> String {

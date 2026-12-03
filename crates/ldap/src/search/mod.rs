@@ -1,9 +1,11 @@
+mod date;
 pub mod filters;
 pub mod handler;
 pub mod results;
 pub mod root_dse;
 pub mod scope;
 pub mod subschema;
+pub mod sudo;
 
 pub use handler::do_search;
 pub(crate) use handler::get_user_list;

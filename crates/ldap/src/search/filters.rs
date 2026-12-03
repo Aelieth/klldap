@@ -10,14 +10,73 @@ use crate::{
     },
     schema::{GroupFieldType, UserFieldType},
 };
+use chrono::{Duration, NaiveDateTime};
 use ldap3_proto::LdapFilter;
 use lldap_domain::{
     deserialize::deserialize_attribute_value,
     types::{AttributeName, AttributeType, GroupId, UserId, Uuid},
 };
 use lldap_domain_handlers::handler::{GroupRequestFilter, UserRequestFilter};
+use lldap_domain_model::model::UserColumn;
 use lldap_schema::PublicSchema;
 use tracing::{debug, warn};
+
+/// A list is stored as one JSON text: a substring cannot be matched per value (Addendum S).
+fn list_substring_refused(field: &AttributeName) -> LdapError {
+    LdapError {
+        code: ldap3_proto::LdapResultCode::UnwillingToPerform,
+        message: format!("Substring filter on list attribute \"{field}\" is not supported"),
+    }
+}
+
+fn is_date_column(column: &UserColumn) -> bool {
+    matches!(
+        column,
+        UserColumn::CreationDate | UserColumn::ModifiedDate | UserColumn::PasswordModifiedDate
+    )
+}
+
+/// A date filter's operand, as UTC with its precision; else 53 naming the forms taken.
+fn date_operand(field: &AttributeName, value: &str) -> LdapResult<(NaiveDateTime, Duration)> {
+    super::date::parse_date_operand(value).ok_or_else(|| LdapError {
+        code: ldap3_proto::LdapResultCode::UnwillingToPerform,
+        message: format!(
+            "Invalid date in a filter on {field}: give Generalized Time (20261202193854Z) \
+             or RFC 3339 (2026-12-02T19:38:54Z)"
+        ),
+    })
+}
+
+/// Equality on a date is never finer than a microsecond, which the engines bind (Addendum R): the
+/// lower bound is cut to it, and the span is the operand's own or one microsecond.
+fn at_least_a_microsecond((lo, span): (NaiveDateTime, Duration)) -> (NaiveDateTime, Duration) {
+    let lo = chrono::SubsecRound::trunc_subsecs(lo, 6);
+    (lo, span.max(Duration::microseconds(1)))
+}
+
+/// Equality on a date: the span the operand names, [lo, lo + span).
+fn user_date_range(column: UserColumn, (lo, span): (NaiveDateTime, Duration)) -> UserRequestFilter {
+    let above = UserRequestFilter::GreaterOrEqual(column, lo + span);
+    UserRequestFilter::And(vec![
+        UserRequestFilter::GreaterOrEqual(column, lo),
+        UserRequestFilter::Not(Box::new(above)),
+    ])
+}
+
+fn group_date_range(column: String, (lo, span): (NaiveDateTime, Duration)) -> GroupRequestFilter {
+    let above = GroupRequestFilter::GreaterOrEqual(column.clone(), lo + span);
+    GroupRequestFilter::And(vec![
+        GroupRequestFilter::GreaterOrEqual(column, lo),
+        GroupRequestFilter::Not(Box::new(above)),
+    ])
+}
+
+fn group_date_column(schema: &PublicSchema, field: &AttributeName) -> String {
+    schema
+        .resolve_group_canonical_name(field.as_str())
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| field.as_str().to_string())
+}
 
 fn is_object_class(value: &str, classes: &[Vec<u8>]) -> bool {
     classes
@@ -152,6 +211,10 @@ pub fn convert_user_filter(
                         value_lc,
                     ))
                 }
+                UserFieldType::PrimaryField(column) if is_date_column(&column) => {
+                    let span = at_least_a_microsecond(date_operand(&field, value)?);
+                    Ok(user_date_range(column, span))
+                }
                 UserFieldType::PrimaryField(field) => {
                     Ok(UserRequestFilter::Equality(field, value_lc))
                 }
@@ -213,11 +276,11 @@ pub fn convert_user_filter(
                             | lldap_domain_model::model::UserColumn::PasswordModifiedDate
                     ) =>
                 {
-                    Ok(UserRequestFilter::GreaterOrEqual(f, value.to_string()))
+                    Ok(UserRequestFilter::GreaterOrEqual(
+                        f,
+                        date_operand(&field, value)?.0,
+                    ))
                 }
-                UserFieldType::Attribute(name, AttributeType::DateTime, _) => Ok(
-                    UserRequestFilter::AttributeGreaterOrEqual(name, value.to_string()),
-                ),
                 _ => Err(LdapError {
                     code: ldap3_proto::LdapResultCode::UnwillingToPerform,
                     message: format!("GreaterOrEqual not supported on this attribute: {}", field),
@@ -235,11 +298,11 @@ pub fn convert_user_filter(
                             | lldap_domain_model::model::UserColumn::PasswordModifiedDate
                     ) =>
                 {
-                    Ok(UserRequestFilter::LessOrEqual(f, value.to_string()))
+                    Ok(UserRequestFilter::LessOrEqual(
+                        f,
+                        date_operand(&field, value)?.0,
+                    ))
                 }
-                UserFieldType::Attribute(name, AttributeType::DateTime, _) => Ok(
-                    UserRequestFilter::AttributeLessOrEqual(name, value.to_string()),
-                ),
                 _ => Err(LdapError {
                     code: ldap3_proto::LdapResultCode::UnwillingToPerform,
                     message: format!("LessOrEqual not supported on this attribute: {}", field),
@@ -274,7 +337,10 @@ pub fn convert_user_filter(
                 UserFieldType::PrimaryField(lldap_domain_model::model::UserColumn::UserId) => Ok(
                     UserRequestFilter::UserIdSubString(substring_filter.clone().into()),
                 ),
-                UserFieldType::Attribute(name, lldap_schema::AttributeType::String, _) => Ok(
+                UserFieldType::Attribute(_, lldap_schema::AttributeType::String, true) => {
+                    Err(list_substring_refused(&field))
+                }
+                UserFieldType::Attribute(name, lldap_schema::AttributeType::String, false) => Ok(
                     UserRequestFilter::AttributeSubString(name, substring_filter.clone().into()),
                 ),
                 UserFieldType::Attribute(_, _, _) => Err(LdapError {
@@ -430,14 +496,11 @@ pub fn convert_group_filter(
                 GroupFieldType::Attribute(field, typ, is_list) => {
                     get_group_attribute_equality_filter(&field, typ, is_list, value)
                 }
-                GroupFieldType::CreationDate => Err(LdapError {
-                    code: ldap3_proto::LdapResultCode::UnwillingToPerform,
-                    message: "Creation date filter for groups not supported".to_owned(),
-                }),
-                GroupFieldType::ModifiedDate => Err(LdapError {
-                    code: ldap3_proto::LdapResultCode::UnwillingToPerform,
-                    message: "Modified date filter for groups not supported".to_owned(),
-                }),
+                GroupFieldType::CreationDate | GroupFieldType::ModifiedDate => {
+                    let column = group_date_column(schema, &field);
+                    let span = at_least_a_microsecond(date_operand(&field, value)?);
+                    Ok(group_date_range(column, span))
+                }
             }
         }
         LdapFilter::GreaterOrEqual(field, value) => {
@@ -445,18 +508,10 @@ pub fn convert_group_filter(
             match crate::schema::get_schema_manager().map_group_field(&field, schema) {
                 GroupFieldType::CreationDate | GroupFieldType::ModifiedDate => {
                     // Aliases (createTimestamp, creation_date, ...) resolve to the canonical name.
-                    let canonical = schema
-                        .resolve_group_canonical_name(field.as_str())
-                        .map(|s| s.to_string())
-                        .unwrap_or_else(|| field.as_str().to_string());
-                    Ok(GroupRequestFilter::GreaterOrEqual(
-                        canonical,
-                        value.to_string(),
-                    ))
+                    let canonical = group_date_column(schema, &field);
+                    let (at, _) = date_operand(&field, value)?;
+                    Ok(GroupRequestFilter::GreaterOrEqual(canonical, at))
                 }
-                GroupFieldType::Attribute(name, AttributeType::DateTime, _) => Ok(
-                    GroupRequestFilter::AttributeGreaterOrEqual(name, value.to_string()),
-                ),
                 _ => Err(LdapError {
                     code: ldap3_proto::LdapResultCode::UnwillingToPerform,
                     message: format!(
@@ -470,18 +525,10 @@ pub fn convert_group_filter(
             let field = AttributeName::from(field.as_str());
             match crate::schema::get_schema_manager().map_group_field(&field, schema) {
                 GroupFieldType::CreationDate | GroupFieldType::ModifiedDate => {
-                    let canonical = schema
-                        .resolve_group_canonical_name(field.as_str())
-                        .map(|s| s.to_string())
-                        .unwrap_or_else(|| field.as_str().to_string());
-                    Ok(GroupRequestFilter::LessOrEqual(
-                        canonical,
-                        value.to_string(),
-                    ))
+                    let canonical = group_date_column(schema, &field);
+                    let (at, _) = date_operand(&field, value)?;
+                    Ok(GroupRequestFilter::LessOrEqual(canonical, at))
                 }
-                GroupFieldType::Attribute(name, AttributeType::DateTime, _) => Ok(
-                    GroupRequestFilter::AttributeLessOrEqual(name, value.to_string()),
-                ),
                 _ => Err(LdapError {
                     code: ldap3_proto::LdapResultCode::UnwillingToPerform,
                     message: format!(
@@ -550,7 +597,10 @@ pub fn convert_group_filter(
                 GroupFieldType::DisplayName => Ok(GroupRequestFilter::DisplayNameSubString(
                     substring_filter.clone().into(),
                 )),
-                GroupFieldType::Attribute(name, AttributeType::String, _) => Ok(
+                GroupFieldType::Attribute(_, AttributeType::String, true) => {
+                    Err(list_substring_refused(&field))
+                }
+                GroupFieldType::Attribute(name, AttributeType::String, false) => Ok(
                     GroupRequestFilter::AttributeSubString(name, substring_filter.clone().into()),
                 ),
                 GroupFieldType::NoMatch => Ok(GroupRequestFilter::False),
@@ -616,6 +666,77 @@ mod tests {
         convert_group_filter(&info(), &filter, &PublicSchema::get()).unwrap()
     }
 
+    // 4.1: a date operand reaches SQL as a date-time; equality is the span of its precision.
+    #[test]
+    fn test_a_date_filter_is_a_date_time_and_its_equality_the_span_it_names() {
+        let at = |s: &str| NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M:%S%.f").unwrap();
+        let schema = PublicSchema::get();
+        let user = |f: LdapFilter| convert_user_filter(&info(), &f, &schema).map_err(|e| e.code);
+        let group = |f: LdapFilter| convert_group_filter(&info(), &f, &schema).map_err(|e| e.code);
+        let eq = |n: &str, v: &str| LdapFilter::Equality(n.to_owned(), v.to_owned());
+        let ge = |n: &str, v: &str| LdapFilter::GreaterOrEqual(n.to_owned(), v.to_owned());
+        let le = |n: &str, v: &str| LdapFilter::LessOrEqual(n.to_owned(), v.to_owned());
+        let (lo, hi) = (at("2026-12-02 19:38:54"), at("2026-12-02 19:38:55"));
+        let user_span = UserRequestFilter::And(vec![
+            UserRequestFilter::GreaterOrEqual(UserColumn::ModifiedDate, lo),
+            UserRequestFilter::Not(Box::new(UserRequestFilter::GreaterOrEqual(
+                UserColumn::ModifiedDate,
+                hi,
+            ))),
+        ]);
+        let group_span = GroupRequestFilter::And(vec![
+            GroupRequestFilter::GreaterOrEqual("modifieddate".to_owned(), lo),
+            GroupRequestFilter::Not(Box::new(GroupRequestFilter::GreaterOrEqual(
+                "modifieddate".to_owned(),
+                hi,
+            ))),
+        ]);
+        let fraction = at("2026-12-02 19:38:54.5");
+        let refused = Err(LdapResultCode::UnwillingToPerform);
+        assert_eq!(
+            user(eq("modifyTimestamp", "20261202193854Z")),
+            Ok(user_span)
+        );
+        // Our own nine digits sent back match that microsecond (Addendum R).
+        let micro = UserRequestFilter::And(vec![
+            UserRequestFilter::GreaterOrEqual(
+                UserColumn::ModifiedDate,
+                at("2026-12-02 19:38:54.123456"),
+            ),
+            UserRequestFilter::Not(Box::new(UserRequestFilter::GreaterOrEqual(
+                UserColumn::ModifiedDate,
+                at("2026-12-02 19:38:54.123457"),
+            ))),
+        ]);
+        assert_eq!(
+            user(eq("modifyTimestamp", "20261202193854.123456789Z")),
+            Ok(micro)
+        );
+        assert_eq!(
+            user(ge("createTimestamp", "20261202193854.5Z")),
+            Ok(UserRequestFilter::GreaterOrEqual(
+                UserColumn::CreationDate,
+                fraction
+            ))
+        );
+        assert_eq!(
+            user(le("pwdChangedTime", "2026-12-02T20:38:54+01:00")),
+            Ok(UserRequestFilter::LessOrEqual(
+                UserColumn::PasswordModifiedDate,
+                lo
+            ))
+        );
+        assert_eq!(
+            group(eq("modifyTimestamp", "20261202193854Z")),
+            Ok(group_span)
+        );
+        assert_eq!(user(ge("modifyTimestamp", "yesterday")), refused.clone());
+        assert_eq!(
+            group(le("createTimestamp", "yesterday")).map(drop),
+            refused.map(drop)
+        );
+    }
+
     fn substring(name: &str, any: &str) -> LdapFilter {
         LdapFilter::Substring(
             name.to_string(),
@@ -647,12 +768,10 @@ mod tests {
                 "{name}"
             );
         }
+        // 4.1: equality on a date is the span its operand names.
         for name in ["creationdate", "createTimestamp", "modifieddate"] {
             assert!(
-                matches!(
-                    user_eq(name, "20200101000000Z"),
-                    UserRequestFilter::Equality(_, _)
-                ),
+                matches!(user_eq(name, "20200101000000Z"), UserRequestFilter::And(_)),
                 "{name}"
             );
         }
@@ -811,5 +930,21 @@ mod tests {
             convert_group_filter(&info(), &substring("nope", "x"), &schema).unwrap(),
             GroupRequestFilter::False
         );
+    }
+
+    // Addendum S: a substring on a list attribute is refused, as equality on one is.
+    #[test]
+    fn test_a_substring_on_a_list_attribute_is_refused() {
+        let filter = LdapFilter::Substring(
+            "sshPublicKey".to_owned(),
+            LdapSubstringFilter {
+                initial: Some("ssh-".to_owned()),
+                any: vec![],
+                final_: None,
+            },
+        );
+        let got = convert_user_filter(&info(), &filter, &PublicSchema::get())
+            .map_err(|e| (e.code, e.message.contains("list attribute")));
+        assert_eq!(got, Err((LdapResultCode::UnwillingToPerform, true)));
     }
 }

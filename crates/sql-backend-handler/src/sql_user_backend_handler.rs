@@ -1,6 +1,6 @@
 use crate::sql_backend_handler::{
     SqlBackendHandler, attribute_value_to_db_bytes, bool_to_expr, describe_changes,
-    get_repeated_filter, is_backend_writable_readonly_attribute,
+    get_repeated_filter, is_backend_writable_readonly_attribute, like, lower_value_text,
 };
 use crate::sql_delete_marks::mark_deleted;
 use crate::sql_kerberos_committer::synced_on;
@@ -36,6 +36,7 @@ use lldap_domain_model::{
     model::{self, GroupColumn, UserColumn, codec, system_config},
 };
 use lldap_schema::{KERBEROS_SYNC, PublicSchema};
+use sea_orm::DbBackend;
 use sea_orm::{
     ActiveModelTrait, ActiveValue, ColumnTrait, ConnectionTrait, DatabaseTransaction, EntityTrait,
     ModelTrait, PaginatorTrait, QueryFilter, QueryOrder, QuerySelect, QueryTrait, Set,
@@ -64,20 +65,22 @@ fn attribute_condition(name: AttributeName, value: Option<&AttributeValue>) -> C
     .into_condition()
 }
 
-fn attribute_substring_condition(name: AttributeName, filter: &SubStringFilter) -> Cond {
-    let like_pattern = filter.to_sql_filter();
+fn attribute_substring_condition(
+    name: AttributeName,
+    filter: &SubStringFilter,
+    backend: DbBackend,
+) -> Cond {
     Expr::in_subquery(
         Expr::col(UserColumn::UserId.as_column_ref()),
         model::UserAttributes::find()
             .select_only()
             .column(model::UserAttributesColumn::UserId)
             .filter(model::UserAttributesColumn::AttributeName.eq(name.clone()))
-            .filter(
-                SimpleExpr::FunctionCall(Func::lower(Expr::col(
-                    model::UserAttributesColumn::Value,
-                )))
-                .like(like_pattern),
-            )
+            .filter(like(
+                lower_value_text(model::UserAttributesColumn::Value, backend),
+                filter,
+                backend,
+            ))
             .into_query(),
     )
     .into_condition()
@@ -96,15 +99,15 @@ fn user_id_subcondition(filter: Cond) -> Cond {
     .into_condition()
 }
 
-fn get_user_filter_expr(filter: UserRequestFilter) -> Cond {
+fn get_user_filter_expr(filter: UserRequestFilter, backend: DbBackend) -> Cond {
     use UserRequestFilter::*;
     let group_table = Alias::new("r1");
     match filter {
         True => bool_to_expr(true),
         False => bool_to_expr(false),
-        And(fs) => get_repeated_filter(fs, Cond::all(), true, get_user_filter_expr),
-        Or(fs) => get_repeated_filter(fs, Cond::any(), false, get_user_filter_expr),
-        Not(f) => get_user_filter_expr(*f).not(),
+        And(fs) => get_repeated_filter(fs, Cond::all(), true, |f| get_user_filter_expr(f, backend)),
+        Or(fs) => get_repeated_filter(fs, Cond::any(), false, |f| get_user_filter_expr(f, backend)),
+        Not(f) => get_user_filter_expr(*f, backend).not(),
         UserId(user_id) => ColumnTrait::eq(&UserColumn::UserId, user_id).into_condition(),
         Equality(column, value) => {
             if column == UserColumn::UserId {
@@ -132,14 +135,16 @@ fn get_user_filter_expr(filter: UserRequestFilter) -> Cond {
                 .eq(group_id)
                 .into_condition(),
         ),
-        UserIdSubString(filter) => UserColumn::UserId
-            .like(filter.to_sql_filter())
-            .into_condition(),
-        SubString(col, filter) => {
-            SimpleExpr::FunctionCall(Func::lower(Expr::col(col.as_column_ref())))
-                .like(filter.to_sql_filter())
-                .into_condition()
-        }
+        UserIdSubString(filter) => like(
+            Expr::col(UserColumn::UserId.as_column_ref()).into(),
+            &filter,
+            backend,
+        ),
+        SubString(col, filter) => like(
+            Func::lower(Expr::col(col.as_column_ref())).into(),
+            &filter,
+            backend,
+        ),
         CustomAttributePresent(name) => attribute_condition(name, None),
 
         GreaterOrEqual(column, value) => match column {
@@ -154,27 +159,7 @@ fn get_user_filter_expr(filter: UserRequestFilter) -> Cond {
             | UserColumn::PasswordModifiedDate => ColumnTrait::lte(&column, value).into_condition(),
             _ => panic!("LessOrEqual only supported on date columns"),
         },
-        AttributeGreaterOrEqual(name, value) => Expr::in_subquery(
-            Expr::col(GroupColumn::GroupId.as_column_ref()),
-            model::GroupAttributes::find()
-                .select_only()
-                .column(model::GroupAttributesColumn::GroupId)
-                .filter(model::GroupAttributesColumn::AttributeName.eq(name))
-                .filter(model::GroupAttributesColumn::Value.gte(value))
-                .into_query(),
-        )
-        .into_condition(),
-        AttributeLessOrEqual(name, value) => Expr::in_subquery(
-            Expr::col(GroupColumn::GroupId.as_column_ref()),
-            model::GroupAttributes::find()
-                .select_only()
-                .column(model::GroupAttributesColumn::GroupId)
-                .filter(model::GroupAttributesColumn::AttributeName.eq(name))
-                .filter(model::GroupAttributesColumn::Value.lte(value))
-                .into_query(),
-        )
-        .into_condition(),
-        AttributeSubString(name, filter) => attribute_substring_condition(name, &filter),
+        AttributeSubString(name, filter) => attribute_substring_condition(name, &filter, backend),
     }
 }
 
@@ -199,7 +184,7 @@ impl UserListerBackendHandler for SqlBackendHandler {
         _get_groups: bool,
     ) -> Result<Vec<UserAndGroups>> {
         let filters = filters
-            .map(get_user_filter_expr)
+            .map(|f| get_user_filter_expr(f, self.sql_pool.get_database_backend()))
             .unwrap_or_else(|| SimpleExpr::Value(true.into()).into_condition());
 
         let mut users: Vec<_> = model::User::find()

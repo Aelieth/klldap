@@ -5,6 +5,8 @@ use uuid::Uuid;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SearchScope {
     Root,
+    SudoContainer,
+    SudoRule,
     Container,
     LeafUser,
     LeafGroup,
@@ -24,6 +26,10 @@ pub fn get_search_scope(
 
     if dn_parts == base_dn {
         return SearchScope::Root;
+    }
+
+    if let Some(sudo) = sudo_scope(base_dn, dn_parts, allowed_ous) {
+        return sudo;
     }
 
     if matches!(
@@ -55,6 +61,29 @@ pub fn get_search_scope(
     }
 
     SearchScope::Unknown
+}
+
+/// `ou=sudoers` and a rule under it (plan-084 4.2), unless an admin's own OU has that name.
+fn sudo_scope(
+    base_dn: &[(String, String)],
+    dn_parts: &[(String, String)],
+    allowed_ous: &[String],
+) -> Option<SearchScope> {
+    let sudoers = crate::search::sudo::SUDOERS_OU;
+    if allowed_ous
+        .iter()
+        .any(|ou| ou.eq_ignore_ascii_case(sudoers))
+    {
+        return None;
+    }
+    let is = |(k, v): &(String, String), key: &str| k.eq_ignore_ascii_case(key) && !v.is_empty();
+    let container =
+        |(k, v): &(String, String)| k.eq_ignore_ascii_case("ou") && v.eq_ignore_ascii_case(sudoers);
+    match dn_parts.len().checked_sub(base_dn.len())? {
+        1 if container(&dn_parts[0]) => Some(SearchScope::SudoContainer),
+        2 if container(&dn_parts[1]) && is(&dn_parts[0], "cn") => Some(SearchScope::SudoRule),
+        _ => None,
+    }
 }
 
 pub fn make_ou_entry(

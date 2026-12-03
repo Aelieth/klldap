@@ -4,12 +4,16 @@ use itertools::Itertools;
 use lldap_auth::opaque::server::ServerSetup;
 use lldap_domain::types::{Attribute, AttributeName, AttributeValue, UserId};
 use lldap_domain_handlers::enforcement::{self, PolicyCache};
+use lldap_domain_handlers::handler::SubStringFilter;
 use lldap_domain_handlers::kdc_proof::ProofSettings;
 use lldap_domain_handlers::lockout::{Lockout, lockout};
 use lldap_domain_handlers::mfa::MfaPolicy;
 use lldap_opaque_handler::StretchGate;
 use lldap_schema::PublicSchema;
-use sea_orm::sea_query::{Cond, IntoCondition, SimpleExpr};
+use sea_orm::DbBackend;
+use sea_orm::sea_query::{
+    Alias, Cond, Expr, Func, IntoColumnRef, IntoCondition, LikeExpr, SimpleExpr,
+};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use tracing::warn;
@@ -18,11 +22,35 @@ pub(crate) fn bool_to_expr(b: bool) -> Cond {
     SimpleExpr::Value(b.into()).into_condition()
 }
 
+/// A substring filter's LIKE on an expression lower-cased for this engine (Addendum S).
+pub(crate) fn like(expr: SimpleExpr, filter: &SubStringFilter, backend: DbBackend) -> Cond {
+    let pattern = filter.to_sql_filter(backend != DbBackend::Sqlite);
+    expr.like(LikeExpr::new(pattern).escape('\\'))
+        .into_condition()
+}
+
+/// An attribute's stored value (a blob) as text, lower-cased as the engine lower-cases.
+pub(crate) fn lower_value_text(column: impl IntoColumnRef, backend: DbBackend) -> SimpleExpr {
+    let value = Expr::col(column);
+    match backend {
+        DbBackend::Postgres => {
+            let text = Func::cust(Alias::new("convert_from"))
+                .arg(value)
+                .arg("UTF8");
+            Func::lower(text).into()
+        }
+        DbBackend::MySql => {
+            Expr::cust_with_expr("LOWER(CONVERT(? USING utf8mb4) COLLATE utf8mb4_bin)", value)
+        }
+        DbBackend::Sqlite => Func::lower(value.cast_as(Alias::new("TEXT"))).into(),
+    }
+}
+
 pub(crate) fn get_repeated_filter<F>(
     fs: Vec<F>,
     condition: Cond,
     default_value: bool,
-    to_expr: fn(F) -> Cond,
+    to_expr: impl Fn(F) -> Cond,
 ) -> Cond {
     if fs.is_empty() {
         bool_to_expr(default_value)
@@ -327,5 +355,57 @@ pub mod tests {
             let user = handler.get_user_details(&user_name).await.unwrap();
             assert_eq!(user.user_id, user_name);
         }
+    }
+
+    // Addendum S: the text each engine is given for an attribute substring.
+    #[test]
+    fn test_an_attribute_substring_is_text_on_each_engine() {
+        use sea_orm::sea_query::{
+            MysqlQueryBuilder, PostgresQueryBuilder, Query, SqliteQueryBuilder,
+        };
+        let filter = SubStringFilter {
+            initial: Some("b".to_owned()),
+            any: vec![],
+            final_: None,
+        };
+        let sql = |backend: DbBackend| {
+            let cond = like(
+                lower_value_text(Alias::new("value"), backend),
+                &filter,
+                backend,
+            );
+            let query = Query::select()
+                .column(Alias::new("v"))
+                .from(Alias::new("t"))
+                .cond_where(cond)
+                .to_owned();
+            match backend {
+                DbBackend::Postgres => query.to_string(PostgresQueryBuilder),
+                DbBackend::MySql => query.to_string(MysqlQueryBuilder),
+                DbBackend::Sqlite => query.to_string(SqliteQueryBuilder),
+            }
+        };
+        let (postgres, mysql, sqlite) = (
+            sql(DbBackend::Postgres),
+            sql(DbBackend::MySql),
+            sql(DbBackend::Sqlite),
+        );
+        for (engine, text, wants) in [
+            ("postgres", &postgres, ["convert_from(", "ESCAPE"]),
+            (
+                "mysql",
+                &mysql,
+                [
+                    "CONVERT(`value` USING utf8mb4) COLLATE utf8mb4_bin",
+                    "ESCAPE",
+                ],
+            ),
+            ("sqlite", &sqlite, ["AS TEXT", "ESCAPE"]),
+        ] {
+            for want in wants {
+                assert!(text.contains(want), "{engine}: {text}");
+            }
+        }
+        assert!(!postgres.contains("lower(\"value\")"), "{postgres}");
     }
 }

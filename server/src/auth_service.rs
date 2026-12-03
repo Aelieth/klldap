@@ -72,6 +72,7 @@ const RESET_TOKEN_ELSEWHERE: &str = "a reset token is taken only to set its user
 const WRONG_RESET_TOKEN: &str = "wrong or expired reset token";
 const RESET_LIMITED: &str = "inside the reset interval: no token, no mail";
 const GROUPS_UNREADABLE: &str = "groups: unreadable";
+const USER_GONE: &str = "user not found";
 const RESET_TOKEN_UNREADABLE: &str = "reset token: unreadable";
 
 fn default_hash<T: Hash + ?Sized>(token: &T) -> u64 {
@@ -190,7 +191,20 @@ where
     if !path.ends_with('/') {
         path.push('/');
     };
-    let (groups, password_set) = door_read(data.get_tcp_handler().session_facts(&user)).await?;
+    let facts = door_read(data.get_tcp_handler().session_facts(&user)).await;
+    if let Err(DomainError::EntityNotFound(_)) = facts {
+        logging::record_as(
+            Some(&user),
+            LogKind::TokenRefresh,
+            None,
+            false,
+            Some(USER_GONE),
+        );
+        return Err(TcpError::DomainError(DomainError::AuthenticationError(
+            USER_GONE.to_string(),
+        )));
+    }
+    let (groups, password_set) = facts?;
     let refused = if is_disabled(&groups) {
         Some(("account disabled", "Account disabled"))
     } else if made_before(made, password_set) {
@@ -1241,6 +1255,7 @@ async fn checked_token<Backend: TcpBackendHandler + BackendHandler + OpaqueHandl
         Ok((groups, _)) if is_disabled(groups) => Some("Account disabled"),
         Ok((_, set)) if made_before(token.claims().iat.naive_utc(), *set) => Some(PASSWORD_CHANGED),
         Ok(_) => None,
+        Err(DomainError::EntityNotFound(_)) => Some(USER_GONE),
         Err(e) => Some(unread_detail(e, GROUPS_UNREADABLE)),
     };
     if let Some(detail) = refused {
@@ -5161,5 +5176,47 @@ pub(crate) mod tests {
             let permission = checked.map(|(validation, _)| validation.permission);
             assert_eq!(permission.map_err(|e| e.to_string()), Ok(want), "{label}");
         }
+    }
+
+    // A deleted user's token and refresh token are refused as such, not as a database fault.
+    #[tokio::test]
+    async fn test_a_deleted_users_token_and_refresh_are_refused_as_user_not_found() {
+        use lldap_domain_handlers::handler::UserBackendHandler;
+        use lldap_test_utils::recording_log::LogGuard;
+        const ANN: &str = "g1ann";
+        let _backend = ONE_BACKEND.lock().await;
+        let _guard = EnforcementGuard::none();
+        let handler = sql_handler_with(&[(ANN, "g1ann-pass-0")]).await;
+        let state = app_state(handler.clone());
+        let ann = UserId::new(ANN);
+        let token = create_jwt(&handler, &state.jwt_key, &ann, HashSet::new(), false).await;
+        let token = token.unwrap().as_str().to_owned();
+        let (refresh, _) = handler.create_refresh_token(&ann, true).await.unwrap();
+        handler.delete_user(&ann).await.unwrap();
+        let log = LogGuard::install_on_this_thread();
+        let used = check_if_token_is_valid(&state, &token).await;
+        let used = used
+            .map(drop)
+            .map_err(|e| e.as_response_error().status_code().as_u16());
+        let request = actix_web::test::TestRequest::get()
+            .insert_header(("refresh-token", format!("{refresh}+{ANN}")))
+            .to_http_request();
+        let refreshed = get_refresh_handler(state.clone(), request)
+            .await
+            .status()
+            .as_u16();
+        let rows: Vec<_> = log
+            .recorder()
+            .take_events()
+            .into_iter()
+            .filter(|e| !e.success && e.kind == LogKind::AccessDenied)
+            .map(|e| (e.kind, e.detail))
+            .collect();
+        let gone = Some(USER_GONE.to_owned());
+        assert_eq!(
+            (used, refreshed, rows),
+            (Err(401), 401, vec![(LogKind::AccessDenied, gone)]),
+            "a deleted user's token: 401 and 'user not found'; its refresh token went with the user: 401"
+        );
     }
 }

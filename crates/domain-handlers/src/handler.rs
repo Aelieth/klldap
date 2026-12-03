@@ -51,24 +51,34 @@ pub struct SubStringFilter {
 }
 
 impl SubStringFilter {
-    pub fn to_sql_filter(&self) -> String {
-        let mut filter = String::with_capacity(
-            self.initial.as_ref().map(String::len).unwrap_or_default()
-                + 1
-                + self.any.iter().map(String::len).sum::<usize>()
-                + self.any.len()
-                + self.final_.as_ref().map(String::len).unwrap_or_default(),
-        );
+    /// The LIKE pattern (ESCAPE '\\'): each part's `\\`, `%` and `_` escaped, and lower-cased the way
+    /// the engine lower-cases the value: every letter, or ASCII only on SQLite (Addendum S).
+    pub fn to_sql_filter(&self, every_letter: bool) -> String {
+        let part = |text: &str| {
+            let lower = match every_letter {
+                true => text.to_lowercase(),
+                false => text.to_ascii_lowercase(),
+            };
+            let mut escaped = String::with_capacity(lower.len());
+            for c in lower.chars() {
+                if matches!(c, '\\' | '%' | '_') {
+                    escaped.push('\\');
+                }
+                escaped.push(c);
+            }
+            escaped
+        };
+        let mut filter = String::new();
         if let Some(f) = &self.initial {
-            filter.push_str(&f.to_ascii_lowercase());
+            filter.push_str(&part(f));
         }
         filter.push('%');
-        for part in self.any.iter() {
-            filter.push_str(&part.to_ascii_lowercase());
+        for p in &self.any {
+            filter.push_str(&part(p));
             filter.push('%');
         }
         if let Some(f) = &self.final_ {
-            filter.push_str(&f.to_ascii_lowercase());
+            filter.push_str(&part(f));
         }
         filter
     }
@@ -105,10 +115,8 @@ pub enum UserRequestFilter {
     MemberOf(GroupName),
     MemberOfId(GroupId),
     CustomAttributePresent(AttributeName),
-    GreaterOrEqual(UserColumn, String),
-    LessOrEqual(UserColumn, String),
-    AttributeGreaterOrEqual(AttributeName, String),
-    AttributeLessOrEqual(AttributeName, String),
+    GreaterOrEqual(UserColumn, chrono::NaiveDateTime),
+    LessOrEqual(UserColumn, chrono::NaiveDateTime),
     // Lets clients that filter by DN under admin searches (Keycloak among them) work.
     AttributeSubString(AttributeName, SubStringFilter),
 }
@@ -127,10 +135,8 @@ pub enum GroupRequestFilter {
     Member(UserId),
     AttributeEquality(AttributeName, AttributeValue),
     CustomAttributePresent(AttributeName),
-    GreaterOrEqual(String, String),
-    LessOrEqual(String, String),
-    AttributeGreaterOrEqual(AttributeName, String),
-    AttributeLessOrEqual(AttributeName, String),
+    GreaterOrEqual(String, chrono::NaiveDateTime),
+    LessOrEqual(String, chrono::NaiveDateTime),
     AttributeSubString(AttributeName, SubStringFilter),
 }
 
@@ -486,5 +492,17 @@ mod tests {
             Uuid::from_name_and_date(user_id, &date1),
             Uuid::from_name_and_date(user_id, &date2)
         );
+    }
+
+    // Addendum S: the client's % and _ are literal; letters are lowered as the engine lowers.
+    #[test]
+    fn test_a_substring_pattern_is_escaped_and_lowered_as_the_engine_lowers() {
+        let filter = SubStringFilter {
+            initial: Some("Ab_".to_owned()),
+            any: vec!["5%".to_owned(), "x\\y".to_owned()],
+            final_: Some("É".to_owned()),
+        };
+        assert_eq!(filter.to_sql_filter(true), "ab\\_%5\\%%x\\\\y%é");
+        assert_eq!(filter.to_sql_filter(false), "ab\\_%5\\%%x\\\\y%É");
     }
 }

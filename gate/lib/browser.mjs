@@ -214,6 +214,15 @@ async function fill(selector, value) {
 }
 
 // Enrolment ends the session. The banner is gone and the page offers Sign in.
+// #1541: an own password change ends the session in use; the page says so and offers a sign-in.
+const OWN_CHANGE_ENDED = "Your password was changed, and every session of yours has ended.";
+
+async function signInAfterOwnChange() {
+  await waitFor(`!(${LOGOUT_VISIBLE})`, "banner gone");
+  await clickButton("Sign in");
+  await waitFor(`!!document.querySelector("#username")`, "#username");
+}
+
 async function signInAgain() {
   await waitText("This session has ended. Sign in again with your password and your new code.");
   await waitFor(`!(${LOGOUT_VISIBLE})`, "banner gone");
@@ -403,10 +412,7 @@ async function changePassword() {
   await fill("#confirm_password", newPass);
   beginRow("change");
   await twoSubmits("Change Password");
-  await waitFor(
-    `location.pathname === ${JSON.stringify(`/user/${userId}`)}`,
-    `path /user/${userId}`,
-  );
+  await waitText(OWN_CHANGE_ENDED);
   await endRow("change");
 }
 
@@ -618,8 +624,15 @@ async function mfaPages() {
   await fill("#password", newPass);
   await fill("#confirm_password", newPass);
   await twoSubmits("Change Password");
-  await waitFor(`location.pathname === ${JSON.stringify(own)}`, `path ${own}`);
+  await waitText(OWN_CHANGE_ENDED);
   await endRow("mfa-change");
+
+  await signInAfterOwnChange();
+  await typeCredentials(userId, newPass);
+  await waitFor(`!!document.querySelector("#totp_code")`, "#totp_code");
+  await fill("#totp_code", await freshCode(second));
+  await twoSubmits("Verify");
+  await waitFor(LOGOUT_VISIBLE, "button Logout");
 
   beginRow("mfa-reset");
   await goto(`${own}/mfa/reset`);
@@ -778,8 +791,15 @@ async function pagesAtOne() {
   await fill("#password", newPass);
   await fill("#confirm_password", newPass);
   await clickButton("Change Password");
-  await waitFor(`location.pathname === ${JSON.stringify(own)}`, `path ${own}`);
+  await waitText(OWN_CHANGE_ENDED);
   await endRow("one-change");
+
+  await signInAfterOwnChange();
+  await typeCredentials(userId, newPass);
+  await waitFor(`!!document.querySelector("#totp_code")`, "#totp_code");
+  await fill("#totp_code", await freshCode(secret));
+  await clickButton("Verify");
+  await waitFor(LOGOUT_VISIBLE, "button Logout");
 
   beginRow("one-reset");
   await goto(`${own}/mfa/reset`);

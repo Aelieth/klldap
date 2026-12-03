@@ -151,6 +151,11 @@ pp_gone() {
     else
         p_bad "[$row-bind] the tool for a user without sync: $PP_GOT (see nosync-register.log)"
     fi
+    # #1541: the user's own change ended that session; the question is asked from a new one.
+    tok="$(gate_login "$PP_PLAIN" "$new")" || {
+        p_bad "[$row] $PP_PLAIN could not log in with the new password"
+        return
+    }
     answer="$(pp_gone_post "$tok" "$PP_PLAIN" "c2VhbGVk")"
     if grep -q 'Unknown field "syncKerberosPassword" on type "Mutation"' <<<"$answer"; then
         p_ok "[$row] syncKerberosPassword is gone: $answer"

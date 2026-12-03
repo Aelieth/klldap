@@ -36,11 +36,12 @@ impl RootSpanBuilder for CustomRootSpanBuilder {
 }
 
 pub fn init(config: &Configuration) -> anyhow::Result<()> {
+    // The library's warning for an unknown LDAP control is left out in both modes (Phil 12-02).
     let env_filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| {
         EnvFilter::new(if config.verbose {
-            "sqlx=warn,reqwest=warn,debug"
+            "sqlx=warn,reqwest=warn,ldap3_proto::control=error,debug"
         } else {
-            "sqlx=warn,reqwest=warn,krb5_kdc=warn,info"
+            "sqlx=warn,reqwest=warn,krb5_kdc=warn,ldap3_proto::control=error,info"
         })
     });
     let registry = tracing_subscriber::registry()

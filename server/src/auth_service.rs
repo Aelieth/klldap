@@ -153,7 +153,7 @@ where
     let (refresh_token_hash, user) = get_refresh_token(request)?;
     let handler = data.get_tcp_handler();
     let found = door_read(handler.refresh_with_code(refresh_token_hash, &user)).await?;
-    let Some(with_code) = found else {
+    let Some((with_code, made)) = found else {
         logging::record_as(
             Some(&user),
             LogKind::TokenRefresh,
@@ -165,7 +165,13 @@ where
             "Invalid refresh token".to_string(),
         )));
     };
-    logging::proved(refresh_found(data, user, with_code, refresh_token_hash)).await
+    logging::proved(refresh_found(
+        data,
+        user,
+        (with_code, made),
+        refresh_token_hash,
+    ))
+    .await
 }
 
 /// The refresh once its token was found. A session made without a code does not refresh
@@ -173,7 +179,7 @@ where
 async fn refresh_found<Backend>(
     data: web::Data<AppState<Backend>>,
     user: UserId,
-    with_code: bool,
+    (with_code, made): (bool, NaiveDateTime),
     refresh_token_hash: u64,
 ) -> TcpResult<HttpResponse>
 where
@@ -184,19 +190,20 @@ where
     if !path.ends_with('/') {
         path.push('/');
     };
-    if account_is_disabled(&data, &user).await? {
-        logging::record_as(
-            Some(&user),
-            LogKind::TokenRefresh,
-            None,
-            false,
-            Some("account disabled"),
-        );
+    let (groups, password_set) = door_read(data.get_tcp_handler().session_facts(&user)).await?;
+    let refused = if is_disabled(&groups) {
+        Some(("account disabled", "Account disabled"))
+    } else if made_before(made, password_set) {
+        Some((PASSWORD_CHANGED, PASSWORD_CHANGED))
+    } else {
+        None
+    };
+    if let Some((row, answer)) = refused {
+        logging::record_as(Some(&user), LogKind::TokenRefresh, None, false, Some(row));
         return Err(TcpError::DomainError(DomainError::AuthenticationError(
-            "Account disabled".to_string(),
+            answer.to_string(),
         )));
     }
-    let groups = door_read(data.get_readonly_handler().get_user_groups(&user)).await?;
     if let Some(cause) =
         refusal_while_degraded(&user, is_admin(&groups), kerberos_backend().unavailable())
     {
@@ -483,7 +490,7 @@ where
     let handler = data.get_tcp_handler();
     // Only a token the server holds for this user ends anything; the cookies are cleared anyway.
     if door_read(handler.check_token(refresh_token_hash, &user)).await? {
-        handler.delete_refresh_token(refresh_token_hash).await?;
+        handler.delete_refresh_tokens(&user).await?;
         let new_blacklisted_jwt_hashes = handler.blacklist_jwts(&user).await?;
         let mut jwt_blacklist = data.jwt_blacklist.write().unwrap();
         for jwt_hash in new_blacklisted_jwt_hashes {
@@ -766,7 +773,7 @@ async fn password_bearer<Backend>(
     data: &AppState<Backend>,
 ) -> TcpResult<(ValidationResults, registration::Presenter, u64)>
 where
-    Backend: BackendHandler + OpaqueHandler + 'static,
+    Backend: TcpBackendHandler + BackendHandler + OpaqueHandler + 'static,
 {
     use actix_web::FromRequest;
     let unauthorized = || TcpError::UnauthorizedError(NOT_AUTHORIZED.to_string());
@@ -792,7 +799,7 @@ async fn opaque_register_start<Backend>(
     data: &AppState<Backend>,
 ) -> TcpResult<registration::ServerRegistrationStart>
 where
-    Backend: BackendHandler + OpaqueHandler + 'static,
+    Backend: TcpBackendHandler + BackendHandler + OpaqueHandler + 'static,
 {
     use actix_web::FromRequest;
     let (validation_result, by, _) = password_bearer(request, payload, data).await?;
@@ -921,7 +928,7 @@ async fn opaque_register_start_handler<Backend>(
     data: web::Data<AppState<Backend>>,
 ) -> ApiResult<registration::ServerRegistrationStart>
 where
-    Backend: BackendHandler + OpaqueHandler + 'static,
+    Backend: TcpBackendHandler + BackendHandler + OpaqueHandler + 'static,
 {
     opaque_register_start(&request, &mut payload.into_inner(), &data)
         .await
@@ -1041,7 +1048,7 @@ where
             .map_err(|e| TcpError::BadRequest(format!("{e:#?}")))?
             .into_inner();
     let actor = Some(presenter.actor.clone());
-    with_actor(
+    let target = with_actor(
         actor.clone(),
         finish_registration(
             data.get_password_handler(),
@@ -1052,9 +1059,9 @@ where
         ),
     )
     .await?;
+    end_sessions(data, &target, presenter.reset.then_some(token_hash)).await;
     // A recovery clears the second factor only once the new password is committed.
     if presenter.reset {
-        end_sessions_at_reset(data, &presenter.actor, token_hash).await;
         with_actor(
             actor,
             data.get_mfa_handler()
@@ -1065,24 +1072,26 @@ where
     Ok(HttpResponse::Ok().finish())
 }
 
-/// A reset that sets the password ends its token and every session of its user: here at once,
-/// and in the tables, as a logout ends a session's; another server follows at its next start.
-async fn end_sessions_at_reset<Backend: TcpBackendHandler>(
+/// A password set here ends every session of its user, and a reset its own token: here at
+/// once, and in the tables; another server by the session rule (`made_before`, #1541).
+async fn end_sessions<Backend: TcpBackendHandler>(
     data: &AppState<Backend>,
     user: &UserId,
-    jwt_hash: u64,
+    reset_token: Option<u64>,
 ) {
-    data.jwt_blacklist.write().unwrap().insert(jwt_hash);
     let handler = data.get_tcp_handler();
-    if let Err(e) = handler.blacklist_jwt(jwt_hash).await {
-        warn!("A reset token was ended here but could not be ended in the table: {e}");
+    if let Some(jwt_hash) = reset_token {
+        data.jwt_blacklist.write().unwrap().insert(jwt_hash);
+        if let Err(e) = handler.blacklist_jwt(jwt_hash).await {
+            warn!("A reset token was ended here but could not be ended in the table: {e}");
+        }
     }
     match handler.blacklist_jwts(user).await {
         Ok(hashes) => data.jwt_blacklist.write().unwrap().extend(hashes),
-        Err(e) => warn!("A reset could not end the other sessions of {user} in the table: {e}"),
+        Err(e) => warn!("A new password could not end the sessions of {user} in the table: {e}"),
     }
     if let Err(e) = handler.delete_refresh_tokens(user).await {
-        warn!("A reset could not end the refresh tokens of {user}: {e}");
+        warn!("A new password could not end the refresh tokens of {user}: {e}");
     }
 }
 
@@ -1155,19 +1164,26 @@ where
     }
 }
 
-async fn account_is_disabled<Backend: BackendHandler>(
-    state: &AppState<Backend>,
-    user: &UserId,
-) -> Result<bool, DomainError> {
-    let groups = door_read(state.get_readonly_handler().get_user_groups(user)).await?;
-    Ok(groups
+fn is_disabled(groups: &HashSet<GroupDetails>) -> bool {
+    groups
         .iter()
-        .any(|g| g.display_name == "lldap_disabled".into()))
+        .any(|g| g.display_name == "lldap_disabled".into())
+}
+
+const PASSWORD_CHANGED: &str = "session older than the password";
+
+/// #1541: a session made before its user's password was last set is refused. Both in whole
+/// seconds, so a session made in the second of the change is honoured (Addendum D).
+fn made_before(made: NaiveDateTime, password_set: NaiveDateTime) -> bool {
+    use chrono::SubsecRound;
+    made.trunc_subsecs(0) < password_set.trunc_subsecs(0)
 }
 
 /// A token's use at GraphQL, where a reset token is answered as an invalid one.
 #[instrument(skip_all, level = "debug", err(level = "debug"), ret)]
-pub(crate) async fn check_if_token_is_valid<Backend: BackendHandler + OpaqueHandler>(
+pub(crate) async fn check_if_token_is_valid<
+    Backend: TcpBackendHandler + BackendHandler + OpaqueHandler,
+>(
     state: &AppState<Backend>,
     token_str: &str,
 ) -> Result<ValidationResults, actix_web::Error> {
@@ -1181,7 +1197,7 @@ pub(crate) async fn check_if_token_is_valid<Backend: BackendHandler + OpaqueHand
     Ok(validation)
 }
 
-async fn checked_token<Backend: BackendHandler + OpaqueHandler>(
+async fn checked_token<Backend: TcpBackendHandler + BackendHandler + OpaqueHandler>(
     state: &AppState<Backend>,
     token_str: &str,
 ) -> Result<(ValidationResults, JWTClaims), actix_web::Error> {
@@ -1220,9 +1236,12 @@ async fn checked_token<Backend: BackendHandler + OpaqueHandler>(
         );
         return Err(ErrorUnauthorized("JWT was logged out"));
     }
-    let refused = match account_is_disabled(state, &user).await {
-        Ok(disabled) => disabled.then_some("Account disabled"),
-        Err(e) => Some(unread_detail(&e, GROUPS_UNREADABLE)),
+    let facts = door_read(state.get_tcp_handler().session_facts(&user)).await;
+    let refused = match &facts {
+        Ok((groups, _)) if is_disabled(groups) => Some("Account disabled"),
+        Ok((_, set)) if made_before(token.claims().iat.naive_utc(), *set) => Some(PASSWORD_CHANGED),
+        Ok(_) => None,
+        Err(e) => Some(unread_detail(e, GROUPS_UNREADABLE)),
     };
     if let Some(detail) = refused {
         logging::record_as(
@@ -1234,14 +1253,20 @@ async fn checked_token<Backend: BackendHandler + OpaqueHandler>(
         );
         return Err(ErrorUnauthorized(detail));
     }
-    let validation = state.backend_handler.get_permissions_from_groups(
-        user,
-        token
+    // #1516: a session's rights are its user's groups now; a reset token keeps none.
+    let groups = facts.map(|(groups, _)| groups).unwrap_or_default();
+    let names: Vec<GroupName> = match token.claims().password_reset {
+        true => token
             .claims()
             .groups
             .iter()
-            .map(|s| GroupName::from(s.as_str())),
-    );
+            .map(|s| GroupName::from(s.as_str()))
+            .collect(),
+        false => groups.into_iter().map(|g| g.display_name).collect(),
+    };
+    let validation = state
+        .backend_handler
+        .get_permissions_from_groups(user, names.iter());
     if let Some(cause) = refusal_while_degraded(
         &validation.user,
         validation.permission == Permission::Admin,
@@ -2406,8 +2431,19 @@ pub(crate) mod tests {
         async fn check_token(&self, _: u64, _: &UserId) -> DomainResult<bool> {
             Ok(true)
         }
-        async fn refresh_with_code(&self, _: u64, _: &UserId) -> DomainResult<Option<bool>> {
-            Ok(Some(true))
+        async fn refresh_with_code(
+            &self,
+            _: u64,
+            _: &UserId,
+        ) -> DomainResult<Option<(bool, NaiveDateTime)>> {
+            Ok(Some((true, NaiveDateTime::default())))
+        }
+        async fn session_facts(
+            &self,
+            user: &UserId,
+        ) -> DomainResult<(HashSet<GroupDetails>, NaiveDateTime)> {
+            let groups = self.get_user_groups(user).await?;
+            Ok((groups, NaiveDateTime::default()))
         }
         async fn blacklist_jwts(&self, _: &UserId) -> DomainResult<HashSet<u64>> {
             Ok(HashSet::new())
@@ -2647,7 +2683,7 @@ pub(crate) mod tests {
         password: &str,
     ) -> registration::ClientRegistrationFinish
     where
-        B: BackendHandler + OpaqueHandler + 'static,
+        B: TcpBackendHandler + BackendHandler + OpaqueHandler + 'static,
     {
         let mut rng = rand::rngs::OsRng;
         let start = opaque::client::registration::start_registration(password.as_bytes(), &mut rng)
@@ -2714,19 +2750,19 @@ pub(crate) mod tests {
             ("no bearer", None, unauthorized.clone(), denied),
             (
                 "another user's session",
-                Some(session_token(key, "r2ben")),
+                Some(("r2ben", false)),
                 unfinishable(),
                 unfinished.clone(),
             ),
             (
                 "the same user's other session",
-                Some(session_token(key, ANN)),
+                Some((ANN, false)),
                 unfinishable(),
                 unfinished.clone(),
             ),
             (
                 "the same user's reset token",
-                Some(reset_token(key, ANN)),
+                Some((ANN, true)),
                 unfinishable(),
                 unfinished.clone(),
             ),
@@ -2739,6 +2775,11 @@ pub(crate) mod tests {
         };
         let mut current = "r2ann-pass-0".to_owned();
         for (n, (row, other, refusal, refusal_row)) in rows.into_iter().enumerate() {
+            // Made after the last row's change, which ended every session made before it.
+            let other = other.map(|(user, reset)| match reset {
+                true => reset_token(key, user),
+                false => session_token(key, user),
+            });
             let own = session_token(key, ANN);
             let new = format!("r2ann-pass-{}", n + 1);
             let body = started(&state, &own, ANN, &new).await;
@@ -2749,12 +2790,19 @@ pub(crate) mod tests {
                 (refusal, vec![refusal_row], true),
                 "{row}: refused with one row, and the password stays"
             );
+            // A later second than the session's: the new password then ends it (#1541).
+            tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
             let taken = finished(&state, Some(&own), &body).await;
             let again = finished(&state, Some(&own), &body).await;
+            let ended = (
+                LogKind::AccessDenied,
+                None,
+                Some(PASSWORD_CHANGED.to_owned()),
+            );
             assert_eq!(
                 (taken.0, again, failures(), binds(&handler, ANN, &new).await),
-                (200, unfinishable(), vec![unfinished.clone()], true),
-                "{row}: the start's own session finishes it once"
+                (200, unauthorized.clone(), vec![ended], true),
+                "{row}: the start's own session finishes it, and the new password ends that session"
             );
             current = new;
         }
@@ -3918,7 +3966,11 @@ pub(crate) mod tests {
         let handler = lldap_sql_backend_handler::SqlBackendHandler::new(key, pool);
         let user = UserId::new("p2old");
         assert_eq!(
-            handler.refresh_with_code(7, &user).await.unwrap(),
+            handler
+                .refresh_with_code(7, &user)
+                .await
+                .unwrap()
+                .map(|(with_code, _)| with_code),
             Some(false),
             "a row from before the column reads as made without a code"
         );
@@ -3951,6 +4003,8 @@ pub(crate) mod tests {
         ];
         for (label, presented, status, acts) in rows {
             let (held, _) = handler.create_refresh_token(&ann, true).await.unwrap();
+            let (anns_other, _) = handler.create_refresh_token(&ann, true).await.unwrap();
+            let (bens, _) = handler.create_refresh_token(&ben, true).await.unwrap();
             let ann_jwt = create_jwt(&handler, &state.jwt_key, &ann, HashSet::new(), false).await;
             let ben_jwt = create_jwt(&handler, &state.jwt_key, &ben, HashSet::new(), false).await;
             let jwts = [ann_jwt, ben_jwt].map(|token| default_hash(token.unwrap().as_str()));
@@ -3968,6 +4022,11 @@ pub(crate) mod tests {
                 .collect();
             cleared.sort();
             let kept = handler.check_token(default_hash(held.as_str()), &ann).await;
+            let anns_other = handler
+                .check_token(default_hash(anns_other.as_str()), &ann)
+                .await;
+            let bens = handler.check_token(default_hash(bens.as_str()), &ben).await;
+            let others = [anns_other.unwrap(), bens.unwrap()];
             let stored = handler.get_jwt_blacklist().await.unwrap();
             let in_memory = state.jwt_blacklist.read().unwrap().clone();
             let ended = |set: &HashSet<u64>| jwts.map(|hash| set.contains(&hash));
@@ -3987,7 +4046,7 @@ pub(crate) mod tests {
                 (
                     response.status().as_u16(),
                     cleared,
-                    kept.unwrap(),
+                    (kept.unwrap(), others),
                     ended(&stored),
                     ended(&in_memory),
                     rows
@@ -3995,12 +4054,13 @@ pub(crate) mod tests {
                 (
                     status,
                     cookies,
-                    !acts,
+                    (!acts, [!acts, true]),
                     [acts, false],
                     [acts, false],
                     Vec::from_iter(row)
                 ),
-                "{label}: the status, the cookies cleared, whether o1ann keeps the refresh token, \
+                "{label}: the status, the cookies cleared, whether o1ann keeps the refresh token \
+                 and its other one, and o1ben its own (#1541: a logout ends every device's), \
                  the access tokens of o1ann and o1ben ended in the table and in memory, the \
                  logout rows"
             );
@@ -4762,7 +4822,7 @@ pub(crate) mod tests {
         user: &str,
     ) -> (u16, String)
     where
-        B: BackendHandler + OpaqueHandler + 'static,
+        B: TcpBackendHandler + BackendHandler + OpaqueHandler + 'static,
     {
         let mut rng = rand::rngs::OsRng;
         let start = opaque::client::registration::start_registration(b"p1-any-pass", &mut rng);
@@ -4944,6 +5004,162 @@ pub(crate) mod tests {
                 (answer, expected),
                 "{label}: at a token's use, as GraphQL checks it"
             );
+        }
+    }
+
+    // #1541, the session rule: a password set where this server's helpers do not run (another
+    // server, LDAP, kadmin) still ends every session made in an earlier second, at the token and
+    // at the refresh; one made after it is honoured, and the stored date is whole seconds.
+    #[tokio::test]
+    async fn test_a_session_made_before_its_users_password_was_set_is_refused_and_after_is_not() {
+        const ANN: &str = "p2ann";
+        let _backend = ONE_BACKEND.lock().await;
+        let _guard = EnforcementGuard::none();
+        let handler = sql_handler_with(&[(ANN, "p2ann-pass-0")]).await;
+        let state = app_state(handler.clone());
+        let ann = UserId::new(ANN);
+        let session = async || {
+            let token = create_jwt(&handler, &state.jwt_key, &ann, HashSet::new(), false);
+            token.await.unwrap().as_str().to_owned()
+        };
+        let refresh = async || handler.create_refresh_token(&ann, true).await.unwrap().0;
+        let used = async |token: String| check_if_token_is_valid(&state, &token).await.is_ok();
+        let refreshed = async |token: String| {
+            let request = actix_web::test::TestRequest::get()
+                .insert_header(("refresh-token", format!("{token}+{ANN}")))
+                .to_http_request();
+            get_refresh_handler(state.clone(), request)
+                .await
+                .status()
+                .as_u16()
+        };
+        let (before, before_refresh) = (session().await, refresh().await);
+        tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+        lldap_domain_handlers::password::register_password(&handler, ann.clone(), b"p2ann-pass-1")
+            .await
+            .unwrap();
+        let stored = handler
+            .get_user_details(&ann)
+            .await
+            .unwrap()
+            .password_modified_date;
+        let (after, after_refresh) = (session().await, refresh().await);
+        assert_eq!(
+            (
+                (used(before).await, refreshed(before_refresh).await),
+                (used(after).await, refreshed(after_refresh).await),
+                chrono::Timelike::nanosecond(&stored)
+            ),
+            ((false, 401), (true, 200), 0),
+            "made before the password was set: refused at the token and at the refresh; made \
+             after: honoured; the date is stored in whole seconds"
+        );
+    }
+
+    #[test]
+    fn test_a_session_is_refused_only_when_made_in_an_earlier_second_than_the_change() {
+        let at = |s: &str| NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M:%S%.f").unwrap();
+        let rows = [
+            (
+                "an earlier second",
+                "2026-12-02 10:00:04.9",
+                "2026-12-02 10:00:05.1",
+                true,
+            ),
+            (
+                "its second, before it",
+                "2026-12-02 10:00:05.1",
+                "2026-12-02 10:00:05.7",
+                false,
+            ),
+            (
+                "its second, after it",
+                "2026-12-02 10:00:05.9",
+                "2026-12-02 10:00:05.2",
+                false,
+            ),
+            (
+                "a later second",
+                "2026-12-02 10:00:06.0",
+                "2026-12-02 10:00:05.2",
+                false,
+            ),
+        ];
+        for (label, made, set, refused) in rows {
+            assert_eq!(made_before(at(made), at(set)), refused, "{label}");
+        }
+    }
+
+    // Addition 2 (#1541): a password set at the web door ends its user's sessions here at once, the
+    // one in use included, and its refresh tokens; another user's stay.
+    #[tokio::test]
+    async fn test_a_password_set_at_the_web_door_ends_its_users_sessions_at_once() {
+        let _backend = ONE_BACKEND.lock().await;
+        let _guard = EnforcementGuard::none();
+        let users = [("p3ann", "p3ann-pass-0"), ("p3ben", "p3ben-pass-0")];
+        let handler = sql_handler_with(&users).await;
+        let state = app_state(handler.clone());
+        let (ann, ben) = (UserId::new("p3ann"), UserId::new("p3ben"));
+        let mint = async |user: &UserId| {
+            let token = create_jwt(&handler, &state.jwt_key, user, HashSet::new(), false);
+            token.await.unwrap().as_str().to_owned()
+        };
+        let (own, other) = (mint(&ann).await, mint(&ben).await);
+        let (refresh, _) = handler.create_refresh_token(&ann, true).await.unwrap();
+        let body = started(&state, &own, "p3ann", "p3ann-pass-1").await;
+        let taken = finished(&state, Some(&own), &body).await.0;
+        let in_memory = state.jwt_blacklist.read().unwrap().clone();
+        let ended = [&own, &other].map(|token| in_memory.contains(&default_hash(token.as_str())));
+        let kept = handler
+            .check_token(default_hash(&refresh), &ann)
+            .await
+            .unwrap();
+        assert_eq!(
+            (taken, ended, kept),
+            (200, [true, false], false),
+            "the finish, the two users' access tokens ended here, p3ann's refresh token kept"
+        );
+    }
+
+    // #1516: a session's rights are its user's groups now, not the token's; a reset token has none.
+    #[tokio::test]
+    async fn test_a_tokens_rights_follow_the_users_groups_now_and_a_reset_token_has_none() {
+        let _backend = ONE_BACKEND.lock().await;
+        let _guard = EnforcementGuard::none();
+        let rows: [(&str, bool, &[&str], bool, Permission); 3] = [
+            ("a session, admin now", false, &[], true, Permission::Admin),
+            (
+                "a session, admin in its token only",
+                false,
+                &["lldap_admin"],
+                false,
+                Permission::Regular,
+            ),
+            (
+                "an admin's reset token",
+                true,
+                &[],
+                true,
+                Permission::Regular,
+            ),
+        ];
+        for (label, reset, in_token, admin_now, want) in rows {
+            let mut mock = MockTestBackendHandler::new();
+            mock.expect_get_user_groups().returning(move |_| {
+                Ok(if admin_now {
+                    in_group("lldap_admin")
+                } else {
+                    HashSet::new()
+                })
+            });
+            let state = app_state(mock);
+            let token = match reset {
+                true => reset_token(&state.jwt_key, "s3ann"),
+                false => session_token_in(&state.jwt_key, "s3ann", in_token),
+            };
+            let checked = checked_token(&state, &token).await;
+            let permission = checked.map(|(validation, _)| validation.permission);
+            assert_eq!(permission.map_err(|e| e.to_string()), Ok(want), "{label}");
         }
     }
 }

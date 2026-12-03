@@ -399,9 +399,16 @@ impl App {
                     is_self={is_self(user_id)}
                     mfa_enabled={mfa_enabled.unwrap_or(false)} />
             },
-            AppRoute::ChangePassword { user_id } => html! {
-                <ChangePasswordForm username={user_id.clone()} is_admin={is_admin} />
-            },
+            AppRoute::ChangePassword { user_id } => {
+                let own = is_self(user_id);
+                html! {
+                    <ChangePasswordForm
+                        username={user_id.clone()}
+                        is_admin={is_admin}
+                        on_session_ended={own.then(|| link.callback(|_| Msg::SessionEnded))}
+                        on_logged_out={own.then(|| link.callback(|_| Msg::Logout))} />
+                }
+            }
             AppRoute::RegisterMfa { user_id } => match mfa_enabled {
                 None => html! {},
                 Some(true) if is_self(user_id) => html! {

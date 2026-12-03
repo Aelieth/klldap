@@ -878,7 +878,9 @@ impl OpaqueHandler for SqlOpaqueHandler {
         let user_update = model::users::ActiveModel {
             user_id: ActiveValue::Set(username.clone()),
             password_hash: ActiveValue::Set(Some(password_file.serialize().to_vec())),
-            password_modified_date: ActiveValue::Set(now),
+            // Whole seconds, as a session's `iat`: the second of a change is the same on every
+            // engine (MySQL rounds a fraction, MariaDB truncates; #1541).
+            password_modified_date: ActiveValue::Set(chrono::SubsecRound::trunc_subsecs(now, 0)),
             modified_date: ActiveValue::Set(now),
             ..Default::default()
         };

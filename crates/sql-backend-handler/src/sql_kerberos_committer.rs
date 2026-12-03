@@ -937,7 +937,10 @@ async fn set_password_in(
     let now = to_naive(now);
     let updated = model::User::update_many()
         .col_expr(UserColumn::PasswordHash, Expr::value(record.to_vec()))
-        .col_expr(UserColumn::PasswordModifiedDate, Expr::value(now))
+        .col_expr(
+            UserColumn::PasswordModifiedDate,
+            Expr::value(chrono::SubsecRound::trunc_subsecs(now, 0)),
+        )
         .col_expr(UserColumn::ModifiedDate, Expr::value(now))
         .filter(ColumnTrait::eq(&UserColumn::UserId, user.clone()))
         .exec(txn)

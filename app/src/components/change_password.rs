@@ -6,6 +6,7 @@ use crate::infra::opaque::{
 use crate::{
     components::{
         form::{field::Field, submit::Submit},
+        register_mfa::forget_session,
         router::AppRoute,
     },
     infra::{
@@ -61,13 +62,22 @@ pub struct ChangePasswordForm {
     form: Form<FormModel>,
     opaque_data: OpaqueData,
     checked_key: Option<String>,
+    ended: bool,
 }
 
-#[derive(Clone, PartialEq, Eq, Properties)]
+/// The two callbacks are given on the user's own page: the change ends their sessions (#1541).
+#[derive(Clone, PartialEq, Properties)]
 pub struct Props {
     pub username: String,
     pub is_admin: bool,
+    #[prop_or_default]
+    pub on_session_ended: Option<Callback<()>>,
+    #[prop_or_default]
+    pub on_logged_out: Option<Callback<()>>,
 }
+
+const SESSION_ENDED: &str = "Your password was changed, and every session of yours has ended. \
+                             Sign in again with your new password.";
 
 pub enum Msg {
     FormUpdate,
@@ -77,6 +87,8 @@ pub enum Msg {
     RegistrationStartResponse(Result<Box<registration::ServerRegistrationStart>>),
     RegistrationFinishResponse(Result<()>),
     SubmitNewPassword,
+    OwnChangeLoggedOut(Result<()>),
+    SignInAgain,
 }
 
 impl CommonComponent<ChangePasswordForm> for ChangePasswordForm {
@@ -174,8 +186,29 @@ impl CommonComponent<ChangePasswordForm> for ChangePasswordForm {
             }
             Msg::RegistrationFinishResponse(response) => {
                 response.map_err(|e| anyhow!("Failed to set new password: {e:#}"))?;
-                self.navigate_to_user_details(ctx);
+                if ctx.props().on_session_ended.is_some() {
+                    let logout = HostService::logout();
+                    self.common
+                        .call_backend(ctx, logout, Msg::OwnChangeLoggedOut);
+                } else {
+                    self.navigate_to_user_details(ctx);
+                }
                 Ok(true)
+            }
+            Msg::OwnChangeLoggedOut(res) => {
+                res?;
+                forget_session()?;
+                self.ended = true;
+                if let Some(ended) = &ctx.props().on_session_ended {
+                    ended.emit(());
+                }
+                Ok(true)
+            }
+            Msg::SignInAgain => {
+                if let Some(logged_out) = &ctx.props().on_logged_out {
+                    logged_out.emit(());
+                }
+                Ok(false)
             }
         }
     }
@@ -203,6 +236,7 @@ impl Component for ChangePasswordForm {
             form: Form::<FormModel>::new(FormModel::default()),
             opaque_data: OpaqueData::None,
             checked_key: None,
+            ended: false,
         }
     }
 
@@ -213,6 +247,22 @@ impl Component for ChangePasswordForm {
     fn view(&self, ctx: &Context<Self>) -> Html {
         let link = ctx.link();
         let is_admin = ctx.props().is_admin;
+        if self.ended {
+            return html! {
+              <>
+                <div class="alert alert-success mt-4">
+                  <p class="mb-0">{SESSION_ENDED}</p>
+                </div>
+                <button
+                  type="button"
+                  class="btn btn-primary"
+                  onclick={link.callback(|_| Msg::SignInAgain)}>
+                  <i class="bi-box-arrow-in-right me-2"></i>
+                  {"Sign in"}
+                </button>
+              </>
+            };
+        }
         html! {
             <>
             <div class="mb-2 mt-2">

@@ -416,7 +416,7 @@ impl CommonComponent<RegisterMfa> for RegisterMfa {
 const SIGN_IN_AGAIN: &str =
     "This session has ended. Sign in again with your password and your new code.";
 
-fn forget_session() -> Result<()> {
+pub(crate) fn forget_session() -> Result<()> {
     delete_cookie("user_id")?;
     delete_cookie("is_admin")?;
     delete_cookie("mfa_exempt")

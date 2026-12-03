@@ -532,7 +532,7 @@ impl SqlBackendHandler {
             creation_date: ActiveValue::Set(now),
             uuid: ActiveValue::Set(uuid),
             modified_date: ActiveValue::Set(now),
-            password_modified_date: ActiveValue::Set(now),
+            password_modified_date: ActiveValue::Set(chrono::SubsecRound::trunc_subsecs(now, 0)),
             krb_principal_name: ActiveValue::Set(None),
             ..Default::default()
         };
@@ -924,7 +924,9 @@ impl WritePasswordWithoutSync for SqlBackendHandler {
                     let update = model::users::ActiveModel {
                         user_id: ActiveValue::Set(user.clone()),
                         password_hash: ActiveValue::Set(Some(record)),
-                        password_modified_date: ActiveValue::Set(now),
+                        password_modified_date: ActiveValue::Set(
+                            chrono::SubsecRound::trunc_subsecs(now, 0),
+                        ),
                         modified_date: ActiveValue::Set(now),
                         krb_principal_name: ActiveValue::Set(None),
                         ..Default::default()

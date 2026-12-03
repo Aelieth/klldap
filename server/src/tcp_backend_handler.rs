@@ -1,6 +1,6 @@
 use async_trait::async_trait;
 use chrono::NaiveDateTime;
-use lldap_domain::types::UserId;
+use lldap_domain::types::{GroupDetails, UserId};
 use lldap_domain_model::error::Result;
 use std::collections::HashSet;
 
@@ -31,12 +31,14 @@ pub trait TcpBackendHandler: Sync {
         expiry_date: NaiveDateTime,
     ) -> Result<()>;
     async fn check_token(&self, refresh_token_hash: u64, user: &UserId) -> Result<bool>;
-    /// A stored refresh token's `with_code`; none: no such token for this user.
+    /// A stored refresh token's `with_code` and when it was made; none: no such token.
     async fn refresh_with_code(
         &self,
         refresh_token_hash: u64,
         user: &UserId,
-    ) -> Result<Option<bool>>;
+    ) -> Result<Option<(bool, NaiveDateTime)>>;
+    /// The user's groups and when their password was last set, from one read of their row.
+    async fn session_facts(&self, user: &UserId) -> Result<(HashSet<GroupDetails>, NaiveDateTime)>;
     async fn blacklist_jwts(&self, user: &UserId) -> Result<HashSet<u64>>;
     /// Ends one access token, in the store a logout ends each of its user's in.
     async fn blacklist_jwt(&self, jwt_hash: u64) -> Result<()>;

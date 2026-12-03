@@ -165,7 +165,12 @@ where
     Ok(response.content_type("application/json").body(gql_response))
 }
 
-async fn graphql_route<Handler: BackendHandler + lldap_opaque_handler::OpaqueHandler + Clone>(
+async fn graphql_route<
+    Handler: crate::tcp_backend_handler::TcpBackendHandler
+        + BackendHandler
+        + lldap_opaque_handler::OpaqueHandler
+        + Clone,
+>(
     req: actix_web::HttpRequest,
     payload: actix_web::web::Payload,
     data: web::Data<AppState<Handler>>,
@@ -206,7 +211,11 @@ async fn graphql_route<Handler: BackendHandler + lldap_opaque_handler::OpaqueHan
 
 pub fn configure_endpoint<Backend>(cfg: &mut web::ServiceConfig)
 where
-    Backend: BackendHandler + lldap_opaque_handler::OpaqueHandler + Clone + 'static,
+    Backend: crate::tcp_backend_handler::TcpBackendHandler
+        + BackendHandler
+        + lldap_opaque_handler::OpaqueHandler
+        + Clone
+        + 'static,
 {
     let json_config = web::JsonConfig::default()
         .limit(4096)

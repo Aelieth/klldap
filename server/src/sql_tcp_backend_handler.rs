@@ -1,18 +1,24 @@
 use crate::tcp_backend_handler::{ResetStart, TcpBackendHandler};
 use async_trait::async_trait;
-use chrono::NaiveDateTime;
-use lldap_domain::types::UserId;
+use chrono::{NaiveDateTime, SubsecRound};
+use lldap_domain::types::{GroupDetails, UserId};
 use lldap_domain_model::{
     error::*,
     model::{self, JwtRefreshStorageColumn, JwtStorageColumn, PasswordResetTokensColumn},
 };
 use lldap_sql_backend_handler::{ResetClaim, SqlBackendHandler};
 use sea_orm::{
-    ActiveModelTrait, ColumnTrait, EntityTrait, IntoActiveModel, QueryFilter, QuerySelect,
+    ActiveModelTrait, ColumnTrait, EntityTrait, IntoActiveModel, ModelTrait, QueryFilter,
+    QuerySelect,
     sea_query::{Cond, Expr},
 };
 use std::collections::HashSet;
 use tracing::{debug, instrument};
+
+/// A refresh token's life; its row's made-at is its end less this.
+fn refresh_life() -> chrono::Duration {
+    chrono::Duration::days(30)
+}
 
 fn gen_random_string(len: usize) -> String {
     use rand::{Rng, distributions::Alphanumeric, rngs::OsRng};
@@ -56,11 +62,11 @@ impl TcpBackendHandler for SqlBackendHandler {
             refresh_token.hash(&mut s);
             s.finish()
         };
-        let duration = chrono::Duration::days(30);
+        let duration = refresh_life();
         let new_token = model::jwt_refresh_storage::Model {
             refresh_token_hash: refresh_token_hash as i64,
             user_id: user.clone(),
-            expiry_date: chrono::Utc::now().naive_utc() + duration,
+            expiry_date: chrono::Utc::now().naive_utc().trunc_subsecs(0) + duration,
             with_code,
         }
         .into_active_model();
@@ -104,12 +110,23 @@ impl TcpBackendHandler for SqlBackendHandler {
         &self,
         refresh_token_hash: u64,
         user: &UserId,
-    ) -> Result<Option<bool>> {
+    ) -> Result<Option<(bool, NaiveDateTime)>> {
         let found = model::JwtRefreshStorage::find_by_id(refresh_token_hash as i64)
             .filter(JwtRefreshStorageColumn::UserId.eq(user))
             .one(self.pool())
             .await?;
-        Ok(found.map(|row| row.with_code))
+        Ok(found.map(|row| (row.with_code, row.expiry_date - refresh_life())))
+    }
+
+    #[instrument(skip_all, level = "debug")]
+    async fn session_facts(&self, user: &UserId) -> Result<(HashSet<GroupDetails>, NaiveDateTime)> {
+        let row = model::User::find_by_id(user.clone())
+            .one(self.pool())
+            .await?
+            .ok_or_else(|| DomainError::EntityNotFound(user.to_string()))?;
+        let groups = row.find_linked(model::memberships::UserToGroup);
+        let groups = groups.all(self.pool()).await?.into_iter().map(Into::into);
+        Ok((groups.collect(), row.password_modified_date))
     }
 
     #[instrument(skip_all, level = "debug")]

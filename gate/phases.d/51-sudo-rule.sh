@@ -1,3 +1,4 @@
+# shellcheck shell=bash
 # Sudo rule. Last passed on klldap-c8:c8-1, SQLite rest/sqlite/20261202-205456-3167028 and PostgreSQL rest/postgres/20261202-205506-3168251.
 # The built-in rule is served to a reader of the whole directory.
 D="$(phase_dir)"

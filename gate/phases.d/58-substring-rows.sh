@@ -1,3 +1,4 @@
+# shellcheck shell=bash
 # Substring, case and modifyTimestamp equality. Last passed on klldap-c8:c8-1, runs 20261202-200850-3046504, 20261202-200857-3047516, 20261202-200927-3050157, 20261202-200954-3052438.
 # Batch C rows on c084-8. The fix image is what these assertions expect.
 D="$(phase_dir)"

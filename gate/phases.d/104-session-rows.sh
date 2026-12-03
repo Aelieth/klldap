@@ -1,3 +1,4 @@
+# shellcheck shell=bash
 # Batch B session rows, over HTTP with curl. Passed on klldap-z084:z084-1, sqlite/20261203-080529-3547291 and postgres/20261203-080952-3567505. The ldappasswd row also passed on MySQL and MariaDB in that run.
 # D 20261202-2228: two sessions and a logout; ldappasswd; admin setUserPassword;
 # removal from lldap_admin. MySQL and MariaDB run only the ldappasswd row.

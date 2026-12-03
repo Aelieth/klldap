@@ -1,3 +1,4 @@
+# shellcheck shell=bash
 # Date filters. Last passed on klldap-c8:c8-1, rest runs 20261202-205456-3167028, 20261202-205506-3168251, 20261202-205538-3171191, 20261202-205606-3173553.
 # Date rows for the combined image. The plan's answer is what each row expects.
 D="$(phase_dir)"

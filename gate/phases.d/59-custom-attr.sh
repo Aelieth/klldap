@@ -1,3 +1,4 @@
+# shellcheck shell=bash
 # Custom-attribute filters. Last passed on klldap-c8:c8-1, rest runs 20261202-205456-3167028, 20261202-205506-3168251, 20261202-205538-3171191, 20261202-205606-3173553.
 # Equality, presence and substring find the value. A date comparison is refused.
 D="$(phase_dir)"

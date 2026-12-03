@@ -1,3 +1,4 @@
+# shellcheck shell=bash
 # StartTLS rows. Passed on klldap-z084:z084-1, sqlite/20261203-080529-3547291 and postgres/20261203-080952-3567505.
 # Section 7.3's seven rows, plus the plain-port and LDAPS-port answers when StartTLS is off.
 D="$(phase_dir)"

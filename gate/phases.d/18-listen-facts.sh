@@ -1,3 +1,4 @@
+# shellcheck shell=bash
 # IPv6 switched off, and a read-only file under /data. Last passed on klldap-c8:c8-1, postgres-df/20261202-201100-3057126, mysql-df/20261202-202521-3095554, mariadb-df/20261202-203822-3125740.
 # The admin-only half below is D's 20261202-2200 order. It passed on klldap-z084:z084-1, sqlite/20261203-080529-3547291 and postgres/20261203-080952-3567505.
 # Batch D: IPv6 switched off in the container, and a read-only file under /data.

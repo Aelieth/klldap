@@ -275,7 +275,7 @@ impl LLDAPFixture {
     }
 
     pub fn ldap_url(&self) -> String {
-        format!("ldap://localhost:{}", self.ldap_port)
+        format!("ldap://127.0.0.1:{}", self.ldap_port)
     }
 
     pub fn http_url(&self) -> String {
@@ -559,7 +559,7 @@ pub fn new_id(prefix: Option<&str>) -> String {
 }
 
 pub fn http_url(port: u16) -> String {
-    format!("http://localhost:{port}")
+    format!("http://127.0.0.1:{port}")
 }
 
 pub fn free_port() -> u16 {
@@ -626,7 +626,7 @@ impl ServerGuard {
         http_url(self.http_port)
     }
     pub fn ldap_url(&self) -> String {
-        format!("ldap://localhost:{}", self.ldap_port)
+        format!("ldap://127.0.0.1:{}", self.ldap_port)
     }
 }
 

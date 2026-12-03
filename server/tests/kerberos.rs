@@ -650,9 +650,13 @@ fn kerberos_closed_realm_admin_only() {
         closed("admin-only", KDC_NOT_STARTED),
     );
     assert_eq!(health(&http, &base), down);
+    let loopbacks = match std::net::TcpListener::bind(("::1", 0)) {
+        Ok(_) => "127.0.0.1 and ::1",
+        Err(_) => "127.0.0.1",
+    };
     assert_log_line(
         &realm.fixture,
-        "Only admins may sign in, over LDAP on 127.0.0.1 and HTTP on 127.0.0.1",
+        &format!("Only admins may sign in, over LDAP on {loopbacks} and HTTP on {loopbacks}"),
     );
 
     let check = realm.fixture.healthcheck_output(false);

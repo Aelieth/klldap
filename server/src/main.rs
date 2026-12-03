@@ -39,7 +39,11 @@ use lldap_sql_backend_handler::{
     unlock_login_on, warn_database_durability,
 };
 use sea_orm::{Database, DatabaseConnection};
-use std::{net::IpAddr, sync::Arc, time::Duration};
+use std::{
+    net::{IpAddr, Ipv6Addr},
+    sync::Arc,
+    time::Duration,
+};
 use tracing::{Instrument, Level, debug, error, info, instrument, span, warn};
 
 use lldap_auth::PASSWORD_LENGTH_UNIT;
@@ -634,6 +638,7 @@ async fn set_up_server(
         .context("while creating the lldap_mfa_disabled group")?;
     warn_exempt_group_twin(&backend_handler).await;
     warn_ous_asking_mfa(&backend_handler, config.mfa_policy()).await;
+    let mut admin_only = false;
     let (realm_threads, embedded) = match config.kerberos_options.enabled {
         false => (None, None),
         true => {
@@ -717,7 +722,7 @@ async fn set_up_server(
                         warn!("{why}");
                     }
                     let hosts = (&mut config.ldap_host, &mut config.http_host);
-                    serve_without_realm(hosts, &realm, (class, cause), mode);
+                    admin_only = serve_without_realm(hosts, &realm, (class, cause), mode);
                     (None, None)
                 }
             }
@@ -726,8 +731,18 @@ async fn set_up_server(
     fall_back_to_ipv4(
         &mut config.ldap_host,
         &mut config.http_host,
-        listen::ipv6_available(),
+        (
+            listen::can_listen_on(Ipv6Addr::UNSPECIFIED),
+            listen::can_listen_on(Ipv6Addr::LOCALHOST),
+        ),
     );
+    if admin_only {
+        let (ldap, http) = (
+            listen::describe(&config.ldap_host),
+            listen::describe(&config.http_host),
+        );
+        warn!("Only admins may sign in, over LDAP on {ldap} and HTTP on {http}");
+    }
     warn_of_a_sudoers_ou(&backend_handler).await;
     let server_builder = ldap_server::build_ldap_server(
         &config,
@@ -770,22 +785,21 @@ async fn chosen_fallback(
     (mode, stays, class)
 }
 
-/// The stand-in for a realm that did not open. Admin-only moves the two listeners' hosts to
-/// loopback; directory-only leaves them where the configuration put them.
+/// The stand-in for a realm that did not open; true for admin-only, which moves the two listeners'
+/// hosts to loopback. Directory-only leaves them where the configuration put them.
 fn serve_without_realm(
     (ldap_host, http_host): (&mut String, &mut String),
     realm: &str,
     (class, cause): (CauseClass, String),
     mode: DegradedMode,
-) {
+) -> bool {
     let degraded = DegradedKerberos::with_mode(realm.to_owned(), cause.clone(), mode);
     set_kerberos_backend(Arc::new(degraded.closed_by(class)));
     match mode {
         DegradedMode::AdminOnly => {
             *ldap_host = loopback(ldap_host);
             *http_host = loopback(http_host);
-            let (ldap, http) = (listen::describe(ldap_host), listen::describe(http_host));
-            warn!("Only admins may sign in, over LDAP on {ldap} and HTTP on {http}");
+            true
         }
         DegradedMode::DirectoryOnly => {
             warn!(
@@ -796,6 +810,7 @@ fn serve_without_realm(
             );
             let detail = format!("directory-only: {cause}");
             rows::record_failure(LogKind::KerberosSync, None, &detail);
+            false
         }
     }
 }
@@ -840,14 +855,18 @@ async fn warn_of_a_sudoers_ou<H: lldap_domain_handlers::handler::SystemConfigBac
     }
 }
 
-/// F6: where IPv6 is off, `::` and the IPv6 loopback cannot listen: IPv4 stands in, said once.
-fn fall_back_to_ipv4(ldap_host: &mut String, http_host: &mut String, ipv6: bool) {
+/// F6: where `::` or the IPv6 loopback cannot listen, IPv4 stands in for it, said once.
+fn fall_back_to_ipv4(
+    ldap_host: &mut String,
+    http_host: &mut String,
+    (any, loopback): (bool, bool),
+) {
     let moved = |host: &str| match host {
-        "::" => Some("0.0.0.0"),
-        listen::LOOPBACKS => Some("127.0.0.1"),
+        "::" if !any => Some("0.0.0.0"),
+        listen::LOOPBACKS if !loopback => Some("127.0.0.1"),
         _ => None,
     };
-    if ipv6 || (moved(ldap_host).is_none() && moved(http_host).is_none()) {
+    if moved(ldap_host).is_none() && moved(http_host).is_none() {
         return;
     }
     for host in [ldap_host, http_host] {
@@ -1500,7 +1519,8 @@ mod tests {
         for (mode, class, hosts, unavailable, directory_only) in rows {
             let (mut ldap, mut http) = ("192.0.2.7".to_owned(), "2001:db8::7".to_owned());
             let cause = (class, "down".to_owned());
-            serve_without_realm((&mut ldap, &mut http), "EXAMPLE.COM", cause, mode);
+            let admin_only =
+                serve_without_realm((&mut ldap, &mut http), "EXAMPLE.COM", cause, mode);
             let backend = kerberos_backend();
             set_kerberos_backend(Arc::new(NoopKerberos::default()));
             assert_eq!(
@@ -1508,9 +1528,16 @@ mod tests {
                     (ldap.as_str(), http.as_str()),
                     backend.unavailable(),
                     backend.directory_only(),
-                    backend.cause_class()
+                    backend.cause_class(),
+                    admin_only
                 ),
-                (hosts, unavailable, directory_only, Some(class)),
+                (
+                    hosts,
+                    unavailable,
+                    directory_only,
+                    Some(class),
+                    matches!(mode, DegradedMode::AdminOnly)
+                ),
                 "{mode:?}"
             );
         }
@@ -1531,14 +1558,24 @@ mod tests {
         assert_eq!(NO_REALM_ROW, "this database holds no Kerberos realm yet");
     }
 
-    // F6: where IPv6 is off, `::` and admin-only's loopbacks fall back to IPv4; elsewhere nothing.
+    // F6 and Addendum AA: what cannot listen falls back to IPv4; `::` may while `::1` may not.
     #[test]
     fn test_ipv4_stands_in_only_where_ipv6_is_off() {
+        use listen::LOOPBACKS;
         let rows = [
-            ("::", "::", false, "0.0.0.0", "0.0.0.0"),
-            (listen::LOOPBACKS, "::", false, "127.0.0.1", "0.0.0.0"),
-            ("::", "::", true, "::", "::"),
-            ("0.0.0.0", "::1", false, "0.0.0.0", "::1"),
+            ("::", "::", (false, false), "0.0.0.0", "0.0.0.0"),
+            (LOOPBACKS, "::", (false, false), "127.0.0.1", "0.0.0.0"),
+            ("::", "::", (true, true), "::", "::"),
+            ("0.0.0.0", "::1", (false, false), "0.0.0.0", "::1"),
+            (
+                LOOPBACKS,
+                LOOPBACKS,
+                (true, false),
+                "127.0.0.1",
+                "127.0.0.1",
+            ),
+            ("::", LOOPBACKS, (true, false), "::", "127.0.0.1"),
+            (LOOPBACKS, LOOPBACKS, (true, true), LOOPBACKS, LOOPBACKS),
         ];
         for (ldap, http, ipv6, want_ldap, want_http) in rows {
             let (mut l, mut h) = (ldap.to_owned(), http.to_owned());
@@ -1546,7 +1583,7 @@ mod tests {
             assert_eq!(
                 (l.as_str(), h.as_str()),
                 (want_ldap, want_http),
-                "{ldap} {http} {ipv6}"
+                "{ldap} {http} {ipv6:?}"
             );
         }
     }

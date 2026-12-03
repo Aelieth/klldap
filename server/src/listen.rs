@@ -23,9 +23,9 @@ pub fn describe(host: &str) -> String {
     addresses(host).join(" and ")
 }
 
-/// Whether this host can listen on IPv6 at all.
-pub fn ipv6_available() -> bool {
-    TcpListener::bind((Ipv6Addr::UNSPECIFIED, 0)).is_ok()
+/// Whether this host can listen on `address`: interfaces with IPv6 off take `::` but not `::1`.
+pub fn can_listen_on(address: Ipv6Addr) -> bool {
+    TcpListener::bind((address, 0)).is_ok()
 }
 
 /// `[::]:port` with IPV6_V6ONLY off, so IPv4 clients reach it as mapped addresses.
@@ -75,7 +75,7 @@ mod tests {
     // Addendum F (a): an IPv4 client reaches a `::` listener, seen as a.b.c.d once canonical.
     #[test]
     fn test_a_dual_stack_listener_takes_an_ipv4_client() {
-        if !ipv6_available() {
+        if !can_listen_on(Ipv6Addr::UNSPECIFIED) {
             return;
         }
         let listener = dual_stack(0).unwrap();

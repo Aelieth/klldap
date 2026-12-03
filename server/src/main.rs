@@ -10,6 +10,7 @@ mod graphql_server;
 mod healthcheck;
 mod jwt_sql_tables;
 mod ldap_server;
+mod listen;
 mod logging;
 mod mail;
 mod sql_tcp_backend_handler;
@@ -722,6 +723,11 @@ async fn set_up_server(
             }
         }
     };
+    fall_back_to_ipv4(
+        &mut config.ldap_host,
+        &mut config.http_host,
+        listen::ipv6_available(),
+    );
     warn_of_a_sudoers_ou(&backend_handler).await;
     let server_builder = ldap_server::build_ldap_server(
         &config,
@@ -778,7 +784,8 @@ fn serve_without_realm(
         DegradedMode::AdminOnly => {
             *ldap_host = loopback(ldap_host);
             *http_host = loopback(http_host);
-            warn!("Only admins may sign in, over LDAP on {ldap_host} and HTTP on {http_host}");
+            let (ldap, http) = (listen::describe(ldap_host), listen::describe(http_host));
+            warn!("Only admins may sign in, over LDAP on {ldap} and HTTP on {http}");
         }
         DegradedMode::DirectoryOnly => {
             warn!(
@@ -833,8 +840,27 @@ async fn warn_of_a_sudoers_ou<H: lldap_domain_handlers::handler::SystemConfigBac
     }
 }
 
+/// F6: where IPv6 is off, `::` and the IPv6 loopback cannot listen: IPv4 stands in, said once.
+fn fall_back_to_ipv4(ldap_host: &mut String, http_host: &mut String, ipv6: bool) {
+    let moved = |host: &str| match host {
+        "::" => Some("0.0.0.0"),
+        listen::LOOPBACKS => Some("127.0.0.1"),
+        _ => None,
+    };
+    if ipv6 || (moved(ldap_host).is_none() && moved(http_host).is_none()) {
+        return;
+    }
+    for host in [ldap_host, http_host] {
+        if let Some(ipv4) = moved(host) {
+            *host = ipv4.to_owned();
+        }
+    }
+    warn!("IPv6 is not available on this host; the listeners use IPv4 only");
+}
+
 fn loopback(host: &str) -> String {
     match host.parse::<IpAddr>() {
+        Ok(IpAddr::V6(v6)) if v6.is_unspecified() => listen::LOOPBACKS.to_owned(),
         Ok(IpAddr::V6(_)) => "::1".to_owned(),
         _ => "127.0.0.1".to_owned(),
     }
@@ -1505,12 +1531,32 @@ mod tests {
         assert_eq!(NO_REALM_ROW, "this database holds no Kerberos realm yet");
     }
 
+    // F6: where IPv6 is off, `::` and admin-only's loopbacks fall back to IPv4; elsewhere nothing.
+    #[test]
+    fn test_ipv4_stands_in_only_where_ipv6_is_off() {
+        let rows = [
+            ("::", "::", false, "0.0.0.0", "0.0.0.0"),
+            (listen::LOOPBACKS, "::", false, "127.0.0.1", "0.0.0.0"),
+            ("::", "::", true, "::", "::"),
+            ("0.0.0.0", "::1", false, "0.0.0.0", "::1"),
+        ];
+        for (ldap, http, ipv6, want_ldap, want_http) in rows {
+            let (mut l, mut h) = (ldap.to_owned(), http.to_owned());
+            fall_back_to_ipv4(&mut l, &mut h, ipv6);
+            assert_eq!(
+                (l.as_str(), h.as_str()),
+                (want_ldap, want_http),
+                "{ldap} {http} {ipv6}"
+            );
+        }
+    }
+
     #[test]
     fn test_loopback_for_the_degraded_listeners() {
         let rows = [
             ("0.0.0.0", "127.0.0.1"),
             ("192.0.2.7", "127.0.0.1"),
-            ("::", "::1"),
+            ("::", listen::LOOPBACKS),
             ("2001:db8::7", "::1"),
             ("lldap.example.com", "127.0.0.1"),
             ("", "127.0.0.1"),

@@ -57,6 +57,7 @@ secstr = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = "0.10"
+socket2 = "0.6"
 strum = { workspace = true }
 thiserror = { workspace = true }
 time = "0.3"

@@ -28,7 +28,12 @@ fi
 mkdir -p /data/keytab /data/cert
 echo "> Setup permissions.."
 find /app \! -user "$uid" -exec chown "$uid:$gid" '{}' +
-find /data \! -user "$uid" -exec chown "$uid:$gid" '{}' +
+# A file on a read-only mount is left as it is, and named; any other failure stops the start.
+if ! out=$(LC_ALL=C find /data \! -user "$uid" -exec chown "$uid:$gid" '{}' + 2>&1); then
+  if grep -qv 'Read-only file system' <<<"$out"; then echo "$out" >&2; exit 1; fi
+  echo "[entrypoint] Left as they are, on a read-only mount:"
+  sed -n "s/^chown: changing ownership of '\(.*\)'.*/  \1/p" <<<"$out"
+fi
 find /var/kerberos/krb5kdc \! -user "$uid" -exec chown "$uid:$gid" '{}' +
 
 echo "> Starting lldap.."

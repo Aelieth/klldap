@@ -127,8 +127,8 @@ read from a file instead by appending `_FILE` to the variable name
 | `LLDAP_LDAP_BASE_DN` | `dc=example,dc=com` | Base DN; also derives the Kerberos realm and domain |
 | `LLDAP_LDAP_USER_DN` / `LLDAP_LDAP_USER_EMAIL` | `admin` / empty | Admin username and email |
 | `LLDAP_DATABASE_URL` | `sqlite:////data/users.db?mode=rwc` | SQLite, PostgreSQL or MySQL/MariaDB URL |
-| `LLDAP_LDAP_HOST` / `LLDAP_LDAP_PORT` | `0.0.0.0` / `3890` | LDAP listener |
-| `LLDAP_HTTP_HOST` / `LLDAP_HTTP_PORT` | `0.0.0.0` / `17170` | Web UI and API listener |
+| `LLDAP_LDAP_HOST` / `LLDAP_LDAP_PORT` | `::` / `3890` | LDAP listener (IPv6 and IPv4) |
+| `LLDAP_HTTP_HOST` / `LLDAP_HTTP_PORT` | `::` / `17170` | Web UI and API listener (IPv6 and IPv4) |
 | `LLDAP_HTTP_URL` | `http://localhost` | Public URL, used to build password-reset links |
 | `LLDAP_VERBOSE` | `false` | Debug logging (`LLDAP_RAW_LOG=1` adds a plain-text log layer) |
 | `LLDAP_IGNORED_USER_ATTRIBUTES` / `LLDAP_IGNORED_GROUP_ATTRIBUTES` | `[]` | Requested attributes to drop silently |

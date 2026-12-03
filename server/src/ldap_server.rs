@@ -180,7 +180,7 @@ where
             let context = context.clone();
             async move {
                 let (handler, ldap_info) = context;
-                let peer = stream.peer_addr().ok().map(|addr| addr.ip());
+                let peer = stream.peer_addr().ok().map(|addr| addr.ip().to_canonical());
                 handle_ldap_stream(stream, handler, ldap_info, peer).await
             }
         })
@@ -188,8 +188,8 @@ where
     };
 
     info!("Starting the LDAP server on port {}", config.ldap_port);
-    let server_builder = server_builder
-        .bind("ldap", (config.ldap_host.clone(), config.ldap_port), binder)
+    let (host, port) = (&config.ldap_host, config.ldap_port);
+    let server_builder = crate::listen::bind(server_builder, "ldap", host, port, binder)
         .map_err(|e| with_port_hint(e, config.ldap_port))
         .with_context(|| format!("while binding to the port {}", config.ldap_port));
     if config.ldaps_options.enabled {
@@ -204,7 +204,7 @@ where
                 let tls_context = tls_context.clone();
                 async move {
                     let ((handler, ldap_info), tls_acceptor) = tls_context;
-                    let peer = stream.peer_addr().ok().map(|addr| addr.ip());
+                    let peer = stream.peer_addr().ok().map(|addr| addr.ip().to_canonical());
                     let tls_stream = tls_acceptor.accept(stream).await?;
                     handle_ldap_stream(tls_stream, handler, ldap_info, peer).await
                 }
@@ -217,13 +217,10 @@ where
             config.ldaps_options.port
         );
         server_builder.and_then(|s| {
-            s.bind(
-                "ldaps",
-                (config.ldap_host.clone(), config.ldaps_options.port),
-                tls_binder,
-            )
-            .map_err(|e| with_port_hint(e, config.ldaps_options.port))
-            .with_context(|| format!("while binding to the port {}", config.ldaps_options.port))
+            let port = config.ldaps_options.port;
+            crate::listen::bind(s, "ldaps", &config.ldap_host, port, tls_binder)
+                .map_err(|e| with_port_hint(e, config.ldaps_options.port))
+                .with_context(|| format!("while binding to the port {}", config.ldaps_options.port))
         })
     } else {
         server_builder

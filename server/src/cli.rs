@@ -246,7 +246,7 @@ pub struct RunOpts {
     #[clap(
         long,
         env = "LLDAP_LDAP_HOST",
-        help = "Change ldap host. Default: \"0.0.0.0\""
+        help = "Change ldap host. Default: \"::\""
     )]
     pub ldap_host: Option<String>,
 
@@ -260,7 +260,7 @@ pub struct RunOpts {
     #[clap(
         long,
         env = "LLDAP_HTTP_HOST",
-        help = "Change HTTP API host. Default: \"0.0.0.0\""
+        help = "Change HTTP API host. Default: \"::\""
     )]
     pub http_host: Option<String>,
 

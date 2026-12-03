@@ -54,7 +54,7 @@ async fn log_request_scope(
         .filter_map(|value| value.to_str().ok())
         .collect::<Vec<_>>()
         .join(", ");
-    let peer = req.peer_addr().map(|addr| addr.ip());
+    let peer = req.peer_addr().map(|addr| addr.ip().to_canonical());
     let mut meta = RequestMeta::http(peer, (!forwarded_for.is_empty()).then_some(forwarded_for));
     meta.client_address = client_address(&req, peer);
     with_request(meta, next.call(req)).await
@@ -352,44 +352,34 @@ where
         )
     }
     info!("Starting the API/web server on port {}", config.http_port);
-    server_builder
-        .bind(
-            "http",
-            (config.http_host.clone(), config.http_port),
-            move || {
-                let backend_handler = backend_handler.clone();
-                let jwt_secret = jwt_secret.clone();
-                let jwt_blacklist = jwt_blacklist.clone();
-                let options = options.clone();
-                HttpServiceBuilder::default()
-                    .finish(map_config(
-                        App::new()
-                            .wrap(from_fn(log_request_scope))
-                            .wrap(actix_web::middleware::Condition::new(
-                                verbose,
-                                tracing_actix_web::TracingLogger::<CustomRootSpanBuilder>::new(),
-                            ))
-                            .configure(move |cfg| {
-                                http_config(
-                                    cfg,
-                                    backend_handler,
-                                    jwt_secret,
-                                    jwt_blacklist,
-                                    options,
-                                )
-                            }),
-                        |_| AppConfig::default(),
+    let (host, port) = (&config.http_host, config.http_port);
+    crate::listen::bind(server_builder, "http", host, port, move || {
+        let backend_handler = backend_handler.clone();
+        let jwt_secret = jwt_secret.clone();
+        let jwt_blacklist = jwt_blacklist.clone();
+        let options = options.clone();
+        HttpServiceBuilder::default()
+            .finish(map_config(
+                App::new()
+                    .wrap(from_fn(log_request_scope))
+                    .wrap(actix_web::middleware::Condition::new(
+                        verbose,
+                        tracing_actix_web::TracingLogger::<CustomRootSpanBuilder>::new(),
                     ))
-                    .tcp()
-            },
+                    .configure(move |cfg| {
+                        http_config(cfg, backend_handler, jwt_secret, jwt_blacklist, options)
+                    }),
+                |_| AppConfig::default(),
+            ))
+            .tcp()
+    })
+    .map_err(|e| with_port_hint(e, config.http_port))
+    .with_context(|| {
+        format!(
+            "While bringing up the TCP server with port {}",
+            config.http_port
         )
-        .map_err(|e| with_port_hint(e, config.http_port))
-        .with_context(|| {
-            format!(
-                "While bringing up the TCP server with port {}",
-                config.http_port
-            )
-        })
+    })
 }
 
 #[cfg(test)]

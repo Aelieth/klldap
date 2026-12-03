@@ -47,7 +47,10 @@ and `/var/kerberos/krb5kdc` (the KDC database).
 
 If `UID` and `GID` are not set, the image uses `1000`. `LLDAP_UID` and `LLDAP_GID`
 still work, and they win when both names are set. A root start repairs ownership of
-`/data`, `/app` and the KDC directory, then `gosu` runs the server as that user.
+`/data`, `/app` and the KDC directory, then `gosu` runs the server as that user. A file
+under `/data` on a read-only mount of another owner is left as it is, and the start
+names it; the server must still be able to read it, and a file it writes cannot be such
+a mount. The simplest place for such a file is outside `/data`.
 `tini` is the init. The rootless image starts as user `lldap` and does not change
 ownership; `/data` must already be writable by that user. `--user` on the standard
 image fails, because `gosu` cannot switch user without root. Use `aelieth/klldap:0.8.3-rootless`,

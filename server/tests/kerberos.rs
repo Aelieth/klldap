@@ -746,7 +746,7 @@ fn kerberos_closed_realm_directory_only() {
     assert_eq!(health(&http, &base), serving);
     assert_log_line(
         &realm.fixture,
-        "the directory is served to everyone, over LDAP on 0.0.0.0 and HTTP on 0.0.0.0",
+        "the directory is served to everyone, over LDAP on :: and HTTP on ::",
     );
     let plain = realm.fixture.healthcheck_output(false);
     expect_ok(&plain, "the plain healthcheck of a directory-only server");

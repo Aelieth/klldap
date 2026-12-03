@@ -3,7 +3,17 @@ use ldap3_proto::proto::{
 };
 use lldap_domain_handlers::kerberos::kerberos_backend;
 
-pub fn root_dse_response(base_dn: &str) -> LdapOp {
+/// The StartTLS extended operation (RFC 4511 4.14).
+pub const OID_START_TLS: &str = "1.3.6.1.4.1.1466.20037";
+
+pub fn root_dse_response(base_dn: &str, starttls: bool) -> LdapOp {
+    let mut extensions = vec![
+        OID_PASSWORD_MODIFY.as_bytes().to_vec(),
+        OID_WHOAMI.as_bytes().to_vec(),
+    ];
+    if starttls {
+        extensions.push(OID_START_TLS.as_bytes().to_vec());
+    }
     let realm_bytes = kerberos_backend().realm().as_bytes().to_vec();
     let full_subschema_dn = format!("cn=Subschema,{}", base_dn);
 
@@ -32,10 +42,7 @@ pub fn root_dse_response(base_dn: &str) -> LdapOp {
             },
             ldap3_proto::LdapPartialAttribute {
                 atype: "supportedExtension".to_string(),
-                vals: vec![
-                    OID_PASSWORD_MODIFY.as_bytes().to_vec(),
-                    OID_WHOAMI.as_bytes().to_vec(),
-                ],
+                vals: extensions,
             },
             ldap3_proto::LdapPartialAttribute {
                 atype: "supportedControl".to_string(),
@@ -129,7 +136,7 @@ mod tests {
     #[test]
     #[serial]
     fn test_root_dse_always_emits_subschema_and_realm() {
-        let LdapOp::SearchResultEntry(entry) = root_dse_response("dc=example,dc=com") else {
+        let LdapOp::SearchResultEntry(entry) = root_dse_response("dc=example,dc=com", false) else {
             panic!("expected SearchResultEntry");
         };
         let names: Vec<&str> = entry.attributes.iter().map(|a| a.atype.as_str()).collect();
@@ -150,7 +157,7 @@ mod tests {
     // The sync arc is not offered: the server does not apply it.
     #[test]
     fn test_root_dse_offers_only_the_paged_results_control() {
-        let LdapOp::SearchResultEntry(entry) = root_dse_response("dc=example,dc=com") else {
+        let LdapOp::SearchResultEntry(entry) = root_dse_response("dc=example,dc=com", false) else {
             panic!("expected SearchResultEntry");
         };
         let offered = entry
@@ -161,5 +168,22 @@ mod tests {
             offered.map(|a| a.vals.clone()),
             Some(vec![b"1.2.840.113556.1.4.319".to_vec()])
         );
+    }
+
+    // F: the root DSE lists StartTLS only where the plain port offers it.
+    #[test]
+    fn test_root_dse_lists_starttls_only_when_it_is_on() {
+        let listed = |starttls| {
+            let LdapOp::SearchResultEntry(entry) = root_dse_response("dc=example,dc=com", starttls)
+            else {
+                panic!("expected SearchResultEntry");
+            };
+            let extensions = entry
+                .attributes
+                .iter()
+                .find(|a| a.atype == "supportedExtension");
+            extensions.is_some_and(|a| a.vals.contains(&OID_START_TLS.as_bytes().to_vec()))
+        };
+        assert_eq!((listed(false), listed(true)), (false, true));
     }
 }

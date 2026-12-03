@@ -380,6 +380,20 @@ pub struct LdapsOpts {
         help = "Ldaps certificate key file. Default: key.pem"
     )]
     pub ldaps_key_file: Option<String>,
+
+    #[clap(
+        long,
+        env = "LLDAP_LDAPS_OPTIONS__STARTTLS_ENABLED",
+        help = "Offer StartTLS on the plain LDAP port, with the LDAPS certificate. Default: false"
+    )]
+    pub ldaps_starttls_enabled: Option<bool>,
+
+    #[clap(
+        long,
+        env = "LLDAP_LDAPS_OPTIONS__REQUIRE_TLS_FOR_BIND",
+        help = "With LDAPS or StartTLS on, refuse a bind or a password write without TLS. Default: false"
+    )]
+    pub ldaps_require_tls_for_bind: Option<bool>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, clap::ValueEnum)]

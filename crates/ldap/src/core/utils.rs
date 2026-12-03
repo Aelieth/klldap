@@ -28,6 +28,8 @@ pub struct LdapInfo {
     pub base_dn_str: String,
     pub ignored_user_attributes: Vec<AttributeName>,
     pub ignored_group_attributes: Vec<AttributeName>,
+    /// Whether the plain port offers StartTLS, so the root DSE lists it.
+    pub starttls: bool,
 }
 
 impl LdapInfo {
@@ -43,7 +45,13 @@ impl LdapInfo {
             base_dn_str,
             ignored_user_attributes,
             ignored_group_attributes,
+            starttls: false,
         })
+    }
+
+    pub fn with_starttls(mut self, starttls: bool) -> Self {
+        self.starttls = starttls;
+        self
     }
 }
 

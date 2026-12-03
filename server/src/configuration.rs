@@ -90,6 +90,12 @@ pub struct LdapsOptions {
     pub cert_file: String,
     #[builder(default = r#"String::from("key.pem")"#)]
     pub key_file: String,
+    /// StartTLS on the plain LDAP port, with the same certificate (plan-084 F).
+    #[builder(default = "false")]
+    pub starttls_enabled: bool,
+    /// With TLS configured, a bind or a password write without TLS answers confidentialityRequired.
+    #[builder(default = "false")]
+    pub require_tls_for_bind: bool,
 }
 
 impl std::default::Default for LdapsOptions {
@@ -852,6 +858,10 @@ impl ConfigOverrider for LdapsOpts {
         self.ldaps_key_file
             .as_ref()
             .inspect(|path| config.ldaps_options.key_file.clone_from(path));
+        self.ldaps_starttls_enabled
+            .inspect(|&on| config.ldaps_options.starttls_enabled = on);
+        self.ldaps_require_tls_for_bind
+            .inspect(|&on| config.ldaps_options.require_tls_for_bind = on);
     }
 }
 

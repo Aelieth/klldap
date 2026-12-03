@@ -216,6 +216,11 @@ key_seed = "RanD0m STR1ng"
 #cert_file="/data/cert.pem"
 ## Certificate key file.
 #key_file="/data/key.pem"
+## Whether the plain LDAP port offers StartTLS, with the same certificate and key.
+#starttls_enabled=false
+## With LDAPS or StartTLS on: refuse a bind, a password change or a userPassword write made
+## without TLS (confidentialityRequired). It does nothing while neither is on.
+#require_tls_for_bind=false
 
 ## Options to configure the healthcheck command.
 ## To set these options from environment variables, use the following format

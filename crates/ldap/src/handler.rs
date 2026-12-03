@@ -72,11 +72,29 @@ pub struct LdapHandler<Backend> {
     ldap_info: &'static LdapInfo,
     session_uuid: uuid::Uuid,
     peer: Option<IpAddr>,
+    secure: bool,
+    tls_required: bool,
 }
 
 impl<Backend> LdapHandler<Backend> {
     pub fn session_uuid(&self) -> &uuid::Uuid {
         &self.session_uuid
+    }
+
+    /// Whether the connection is TLS, and whether a bind or a password write needs TLS here.
+    pub fn set_transport(&mut self, secure: bool, tls_required: bool) {
+        self.secure = secure;
+        self.tls_required = tls_required;
+    }
+
+    pub fn is_secure(&self) -> bool {
+        self.secure
+    }
+
+    /// After StartTLS the session is secure and anonymous (RFC 4513 4).
+    pub fn upgraded(&mut self) {
+        self.user_info = None;
+        self.secure = true;
     }
 }
 
@@ -110,6 +128,8 @@ impl<Backend: BackendHandler + LoginHandler + OpaqueHandler> LdapHandler<Backend
             ldap_info,
             session_uuid,
             peer,
+            secure: false,
+            tls_required: false,
         }
     }
 
@@ -139,7 +159,7 @@ impl<Backend: BackendHandler + LoginHandler + OpaqueHandler> LdapHandler<Backend
         if is_root_dse_request(request) {
             debug!("rootDSE request");
             return Ok(vec![
-                root_dse_response(&self.ldap_info.base_dn_str),
+                root_dse_response(&self.ldap_info.base_dn_str, self.ldap_info.starttls),
                 make_search_success(),
             ]);
         } else if is_subschema_entry_request(request) {
@@ -434,10 +454,20 @@ impl<Backend: BackendHandler + LoginHandler + OpaqueHandler> LdapHandler<Backend
         controls: &[LdapControl],
     ) -> Option<Vec<LdapOp>> {
         let meta = RequestMeta::ldap(self.user_info.as_ref().map(|u| u.user.clone()), self.peer);
-        let refused = refused_control(&ldap_op, controls);
+        let refused = match refused_control(&ldap_op, controls) {
+            Some(oid) => Some((
+                LdapResultCode::UnavailableCriticalExtension,
+                format!("Unsupported critical control: {oid}"),
+            )),
+            None if self.tls_required && !self.secure && needs_tls(&ldap_op) => Some((
+                LdapResultCode::ConfidentialityRequired,
+                "TLS is required for this operation".to_owned(),
+            )),
+            None => None,
+        };
         with_request(meta, async {
             let response = match refused {
-                Some(oid) => Some(self.refuse(ldap_op, &oid)),
+                Some((code, message)) => Some(self.refuse(ldap_op, code, message)),
                 None => self.dispatch(ldap_op).await,
             };
             record_denial(response.as_deref());
@@ -446,17 +476,27 @@ impl<Backend: BackendHandler + LoginHandler + OpaqueHandler> LdapHandler<Backend
         .await
     }
 
-    /// RFC 4511 4.1.11: not performed, answered unavailableCriticalExtension in its own kind.
-    fn refuse(&mut self, mut ldap_op: LdapOp, oid: &str) -> Vec<LdapOp> {
+    /// A request not performed (RFC 4511 4.1.11, RFC 4513 6.3.3), answered in its own kind.
+    fn refuse(
+        &mut self,
+        mut ldap_op: LdapOp,
+        code: LdapResultCode,
+        message: String,
+    ) -> Vec<LdapOp> {
         let res = || LdapResultOp {
-            code: LdapResultCode::UnavailableCriticalExtension,
+            code: code.clone(),
             matcheddn: String::new(),
-            message: format!("Unsupported critical control: {oid}"),
+            message: message.clone(),
             referral: vec![],
         };
         let wiped = WipePasswords(&mut ldap_op);
         match &*wiped.0 {
-            LdapOp::BindRequest(_) => {
+            LdapOp::BindRequest(request) => {
+                // A password just sent in clear text where TLS is required: who, and from where.
+                if code == LdapResultCode::ConfidentialityRequired {
+                    let name = (!request.dn.is_empty()).then_some(request.dn.as_str());
+                    logging::record_as(None, LogKind::Bind, name, false, Some(TLS_REQUIRED));
+                }
                 self.user_info = None;
                 vec![LdapOp::BindResponse(LdapBindResponse {
                     res: res(),
@@ -513,10 +553,27 @@ impl<Backend: BackendHandler + LoginHandler + OpaqueHandler> LdapHandler<Backend
     }
 }
 
+const TLS_REQUIRED: &str = "tls required";
+
+/// What `require_tls_for_bind` covers: a bind, and a password set by Password Modify or in an Add
+/// or a Modify.
+fn needs_tls(op: &LdapOp) -> bool {
+    let password = |name: &str| name.eq_ignore_ascii_case("userpassword");
+    match op {
+        LdapOp::BindRequest(_) => true,
+        LdapOp::ExtendedRequest(request) => request.name == OID_PASSWORD_MODIFY,
+        LdapOp::AddRequest(request) => request.attributes.iter().any(|a| password(&a.atype)),
+        LdapOp::ModifyRequest(request) => {
+            (request.changes.iter()).any(|c| password(&c.modification.atype))
+        }
+        _ => false,
+    }
+}
+
 /// The first control marked critical that this server does not apply. Paged results and
 /// ManageDsaIT are accepted, as are those whose criticality the library drops; an Unbind's
 /// criticality is ignored (RFC 4511 4.1.11).
-fn refused_control(op: &LdapOp, controls: &[LdapControl]) -> Option<String> {
+pub fn refused_control(op: &LdapOp, controls: &[LdapControl]) -> Option<String> {
     if matches!(op, LdapOp::UnbindRequest) {
         return None;
     }
@@ -1184,5 +1241,86 @@ pub mod tests {
                 vec![("extended", LdapResultCode::ProtocolError, message)]
             )
         );
+    }
+
+    // F: with TLS required and not in use, a bind and the password writes answer 13; the bind
+    // leaves the session anonymous and one row, "tls required"; elsewhere they are served.
+    #[tokio::test]
+    #[serial]
+    async fn test_where_tls_is_required_a_bind_and_password_writes_need_it() {
+        let password = |name: &str| LdapPartialAttribute {
+            atype: name.to_owned(),
+            vals: vec![b"secret".to_vec()],
+        };
+        let add = |name: &str| {
+            LdapOp::AddRequest(LdapAddRequest {
+                dn: "uid=new,ou=people,dc=example,dc=com".to_owned(),
+                attributes: vec![password(name)],
+            })
+        };
+        let change = LdapOp::ExtendedRequest(LdapExtendedRequest {
+            name: OID_PASSWORD_MODIFY.to_owned(),
+            value: None,
+        });
+        let bind = LdapOp::BindRequest(LdapBindRequest {
+            dn: "uid=bob,ou=people,dc=example,dc=com".to_owned(),
+            cred: LdapBindCred::Simple("secret".to_owned()),
+        });
+        let tls = LdapResultCode::ConfidentialityRequired;
+        let rows = [
+            ("a bind", bind, false, true, Some(tls.clone())),
+            ("Password Modify", change, false, true, Some(tls.clone())),
+            (
+                "an Add with userPassword",
+                add("userPassword"),
+                false,
+                true,
+                Some(tls.clone()),
+            ),
+            ("an Add without", add("mail"), false, true, None),
+            (
+                "an Add with it, over TLS",
+                add("userPassword"),
+                true,
+                true,
+                None,
+            ),
+            (
+                "an Add with it, not required",
+                add("userPassword"),
+                false,
+                false,
+                None,
+            ),
+        ];
+        let guard = LogGuard::install_on_this_thread();
+        for (label, op, secure, required, want) in rows {
+            let is_bind = matches!(op, LdapOp::BindRequest(_));
+            let mut handler = setup_bound_admin_handler(MockTestBackendHandler::new()).await;
+            handler.peer = Some("198.51.100.71".parse().unwrap());
+            handler.user_info = None;
+            handler.set_transport(secure, required);
+            let answer = handler.handle_request(op, &[]).await.expect(label);
+            let code = match answer.as_slice() {
+                [LdapOp::BindResponse(r)] => r.res.code.clone(),
+                [LdapOp::ExtendedResponse(r)] => r.res.code.clone(),
+                [LdapOp::AddResponse(r)] => r.code.clone(),
+                other => panic!("{label}: {other:?}"),
+            };
+            let rows: Vec<_> = events_from(&guard, "198.51.100.71")
+                .into_iter()
+                .filter(|e| e.kind == LogKind::Bind)
+                .map(|e| (e.kind, e.target, e.detail))
+                .collect();
+            let row = (is_bind && want.is_some()).then(|| {
+                let name = Some("uid=bob,ou=people,dc=example,dc=com".to_owned());
+                (LogKind::Bind, name, Some(TLS_REQUIRED.to_owned()))
+            });
+            assert_eq!(
+                ((code == tls), rows, handler.user_info.is_none()),
+                (want.is_some(), Vec::from_iter(row), true),
+                "{label}: refused for want of TLS, its rows, and anonymous after"
+            );
+        }
     }
 }

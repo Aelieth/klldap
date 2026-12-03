@@ -1,5 +1,131 @@
 # Changelog
 
+## [0.8.4] - 2026-12-03
+
+0.8.4 is a pre-release: fixes to how the LDAP server answers binds, controls and filters,
+sessions that end when they should, a first sudo rule for SSSD clients, StartTLS, and the
+`::` default that upstream LLDAP took. It is not merged to `main`, and its images are not
+published to a registry. Its KDC and kadmin are kerber-rust v1.3.0, unchanged. Its release run
+is the server's unit and integration tests, the whole gate on SQLite and PostgreSQL, and the
+PostgreSQL, MySQL and MariaDB lanes; the upgrade from the published 0.7.2 image, the checks of a
+release tarball and of published images, and the durability runs of 0.8.1 are not run for it.
+Further testing and verification come before it is promoted.
+
+### Security
+
+- **A failed LDAP bind leaves the connection anonymous** (upstream #1548). A connection bound as
+  one name kept that name's rights after a failed bind as another. Now every Bind request makes
+  the connection anonymous at once, and only a successful one gives it an identity (RFC 4513,
+  section 4). A client that relied on the old behaviour must bind again.
+- **Attributes marked not visible are no longer returned over LDAP** to a user reading their own
+  entry (upstream #1534). Search and Compare left out nothing; now an attribute an admin created
+  and marked not visible is returned only to callers who can read the whole directory.
+- **A signed-in user's rights follow their groups at once** (upstream #1516). A session kept the
+  rights its user had at sign-in for up to a day; removing a user from `lldap_admin` now takes
+  effect on their next request. A password-reset link's token carries no rights.
+- **A new password ends the user's web sessions, and a logout ends them on every device**
+  (upstream #1541, #1516). A password set in the web interface, by the user, by an admin or with a reset
+  link, ends that user's sessions at once. A password set any other way (over LDAP, with kadmin
+  or through the API) ends them by a rule, which every server that shares the database applies:
+  a session made before its user's password was last set is refused, at its next request and at
+  its next refresh, with the row `session older than the password`. A logout now deletes every refresh token of the user,
+  not only the one presented. Changing your own password on its page ends that session too, and
+  the page asks for a sign-in. Two limits: a session made in the very second of a change at the
+  API, LDAP or kadmin doors is honoured, and a bound LDAP connection or an issued Kerberos ticket
+  is not ended. With `force_ldap_user_pass_reset = always`, the admin's web sessions end at each
+  start of that server.
+- **A control marked critical that KLLDAP does not act on is refused** (upstream #1552), with
+  result 12 (unavailableCriticalExtension) and the control's number in the message, as RFC 4511
+  section 4.1.11 requires. Before, it was ignored and the operation ran. Paged results and
+  ManageDsaIT are accepted as before; a control not marked critical is ignored as before.
+- **CI: every third-party action is pinned to a commit, and the workflows' token reads only**
+  (upstream #1491's idea, applied to our own workflows). One job keeps one more right: the job
+  that cancels outdated runs may write to Actions.
+- **TLS can be required for binds.** `[ldaps_options] require_tls_for_bind = true` (off by
+  default) refuses a bind, a Password Modify, and an Add or Modify carrying `userPassword` that
+  arrive without TLS, with result 13 (confidentialityRequired; RFC 4513, section 6.3.3). It
+  takes effect only when LDAPS or StartTLS is on. A refused bind is written to the log as
+  `tls required`, with the name the client gave and its address.
+- **A client that has not finished its TLS handshake in 10 seconds is dropped,** on the LDAPS
+  port and after a StartTLS. The LDAPS port had no limit.
+
+### Added
+
+- **A sudo rule for SSSD clients.** Members of the built-in group `lldap_sudohost` who are not
+  disabled are served as one `sudoRole` entry, `cn=lldap_sudohost,ou=sudoers,<base>`, with
+  `sudoHost: ALL` and `sudoCommand: ALL`. Nothing is stored; the rule follows the group. It is
+  returned only to a search based at `ou=sudoers` (a search from the directory's base does not
+  find it) and only to accounts that can read the whole directory, as SSSD's bind account does.
+  A client uses it by setting `ldap_sudo_search_base`; see the
+  [SSSD guide](docs/SSSD_LDAP_Kerberos_Setup_Guide.md). The subschema gains the `sudoRole` class
+  and its attributes. The OU name `sudoers` is reserved; an existing OU of that name keeps
+  working, and the rule is then not served. This is a first step for KLLDAP issue #7.
+- **Filters on attributes an admin created** work over LDAP for equality, presence and
+  substrings. Before, such a filter matched nothing. `>=` and `<=` on such a date, and equality
+  or a substring on a list, answer result 53. A caller who cannot read the whole directory
+  cannot filter on an attribute marked not visible.
+- **StartTLS on the LDAP port.** `[ldaps_options] starttls_enabled = true` (off by default)
+  lets a client upgrade a connection on the plain port to TLS, with the certificate LDAPS uses;
+  the LDAPS port need not be on. The root DSE lists the operation when it is on. The connection
+  is anonymous after the upgrade, so a client binds after it; a second StartTLS on one
+  connection is refused; a client that sends anything behind its StartTLS request before the
+  answer is disconnected. Environment: `LLDAP_LDAPS_OPTIONS__STARTTLS_ENABLED` and
+  `LLDAP_LDAPS_OPTIONS__REQUIRE_TLS_FOR_BIND`; command line: `--ldaps-starttls-enabled` and
+  `--ldaps-require-tls-for-bind`.
+
+### Changed
+
+- **`ldap_host` and `http_host` default to `::`** (upstream `203169fe`), so the LDAP, LDAPS and
+  web ports answer on IPv6 as well as IPv4. **A host whose firewall covers only IPv4 becomes
+  reachable over IPv6;** set both to `0.0.0.0` to stay on IPv4. The server makes that listener so
+  that IPv4 clients reach it whatever the host's `bindv6only` setting, and an IPv4 client's
+  address is written `a.b.c.d` in logs, policies and the lockout as before. Where IPv6 cannot be
+  used at all, the server listens on `0.0.0.0` and says so. Admin-only mode listens on
+  `127.0.0.1` and `::1`, or on `127.0.0.1` alone where `::1` cannot be used. See "Upgrading from KLLDAP 0.8.3" in
+  [docs/install.md](docs/install.md).
+- **LDAP answers that now follow RFC 4511.** The paged-results control comes back only on a
+  search that asked for it (upstream #1513). An unknown extended operation answers result 2,
+  protocolError, where it answered 53 (upstream #1553). An Abandon request gets no answer
+  (upstream #1551).
+- The root DSE no longer lists `1.3.6.1.4.1.4203.1.9.1` under `supportedControl`; it is not a
+  control, and KLLDAP does not do content sync.
+- A token of a user who has been deleted answers 401 `user not found`; the log said
+  `groups: unreadable`.
+- `pwdChangedTime` is kept in whole seconds.
+- The LDAP library's own warning for an unknown control is no longer printed, in either log
+  mode. KLLDAP's own line for it stays at debug.
+- In a container, a read-only file under `/data` that the server's user does not own no longer
+  stops the start: the entrypoint names it and goes on. Any other failure to take ownership
+  still stops the start.
+
+### Fixed
+
+- **Date filters over LDAP** (upstream #1308). `>=`, `<=` and `=` on `createTimestamp`,
+  `modifyTimestamp` and `pwdChangedTime` were handed to the database as text. On SQLite and MySQL
+  they answered wrongly with no error, and on PostgreSQL every such search failed. Groups refused
+  an equality test on a date with result 53, and with them any search that reached both users
+  and groups. The value is now read as a time, in LDAP's Generalized Time (`20261202193854Z`; a
+  fraction is allowed, and the value ends in `Z` or an offset such as `-0600`) or RFC 3339, for
+  users and groups,
+  and equality covers the span the value is written to, never finer than a microsecond: a value
+  to the second matches that second, and a value the server returned matches that entry. A value
+  that is neither form is refused with result 53 and a message.
+- **Substring filters on the first name, the last name and other attributes kept with them**
+  (upstream #1485's search). `(givenName=*ob*)` and `(sn=...)` failed on PostgreSQL and were
+  case-sensitive on MySQL and MariaDB. They now ignore case on every database (on SQLite for
+  ASCII letters only; on PostgreSQL for the letters of the database's locale). `%` and `_` in a filter's text no longer act as wildcards, in any
+  substring filter. A substring on a list-valued attribute, `sshPublicKey` among them, now
+  answers result 53.
+
+### Dependencies
+
+- `socket2` is now named directly by the server (it was already in the lock file).
+
+### Not taken
+
+- lldap-cli's three remaining differences (`display_name` and the name attributes) stay as
+  [docs/scripting.md](docs/scripting.md) records them.
+
 ## [0.8.3] - 2026-12-02
 
 0.8.3 is a pre-release: a Kerberos page for admins in the web interface, upstream

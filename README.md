@@ -1,6 +1,6 @@
 <h1 align="center">KLLDAP - Light LDAP with an integrated Kerberos KDC</h1>
 
-0.8.3 is a pre-release. The new policies and the front end have not yet had thorough testing. Further testing, verification and code review come before it is promoted.
+0.8.4 is a pre-release. The new policies and the front end have not yet had thorough testing. Further testing, verification and code review come before it is promoted.
 
 
 <p align="center">
@@ -23,7 +23,7 @@
 ## About
 
 KLLDAP is a hard fork of [LLDAP](https://github.com/lldap/lldap), the lightweight
-LDAP authentication server. In 0.8.3 the KDC and kadmin are kerber-rust (v1.3.0)
+LDAP authentication server. In 0.8.4 the KDC and kadmin are kerber-rust (v1.3.0)
 inside the `lldap` process, and MIT's KDC is no longer in the image's running system.
 Users, groups and passwords are managed once, through the web UI, LDAP or
 GraphQL; the KDC follows.
@@ -60,16 +60,16 @@ move to KLLDAP with their data (users set a new password), see the
 
 KLLDAP runs from a Docker image, `aelieth/klldap`, that you build, or from the release
 tarball on a host. See [docs/install.md](docs/install.md). A 0.7.2 install follows
-[Upgrading from 0.7.2](docs/kerberos.md#upgrading-from-072) before its first 0.8.3 start.
+[Upgrading from 0.7.2](docs/kerberos.md#upgrading-from-072) before its first 0.8.4 start.
 
-0.8.3 is a pre-release, and its images are not published to a registry. Build the image from
-the `Dockerfile` at the `v0.8.3` tag and name it `aelieth/klldap:0.8.3`, the name the examples
+0.8.4 is a pre-release, and its images are not published to a registry. Build the image from
+the `Dockerfile` at the `v0.8.4` tag and name it `aelieth/klldap:0.8.4`, the name the examples
 use ([docs/install.md](docs/install.md)). It builds for amd64 and arm64; the arm64 image is built
 under emulation and is not tested by us.
 
-The rootless image is the `Dockerfile`'s `rootless` target, named `aelieth/klldap:0.8.3-rootless`, for the same platforms as the default image.
+The rootless image is the `Dockerfile`'s `rootless` target, named `aelieth/klldap:0.8.4-rootless`, for the same platforms as the default image.
 
-KLLDAP 0.8.3 is 64-bit only (x86_64 and arm64); there is no 32-bit or ARMv7 build.
+KLLDAP 0.8.4 is 64-bit only (x86_64 and arm64); there is no 32-bit or ARMv7 build.
 
 ## Usage
 
@@ -138,6 +138,7 @@ read from a file instead by appending `_FILE` to the variable name
 | `LLDAP_LOGIN_HOURS_TIMEZONE` | `UTC` | The zone the OUs' `login-hours` windows are read in: an IANA name (`America/Chicago`) read once at start from the system's zone files; an unknown name refuses the start. See [docs/policies.md](docs/policies.md#configuration) |
 | `LLDAP_TRUSTED_PROXIES` | empty | The reverse proxies whose `X-Forwarded-For` the OUs' `allowed-networks` believe, as one string of comma-separated CIDRs; empty, the header is never read for a decision. See [docs/allowed-networks.md](docs/allowed-networks.md#whose-address) |
 | `LLDAP_LDAPS_OPTIONS__ENABLED` / `__PORT` / `__CERT_FILE` / `__KEY_FILE` | `false` / `6360` | LDAPS |
+| `LLDAP_LDAPS_OPTIONS__STARTTLS_ENABLED` / `__REQUIRE_TLS_FOR_BIND` | `false` / `false` | StartTLS on the LDAP port, with the LDAPS certificate and key; refuse a bind or a password write made without TLS (only while LDAPS or StartTLS is on) |
 | `LLDAP_SMTP_OPTIONS__ENABLE_PASSWORD_RESET`, `__SERVER`, `__PORT`, `__SMTP_ENCRYPTION`, `__USER`, `__PASSWORD`, `__FROM`, `__REPLY_TO`, `__TLS_ROOT_CERT_FILE` | off | Password-reset mail. `__TLS_ROOT_CERT_FILE` is an optional PEM of the CA that signed the SMTP server |
 | `LLDAP_SMTP_OPTIONS__RESET_REQUEST_INTERVAL_SECONDS` | `300` | A user's reset request sends mail at most once in this many seconds, and never while a reset link of theirs is still open (10 minutes). A request inside the interval answers as one that sent mail, stores nothing, and is logged once an interval (`inside the reset interval: no token, no mail`). `0` turns this off |
 | `LLDAP_HEALTHCHECK_OPTIONS__HTTP_HOST` / `__LDAP_HOST` | `localhost` | What `lldap healthcheck` probes |

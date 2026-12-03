@@ -3,22 +3,22 @@
 The Kerberos KDC runs inside the `lldap` process. You run the server from an image you build,
 or from the release tarball on a host.
 
-0.8.3 is a pre-release, and its images are not published to a registry. To run it in a
-container, build the image yourself, at the root of a checkout of the `v0.8.3` tag:
+0.8.4 is a pre-release, and its images are not published to a registry. To run it in a
+container, build the image yourself, at the root of a checkout of the `v0.8.4` tag:
 
 ```sh
-docker build --build-arg VERSION=0.8.3 --tag aelieth/klldap:0.8.3 .
+docker build --build-arg VERSION=0.8.4 --tag aelieth/klldap:0.8.4 .
 ```
 
-`VERSION=0.8.3` sets the image's `version` label (`dev` without it), and `aelieth/klldap:0.8.3`
+`VERSION=0.8.4` sets the image's `version` label (`dev` without it), and `aelieth/klldap:0.8.4`
 is the name the examples on this page use. The build fetches its dependencies, kerber-rust
 v1.3.0 among them from GitHub, so it needs the network. The
 `Dockerfile`'s `rootless` target gives the rootless image; name it
-`aelieth/klldap:0.8.3-rootless`. The image builds for amd64 and arm64; the arm64 image is built
+`aelieth/klldap:0.8.4-rootless`. The image builds for amd64 and arm64; the arm64 image is built
 under emulation and is not tested by us. To install without building, use the
 [release tarball](#install-from-the-release-tarball).
 
-KLLDAP 0.8.3 is 64-bit only (x86_64 and arm64); there is no 32-bit or ARMv7 build.
+KLLDAP 0.8.4 is 64-bit only (x86_64 and arm64); there is no 32-bit or ARMv7 build.
 
 **Set a restart policy. If a Kerberos thread dies, or the server gives the
 Kerberos realm up because its writes stopped reaching the database, the process
@@ -39,6 +39,7 @@ a thirty-five-second watch.**
 - [Upgrading from KLLDAP 0.8.0](#upgrading-from-klldap-080)
 - [Upgrading from KLLDAP 0.8.1](#upgrading-from-klldap-081)
 - [Upgrading from KLLDAP 0.8.2](#upgrading-from-klldap-082)
+- [Upgrading from KLLDAP 0.8.3](#upgrading-from-klldap-083)
 
 ### With Docker
 
@@ -53,7 +54,7 @@ names it; the server must still be able to read it, and a file it writes cannot 
 a mount. The simplest place for such a file is outside `/data`.
 `tini` is the init. The rootless image starts as user `lldap` and does not change
 ownership; `/data` must already be writable by that user. `--user` on the standard
-image fails, because `gosu` cannot switch user without root. Use `aelieth/klldap:0.8.3-rootless`,
+image fails, because `gosu` cannot switch user without root. Use `aelieth/klldap:0.8.4-rootless`,
 and the compose `user:` field in place of `UID` and `GID`.
 
 The KDC listens on 1088 and kadmin on `127.0.0.1:1749`. Publish the KDC as `88:1088`
@@ -84,7 +85,7 @@ volumes:
 
 services:
   klldap:
-    image: aelieth/klldap:0.8.3
+    image: aelieth/klldap:0.8.4
     container_name: klldap
     restart: unless-stopped
     ports:
@@ -227,7 +228,7 @@ Moving between database backends is in [database_migration.md](database_migratio
 
 ### Upgrading from KLLDAP 0.7.2
 
-Write a dump of the Kerberos realm with the 0.7.2 image before the first 0.8.3 start; 0.8.3
+Write a dump of the Kerberos realm with the 0.7.2 image before the first 0.8.4 start; 0.8.4
 loads it and keeps the MIT files: [kerberos.md](kerberos.md#upgrading-from-072).
 
 At each start, a principal of a directory user without `kerberosSync`, a migrated one
@@ -236,7 +237,7 @@ turn `kerberosSync` on for the user, then change the user's password: the passwo
 what brings kinit back. Or remove the principal with kadmin.
 
 On MySQL and MariaDB schema changes are not transactional (the server commits at each DDL
-statement), so take a backup before the first 0.8.3 start; if a start is interrupted
+statement), so take a backup before the first 0.8.4 start; if a start is interrupted
 mid-migration the next start completes it.
 
 **A 0.7.2 compose file that publishes `88:88` must publish `88:1088`, or the KDC is
@@ -343,3 +344,113 @@ database without complaint. It does not read the new tables, and it skips log ro
 it does not know. Refresh tokens it makes carry no mark, so after the next upgrade the users who
 must give a second factor sign in once more, as at the first. Going back is not part of this
 release's tests.
+
+### Upgrading from KLLDAP 0.8.3
+
+Nothing has to be set before the first start, and the database gains no table and no column.
+Three things are worth knowing before you upgrade. A few more may touch a client or a script.
+
+**The server now listens on IPv6 as well as IPv4.** `ldap_host` and `http_host` default to `::`
+where they were `0.0.0.0`. If you never set them, the LDAP, LDAPS and web ports answer on every
+IPv6 address of the host after the upgrade, as well as on IPv4. **Check your firewall before you
+upgrade: a host whose rules cover only IPv4 becomes reachable over IPv6.** You choose what the
+server listens on with the two keys, or `LLDAP_LDAP_HOST` and `LLDAP_HTTP_HOST`:
+
+- **IPv4 only, as before:** set both to `0.0.0.0`.
+- **IPv6 and IPv4:** leave them unset, or set `::`. An IPv4 client still appears as `a.b.c.d`
+  in the logs, in address policies and in the lockout, as before.
+- **One address only:** set that address, IPv4 or IPv6. The server then listens on it alone.
+- **A host with IPv6 turned off** needs nothing. Where the server cannot listen on `::` at all,
+  it listens on `0.0.0.0` and says so once in its log. Where IPv6 is only switched off on the
+  interfaces, `::` still serves IPv4.
+- **A client on the server's own host that connects to the name `localhost`,** a reverse proxy
+  or a script, may now reach the server over IPv6 and appear as `::1` where it appeared as
+  `127.0.0.1`. If `trusted_proxies` or an `allowed-networks` list covers `127.0.0.1` (as
+  `127.0.0.1/32`, say), add `::1/128` to it: an IPv4 entry never matches an IPv6 address, both
+  lists need the prefix, and `trusted_proxies` without it refuses the start. Do the same for a
+  firewall rule, or point that client at `127.0.0.1`.
+
+LDAPS follows `ldap_host`. The Kerberos ports (`kdc_host`, `kadmin_host`) are not changed.
+Admin-only mode listens on both `127.0.0.1` and `::1` when the host is `::`, and on `127.0.0.1`
+alone where `::1` cannot be used.
+
+**A logout now signs the user out on every device, and a new password ends the user's sessions.**
+
+- Logging out in one browser ends the user's sessions in every other browser and tool as well.
+- When a password is set, every web session of that user made before the change stops working,
+  and the user signs in again with the new password. Set in the web interface, by the user, by
+  an admin or with a reset link, the sessions are ended at once. Set over LDAP, with `kadmin` or
+  through the API, each older session is refused at its next request or its next refresh, and
+  the log row says *session older than the password*. After changing their own password on its
+  page, the user is taken to sign-in.
+- Two limits to know. A session made in the very second of a change at the API, LDAP or kadmin
+  doors is still honoured. And a bound LDAP connection or an issued Kerberos ticket is not ended
+  by a password change, as before.
+- **If `force_ldap_user_pass_reset` is `always`,** the admin's password is set again at each
+  start, so every web session of the admin ends at each start of that server.
+- A user who has just enrolled a second factor on its page is signed out on every device, not
+  only in that browser.
+
+**What a signed-in user may do follows their groups at once.** Removing a user from
+`lldap_admin` (or any group that carries rights) takes effect on their next request. It no longer
+waits, for up to a day, for their session to run out.
+
+**StartTLS is available, and TLS can be required for binds. Both are off until you turn them
+on.** Two new keys sit beside the LDAPS ones under `[ldaps_options]`:
+
+- `starttls_enabled = true` offers StartTLS on the plain LDAP port, with the certificate and key
+  LDAPS uses (`cert_file`, `key_file`). It does not need the LDAPS port to be on.
+- `require_tls_for_bind = true` refuses a bind, and a password change, that arrives without TLS
+  (LDAP result 13, confidentialityRequired). It takes effect only when LDAPS or StartTLS is on;
+  otherwise it does nothing, and the start says so. **Turn it on only when every client uses
+  LDAPS or StartTLS:** a client that still binds in clear text is refused, and its bind is
+  written to the log as `tls required`, with the name it gave and its address. That password
+  has crossed the network in clear text, so change it.
+
+One thing changes with both keys off: **the LDAPS port drops a client that has not finished its
+TLS handshake within 10 seconds.** The same limit applies after a StartTLS. See the
+[SSSD guide](SSSD_LDAP_Kerberos_Setup_Guide.md) for the client's side.
+
+Also changed:
+
+- **LDAP clients: a failed bind leaves the connection anonymous.** A client that binds as one
+  name, then fails a bind as another on the same connection, is no longer treated as the first
+  name. It must bind again. (RFC 4513, section 4.)
+- **LDAP clients: a control marked critical that KLLDAP does not act on is refused** with result
+  12 (unavailableCriticalExtension), and the message names the control. Before, it was ignored
+  and the operation ran. Paged results and ManageDsaIT are accepted as before. A control that is
+  not marked critical is ignored, as before.
+- **LDAP clients: three smaller answers.** The paged-results control comes back only on a search
+  that asked for it. An unknown extended operation answers result 2 (protocolError) where it
+  answered 53. An Abandon request gets no answer.
+- **The root DSE** no longer lists `1.3.6.1.4.1.4203.1.9.1` under `supportedControl`. It was
+  never a control KLLDAP acted on.
+- **Attributes you marked as not visible** are no longer returned over LDAP to a user reading
+  their own entry. Admins, password managers and the read-only groups see them as before.
+- **Date filters work.** `>=`, `<=` and `=` on `createTimestamp`, `modifyTimestamp` and
+  `pwdChangedTime` take a time in LDAP's form (`20261202193854Z`) or RFC 3339
+  (`2026-12-02T19:38:54Z`), for users and groups, on all four databases. Equality covers the
+  span the value is written to: a value to the second matches that whole second, and a value
+  the server itself returned matches that entry. A value that is neither form is refused with
+  result 53 and a message. `pwdChangedTime` is kept in whole seconds from now on. See
+  [scripting.md](scripting.md).
+- **Substring filters are right on every database.** A substring filter on the first name or
+  the last name (`(givenName=*ob*)`) failed on PostgreSQL and was case-sensitive on MySQL and
+  MariaDB. It now ignores case everywhere (on SQLite for ASCII letters only; on PostgreSQL for
+  the letters of the database's locale). `%` and `_` in a filter's text no longer act as wildcards, in any substring
+  filter. A substring filter on a list-valued attribute, `sshPublicKey` among them, now answers
+  result 53, as an equality filter on a list does.
+- **Filters on attributes you created work** for equality, presence and substrings; before, such
+  a filter matched nothing. See [scripting.md](scripting.md).
+- **Sudo for SSSD clients.** Members of the built-in group `lldap_sudohost` may now be given sudo
+  on a client: KLLDAP serves one sudo rule for them under `ou=sudoers`. **Nothing changes on a
+  client until you point its sudo search there** (`ldap_sudo_search_base`); see the
+  [SSSD guide](SSSD_LDAP_Kerberos_Setup_Guide.md). The name `sudoers` can no longer be given to a
+  new OU. If you already have an OU of that name, it keeps working and the sudo rule is not
+  served; the start says so in its log.
+- **A token of a user who has been deleted** is refused with *user not found*, where the log
+  said *groups: unreadable*.
+- **The log is quieter.** The LDAP library's own warning for an unknown control is no longer
+  printed.
+- **Containers: a read-only file under `/data`** that the server's user does not own no longer
+  stops the start; the start names it and goes on. See the note on the entrypoint above.

@@ -173,6 +173,9 @@ filter_groups = root,bin,daemon,sys,adm,disk,mem,kmem,wheel
     use_fully_qualified_names = false
 ```
 
+This template sets `ldap_id_use_start_tls = false` because it is for testing on plain LDAP. On
+a server with `require_tls_for_bind = true` it cannot bind.
+
 **Apply the configuration:**
 
 ```bash
@@ -186,7 +189,24 @@ sudo systemctl restart sssd
 
 ## 4. Secure Production Configuration (Recommended)
 
-Use **StartTLS** or **LDAPS** in production.
+Use **LDAPS** or **StartTLS** in production. Both need a certificate on the server, set under
+`[ldaps_options]` (`cert_file`, `key_file`):
+
+- **LDAPS** is its own port (6360 by default): `ldaps_options.enabled = true`.
+- **StartTLS** upgrades a connection on the plain LDAP port (3890 by default):
+  `ldaps_options.starttls_enabled = true`. It is off unless you set it.
+
+With either one on, `ldaps_options.require_tls_for_bind = true` makes the server refuse a bind,
+or a password change, that arrives without TLS. Turn it on once every client uses TLS: a client
+that still binds in clear text is refused, and the log names it (`tls required`).
+
+For either one the client checks the server's certificate, so two things must be right:
+
+- **The certificate names what the client connects to.** It needs a subject alternative name
+  for the host name, or the IP address, written in `ldap_uri`.
+- **The client trusts the authority that signed it.** Point `ldap_tls_cacert` at that CA's
+  certificate unless it is already in the system's trust store, and keep
+  `ldap_tls_reqcert = demand`.
 
 ### Minimal Secure Production Template
 
@@ -224,7 +244,7 @@ filter_groups = root,bin,daemon,sys,adm,disk,mem,kmem,wheel
     ldap_default_authtok = YourSecureBindPassword
 
     # === TLS / Security Settings ===
-    ldap_id_use_start_tls = true
+    # ldap_id_use_start_tls is for ldap:// only; see "StartTLS instead of LDAPS" below.
     ldap_tls_reqcert = demand
     # ldap_tls_cacert = /etc/pki/tls/certs/ca-bundle.crt   # Uncomment if using custom CA
 
@@ -243,9 +263,20 @@ filter_groups = root,bin,daemon,sys,adm,disk,mem,kmem,wheel
     use_fully_qualified_names = false
 ```
 
+**StartTLS instead of LDAPS.** Change two lines of the template:
+
+    ldap_uri = ldap://ldap.example.com:3890
+    ldap_id_use_start_tls = true
+
+SSSD then asks for TLS before it binds and does not go on without it. The server must have
+`starttls_enabled = true`; without it SSSD cannot connect. Recent SSSD versions turn
+`ldap_id_use_start_tls` on by default (sssd-ldap(5): "Default: true"), so set it explicitly
+either way. Keep `ldap_tls_reqcert = demand`, and set `ldap_tls_cacert` as described above.
+
 **Notes for Production:**
 
-- Prefer **StartTLS** (`ldap_id_use_start_tls = true`) over plain LDAP.
+- Never use plain LDAP in production. Choose LDAPS or StartTLS as above, and turn on
+  `require_tls_for_bind` on the server once every client uses one of them.
 - Set `krb5_validate = true` after deploying a host keytab.
 - Do not turn on `krb5_use_fast` where a user who turned on the code at kinit signs in: SSSD
   armors with the host's keytab, which the code at kinit refuses; for SSSD the window stays the
@@ -292,6 +323,85 @@ docker exec klldap kadmin -k -t /data/kadm5.keytab -p admin/admin \
   -q 'ktadd -k /data/client1.keytab host/client1.example.com'
 docker cp klldap:/data/client1.keytab . && docker exec klldap rm /data/client1.keytab
 ```
+
+### 4.2 Sudo rules
+
+KLLDAP serves one sudo rule: **members of the built-in group `lldap_sudohost` may run any command
+on any host.** Add a user to that group in the web interface; remove them, or disable them, and
+they leave the rule. Nothing changes on a client until you set it up as below.
+
+Before you start, the client must already see its users through SSSD (`getent passwd <user>`
+answers). Two things stop that more often than anything else:
+
+- **SELinux.** On an enforcing client (Fedora, RHEL) SSSD may not connect to port 3890 until the
+  port is labelled: `sudo semanage port -a -t ldap_port_t -p tcp 3890` (section 5), or serve
+  LDAP on 389 or 636.
+- **POSIX attributes.** SSSD shows only users that have `uidNumber`, `gidNumber`,
+  `homeDirectory` and `loginShell`. Turn on automatic assignment in the web interface's POSIX
+  settings, or set the four on each user.
+
+On the client:
+
+1. Let sudo read from SSSD. `/etc/nsswitch.conf` needs this line:
+
+       sudoers: files sss
+
+   On Fedora and RHEL that file is written by authselect. If the `sssd` profile is already
+   selected, as section 1 does, add the feature to it:
+
+       sudo authselect enable-feature with-sudo
+
+   To select the profile and its features in one step, name every feature you use with it:
+
+       sudo authselect select sssd with-mkhomedir with-sudo
+
+   If authselect answers that the existing configuration was not made by it, add `--force`.
+   authselect(8): "Write changes even if the previous configuration was not created by
+   authselect but by other tool or by manual changes. This option will automatically backup
+   system files before writing any change".
+
+2. In `sssd.conf`, add `sudo` to the services and point the sudo search at the rule's place:
+
+       [sssd]
+       services = nss, pam, sudo
+
+       [domain/klldap]
+           sudo_provider = ldap
+           ldap_sudo_search_base = ou=sudoers,dc=example,dc=com
+
+   **`ldap_sudo_search_base` is required.** KLLDAP returns the rule only to a search based at
+   `ou=sudoers`; a search from the directory's base does not find it.
+
+3. Restart SSSD, then check as a member of the group:
+
+       sudo -l
+
+The bind account must be able to read the whole directory (a member of `lldap_strict_readonly`,
+as above); the rule is not shown to an ordinary user's own search.
+
+**How quickly a change reaches a client.** SSSD asks for changed rules at its "smart refresh"
+(`ldap_sudo_smart_refresh_interval`; sssd-ldap(5) gives 900 seconds as the default) and reloads
+all rules at its full refresh (`ldap_sudo_full_refresh_interval`, 6 hours by default). The smart
+refresh asks for rules changed since its last look (`modifyTimestamp>=`), and KLLDAP answers
+that question. What follows depends on whether the group still has a member:
+
+- **A member added, or one of several removed or disabled:** the rule is still served, with its
+  members as they now are, and the client has the change at its next smart refresh.
+- **The last member removed or disabled:** KLLDAP no longer serves the rule, and a smart refresh
+  does not notice a rule that is gone. The client goes on using its cached copy until that copy
+  expires (`entry_cache_sudo_timeout`, which defaults to `entry_cache_timeout`, 5400 seconds) or
+  the full refresh runs, whichever comes first. SSSD treats any sudo rule deleted on its server
+  this way (sssd-sudo(5)).
+- **To take sudo away at once,** run `sudo sss_cache -R` on the client: it drops the cached sudo
+  rules. To shorten the wait for every such change, set `entry_cache_sudo_timeout` lower in the
+  domain's section of `sssd.conf`.
+
+Measured on a Fedora client with the smart refresh set to 5 seconds: one of two members removed
+lost sudo within 10 seconds; after the last member was removed the client still granted sudo half
+a minute later, and refused it one second after `sss_cache -R`.
+
+What KLLDAP does not serve yet: rules for particular hosts or commands, run-as users, options and
+`cn=defaults`.
 
 ---
 
@@ -512,7 +622,7 @@ klist
 
 ## 9. Best Practices & Recommendations
 
-- Use **StartTLS** or **LDAPS** in production.
+- Use **LDAPS** or **StartTLS** in production, and `require_tls_for_bind` on the server.
 - Deploy a **host keytab** and enable `krb5_validate = true`.
 - Use dedicated, low-privilege bind accounts.
 - Keep `enumerate = false` for performance.
@@ -544,7 +654,7 @@ sssctl domain-status klldap && getent passwd testuser && klist
 ```yaml
 services:
   klldap:
-    image: aelieth/klldap:0.8.3
+    image: aelieth/klldap:0.8.4
     volumes:
       - ./data:/data
       - ./krb5kdc:/var/kerberos/krb5kdc

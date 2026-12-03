@@ -37,7 +37,11 @@ applies to a user with a factor: the refresh is refused (*second factor required
 again with the code*) and ends the session's refresh token, so that refusal is written once,
 and the session's access token runs to its expiry, at most a day. A
 refresh whose user's value cannot be read is refused as well. The web app ends the session
-that enrolled and asks for a sign-in with the new code. A user without a factor is confined
+that enrolled and asks for a sign-in with the new code; since a logout now ends every session
+of its user, the user's other devices are signed out with it, and their next refresh answers
+*invalid refresh token*. The *second factor required* refusal is what a session meets when its
+user comes to owe a code with no logout sent: after an enrollment made through the API, or once
+a policy asks a code of a user who has a factor. A user without a factor is confined
 to enrolling from the next request. An administrator who must stop a session sooner adds the
 user to `lldap_disabled`, which refuses its every request and refresh while the user is a
 member.

@@ -30,7 +30,8 @@ AUTH_LDAP_ALWAYS_UPDATE_USER=1
 AUTH_LDAP_CACHE_TIMEOUT=3600
 ```
 
-If you use secure LDAP
+If you use secure LDAP (`AUTH_LDAP_START_TLS` needs `starttls_enabled = true` on the
+server, KLLDAP 0.8.4 or later)
 ```
 AUTH_LDAP_START_TLS=1
 AUTH_LDAP_TLS_CACERTFILE=/etc/ssl/certs/own-ca.pem

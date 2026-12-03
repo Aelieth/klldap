@@ -18,8 +18,8 @@
 #   FINAL_TABLE         a revised step table file in this file's table format (optional)
 #
 # Table: one step per line, `name | kind | settings | expected`, `#` starts a comment.
-#   kinds:    images (make targets), advisories, first-minutes, gate (run-gate.sh with the
-#             settings as VAR=value words), lane (pg | mysql | mariadb)
+#   kinds:    images (make targets), advisories, first-minutes, server-tests, gate (run-gate.sh
+#             with the settings as VAR=value words), lane (pg | mysql | mariadb)
 #   expected: the exact `Gate results:` text for a gate step, the `test result:` counts for a
 #             lane as P+P+P (passed per cargo run, each with 0 failed), or `rc0` (exit 0 and no
 #             [FAIL] row). A step without one is refused at prep. A changed count goes in a
@@ -27,12 +27,14 @@
 # 0.8.3's one full run is this base run (Phil 12-01 06:13): the 0.7.2 upgrade, the tarball and
 # image checks and the durability runs are not in it, and their helpers are not rebuilt. Such a
 # step would be a kind of its own; prep refuses a kind it does not know.
+# 0.8.4's is the same run with the server's own tests added (D 12-02 22:00).
 set -uo pipefail
 
 TABLE_BUILTIN='
 images         | images        | test test-kill-points                         | rc0
 advisories     | advisories    | -                                             | rc0
 first-minutes  | first-minutes | -                                             | rc0
+server-tests   | server-tests  | -                                             | rc0
 gate-sqlite    | gate          | GATE_DB=sqlite GATE_KILL_IMAGE=klldap-test-kill fixture lldap-cli | rc0
 gate-postgres  | gate          | GATE_DB=postgres GATE_KILL_IMAGE=klldap-test-kill | rc0
 lane-pg        | lane          | pg                                            | rc0
@@ -90,6 +92,7 @@ check_table() {
                 make -n "$word" >/dev/null 2>&1 || refuse "$name: make has no target $word"
             done ;;
         advisories | first-minutes) ;;
+        server-tests) [ "$expected" = rc0 ] || refuse "$name: expected must be rc0" ;;
         gate)
             for word in $settings; do
                 case "$word" in
@@ -132,7 +135,8 @@ prep() {
     [ "$free" -ge 450 ] || refuse "free disk ${free} GB is under 450"
     [ "$free" -ge 500 ] || say "WARN free disk ${free} GB is under 500"
     [ "$mem" -ge 16000000 ] || refuse "available memory ${mem} kB is under 16 GB"
-    for tool in git docker make cargo cargo-deny ldapsearch jq curl column base64 python3 setsid; do
+    for tool in git docker make cargo cargo-deny ldapsearch jq curl column base64 python3 setsid \
+        kinit klist kvno kadmin; do
         command -v "$tool" >/dev/null || refuse "no $tool on PATH"
     done
     docker info >/dev/null 2>&1 || refuse "docker does not answer"
@@ -303,6 +307,20 @@ step_first_minutes() {
     echo "FIRST MINUTES label=$label start-line=yes dse=lldap_$ver"
 }
 
+# The server's unit tests and every file of server/tests; the gate and the lanes run neither. A red
+# file hides none after it, and a file that did not run, or ran no test, fails the step.
+step_server_tests() {
+    local rc=0 log="$FINAL_RESULTS/$NAME.log" f files=0 ok
+    CARGO_TARGET_DIR="$FINAL_RESULTS/target" cargo test --locked --color=never --no-fail-fast -p lldap --tests || rc=1
+    for f in server/tests/*.rs; do
+        files=$((files + 1))
+        grep -q "^ *Running tests/${f##*/} " "$log" || { echo "[FAIL] $f did not run"; rc=1; }
+    done
+    ok="$(grep -cE '^test result: ok\. [1-9][0-9]* passed; 0 failed;' "$log")"
+    [ "$ok" -eq $((files + 1)) ] || { echo "[FAIL] $ok passing test binaries, $((files + 1)) expected"; rc=1; }
+    return $rc
+}
+
 step_gate() {
     local name=$1 settings=$2 word pass
     local -a vars=()
@@ -390,8 +408,10 @@ for line in "${STEPS[@]}"; do
     images) step_images "$settings" ;;
     advisories) step_advisories ;;
     first-minutes) step_first_minutes ;;
+    server-tests) step_server_tests ;;
     gate) step_gate "$NAME" "$settings" ;;
     lane) step_lane "$settings" ;;
+    *) echo "[FAIL] no step for the kind $kind"; false ;;
     esac >"$FINAL_RESULTS/$NAME.log" 2>&1 </dev/null
     rc=$?
     pkill -P "$SNAP_PID" 2>/dev/null; kill "$SNAP_PID" 2>/dev/null; wait "$SNAP_PID" 2>/dev/null

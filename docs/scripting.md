@@ -7,14 +7,27 @@ or via the GraphQL API.
 
 Read queries about users and groups are supported: base, one-level and subtree
 searches with the usual filters (`&`, `|`, `!`, equality, substring, presence,
-`>=`/`<=` on timestamps and numbers, `memberOf`, `memberUid`), operational
+`>=`/`<=` on timestamps, `memberOf`, `memberUid`), operational
 attributes (`+`), the subschema and the root DSE, compare and whoami. Anything not
 supported would be considered a missing feature or a bug. An equality filter on a list
 attribute (`sshPublicKey`, or a custom attribute marked as a list) is refused with error 53
 (*unwillingToPerform*), as in LLDAP: search by the user and read the attribute, or use a
-presence filter. Attributes an admin made can be filtered by equality, presence
-and substring; `>=` and `<=` on a custom date are refused with error 53. A caller who cannot
-read the whole directory cannot filter on an attribute marked not visible.
+presence filter. A substring filter on a list attribute is refused the same way. Attributes an
+admin made can be filtered by equality, presence and substring; `>=` and `<=` on a custom date
+are refused with error 53. A caller who cannot read the whole directory cannot filter on an
+attribute marked not visible.
+
+A substring filter ignores the case of letters: of every letter on MySQL and MariaDB, of the
+letters of the database's locale on PostgreSQL, and of ASCII letters on SQLite. A letter
+outside those matches only in the case the value has. `%` and `_` in a filter's text are
+ordinary characters, not wildcards.
+
+A date in a filter on `createTimestamp`, `modifyTimestamp` or `pwdChangedTime` is written in
+LDAP's Generalized Time (`20261202193854Z`; a fraction is allowed, and the value ends in `Z` or
+an offset such as `-0600`) or in RFC 3339 (`2026-12-02T19:38:54Z`). `>=` and `<=` compare
+instants. `=` matches the span the value is written to: a value to the second matches that
+whole second, and a value copied from an entry matches that entry. Anything else is refused
+with error 53.
 
 Writes are supported for the common administrative operations:
 

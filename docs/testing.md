@@ -50,17 +50,21 @@ runs the SQLite gate on the rootless image.
 
 `make gate` builds that image and runs `gate/run-gate.sh` against it: the real
 container, entrypoint and all, exercised as CLI invocations (`ldapsearch`, `ldapmodify`,
-`kinit`, GraphQL over HTTP) through 39 phases — fresh boot, environment validation,
-a custom `LLDAP_UID`/`LLDAP_GID` boot, GraphQL auth, OU lifecycle, the OU policies (their API,
+`kinit`, GraphQL over HTTP) through 46 phases — fresh boot, environment validation,
+a custom `LLDAP_UID`/`LLDAP_GID` boot, a container with IPv6 switched off and a read-only file
+under `/data`, GraphQL auth, OU lifecycle, the OU policies (their API,
 each item at the doors, login hours and inactivity, the lockout, allowed networks), the TOTP
 second factor, Kerberos lifecycle (principal, kinit, disable, re-enable), kadmin on directory
 users, the KDC's verdict and its fresh-proof window,
-bootstrap idempotence, LDAP read and write matrices, Keycloak keytab export, the event
+bootstrap idempotence, LDAP read and write matrices, the sudo rule, filters on dates, on
+substrings and on admin-made attributes, Keycloak keytab export, the event
 log queries (rows with peers, per-actor summary and activity, the tail cursor, admin-only),
 restart persistence (directory data and the logs table), a realm that cannot open (admin-only and
-directory-only, with the web app's notice), LDAPS,
+directory-only, with the web app's notice), LDAPS, StartTLS (with a client of its own,
+`gate/lib/starttls_probe.py`, for what `ldapsearch` cannot send),
 password-reset mail, compressed requests, static files, the web app and the policies page in a
-headless browser, password length at each door and the password pages, and, when their
+headless browser, password length at each door and the password pages, web sessions after a
+logout, a new password and a removed right, and, when their
 inputs are given, migration boot, a password change killed
 inside its transaction and a real lldap-cli run. It needs docker, the OpenLDAP client tools
 (`openldap-clients` / `ldap-utils`) and python3; `kinit` runs inside the container.
@@ -92,7 +96,9 @@ inside its transaction and a real lldap-cli run. It needs docker, the OpenLDAP c
 
 `gate/final-run.sh` is the one full run at a release candidate: the three test images, the
 advisory check on a freshly fetched database, a first-minutes check (the image boots, answers
-LDAP, binds as admin and reports its version), the whole gate on SQLite (with the kill-point
+LDAP, binds as admin and reports its version), the server's unit tests and `server/tests`
+(`cargo test -p lldap --tests`; the host needs `kinit`, `klist`, `kvno` and `kadmin`), the whole
+gate on SQLite (with the kill-point
 image, the real lldap-cli and the migration fixture) and on PostgreSQL (with the kill-point
 image), and the PostgreSQL, MySQL and MariaDB lanes. Its steps are a table in the file, each
 with the line it must end with: a `Gate results:` line, the lane counts, or exit 0 with no

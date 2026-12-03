@@ -101,3 +101,71 @@ graphql 'mutation($id: String!) { deleteUser(userId: $id) { ok } }' \
     '{"id": "'"$READ_USER"'"}' >"$D/cleanup-user.json" 2>&1 || p_bad "cleanup deleteUser failed"
 graphql 'mutation($n: String!) { deleteOu(name: $n) { ok } }' '{"n": "'"$READ_OU"'"}' \
     >"$D/cleanup-ou.json" 2>&1 || p_bad "cleanup deleteOu failed"
+# Batch A owed rows, and D's no-log row. Appended for this run.
+
+PAGED_OID="1.2.840.113556.1.4.319"
+lsearch -E pr=100/noprompt -s base -b "$BASE_DN" "(objectClass=*)" dn >"$D/a-paged.txt" 2>&1 || true
+if grep -Eq "pagedresults|${PAGED_OID}" "$D/a-paged.txt"; then
+    p_ok "[A] a paged search gets the paged-results control back"
+else
+    p_bad "[A] a paged search did not show the paged-results control"
+fi
+lsearch -s base -b "$BASE_DN" "(objectClass=*)" dn >"$D/a-nopage.txt" 2>&1 || true
+if grep -Eq "pagedresults|${PAGED_OID}" "$D/a-nopage.txt"; then
+    p_bad "[A] a search without the paged control still showed one"
+else
+    p_ok "[A] a search without the paged control gets none back"
+fi
+
+t ldapsearch -x -H "$(ldap_url)" -D "$(admin_dn)" -w "$ADMIN_PASS" \
+    -e '!1.2.3.4.5' -s base -b "$BASE_DN" "(objectClass=*)" dn >"$D/a-critical.txt" 2>&1 || true
+crit="$(awk '/^result:/ {print; exit}' "$D/a-critical.txt")"
+if printf '%s\n' "$crit" | grep -q ' 12 ' && grep -q '1.2.3.4.5' "$D/a-critical.txt"; then
+    p_ok "[A] a critical unknown control is refused with 12 and the number"
+else
+    p_bad "[A] critical unknown control: ${crit:-no result line}"
+fi
+t ldapsearch -x -H "$(ldap_url)" -D "$(admin_dn)" -w "$ADMIN_PASS" \
+    -e '1.2.3.4.5' -s base -b "$BASE_DN" "(objectClass=*)" dn >"$D/a-noncrit.txt" 2>&1 || true
+if awk '/^result:/ {print $2; exit}' "$D/a-noncrit.txt" | grep -qx 0; then
+    p_ok "[A] a non-critical unknown control is answered as today"
+else
+    p_bad "[A] non-critical unknown control was not result 0"
+fi
+
+lsearch -s base -b "" "(objectClass=*)" supportedControl >"$D/a-dse-controls.txt" 2>&1 || true
+mapfile -t controls < <(awk -F': ' '/^[sS]upportedControl:/ {print $2}' "$D/a-dse-controls.txt")
+if [ "${#controls[@]}" -eq 1 ] && [ "${controls[0]}" = "$PAGED_OID" ]; then
+    p_ok "[A] supportedControl lists paged results and nothing else"
+else
+    p_bad "[A] supportedControl is: ${controls[*]:-none}"
+fi
+
+nolog_before="$(docker logs "$CONTAINER" 2>&1 | wc -l)"
+t ldapsearch -x -H "$(ldap_url)" -D "$(admin_dn)" -w "$ADMIN_PASS" \
+    -e '1.2.3.4.5' -s base -b "$BASE_DN" "(objectClass=*)" dn >"$D/a-nolog-search.txt" 2>&1 || true
+docker logs "$CONTAINER" 2>&1 | tail -n +"$((nolog_before + 1))" >"$D/a-nolog-slice.txt" || true
+# Verbose is on, so the server's own debug line is expected. A library line, or
+# any line that names the control above DEBUG, is the failure.
+SLICE="$D/a-nolog-slice.txt" python3 - <<'PY' >"$D/a-nolog.judge"
+import os
+lines = open(os.environ["SLICE"], errors="replace").read().splitlines()
+library = [ln for ln in lines if "ldap3_proto::control" in ln]
+def level(ln):
+    for word in (" ERROR ", " WARN ", " INFO ", " DEBUG ", " TRACE "):
+        if word in ln:
+            return word.strip()
+    return ""
+named = [ln for ln in lines if "1.2.3.4.5" in ln]
+bad = [ln for ln in named if level(ln) != "DEBUG"]
+print(f"library={len(library)} named={len(named)} bad_level={len(bad)}")
+PY
+nolog_judge="$(cat "$D/a-nolog.judge")"
+case "$nolog_judge" in
+library=0\ named=*\ bad_level=0)
+    p_ok "[D] an unknown control leaves no library line, and every line that names it is at DEBUG"
+    ;;
+*)
+    p_bad "[D] unknown control log: ${nolog_judge:-none} (see a-nolog-slice.txt)"
+    ;;
+esac

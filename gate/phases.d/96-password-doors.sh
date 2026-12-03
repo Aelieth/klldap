@@ -1106,3 +1106,31 @@ w1_judge nul-web
 w1_judge notutf8-kadmin
 unset DOOR_SECRETS
 w1_summary
+# A deleted user's old token is refused. The detail is whatever this build says.
+
+GONE_USER="tokgone"
+GONE_PW="tokgone-pass-1"
+graphql 'mutation($u: CreateUserInput!) { createUser(user: $u) { id } }' \
+    '{"u": {"id": "'"$GONE_USER"'", "email": "'"$GONE_USER"'@gate.test"}}' \
+    >"$D/gone-create.json" 2>&1 || p_bad "[B] setup createUser $GONE_USER failed"
+graphql 'mutation($id: String!, $pw: String!) { setUserPassword(userId: $id, password: $pw) { ok } }' \
+    '{"id": "'"$GONE_USER"'", "pw": "'"$GONE_PW"'"}' >"$D/gone-pw.json" 2>&1 \
+    || p_bad "[B] setup setUserPassword failed"
+gone_tok="$(gate_login "$GONE_USER" "$GONE_PW" 2>"$D/gone-login.err")" || gone_tok=""
+if [ -z "$gone_tok" ]; then
+    p_bad "[B] setup the deleted-user sign-in failed"
+else
+    graphql 'mutation($id: String!) { deleteUser(userId: $id) { ok } }' \
+        '{"id": "'"$GONE_USER"'"}' >"$D/gone-delete.json" 2>&1 \
+        || p_bad "[B] setup deleteUser failed"
+    saved_token="$TOKEN"
+    TOKEN="$gone_tok"
+    graphql '{ __typename }' >"$D/gone-token.json" 2>"$D/gone-token.err" || true
+    TOKEN="$saved_token"
+    docker logs --tail 120 "$CONTAINER" >"$D/gone-log-tail.txt" 2>&1 || true
+    if [ -s "$D/gone-token.err" ]; then
+        p_ok "[B] a deleted user's old token is refused"
+    else
+        p_bad "[B] a deleted user's old token was still accepted"
+    fi
+fi

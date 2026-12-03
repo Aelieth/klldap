@@ -545,30 +545,111 @@ pb_refresh() {
             rows="$(LOGS_DB="$copy" python3 - <<'PY'
 import os, sqlite3
 con = sqlite3.connect(os.environ["LOGS_DB"])
-detail = "second factor required: sign in again with the code"
-found = con.execute(
-    "SELECT kind FROM logs WHERE NOT success AND actor = 'admin' AND detail = ?",
+detail = "invalid refresh token"
+good = con.execute(
+    "SELECT COUNT(*) FROM logs WHERE NOT success AND actor = 'admin' AND detail = ?",
     (detail,),
-).fetchall()
-print(len(found), found[0][0] if found else "")
+).fetchone()[0]
+other = con.execute(
+    "SELECT COUNT(*) FROM logs WHERE NOT success AND actor = 'admin' AND kind = 'token_refresh' AND ifnull(detail, '') != ?",
+    (detail,),
+).fetchone()[0]
+print(good, other)
 PY
 )"
             set -- $rows
             if [ "${1:-0}" != 0 ]; then
-                kind="$2"
                 break
             fi
         fi
         i=$((i + 1))
         sleep 0.5
     done
-    if [ "${rows%% *}" = 1 ] && [ -n "$kind" ]; then
-        p_ok "[P-b.refresh] a session from before enrolment, refreshed after: 401 and one ${kind} failure row"
+    set -- $rows
+    if [ "${1:-0}" -ge 1 ] 2>/dev/null && [ "${2:-1}" = 0 ]; then
+        p_ok "[P-b.refresh] a session from before enrolment, refreshed after: 401 and ${1} invalid refresh token rows"
         p_ok "[J3.refresh] after a refused refresh the app shows the sign-in page"
     else
-        p_bad "[P-b.refresh] 401, and the failure row was ${rows:-absent} (see pb.out)"
+        p_bad "[P-b.refresh] 401, and the refresh rows were ${rows:-absent} (see pb.out)"
     fi
     side_down "$name" "$vol" "$D/pb.log"
 }
 
 pb_refresh
+
+code_first() {
+    local user="codeopt" pw="codeopt-pass-1" bearer="" refresh="" proof="" secret="" state="" code=""
+    graphql 'mutation($u: CreateUserInput!) { createUser(user: $u) { id } }' \
+        '{"u": {"id": "'"$user"'", "email": "'"$user"'@gate.test"}}' >"$D/code-create.json" 2>&1 \
+        || { p_bad "[P-b.code] setup createUser failed"; return; }
+    graphql 'mutation($id: String!, $pw: String!) { setUserPassword(userId: $id, password: $pw) { ok } }' \
+        '{"id": "'"$user"'", "pw": "'"$pw"'"}' >"$D/code-pw.json" 2>&1 \
+        || { p_bad "[P-b.code] setup setUserPassword failed"; return; }
+    CODE_URL="$(http_url)" CODE_USER="$user" CODE_PASS="$pw" \
+        CODE_OUT_TOKEN="$D/code-token-1.txt" CODE_OUT_REFRESH="$D/code-refresh.txt" \
+        python3 - <<'PY' >"$D/code-login-1.txt" 2>"$D/code-login-1.err" \
+        || { p_bad "[P-b.code] the first session did not sign in"; return; }
+import json, os, urllib.request
+req = urllib.request.Request(
+    os.environ["CODE_URL"] + "/auth/simple/login",
+    data=json.dumps({"username": os.environ["CODE_USER"],
+                     "password": os.environ["CODE_PASS"]}).encode(),
+    headers={"Content-Type": "application/json"})
+resp = urllib.request.urlopen(req)
+body = json.load(resp)
+cookie = ""
+for raw in resp.headers.get_all("Set-Cookie") or []:
+    if raw.startswith("refresh_token="):
+        cookie = raw.split(";", 1)[0].split("=", 1)[1]
+        break
+open(os.environ["CODE_OUT_TOKEN"], "w").write(body.get("token", ""))
+open(os.environ["CODE_OUT_REFRESH"], "w").write(cookie)
+print("login ok")
+PY
+    refresh="$(cat "$D/code-refresh.txt" 2>/dev/null || true)"
+    [ -n "$refresh" ] || { p_bad "[P-b.code] the first session had no refresh cookie"; return; }
+    bearer="$(gate_login "$user" "$pw" 2>"$D/code-login-2.err")" || bearer=""
+    [ -n "$bearer" ] || { p_bad "[P-b.code] the enrolment session did not sign in"; return; }
+    proof="$(gate_enrollment_proof "$user" "$pw" 2>"$D/code-proof.err")" || proof=""
+    [ -n "$proof" ] || { p_bad "[P-b.code] no enrolment proof"; return; }
+    TOKEN="$bearer" graphql \
+        'mutation($p: String) { startMfaEnrollment(enrollmentProof: $p) { secretBase32 state } }' \
+        '{"p": "'"$proof"'"}' >"$D/code-start.json" 2>"$D/code-start.err" \
+        || { p_bad "[P-b.code] startMfaEnrollment failed"; return; }
+    secret="$(json_get startMfaEnrollment.secretBase32 <"$D/code-start.json")"
+    state="$(json_get startMfaEnrollment.state <"$D/code-start.json")"
+    code="$(totp_code "$secret" 0)"
+    TOKEN="$bearer" graphql \
+        'mutation($s: String!, $c: String!) { finishMfaEnrollment(state: $s, code: $c) { ok } }' \
+        '{"s": "'"$state"'", "c": "'"$code"'"}' >"$D/code-finish.json" 2>"$D/code-finish.err" \
+        || { p_bad "[P-b.code] finishMfaEnrollment failed"; return; }
+    CODE_URL="$(http_url)" CODE_REFRESH="$refresh" \
+        python3 - <<'PY' >"$D/code-refresh-1.txt" 2>"$D/code-refresh-1.err" || true
+import os, urllib.error, urllib.request
+req = urllib.request.Request(
+    os.environ["CODE_URL"] + "/auth/refresh",
+    headers={"Cookie": "refresh_token=" + os.environ["CODE_REFRESH"]},
+    method="GET")
+try:
+    resp = urllib.request.urlopen(req)
+    print(resp.status)
+except urllib.error.HTTPError as e:
+    print(e.code)
+PY
+    local status rows i
+    status="$(awk 'NR==1 {print; exit}' "$D/code-refresh-1.txt")"
+    rows=0
+    for i in 1 2 3 4 5; do
+        rows="$(log_rows "NOT success AND actor = '$user' AND detail = 'second factor required: sign in again with the code'")"
+        [ "${rows:-0}" = 1 ] && break
+        sleep 1
+    done
+    printf 'status=%s rows=%s\n' "${status:-none}" "${rows:-none}" >"$D/code-first.row"
+    if [ "$status" = "401" ] && [ "$rows" = "1" ]; then
+        p_ok "[P-b.code] a session from before GraphQL enrolment refreshes as 401 and one code-first row"
+    else
+        p_bad "[P-b.code] expected 401 and one code-first row, got status ${status:-none} rows ${rows:-none}"
+    fi
+}
+
+code_first

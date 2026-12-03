@@ -160,3 +160,41 @@ print(next(g["id"] for g in groups if g["displayName"] == os.environ["GROUP_NAME
     && graphql 'mutation($id: Int!) { deleteGroup(groupId: $id) { ok } }' \
         '{"id": '"$GROUP_ID"'}' >"$D/cleanup-group.json" 2>&1 \
     || p_bad "cleanup $LDIF_GROUP failed"
+# Batch A owed row: an attribute marked not visible.
+
+HIDDEN_USER="hiddenattr"
+HIDDEN_PW="hiddenattr-pass-1"
+HIDDEN_VAL="hidden-marker-1"
+graphql 'mutation($n: String!, $t: AttributeType!) {
+    addUserAttribute(name: $n, attributeType: $t, isList: false, isVisible: false, isEditable: true) { ok } }' \
+    '{"n": "hiddengate", "t": "STRING"}' >"$D/a-hidden-attr.json" 2>&1 \
+    || p_bad "[A] setup addUserAttribute hiddengate failed"
+graphql 'mutation($u: CreateUserInput!) { createUser(user: $u) { id } }' \
+    '{"u": {"id": "'"$HIDDEN_USER"'", "email": "'"$HIDDEN_USER"'@gate.test"}}' \
+    >"$D/a-hidden-create.json" 2>&1 || p_bad "[A] setup createUser $HIDDEN_USER failed"
+graphql 'mutation($id: String!, $pw: String!) { setUserPassword(userId: $id, password: $pw) { ok } }' \
+    '{"id": "'"$HIDDEN_USER"'", "pw": "'"$HIDDEN_PW"'"}' >"$D/a-hidden-pw.json" 2>&1 \
+    || p_bad "[A] setup setUserPassword failed"
+graphql 'mutation($u: UpdateUserInput!) { updateUser(user: $u) { ok } }' \
+    '{"u": {"id": "'"$HIDDEN_USER"'", "insertAttributes": [{"name": "hiddengate", "value": ["'"$HIDDEN_VAL"'"]}]}}' \
+    >"$D/a-hidden-set.json" 2>&1 || p_bad "[A] setup insertAttributes failed"
+hidden_dn="uid=$HIDDEN_USER,ou=people,$BASE_DN"
+lsearch -b "$hidden_dn" -s base "(objectClass=*)" hiddengate >"$D/a-hidden-admin.txt" 2>&1 || true
+if grep -q "^hiddengate: $HIDDEN_VAL" "$D/a-hidden-admin.txt"; then
+    p_ok "[A] the admin's search returns the hidden attribute"
+else
+    p_bad "[A] the admin's search did not return the hidden attribute"
+fi
+t ldapsearch -x -H "$(ldap_url)" -D "$hidden_dn" -w "$HIDDEN_PW" \
+    -b "$hidden_dn" -s base "(objectClass=*)" '*' >"$D/a-hidden-star.txt" 2>&1 || true
+t ldapsearch -x -H "$(ldap_url)" -D "$hidden_dn" -w "$HIDDEN_PW" \
+    -b "$hidden_dn" -s base "(objectClass=*)" hiddengate >"$D/a-hidden-name.txt" 2>&1 || true
+if grep -q "$HIDDEN_VAL" "$D/a-hidden-star.txt" || grep -q "^hiddengate:" "$D/a-hidden-star.txt"; then
+    p_bad "[A] the user's own * search returned the hidden attribute"
+elif grep -q "$HIDDEN_VAL" "$D/a-hidden-name.txt" || grep -q "^hiddengate:" "$D/a-hidden-name.txt"; then
+    p_bad "[A] the user's own search by name returned the hidden attribute"
+else
+    p_ok "[A] the user's own search with * and by name does not return the hidden attribute"
+fi
+graphql 'mutation($id: String!) { deleteUser(userId: $id) { ok } }' \
+    '{"id": "'"$HIDDEN_USER"'"}' >"$D/a-hidden-del.json" 2>&1 || p_bad "[A] cleanup deleteUser failed"

@@ -349,6 +349,11 @@ answers). Two things stop that more often than anything else:
 - **POSIX attributes.** SSSD shows only users that have `uidNumber`, `gidNumber`,
   `homeDirectory` and `loginShell`. Turn on automatic assignment in the web interface's POSIX
   settings, or set the four on each user.
+- **POSIX groups.** SSSD shows only groups that have a `gidNumber`. KLLDAP's own
+  groups (`lldap_admin`, `lldap_password_manager`, `lldap_strict_readonly`,
+  `lldap_disabled` and `lldap_sudohost`) have none by themselves, so they are not
+  POSIX groups and SSSD does not return them until an admin gives one a number:
+  set a free `gidNumber` from 3000 to 60000 on that group's page.
 
 On the client:
 

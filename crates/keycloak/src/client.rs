@@ -6,8 +6,8 @@ use tracing::info;
 
 use crate::config::{KeycloakConfig, KeycloakSettings, admin_password};
 use crate::description::{
-    CLIENT_FIELDS, Description, PROVIDER_FIELDS, PROVIDER_NAME, PushSettings, REALM_FIELDS,
-    WEB_CLIENT_ID, corrected, differences, setup_note,
+    CLIENT_FIELDS, Description, LOGIN_MAPPER, MAPPER_FIELDS, PROVIDER_FIELDS, PROVIDER_NAME,
+    PushSettings, REALM_FIELDS, WEB_CLIENT_ID, corrected, differences, setup_note,
 };
 
 /// The server fetches this URL; only http(s) are accepted so a crafted
@@ -52,6 +52,8 @@ fn http_client(ca_file: Option<&Path>) -> Result<HttpClient> {
 
 const LEFT_AS_IS: &str = "The web client lldap-web, made by an earlier push, is left as is: \
 KLLDAP does not use it, so delete it in Keycloak unless an application of yours does.";
+
+const MAPPER_TYPE: &str = "org.keycloak.storage.ldap.mappers.LDAPStorageMapper";
 
 type Found<'a> = (
     &'static str,
@@ -157,6 +159,18 @@ impl KeycloakClient {
             let path = client.map(|id| format!("/clients/{id}"));
             ("client", path, wanted, CLIENT_FIELDS)
         });
+        let (mappers, present) = match &provider {
+            Some(id) => (description.mappers(id), self.mapper_ids(token, id).await?),
+            None => (Vec::new(), Vec::new()),
+        };
+        let has = |m: &Value| present.iter().any(|(name, _)| m["name"] == name.as_str());
+        let missing: Vec<&Value> = mappers.iter().filter(|m| !has(m)).collect();
+        let login = present.iter().find(|(name, _)| name == LOGIN_MAPPER);
+        let login = login.zip(mappers.iter().find(|m| m["name"] == LOGIN_MAPPER));
+        let login = login.map(|((_, id), wanted)| {
+            let path = Some(format!("/components/{id}"));
+            (LOGIN_MAPPER, path, wanted, MAPPER_FIELDS)
+        });
         let objects = [
             (
                 "realm",
@@ -172,7 +186,8 @@ impl KeycloakClient {
             ),
         ]
         .into_iter()
-        .chain(client);
+        .chain(client)
+        .chain(login);
         let mut found = Vec::new();
         let mut report = Vec::new();
         for (object, path, wanted, fields) in objects {
@@ -190,6 +205,10 @@ impl KeycloakClient {
             };
             found.push((object, current, wanted, fields));
         }
+        report.extend(missing.iter().map(|m| {
+            let name = m["name"].as_str().unwrap_or_default();
+            format!("mapper {name}: missing, a push creates it")
+        }));
         let message = if report.is_empty() {
             format!("✅ Realm '{realm}' already matches what KLLDAP sets")
         } else if dry_run {
@@ -199,6 +218,10 @@ impl KeycloakClient {
             )
         } else {
             self.apply(token, description, found).await?;
+            for mapper in missing {
+                let url = self.realm_url("/components");
+                self.post(token, &url, mapper, "Mapper creation").await?;
+            }
             info!("   → Realm '{}' updated", realm);
             format!("✅ Realm '{realm}' updated: {}", report.join("; "))
         };
@@ -376,10 +399,23 @@ impl KeycloakClient {
             .await
     }
 
+    /// Each mapper of the provider: its name and id.
+    async fn mapper_ids(&self, token: &str, provider: &str) -> Result<Vec<(String, String)>> {
+        let query = format!("/components?parent={provider}&type={MAPPER_TYPE}");
+        let list = self.get(token, &self.realm_url(&query)).await?;
+        let pair = |m: &Value| Some((m["name"].as_str()?.to_owned(), m["id"].as_str()?.to_owned()));
+        Ok(list
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(pair)
+            .collect())
+    }
+
     async fn clear_default_mappers(&self, token: &str, provider_id: &str) -> Result<()> {
         info!("   → Clearing default Keycloak mappers...");
         let url = format!(
-            "{}/admin/realms/{}/components?parent={}&type=org.keycloak.storage.ldap.mappers.LDAPStorageMapper",
+            "{}/admin/realms/{}/components?parent={}&type={MAPPER_TYPE}",
             self.config.url, self.config.realm, provider_id
         );
         let mappers: Vec<serde_json::Value> = self

@@ -24,10 +24,8 @@ pub(crate) struct SudoRule {
 }
 
 fn is_disabled(member: &UserAndGroups) -> bool {
-    let groups = member.groups.iter().flatten();
-    groups
-        .into_iter()
-        .any(|g| g.display_name == "lldap_disabled".into())
+    let mut groups = member.groups.iter().flatten();
+    groups.any(|g| lldap_domain::types::is_disabled_group(&g.display_name))
 }
 
 /// The rules: the built-in one lists the members of `lldap_sudohost` who are not disabled, and

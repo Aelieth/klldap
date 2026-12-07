@@ -11,7 +11,9 @@ use crate::sql_lockout_handler::unlock_statement;
 use crate::sql_log_handler::to_active_model;
 use crate::sql_opaque_handler::user_disabled_in;
 use crate::sql_tables::DbConnection;
-use lldap_domain::types::{AttributeName, MFA_TYPE_TOTP, UserId, kerberos_sync_enabled};
+use lldap_domain::types::{
+    AttributeName, DISABLED_GROUP, MFA_TYPE_TOTP, UserId, kerberos_sync_enabled,
+};
 use lldap_domain_handlers::instant::{Timestamp, to_naive};
 use lldap_domain_handlers::kerberos::{
     ANSWER_UNSETTLED, AliasOnto, CREATED_FIRST, DIRECTORY_TARGET, DIRECTORY_USER, DeviceRows,
@@ -1027,7 +1029,7 @@ async fn statuses_in(db: &impl ConnectionTrait) -> Result<Vec<(UserId, SyncedSta
         .all(db)
         .await?;
     let group = model::Group::find()
-        .filter(model::GroupColumn::LowercaseDisplayName.eq("lldap_disabled"))
+        .filter(model::GroupColumn::LowercaseDisplayName.eq(DISABLED_GROUP))
         .one(db)
         .await?;
     let disabled: Vec<UserId> = match group {

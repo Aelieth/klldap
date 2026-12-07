@@ -647,14 +647,21 @@ pub fn user_ou(attributes: &[Attribute]) -> String {
     get_ou_from_attributes(attributes, DEFAULT_PRIMARY_USER_OU)
 }
 
+pub const DISABLED_GROUP: &str = "lldap_disabled";
+pub const LOGIN_ENABLED: &str = "loginEnabled";
+
 /// Built-in groups whose exact names are load-bearing; never renamed or deleted.
 pub const BUILTIN_GROUPS: &[&str] = &[
     "lldap_admin",
     "lldap_password_manager",
     "lldap_strict_readonly",
-    "lldap_disabled",
+    DISABLED_GROUP,
     "lldap_sudohost",
 ];
+
+pub fn is_disabled_group(name: &GroupName) -> bool {
+    *name == GroupName::from(DISABLED_GROUP)
+}
 
 pub fn is_builtin_group(name: &str) -> bool {
     BUILTIN_GROUPS

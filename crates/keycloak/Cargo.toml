@@ -18,6 +18,9 @@ serde_json = { workspace = true }
 toml = "0.8"
 tracing = { workspace = true }
 
+[dependencies.lldap_domain]
+path = "../domain"
+
 [dependencies.lldap_domain_handlers]
 path = "../domain-handlers"
 

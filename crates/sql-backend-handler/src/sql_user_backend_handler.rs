@@ -737,7 +737,7 @@ fn is_admin_group(name: &str) -> bool {
 }
 
 fn is_disabled_group(name: &str) -> bool {
-    GroupName::from(name) == GroupName::from("lldap_disabled")
+    lldap_domain::types::is_disabled_group(&GroupName::from(name))
 }
 
 impl SqlBackendHandler {
@@ -1191,7 +1191,7 @@ impl UserBackendHandler for SqlBackendHandler {
             .any(|g| g.display_name == "lldap_admin".into());
         let has_disabled = user_groups
             .iter()
-            .any(|g| g.display_name == "lldap_disabled".into());
+            .any(|g| is_disabled_group(g.display_name.as_str()));
 
         if (is_admin_group(target_name) && has_disabled)
             || (is_disabled_group(target_name) && has_admin)

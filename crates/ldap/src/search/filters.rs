@@ -14,7 +14,7 @@ use chrono::{Duration, NaiveDateTime};
 use ldap3_proto::LdapFilter;
 use lldap_domain::{
     deserialize::deserialize_attribute_value,
-    types::{AttributeName, AttributeType, GroupId, UserId, Uuid},
+    types::{AttributeName, AttributeType, DISABLED_GROUP, GroupId, LOGIN_ENABLED, UserId, Uuid},
 };
 use lldap_domain_handlers::handler::{GroupRequestFilter, UserRequestFilter};
 use lldap_domain_model::model::UserColumn;
@@ -187,10 +187,18 @@ pub fn convert_user_filter(
             let fname = field.as_str();
             if fname.eq_ignore_ascii_case("logindisabled") {
                 if value_lc == "true" || value_lc == "1" || value_lc == "yes" {
-                    return Ok(UserRequestFilter::MemberOf("lldap_disabled".into()));
+                    return Ok(UserRequestFilter::MemberOf(DISABLED_GROUP.into()));
                 } else {
                     return Ok(UserRequestFilter::False);
                 }
+            }
+            if fname.eq_ignore_ascii_case(LOGIN_ENABLED) {
+                let disabled = UserRequestFilter::MemberOf(DISABLED_GROUP.into());
+                return Ok(match value_lc.as_str() {
+                    "true" | "1" | "yes" => UserRequestFilter::Not(Box::new(disabled)),
+                    "false" | "0" | "no" => disabled,
+                    _ => UserRequestFilter::False,
+                });
             }
             if fname.eq_ignore_ascii_case("sudohost") {
                 // Clients send *, ALL or a true-ish value for "has the flag".
@@ -315,7 +323,10 @@ pub fn convert_user_filter(
             // Presence of loginDisabled/sudoHost means membership in the built-in group.
             let fname = field.as_str();
             if fname.eq_ignore_ascii_case("logindisabled") {
-                return Ok(UserRequestFilter::MemberOf("lldap_disabled".into()));
+                return Ok(UserRequestFilter::MemberOf(DISABLED_GROUP.into()));
+            }
+            if fname.eq_ignore_ascii_case(LOGIN_ENABLED) {
+                return Ok(UserRequestFilter::True);
             }
             if fname.eq_ignore_ascii_case("sudohost") {
                 return Ok(UserRequestFilter::MemberOf("lldap_sudohost".into()));
@@ -821,6 +832,20 @@ mod tests {
             user_eq("loginDisabled", "nope"),
             UserRequestFilter::False
         ));
+        let disabled = UserRequestFilter::MemberOf(DISABLED_GROUP.into());
+        let enabled = UserRequestFilter::Not(Box::new(disabled.clone()));
+        let eq = |v: &str| LdapFilter::Equality(LOGIN_ENABLED.into(), v.into());
+        let present = LdapFilter::Present(LOGIN_ENABLED.into());
+        let rows = [
+            (eq("TRUE"), enabled),
+            (eq("no"), disabled),
+            (eq("maybe"), UserRequestFilter::False),
+            (present, UserRequestFilter::True),
+        ];
+        for (filter, want) in rows {
+            let got = convert_user_filter(&info(), &filter, &PublicSchema::get()).unwrap();
+            assert_eq!(got, want, "{filter:?}");
+        }
         assert!(matches!(
             user_eq("sudoHost", "ALL"),
             UserRequestFilter::MemberOf(_)

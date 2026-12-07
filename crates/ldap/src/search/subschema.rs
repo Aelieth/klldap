@@ -1,6 +1,7 @@
 use crate::schema::SchemaManager;
 use chrono::Utc;
 use ldap3_proto::{LdapPartialAttribute, LdapSearchResultEntry, proto::LdapOp};
+use lldap_domain::types::LOGIN_ENABLED;
 use std::collections::HashSet;
 
 fn attr_type_to_ldap_syntax(attr: &lldap_schema::AttributeSchema) -> (String, bool, bool) {
@@ -190,6 +191,7 @@ pub fn make_ldap_subschema_entry(schema_manager: &SchemaManager, base_dn_str: &s
         "pwdChangedTime",
         "memberOf",
         "loginDisabled",
+        LOGIN_ENABLED,
         "sudoHost",
     ] {
         let lower = extra.to_ascii_lowercase();
@@ -200,9 +202,9 @@ pub fn make_ldap_subschema_entry(schema_manager: &SchemaManager, base_dn_str: &s
 
     let inet_may_str = inet_may.join(" $ ");
 
-    let posix_user_may =
-        "userPassword $ loginShell $ gecos $ description $ sshPublicKey $ avatar $ kerberosSync $ loginDisabled $ sudoHost"
-            .to_string();
+    let posix_user_may = format!(
+        "userPassword $ loginShell $ gecos $ description $ sshPublicKey $ avatar $ kerberosSync $ loginDisabled $ {LOGIN_ENABLED} $ sudoHost"
+    );
     let posix_group_may = "userPassword $ memberUid $ description $ gidNumber".to_string();
 
     LdapOp::SearchResultEntry(LdapSearchResultEntry {

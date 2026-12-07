@@ -3595,6 +3595,7 @@ name = "lldap_keycloak"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "lldap_domain",
  "lldap_domain_handlers",
  "pretty_assertions",
  "reqwest",

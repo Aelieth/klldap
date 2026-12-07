@@ -1,4 +1,5 @@
 use anyhow::{Context, Result, bail};
+use lldap_domain::types::LOGIN_ENABLED;
 use reqwest::Url;
 use serde_json::{Value, json};
 use std::fmt;
@@ -22,6 +23,13 @@ pub const PROVIDER_FIELDS: &[&str] = &[
     "/config/customUserSearchFilter",
     "/config/useKerberosForPasswordAuthentication",
     "/config/serverPrincipal",
+];
+pub const LOGIN_MAPPER: &str = "login enabled";
+pub const MAPPER_FIELDS: &[&str] = &[
+    "/config/ldap.attribute",
+    "/config/user.model.attribute",
+    "/config/read.only",
+    "/config/always.read.value.from.ldap",
 ];
 pub const CLIENT_FIELDS: &[&str] = &[
     "/publicClient",
@@ -425,6 +433,18 @@ fn mappers() -> Vec<Value> {
                 "is.mandatory.in.ldap": ["false"]
             }
         }),
+        json!({
+            "name": LOGIN_MAPPER,
+            "providerId": "user-attribute-ldap-mapper",
+            "providerType": "org.keycloak.storage.ldap.mappers.LDAPStorageMapper",
+            "config": {
+                "ldap.attribute": [LOGIN_ENABLED],
+                "user.model.attribute": ["enabled"],
+                "read.only": ["true"],
+                "always.read.value.from.ldap": ["true"],
+                "is.mandatory.in.ldap": ["false"]
+            }
+        }),
     ]
 }
 
@@ -489,6 +509,12 @@ mod tests {
             provider
         );
         assert_eq!(corrected(&json!({}), web, CLIENT_FIELDS), client);
+        let mappers = d.mappers("p");
+        let login = mappers.iter().find(|m| m["name"] == LOGIN_MAPPER).unwrap();
+        let guarded = json!({"config": {"ldap.attribute": [LOGIN_ENABLED],
+            "user.model.attribute": ["enabled"], "read.only": ["true"],
+            "always.read.value.from.ldap": ["true"]}});
+        assert_eq!(corrected(&json!({}), login, MAPPER_FIELDS), guarded);
         let older = json!({"id": "c1", "publicClient": true, "standardFlowEnabled": true,
             "implicitFlowEnabled": true, "directAccessGrantsEnabled": true,
             "redirectUris": ["*"], "webOrigins": ["+"]});

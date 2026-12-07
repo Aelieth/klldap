@@ -178,7 +178,7 @@ impl<Handler: BackendHandler + OpaqueHandler> User<Handler> {
 
     /// Whether the user is a member of the built-in lldap_disabled group.
     fn is_disabled(&self) -> bool {
-        let disabled = |name: &str| GroupName::from(name) == GroupName::from("lldap_disabled");
+        let disabled = |name: &str| lldap_domain::types::is_disabled_group(&GroupName::from(name));
         self.groups
             .as_ref()
             .is_some_and(|groups| groups.iter().any(|g| disabled(g.display_name.as_str())))

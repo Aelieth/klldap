@@ -7,7 +7,7 @@ use crate::sql_user_backend_handler::sync_still_off;
 use async_trait::async_trait;
 use base64::Engine;
 use lldap_auth::opaque;
-use lldap_domain::types::{GroupId, LoginOutcome, UserId};
+use lldap_domain::types::{DISABLED_GROUP, GroupId, LoginOutcome, UserId};
 use lldap_domain_handlers::enforcement::{Attempt, Door, admit, before_credential, door_read};
 use lldap_domain_handlers::handler::{BindRequest, LoginHandler};
 use lldap_domain_handlers::instant::Timestamp;
@@ -222,7 +222,7 @@ impl SqlBackendHandler {
     pub async fn is_user_disabled(&self, user_id: &UserId) -> Result<bool> {
         // Membership in lldap_disabled blocks login and makes the LDAP layer synthesize
         // loginDisabled=TRUE for SSSD access filters; leaving the group clears both.
-        self.is_member_of(user_id, "lldap_disabled").await
+        self.is_member_of(user_id, DISABLED_GROUP).await
     }
 
     pub(crate) async fn is_member_of(&self, user_id: &UserId, group_name: &str) -> Result<bool> {
@@ -243,7 +243,7 @@ pub(crate) async fn user_disabled_in(
     db: &impl ConnectionTrait,
     user_id: &UserId,
 ) -> std::result::Result<bool, DbErr> {
-    member_of(db, user_id, "lldap_disabled").await
+    member_of(db, user_id, DISABLED_GROUP).await
 }
 
 /// The group of this name in any case, as a group name filter reads it.

@@ -23,7 +23,9 @@ use lldap_auth::{
     kerberos_envelope::EnvelopeUnopened,
     login, password_reset, registration,
 };
-use lldap_domain::types::{GroupDetails, GroupName, LoginOutcome, UserId, kerberos_sync_enabled};
+use lldap_domain::types::{
+    GroupDetails, GroupName, LoginOutcome, UserId, is_disabled_group, kerberos_sync_enabled,
+};
 use lldap_domain_handlers::enforcement::{
     Attempt, Door, admit, door_read, gave_up, refuse_unreadable,
 };
@@ -1179,9 +1181,7 @@ where
 }
 
 fn is_disabled(groups: &HashSet<GroupDetails>) -> bool {
-    groups
-        .iter()
-        .any(|g| g.display_name == "lldap_disabled".into())
+    groups.iter().any(|g| is_disabled_group(&g.display_name))
 }
 
 const PASSWORD_CHANGED: &str = "session older than the password";

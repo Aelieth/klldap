@@ -29,6 +29,18 @@ instants. `=` matches the span the value is written to: a value to the second ma
 whole second, and a value copied from an entry matches that entry. Anything else is refused
 with error 53.
 
+A user is disabled by membership of the built-in group `lldap_disabled`, which only an admin
+changes; an admin cannot be in it. Two attributes report it, worked out from that group and never
+stored. `loginDisabled` (eDirectory's name, which SSSD's `nds` account policy reads) is `TRUE` on
+a disabled user and absent on any other. `loginEnabled` is `FALSE` on a disabled user and `TRUE`
+on any other, for an application that reads an "enabled" flag, such as Keycloak. Both are
+returned only when a search names them, to anyone who may read the entry, the user included.
+Nobody writes them: an LDAP Modify of either is refused with error 53. In a filter,
+`(loginDisabled=TRUE)` and `(loginEnabled=FALSE)` match the disabled users and
+`(loginEnabled=TRUE)` the others; `1` and `yes` count as `TRUE`, and for `loginEnabled`, `0` and
+`no` count as `FALSE`. Any other value matches nobody. `(loginEnabled=*)` matches every user and
+`(loginDisabled=*)` the disabled ones. In GraphQL the same state is a user's `isDisabled`.
+
 Writes are supported for the common administrative operations:
 
 - `ldapadd` a user under `ou=people` (`inetOrgPerson`; `mail`, `cn`, `givenName`,

@@ -6,6 +6,8 @@
 //! not make a name operational: objectClass, dn, loginDisabled and sudoHost are here with
 //! `always_operational: false`.
 
+use lldap_domain::types::LOGIN_ENABLED;
+
 // LDAP syntax OIDs (RFC 4517 + UUID draft).
 const SYN_DIR_STRING: &str = "1.3.6.1.4.1.1466.115.121.1.15";
 const SYN_DN: &str = "1.3.6.1.4.1.1466.115.121.1.12";
@@ -342,6 +344,24 @@ pub static OPERATIONAL_ATTRS: &[OperationalAttr] = &[
         }),
     },
     OperationalAttr {
+        wire_name: LOGIN_ENABLED,
+        aliases: &[],
+        resolver_aliases: &[],
+        logical: OpLogical::Operational,
+        always_operational: false,
+        published: Some(AttributeTypeDef {
+            oid: "10.3",
+            syntax: SYN_DIR_STRING,
+            equality: "caseIgnoreMatch",
+            ordering: None,
+            substr: None,
+            desc: "TRUE, or FALSE for a member of lldap_disabled (an enabled flag, as Keycloak reads)",
+            single_value: true,
+            no_user_modification: true,
+            usage: OpUsage::DirectoryOperation,
+        }),
+    },
+    OperationalAttr {
         wire_name: "sudoHost",
         aliases: &["sudohost"],
         resolver_aliases: &[],
@@ -456,7 +476,7 @@ mod tests {
                 .iter()
                 .filter(|o| o.published.is_some())
                 .count(),
-            12
+            13
         );
     }
 

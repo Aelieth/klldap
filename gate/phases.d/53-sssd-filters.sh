@@ -13,11 +13,11 @@ DATE_ATTR="sssd53date"
 DATE_ISO="2025-03-15T10:20:30Z"
 DATE_GT="20250315102030Z"
 PEOPLE="ou=people,$BASE_DN"
-GROUPS="ou=groups,$BASE_DN"
+GROUPS_BASE="ou=groups,$BASE_DN"
 POSIX_USER_DN="uid=$POSIX_USER,$PEOPLE"
 PLAIN_USER_DN="uid=$PLAIN_USER,$PEOPLE"
-POSIX_GRP_DN="cn=$POSIX_GRP,$GROUPS"
-PLAIN_GRP_DN="cn=$PLAIN_GRP,$GROUPS"
+POSIX_GRP_DN="cn=$POSIX_GRP,$GROUPS_BASE"
+PLAIN_GRP_DN="cn=$PLAIN_GRP,$GROUPS_BASE"
 
 result_code() {
     awk '/^result:/ {print $2; exit}' "$1"
@@ -134,7 +134,7 @@ if [ "$setup_ok" = 1 ]; then
         >"$D/sssd-extra-uclass.txt" 2>&1 || true
     check_dns extra-uclass 1 "$PLAIN_USER_DN" "$POSIX_GRP_DN"
 
-    lsearch -b "$GROUPS" -s sub "(objectClass=$EXTRA_UCLASS)" dn \
+    lsearch -b "$GROUPS_BASE" -s sub "(objectClass=$EXTRA_UCLASS)" dn \
         >"$D/sssd-uclass-on-groups.txt" 2>&1 || true
     check_dns uclass-on-groups 0
 
@@ -162,7 +162,7 @@ if [ "$setup_ok" = 1 ]; then
         >"$D/sssd-initgroups.txt" 2>&1 || true
     check_dns initgroups 1 "$POSIX_GRP_DN"
 
-    lsearch -b "$GROUPS" -s sub "(memberOf=$POSIX_USER)" dn \
+    lsearch -b "$GROUPS_BASE" -s sub "(memberOf=$POSIX_USER)" dn \
         >"$D/sssd-memberof-on-groups.txt" 2>&1 || true
     check_dns memberof-on-groups 0
 

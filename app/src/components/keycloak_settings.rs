@@ -73,6 +73,7 @@ pub struct KeycloakSettings {
     sync_password: String,
     enable_hsts: bool,
     enable_brute_force: bool,
+    web_client: bool,
 }
 
 pub enum Msg {
@@ -89,6 +90,7 @@ pub enum Msg {
     UpdateSyncPassword(String),
     ToggleHsts,
     ToggleBruteForce,
+    ToggleWebClient,
     ExportKeytab,
     PushRealmToKeycloak { dry_run: bool },
     ConfigResponse(Result<keycloak_config::ResponseData>),
@@ -201,6 +203,10 @@ impl CommonComponent<KeycloakSettings> for KeycloakSettings {
                 self.enable_brute_force = !self.enable_brute_force;
                 Ok(true)
             }
+            Msg::ToggleWebClient => {
+                self.web_client = !self.web_client;
+                Ok(true)
+            }
             Msg::ExportKeytab => {
                 let variables = export_keytab_for_keycloak::Variables {
                     hostname: "keycloak".to_string(),
@@ -227,6 +233,7 @@ impl CommonComponent<KeycloakSettings> for KeycloakSettings {
                         sync_password: self.sync_password.clone(),
                         enable_hsts: self.enable_hsts,
                         enable_brute_force: self.enable_brute_force,
+                        web_client: Some(self.web_client),
                         dry_run: Some(dry_run),
                     },
                 };
@@ -357,6 +364,7 @@ impl Component for KeycloakSettings {
             sync_password: "".to_string(),
             enable_hsts: false,
             enable_brute_force: false,
+            web_client: false,
         }
     }
 
@@ -403,6 +411,7 @@ impl Component for KeycloakSettings {
 
         let on_hsts = ctx.link().callback(|_| Msg::ToggleHsts);
         let on_brute = ctx.link().callback(|_| Msg::ToggleBruteForce);
+        let on_web_client = ctx.link().callback(|_| Msg::ToggleWebClient);
 
         let push_enabled = self.connection_tested_successfully && !self.sync_password.is_empty();
 
@@ -495,6 +504,10 @@ impl Component for KeycloakSettings {
                                         <div class="form-check mb-3">
                                             <input type="checkbox" class="form-check-input" checked={self.enable_brute_force} onchange={on_brute} />
                                             <label class="form-check-label">{ "Enable Brute Force Protection" }</label>
+                                        </div>
+                                        <div class="form-check mb-3">
+                                            <input type="checkbox" class="form-check-input" checked={self.web_client} onchange={on_web_client} />
+                                            <label class="form-check-label">{ "Create a web client (lldap-web) for your own applications" }</label>
                                         </div>
                                     </div>
                                 </div>

@@ -203,6 +203,7 @@ input PushRealmToKeycloakInput {
   enableHsts: Boolean!
   enableBruteForce: Boolean!
   dryRun: Boolean
+  webClient: Boolean
 }
 
 """

@@ -50,6 +50,7 @@ pub(super) struct PushRealmToKeycloakInput {
     enable_hsts: bool,
     enable_brute_force: bool,
     dry_run: Option<bool>,
+    web_client: Option<bool>,
 }
 
 pub(super) async fn test_keycloak_connection<Handler: FullHandler + OpaqueHandler>(
@@ -156,6 +157,7 @@ pub(super) async fn push_realm_to_keycloak<Handler: FullHandler + OpaqueHandler>
             sync_password: &input.sync_password,
             enable_hsts: input.enable_hsts,
             enable_brute_force: input.enable_brute_force,
+            web_client: input.web_client.unwrap_or(false),
         };
         client.setup_realm(&settings, dry_run).await
     }

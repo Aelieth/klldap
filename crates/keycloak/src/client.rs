@@ -31,6 +31,16 @@ pub fn validate_keycloak_url(raw: &str) -> Result<()> {
     }
 }
 
+const LEFT_AS_IS: &str = "The web client lldap-web, made by an earlier push, is left as is: \
+KLLDAP does not use it, so delete it in Keycloak unless an application of yours does.";
+
+type Found<'a> = (
+    &'static str,
+    Option<(String, Value)>,
+    &'a Value,
+    &'static [&'static str],
+);
+
 #[derive(Clone)]
 pub struct KeycloakClient {
     config: KeycloakConfig,
@@ -74,7 +84,8 @@ impl KeycloakClient {
     pub async fn setup_realm(&self, settings: &PushSettings<'_>, dry_run: bool) -> Result<String> {
         let message = self.push(settings, dry_run).await?;
         Ok(match setup_note(settings.public_url) {
-            Some(note) => format!("{message} {note}"),
+            Some(note) if message.ends_with(['.', '!']) => format!("{message} {note}"),
+            Some(note) => format!("{message}. {note}"),
             None => message,
         })
     }
@@ -100,13 +111,11 @@ impl KeycloakClient {
         self.post(&token, &realms_url, &description.realm, "Realm creation")
             .await?;
         self.create_provider(&token, &description).await?;
-        self.post(
-            &token,
-            &self.realm_url("/clients"),
-            &description.client,
-            "Client creation",
-        )
-        .await?;
+        if let Some(client) = &description.client {
+            let clients = self.realm_url("/clients");
+            self.post(&token, &clients, client, "Client creation")
+                .await?;
+        }
         let msg = format!(
             "✅ Realm '{}' set up with LLDAP + Kerberos! Custom attribute mappers applied. SSO ready!",
             realm
@@ -130,6 +139,11 @@ impl KeycloakClient {
         let client = self
             .find_id(token, &client_query, "clientId", WEB_CLIENT_ID)
             .await?;
+        let left_as_is = client.is_some() && description.client.is_none();
+        let client = description.client.as_ref().map(|wanted| {
+            let path = client.map(|id| format!("/clients/{id}"));
+            ("client", path, wanted, CLIENT_FIELDS)
+        });
         let objects = [
             (
                 "realm",
@@ -143,13 +157,9 @@ impl KeycloakClient {
                 &description.provider,
                 PROVIDER_FIELDS,
             ),
-            (
-                "client",
-                client.map(|id| format!("/clients/{id}")),
-                &description.client,
-                CLIENT_FIELDS,
-            ),
-        ];
+        ]
+        .into_iter()
+        .chain(client);
         let mut found = Vec::new();
         let mut report = Vec::new();
         for (object, path, wanted, fields) in objects {
@@ -167,17 +177,30 @@ impl KeycloakClient {
             };
             found.push((object, current, wanted, fields));
         }
-        if report.is_empty() {
-            return Ok(format!(
-                "✅ Realm '{realm}' already matches what KLLDAP sets"
-            ));
-        }
-        if dry_run {
-            return Ok(format!(
+        let message = if report.is_empty() {
+            format!("✅ Realm '{realm}' already matches what KLLDAP sets")
+        } else if dry_run {
+            format!(
                 "Realm '{realm}' exists; a push would change: {}",
                 report.join("; ")
-            ));
-        }
+            )
+        } else {
+            self.apply(token, description, found).await?;
+            info!("   → Realm '{}' updated", realm);
+            format!("✅ Realm '{realm}' updated: {}", report.join("; "))
+        };
+        Ok(match left_as_is {
+            true => format!("{message}. {LEFT_AS_IS}"),
+            false => message,
+        })
+    }
+
+    async fn apply(
+        &self,
+        token: &str,
+        description: &Description,
+        found: Vec<Found<'_>>,
+    ) -> Result<()> {
         for (object, current, wanted, fields) in found {
             match current {
                 Some((path, current)) => {
@@ -205,8 +228,7 @@ impl KeycloakClient {
                 }
             }
         }
-        info!("   → Realm '{}' updated", realm);
-        Ok(format!("✅ Realm '{realm}' updated: {}", report.join("; ")))
+        Ok(())
     }
 
     fn realm_url(&self, path: &str) -> String {

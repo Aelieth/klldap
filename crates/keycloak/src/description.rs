@@ -40,6 +40,7 @@ pub struct PushSettings<'a> {
     pub sync_password: &'a str,
     pub enable_hsts: bool,
     pub enable_brute_force: bool,
+    pub web_client: bool,
 }
 
 pub fn public_address(raw: &str) -> Result<Url> {
@@ -70,7 +71,7 @@ pub fn setup_note(url: &Url) -> Option<&'static str> {
 pub struct Description {
     pub realm: Value,
     pub provider: Value,
-    pub client: Value,
+    pub client: Option<Value>,
     mappers: Vec<Value>,
 }
 
@@ -79,7 +80,9 @@ impl Description {
         Self {
             realm: realm_document(realm, settings),
             provider: provider_document(realm, settings),
-            client: client_document(settings.public_url),
+            client: settings
+                .web_client
+                .then(|| client_document(settings.public_url)),
             mappers: mappers(),
         }
     }
@@ -446,8 +449,15 @@ mod tests {
             sync_password: "sync",
             enable_hsts: true,
             enable_brute_force: true,
+            web_client: true,
         };
         let d = Description::new("example", &settings);
+        let off = PushSettings {
+            web_client: false,
+            ..settings
+        };
+        assert!(Description::new("example", &off).client.is_none());
+        let web = d.client.as_ref().unwrap();
         let realm = json!({"sslRequired": "external", "registrationAllowed": false,
             "resetPasswordAllowed": false, "editUsernameAllowed": false,
             "bruteForceProtected": true, "browserSecurityHeaders":
@@ -466,12 +476,12 @@ mod tests {
             corrected(&json!({}), &d.provider, PROVIDER_FIELDS),
             provider
         );
-        assert_eq!(corrected(&json!({}), &d.client, CLIENT_FIELDS), client);
+        assert_eq!(corrected(&json!({}), web, CLIENT_FIELDS), client);
         let older = json!({"id": "c1", "publicClient": true, "standardFlowEnabled": true,
             "implicitFlowEnabled": true, "directAccessGrantsEnabled": true,
             "redirectUris": ["*"], "webOrigins": ["+"]});
-        let left = |doc: &Value| differences("client", doc, &d.client, CLIENT_FIELDS).len();
-        let fixed = corrected(&older, &d.client, CLIENT_FIELDS);
+        let left = |doc: &Value| differences("client", doc, web, CLIENT_FIELDS).len();
+        let fixed = corrected(&older, web, CLIENT_FIELDS);
         assert_eq!(
             (left(&older), left(&fixed), &fixed["id"]),
             (5, 0, &json!("c1"))

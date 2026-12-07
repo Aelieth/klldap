@@ -5,7 +5,7 @@ use krb5_kdc::admission::{
     AsNotice, AsQuestion, AsReason, HostAdmission, KdcRefusal, Mechanism, TgsClient, TgsKind,
     TgsQuestion,
 };
-use krb5_kdc::{KdcPolicy, PolicyAdjustment, Principal, PrincipalRead};
+use krb5_kdc::{KdcPolicy, PolicyAdjustment, Principal, PrincipalRead, TL_LAST_PWD_CHANGE};
 use krb5_types::{EncTicketPart, HostAddress, KdcReqBody, PrincipalName, err};
 use lldap_domain::types::UserId;
 use lldap_domain_handlers::enforcement::{
@@ -30,7 +30,13 @@ const REFUSED: KdcRefusal = KdcRefusal {
     e_text: None,
 };
 const GONE: &str = "the principal is gone";
+const DISABLED: &str = "the principal is disabled";
+const BEFORE_PASSWORD: &str = "the ticket was issued before the password last changed";
 const UNREAD: &str = "the principal could not be read";
+const BEFORE: KdcRefusal = KdcRefusal {
+    code: err::TGT_REVOKED,
+    e_text: None,
+};
 const DELETED_WHILE_CLOSED: &str = "the user was deleted while the realm was closed";
 
 /// As the KDC answered a client whose entry is gone before the module was asked.
@@ -441,8 +447,10 @@ impl HostAdmission for KdcVerdict {
             return Ok(());
         };
         let door = tgs_door(q.kind);
-        let Err(detail) = self.judge_user(&user, door, peer, q.now) else {
-            return Ok(());
+        let (refusal, detail) = match self.judge_user(&user, door, peer, q.now) {
+            Err(detail) => (REFUSED, detail),
+            Ok(()) if issued_before_password(client, q) => (BEFORE, BEFORE_PASSWORD.to_owned()),
+            Ok(()) => return Ok(()),
         };
         let by = || {
             let realm = String::from_utf8_lossy(q.ticket.crealm.as_bytes());
@@ -462,8 +470,33 @@ impl HostAdmission for KdcVerdict {
             &detail,
             false,
         );
-        Err(REFUSED)
+        Err(refusal)
     }
+}
+
+/// The user's own ticket, issued before the password last changed.
+fn issued_before_password(client: &Principal, q: &TgsQuestion<'_>) -> bool {
+    let changed = client.tl_data.iter().find(|t| t.ty == TL_LAST_PWD_CHANGE);
+    let changed = changed.and_then(|t| <[u8; 4]>::try_from(t.contents.as_slice()).ok());
+    let authtime = q.ticket.authtime.unix_seconds();
+    present(q.kind) && changed.is_some_and(|at| authtime < u32::from_le_bytes(at))
+}
+
+/// A disabled user's renewal or service ticket, refused by the policy hook: its row.
+pub(crate) fn disabled_row(client: &Principal, realm: &str, peer: Option<&HostAddress>) {
+    let Some(user) = user_of(client, realm).filter(|_| client.host_owned()) else {
+        return;
+    };
+    let (kind, peer) = (LogKind::AccessDenied, peer.and_then(ip_of));
+    record_kdc_row(
+        Some(&user),
+        user.as_str(),
+        kind,
+        false,
+        peer,
+        DISABLED,
+        false,
+    );
 }
 
 /// The second factor after the password: the code's mark, an armor ticket, or a window.
@@ -652,7 +685,7 @@ pub(crate) mod tests {
     use super::*;
     use crate::embedded::EmbeddedKerberos;
     use crate::embedded::tests::{TempRealm, ask, synced};
-    use crate::policy::tests::{tgs_body, ticket};
+    use crate::policy::tests::{check, tgs_body, ticket};
     use crate::seam::committing;
     use chrono::Utc;
     use krb5_asn1::{decode, encode};
@@ -887,6 +920,11 @@ pub(crate) mod tests {
         ])
     }
 
+    pub(crate) fn unstamped(mut client: Principal) -> Principal {
+        client.tl_data.retain(|t| t.ty != TL_LAST_PWD_CHANGE);
+        client
+    }
+
     fn tgs_asks(
         store: &SharedDump,
         client: Option<&str>,
@@ -904,8 +942,8 @@ pub(crate) mod tests {
         kind: TgsKind,
     ) -> Result<(), i32> {
         let guard = store.read().unwrap();
-        let found = |user: &str| TgsClient::Found(guard.get_name(&name(user)).unwrap());
-        let client = client.map_or(TgsClient::NoEntry, found);
+        let record = client.map(|user| unstamped(guard.get_name(&name(user)).unwrap().clone()));
+        let client = record.as_ref().map_or(TgsClient::NoEntry, TgsClient::Found);
         let krbtgt = PrincipalName::new(PrincipalName::NT_SRV_INST, ["krbtgt", REALM]);
         let server = guard.fetch_name(&krbtgt).unwrap().unwrap();
         let ticket = ticket(REALM, subject);
@@ -932,8 +970,8 @@ pub(crate) mod tests {
         kind: TgsKind,
     ) -> Result<(), (i32, Option<String>)> {
         let guard = store.read().unwrap();
-        let found = |user: &str| TgsClient::Found(guard.get_name(&name(user)).unwrap());
-        let client = client.map_or(TgsClient::NoEntry, found);
+        let record = client.map(|user| unstamped(guard.get_name(&name(user)).unwrap().clone()));
+        let client = record.as_ref().map_or(TgsClient::NoEntry, TgsClient::Found);
         asked_with(&guard, client, subject, kind)
     }
 
@@ -1596,7 +1634,7 @@ pub(crate) mod tests {
     #[tokio::test]
     #[serial]
     async fn test_check_tgs_refuses_from_the_clients_record_with_a_row_each() {
-        let (temp, _embedded, store) = realm(&[REFUSED_USER, ALLOWED_USER]).await;
+        let (temp, embedded, store) = realm(&[REFUSED_USER, ALLOWED_USER]).await;
         let svc = service(&temp, &store);
         let tgts = [REFUSED_USER, ALLOWED_USER].map(|user| issue_tgt(&store, user));
         let log = LogGuard::install_on_this_thread();
@@ -1662,6 +1700,11 @@ pub(crate) mod tests {
             vec![peered(denied()[0].clone()); 10],
             "one access_denied row each: the log writer coalesces them as a flood"
         );
+        let user = UserId::new(b);
+        embedded.set_principal_enabled(&user, false).await.unwrap();
+        let refused = check(&*store.read().unwrap(), &ticket(REALM, b)).map_err(|e| e.0);
+        let rows = vec![row(LogKind::AccessDenied, false, b, DISABLED)];
+        assert_eq!((refused, kdc_rows(&log)), (revoked, rows));
     }
 
     #[tokio::test]
@@ -2353,7 +2396,8 @@ pub(crate) mod tests {
         kind: TgsKind,
     ) -> Result<(), i32> {
         let guard = store.read().unwrap();
-        let client = TgsClient::Found(guard.get_name(&name(user)).unwrap());
+        let record = unstamped(guard.get_name(&name(user)).unwrap().clone());
+        let client = TgsClient::Found(&record);
         let krbtgt = PrincipalName::new(PrincipalName::NT_SRV_INST, ["krbtgt", REALM]);
         let server = guard.fetch_name(&krbtgt).unwrap().unwrap();
         let mut ticket = ticket(REALM, user);

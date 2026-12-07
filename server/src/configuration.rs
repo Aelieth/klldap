@@ -184,6 +184,12 @@ pub struct KerberosOptions {
     pub kadmin_host: String,
     #[builder(default = "1749")]
     pub kadmin_port: u16,
+    #[builder(default = "true")]
+    pub enable_kpasswd: bool,
+    #[builder(default = r#"String::from("0.0.0.0")"#)]
+    pub kpasswd_host: String,
+    #[builder(default = "1464")]
+    pub kpasswd_port: u16,
     #[builder(default)]
     pub kadmin_acl: Option<PathBuf>,
     #[builder(default = r#"PathBuf::from("krb5kdc")"#)]
@@ -247,6 +253,9 @@ impl KerberosOptions {
             kdc_port: self.kdc_port,
             kadmin_host: self.kadmin_host.clone(),
             kadmin_port: self.kadmin_port,
+            enable_kpasswd: self.enable_kpasswd,
+            kpasswd_host: self.kpasswd_host.clone(),
+            kpasswd_port: self.kpasswd_port,
             kadmin_acl: self.kadmin_acl.clone(),
             data_dir: self.data_dir.clone(),
             admin_keytab: self.admin_keytab.clone(),

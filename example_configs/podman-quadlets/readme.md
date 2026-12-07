@@ -4,8 +4,8 @@ These quadlets are upstream LLDAP's, adapted to the KLLDAP image (two volumes, t
 Kerberos ports and the healthcheck, which passes a server whose realm did not open and which
 serves the directory alone; add `--kerberos` to the `HealthCmd` to have it fail unless the realm
 serves). The file publishes the KDC
-as `88:1088` (tcp and udp). The server listens on 1088, and kadmin on
-`127.0.0.1:1749` is not published. This file has not been run.
+as `88:1088` and kpasswd as `464:1464` (tcp and udp). The server listens on 1088 and 1464,
+and kadmin on `127.0.0.1:1749` is not published. This file has not been run.
 
 The following assumes you have a working Podman installation and that you want to install lldap as a user service.
 

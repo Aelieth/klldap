@@ -37,11 +37,13 @@ pub(crate) const KADM5_PASS_Q_TOOSHORT: u32 = 43_787_542;
 pub(crate) const KADM5_AUTH_ADD: u32 = 43_787_522;
 pub(crate) const KADM5_PASS_Q_GENERIC: u32 = 43_787_577;
 pub(crate) const KADM5_BAD_KEYSALTS: u32 = 43_787_578;
+pub(crate) const KADM5_AUTH_CHANGEPW: u32 = 43_787_565;
 const DERIVE_WAIT: Duration = Duration::from_secs(30);
 const UNPREPARED: &str = "the change could not be prepared";
 const POLICY_UNREAD: &str = "the password policy could not be read";
 const POLICY_NAMED: &str = "a Kerberos policy is named on the principal";
 const KEYS_OUTSIDE: &str = "a key type outside supported_enctypes";
+const NO_USER: &str = "a one-part name is a directory user's, and no user has it";
 const NO_FOLLOW: &str = "after kadmin change_password the status was not set from \
      lldap_disabled and stays as it was: no realm engine is wired to this host";
 const UNLOCK_ROW_BITS: u32 = kadm5_mask::TL_DATA | kadm5_mask::MOD_TIME | kadm5_mask::MOD_NAME;
@@ -307,6 +309,17 @@ pub(crate) fn verdict(change: &HostChange, realm: &str) -> Result<Verdict, Kerbe
         _ => {}
     }
     let owned: Vec<&RowChange> = change.rows.iter().filter(|row| row.host_owned).collect();
+    if beyond_own(intent, owned.len() == 1) {
+        let id = owned
+            .first()
+            .copied()
+            .or(change.rows.first())
+            .map_or("", |row| &row.id);
+        return Ok(Verdict::Deny {
+            code: KADM5_AUTH_CHANGEPW,
+            named: Named::of(id, realm),
+        });
+    }
     let existing = owned.iter().find(|row| row.before.is_some());
     let Some(row) = existing.or_else(|| owned.first()) else {
         let created: Vec<&RowChange> = change.rows.iter().filter(|r| r.before.is_none()).collect();
@@ -352,6 +365,17 @@ pub(crate) fn early(intent: &WriteIntent, target: Option<&TargetPeek>, realm: &s
     let owned = target
         .filter(|peek| peek.host_owned)
         .map(|peek| Named::of(&peek.id, realm).sent_as(peeked(intent)));
+    if beyond_own(intent, owned.is_some()) {
+        let id = target
+            .map(|peek| &peek.id)
+            .or(at(0))
+            .map_or("", String::as_str);
+        let named = owned.unwrap_or_else(|| Named::of(id, realm));
+        return Verdict::Deny {
+            code: KADM5_AUTH_CHANGEPW,
+            named,
+        };
+    }
     match (intent.operation, target, owned) {
         (Operation::Bootstrap | Operation::Embedded | Operation::Unspecified, _, _)
         | (Operation::Create, Some(_), _) => ask(None, None),
@@ -456,6 +480,21 @@ fn password_verdict(intent: &WriteIntent, named: Named) -> Verdict {
     Verdict::Deny { code, named }
 }
 
+/// kpasswd serves a directory user's change of their own password, and nothing else.
+fn beyond_own(intent: &WriteIntent, owned: bool) -> bool {
+    match intent.caller {
+        Caller::Kpasswd { self_service, .. } => !(self_service && owned),
+        _ => false,
+    }
+}
+
+fn door(caller: &Caller) -> &'static str {
+    match caller {
+        Caller::Kpasswd { .. } => "kpasswd",
+        _ => "kadmin",
+    }
+}
+
 fn client(caller: &Caller) -> &str {
     match caller {
         Caller::Kadmind { client, .. } | Caller::Kpasswd { client, .. } => client.as_str(),
@@ -536,6 +575,7 @@ pub(crate) fn code_name(code: u32) -> &'static str {
         KADM5_PASS_Q_TOOSHORT => "PASS_Q_TOOSHORT",
         KADM5_PASS_Q_GENERIC => "PASS_Q_GENERIC",
         KADM5_BAD_KEYSALTS => "BAD_KEYSALTS",
+        KADM5_AUTH_CHANGEPW => "AUTH_CHANGEPW",
         _ => "another code",
     }
 }
@@ -547,6 +587,7 @@ enum Refusal {
     PolicyUnread,
     PolicyNamed,
     KeysOutside,
+    NoUser,
 }
 
 const PROTECTED: Refusal = Refusal::Code(KADM5_PROTECT_PRINCIPAL);
@@ -566,6 +607,7 @@ impl Refusal {
             Self::PolicyUnread => KADM5_PASS_Q_GENERIC,
             Self::PolicyNamed => KADM5_PROTECT_PRINCIPAL,
             Self::KeysOutside => KADM5_BAD_KEYSALTS,
+            Self::NoUser => KADM5_AUTH_ADD,
         }
     }
 
@@ -574,6 +616,7 @@ impl Refusal {
             Self::PolicyUnread => Some(POLICY_UNREAD),
             Self::PolicyNamed => Some(POLICY_NAMED),
             Self::KeysOutside => Some(KEYS_OUTSIDE),
+            Self::NoUser => Some(NO_USER),
             Self::Code(_) | Self::TooShort(_) => None,
         }
     }
@@ -593,6 +636,15 @@ fn denied(intent: &WriteIntent, refusal: Refusal, named: &Named) -> KerberosStor
         }
         Refusal::Code(KADM5_AUTH_ADD) => format!(
             "{} is a directory user's name; turn on Kerberos for the user in KLLDAP",
+            named.principal
+        ),
+        Refusal::NoUser => format!(
+            "{} is a one-part name, which only a directory user has; add the user in KLLDAP and \
+             turn on Kerberos for them",
+            named.principal
+        ),
+        Refusal::Code(KADM5_AUTH_CHANGEPW) => format!(
+            "kpasswd changes only your own password; {}'s is set in KLLDAP",
             named.principal
         ),
         Refusal::Code(KADM5_BAD_KEYSALTS) | Refusal::KeysOutside => format!(
@@ -621,7 +673,8 @@ fn logged_denial(
     text: String,
 ) -> KerberosStoreError {
     let detail = format!(
-        "kadmin {} on {} by {}: {}{why}{}",
+        "{} {} on {} by {}: {}{why}{}",
+        door(&intent.caller),
         operation_name(intent.operation),
         named.principal,
         client(&intent.caller),
@@ -886,9 +939,14 @@ impl SqlRealm {
                 if let Some(named) = onto.iter().find(|&named| held(named)) {
                     return Err(denied(intent, PROTECTED, named));
                 }
-                match new.iter().find(|&named| held(named)) {
-                    Some(named) => Err(denied(intent, Refusal::Code(KADM5_AUTH_ADD), named)),
-                    None => Ok(()),
+                if let Some(named) = new.iter().find(|&named| held(named)) {
+                    return Err(denied(intent, Refusal::Code(KADM5_AUTH_ADD), named));
+                }
+                match new.first() {
+                    Some(named) if intent.operation != Operation::CreateAlias => {
+                        Err(denied(intent, Refusal::NoUser, named))
+                    }
+                    _ => Ok(()),
                 }
             }
             Err(e) => {
@@ -1002,7 +1060,8 @@ impl SqlRealm {
                 return Err(unprepared(&intent, named));
             }
         };
-        let mut detail = format!("kadmin change_password by {}", client(&intent.caller));
+        let caller = &intent.caller;
+        let mut detail = format!("{} change_password by {}", door(caller), client(caller));
         if self_service(&intent.caller) {
             detail.push_str(" (self-service)");
         }
@@ -7563,6 +7622,21 @@ mod tests {
             let got = shown(early(&intent, peek.as_ref(), "EXAMPLE.COM"));
             assert_eq!(got, expected, "{label}");
         }
+        let kp = |self_service, host_owned| {
+            let caller = Caller::Kpasswd {
+                client: String::new(),
+                initial: true,
+                self_service,
+            };
+            let mut intent = WriteIntent::new(Operation::ChangePassword, caller);
+            password(&mut intent, "Bob-Pass-9", 0);
+            let id = "bob@EXAMPLE.COM".to_owned();
+            let peek = TargetPeek { id, host_owned };
+            shown(early(&intent, Some(&peek), "EXAMPLE.COM"))
+        };
+        let got = [kp(true, true), kp(true, false), kp(false, true)];
+        let refused = "AUTH_CHANGEPW bob@EXAMPLE.COM";
+        assert_eq!(got, ["password bob@EXAMPLE.COM", refused, refused]);
     }
 
     #[test]

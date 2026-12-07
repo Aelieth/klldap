@@ -46,14 +46,14 @@ fn asked_tgs(
     kind: TgsKind,
 ) -> Said {
     let guard = store.read().unwrap();
-    let client = guard.get_name(&name(user)).unwrap();
+    let client = unstamped(guard.get_name(&name(user)).unwrap().clone());
     let krbtgt = PrincipalName::new(PrincipalName::NT_SRV_INST, ["krbtgt", REALM]);
     let server = guard.fetch_name(&krbtgt).unwrap().unwrap();
     let ticket = ticket(REALM, user);
     let request = tgs_body(&ticket);
     let subject = name(user);
     let q = TgsQuestion {
-        client: TgsClient::Found(client),
+        client: TgsClient::Found(&client),
         subject: &subject,
         server: &server,
         ticket: &ticket,

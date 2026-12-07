@@ -116,13 +116,14 @@ COPY --chown=lldap:lldap scripts/bootstrap.sh /app/
 VOLUME /data /var/kerberos/krb5kdc
 
 # Ports
-EXPOSE 3890 17170 1088/tcp 1088/udp
+EXPOSE 3890 17170 1088/tcp 1088/udp 1464/tcp 1464/udp
 
 # UID and GID choose the server's user, as upstream's do; KLLDAP 0.7.2's LLDAP_UID and
 # LLDAP_GID still work and win when set. The entrypoint reads them with printenv.
 ENV UID=1000 GID=1000
 # The realm runs inside the server; client tools in the container read the krb5.conf it writes.
-# The KDC listens on 1088 and kadmin on 127.0.0.1:1749 (the code's defaults): publish 88:1088.
+# The KDC listens on 1088, kpasswd on 1464 and kadmin on 127.0.0.1:1749 (the code's defaults):
+# publish 88:1088 and 464:1464.
 # The code's paths are relative to the working directory, as upstream's are; the image keeps them
 # where 0.7.2 had them, which a 0.7.2 config does not name.
 ENV KRB5_CONFIG=/data/krb5.conf \

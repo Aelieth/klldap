@@ -1,9 +1,10 @@
+use crate::admission::disabled_row;
 #[cfg(any(test, feature = "test-admission"))]
 use krb5_kdc::admission::{AsNotice, AsQuestion, HostAdmission, KdcRefusal, TgsQuestion};
 use krb5_kdc::{
     Error, KDB_DISALLOW_ALL_TIX, KdcPolicy, PolicyAdjustment, Principal, PrincipalRead,
 };
-use krb5_types::{EncTicketPart, KdcReqBody, PrincipalName, err};
+use krb5_types::{EncTicketPart, HostAddress, KdcReqBody, PrincipalName, err};
 use lldap_domain_handlers::info_limited;
 
 const LOCKED_OUT: &str = "CLIENT LOCKED OUT";
@@ -36,13 +37,14 @@ impl KdcPolicy for LiveClients {
         Ok(PolicyAdjustment::default())
     }
 
-    fn check_tgs_req(
+    fn check_tgs_from(
         &self,
         _request: &KdcReqBody,
         store: &dyn PrincipalRead,
         _server: &Principal,
         ticket: &EncTicketPart,
         _indicators: &[String],
+        peer: Option<&HostAddress>,
         status: &mut Option<&'static str>,
     ) -> Result<PolicyAdjustment, Error> {
         if ticket.crealm.as_bytes() != store.realm().as_bytes() {
@@ -52,7 +54,10 @@ impl KdcPolicy for LiveClients {
             Some(client) if client.attributes & KDB_DISALLOW_ALL_TIX == 0 => {
                 return Ok(PolicyAdjustment::default());
             }
-            Some(_) => (LOCKED_OUT, "is disabled"),
+            Some(client) => {
+                disabled_row(&client, store.realm(), peer);
+                (LOCKED_OUT, "is disabled")
+            }
             None => (NOT_FOUND, "no longer exists"),
         };
         let principal = ticket.cname.unparse_with_realm_lossy(store.realm());
@@ -135,7 +140,7 @@ pub(crate) mod tests {
         }
     }
 
-    fn check(store: &dyn PrincipalRead, ticket: &EncTicketPart) -> Result<(), (i32, String)> {
+    pub fn check(store: &dyn PrincipalRead, ticket: &EncTicketPart) -> Result<(), (i32, String)> {
         let request = tgs_body(ticket);
         let krbtgt = PrincipalName::new(PrincipalName::NT_SRV_INST, ["krbtgt", "EXAMPLE.COM"]);
         let server = store.fetch_name(&krbtgt).unwrap().unwrap();

@@ -296,6 +296,21 @@ there, and until then from the file `kadmin_acl` names, if any. See
   read`): MIT goes on with such a request. So is a request for a name whose
   delete mark the start pass has read and not cleared (code 18, the row says
   `the user was deleted while the realm was closed`).
+- A disabled user's renewals and service tickets are refused (code 18,
+  `CLIENT LOCKED OUT`), with an `access_denied` row, `the principal is
+  disabled`, that carries the client's address. One who still owes a second
+  factor is answered as that (code 12) first, with that refusal's row.
+- A user's ticket issued before the user's password last changed is refused
+  when it is renewed or used for a service ticket (code 20,
+  `KDC_ERR_TGT_REVOKED`), with an `access_denied` row, `the ticket was issued
+  before the password last changed`; a new `kinit` with the new password is
+  served. A lock, login hours or a delete mark answer first, with their own
+  code and row. A service ticket already issued runs to its end, since its service
+  does not ask the KDC again. The change is stamped by the clock of the server
+  that made it and compared with the ticket's issue time on the KDC that
+  issued it, so keep the servers' clocks synchronised, as Kerberos asks: if
+  the changing server's clock is ahead, a ticket issued within that difference
+  after the change is refused, and a new `kinit` once it has passed is served.
 - Users in `lldap_disabled` have their principal disabled (`DISALLOW_ALL_TIX`).
   Leaving the group re-enables it. With the realm ready, the membership of a
   user with `kerberosSync`, its log row and the principal's status are written
@@ -576,13 +591,20 @@ counts as the same name:
 | `alias` onto the name, or onto an alias that leads to it | `Cannot change protected principal` |
 | `renprinc` of an alias that leads to the name | `Cannot change protected principal` |
 
+A one-part name in the realm is a directory user's, so `addprinc` or `renprinc`
+onto a one-part name that no user has is refused too, with
+```Operation requires ``add'' privilege```, and its row adds `: a one-part name
+is a directory user's, and no user has it`. Add the user in KLLDAP and turn on
+Kerberos for them. Names with two parts, such as `ko-one/admin`, are not touched.
+
 Each refusal writes one `access_denied` log row,
 `kadmin <operation> on <principal> by <client>: <code>`, for example
 `kadmin randkey on bob@EXAMPLE.COM by admin/admin@EXAMPLE.COM: PROTECT_PRINCIPAL`.
 A write sent through an alias adds `(requested as <alias>)`. A `cpw` that is
 carried out writes a `password_change` row,
 `kadmin change_password by <client>`, with `(self-service)` when users change
-their own. An unlock writes a `kerberos_sync` row, `kadmin unlock by <client>`,
+their own; a change through kpasswd is worded `kpasswd …` and has the protocol `kadmin`
+too. An unlock writes a `kerberos_sync` row, `kadmin unlock by <client>`,
 and an `account_unlock` row. These rows have the
 protocol `kadmin`, and the kadmin client is their actor. An admin's refusals
 are each stored. A user's refusals on its own principal coalesce like other
@@ -976,13 +998,35 @@ and written once the database answers (a restart loses it; at most 65,536 are ke
 The KDC listens on 1088 and is published as `88:1088` (tcp and udp).
 kadmin listens on the container's loopback (`127.0.0.1:1749`). kadmin is not
 published, and it is used with `docker exec`. Clients outside use port 88.
-The image sets `KRB5_CONFIG=/data/krb5.conf`. kpasswd (`464`) is not published: passwords
-are changed through KLLDAP, which updates the KDC.
+The image sets `KRB5_CONFIG=/data/krb5.conf`.
+
+kpasswd listens on 1464 (tcp and udp) and is published as `464:1464`. It
+serves a directory user's change of their own password, proved by the
+current one: the same minimum, lock and second-factor rule as `kinit`, the
+directory's password and the keys changed in one transaction, and a
+`password_change` row. It never sets another principal's password, whatever
+the rights, and it never changes a device's or a service's: an administrator
+sets a user's password through LDAP, the web page or the API. A caller with no
+right to change that password is refused by kerber-rust itself
+(`Unauthorized request`, with no row); any other such request reaches KLLDAP,
+which refuses it whatever the rights, says `kpasswd changes only your own
+password`, and writes an `access_denied` row. A target that is an alias of the
+caller counts as another principal.
+`enable_kpasswd = false` binds nothing. As for kadmin, kpasswd's rows carry no
+client address yet, and a request kerber-rust refuses before KLLDAP is asked
+(a ticket that is not initial, a password changed too soon) writes no row.
+
+kpasswd is outside `ldaps_options.require_tls_for_bind`: the new password
+travels in a Kerberos KRB-PRIV message whose user data "is encrypted using the
+subkey from the authenticator in the AP-REQ data" (RFC 3244). Over UDP,
+kpasswd answers a malformed request with an error some twelve times its size,
+to the address the datagram names, with no limit for each source. A site may
+publish it on TCP alone (`464:1464/tcp`).
 
 The `krb5.conf` the server writes (`client_config`, default `/data/krb5.conf`)
 is for tools inside the container, and it carries the inner port. With the
 default `kdc_host` it names `127.0.0.1` as the KDC and `kadmin_host` as the
-admin server. Remote clients write their own and use port 88. The
+admin server; with kpasswd on, it names kpasswd's address as `kpasswd_server`. Remote clients write their own and use port 88. The
 [SSSD guide](SSSD_LDAP_Kerberos_Setup_Guide.md) has complete client and browser
 configurations.
 
@@ -1014,6 +1058,7 @@ realm with KLLDAP as an LDAP + Kerberos user-federation provider. See
 | `supported_enctypes` | `aes256-cts-hmac-sha1-96` |
 | `kdc_host` / `kdc_port` | `0.0.0.0` / `1088` |
 | `kadmin_host` / `kadmin_port` | `127.0.0.1` / `1749` |
+| `enable_kpasswd`, `kpasswd_host` / `kpasswd_port` | `true`, `0.0.0.0` / `1464` |
 | `kadmin_acl` | none |
 | `data_dir` | `krb5kdc` (mode 0700) |
 | `admin_keytab` | `kadm5.keytab` (mode 0600) |

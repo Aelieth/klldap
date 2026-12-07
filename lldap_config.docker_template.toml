@@ -286,6 +286,11 @@ key_seed = "RanD0m STR1ng"
 ## kadmin listen address and port, on the container's loopback. Use it with docker exec.
 #kadmin_host = "127.0.0.1"
 #kadmin_port = 1749
+## kpasswd: a user's change of their own password, UDP and TCP. Publish 1464 as 464.
+## Another principal's password is never set through it.
+#enable_kpasswd = true
+#kpasswd_host = "0.0.0.0"
+#kpasswd_port = 1464
 ## Extra kadmin ACL lines, read until kadmin rights are saved on the web interface's Kerberos
 ## page (Admin rights); from then on the database's are used. admin/admin@REALM * is always granted.
 #kadmin_acl = "/data/kadm5.acl"

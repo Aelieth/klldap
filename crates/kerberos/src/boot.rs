@@ -35,6 +35,9 @@ pub struct RealmSettings {
     pub kdc_port: u16,
     pub kadmin_host: String,
     pub kadmin_port: u16,
+    pub enable_kpasswd: bool,
+    pub kpasswd_host: String,
+    pub kpasswd_port: u16,
     pub kadmin_acl: Option<PathBuf>,
     pub data_dir: PathBuf,
     pub admin_keytab: PathBuf,
@@ -93,6 +96,8 @@ pub(crate) struct OpenRealm {
     pub kdc_udp: Vec<UdpSocket>,
     pub kdc_tcp: Vec<TcpListener>,
     pub kadmin: TcpListener,
+    pub kpasswd_udp: Vec<UdpSocket>,
+    pub kpasswd_tcp: Vec<TcpListener>,
 }
 
 /// A marked client with no admission module is refused, so it goes in before the KDC serves.
@@ -158,22 +163,7 @@ pub(crate) fn open(settings: &RealmSettings, host: Arc<dyn Host>) -> Result<Open
     }
     write_client_config(settings)?;
 
-    let kdc_addr = ListenAddr {
-        host: Some(settings.kdc_host.clone()),
-        port: settings.kdc_port,
-    };
-    let kdc_udp = krb5_kdc::bind_udp_listeners(std::slice::from_ref(&kdc_addr))
-        .map_err(|e| with_port_hint(e, settings.kdc_port))
-        .with_context(|| {
-            let doing = format!("while binding the KDC on UDP {kdc_addr:?}");
-            CauseClass::KdcStart.said(doing)
-        })?;
-    let kdc_tcp = krb5_kdc::bind_tcp_listeners(std::slice::from_ref(&kdc_addr))
-        .map_err(|e| with_port_hint(e, settings.kdc_port))
-        .with_context(|| {
-            let doing = format!("while binding the KDC on TCP {kdc_addr:?}");
-            CauseClass::KdcStart.said(doing)
-        })?;
+    let (kdc_udp, kdc_tcp) = bind_both("the KDC", &settings.kdc_host, settings.kdc_port)?;
     let kadmin = TcpListener::bind((settings.kadmin_host.as_str(), settings.kadmin_port))
         .map_err(|e| with_port_hint(e, settings.kadmin_port))
         .with_context(|| {
@@ -182,6 +172,10 @@ pub(crate) fn open(settings: &RealmSettings, host: Arc<dyn Host>) -> Result<Open
                 settings.kadmin_host, settings.kadmin_port
             ))
         })?;
+    let (kpasswd_udp, kpasswd_tcp) = match settings.enable_kpasswd {
+        true => bind_both("kpasswd", &settings.kpasswd_host, settings.kpasswd_port)?,
+        false => (Vec::new(), Vec::new()),
+    };
     let (acl, rights) = acl(
         &settings.realm,
         settings.kadmin_acl.as_deref(),
@@ -195,7 +189,25 @@ pub(crate) fn open(settings: &RealmSettings, host: Arc<dyn Host>) -> Result<Open
         kdc_udp,
         kdc_tcp,
         kadmin,
+        kpasswd_udp,
+        kpasswd_tcp,
     })
+}
+
+fn bind_both(what: &str, host: &str, port: u16) -> Result<(Vec<UdpSocket>, Vec<TcpListener>)> {
+    let addr = ListenAddr {
+        host: Some(host.to_owned()),
+        port,
+    };
+    let doing =
+        |on: &str| CauseClass::KdcStart.said(format!("while binding {what} on {on} {addr:?}"));
+    let udp = krb5_kdc::bind_udp_listeners(std::slice::from_ref(&addr))
+        .map_err(|e| with_port_hint(e, port))
+        .with_context(|| doing("UDP"))?;
+    let tcp = krb5_kdc::bind_tcp_listeners(std::slice::from_ref(&addr))
+        .map_err(|e| with_port_hint(e, port))
+        .with_context(|| doing("TCP"))?;
+    Ok((udp, tcp))
 }
 
 // The one bind failure an operator fixes with a capability or a higher port, not a restart.
@@ -468,6 +480,9 @@ fn write_client_config(settings: &RealmSettings) -> Result<()> {
         .iter()
         .map(|etype| etype.to_mit_name())
         .collect();
+    let kpasswd = settings
+        .enable_kpasswd
+        .then(|| client_address(&settings.kpasswd_host, settings.kpasswd_port));
     let rendered = Environment::new()
         .template_from_str(CLIENT_CONFIG_TEMPLATE)
         .and_then(|template| {
@@ -481,6 +496,7 @@ fn write_client_config(settings: &RealmSettings) -> Result<()> {
                 RDNS => false,
                 KDC => client_address(&settings.kdc_host, settings.kdc_port),
                 ADMIN_SERVER => client_address(&settings.kadmin_host, settings.kadmin_port),
+                KPASSWD => kpasswd,
             })
         })
         .context("while rendering krb5.conf")?;

@@ -178,6 +178,7 @@ fn start_realm_seeded(
         ("LLDAP_KERBEROS_OPTIONS__KDC_HOST", "127.0.0.1"),
         ("LLDAP_KERBEROS_OPTIONS__KDC_PORT", kdc_port_s.as_str()),
         ("LLDAP_KERBEROS_OPTIONS__KADMIN_HOST", "127.0.0.1"),
+        ("LLDAP_KERBEROS_OPTIONS__ENABLE_KPASSWD", "false"),
         (
             "LLDAP_KERBEROS_OPTIONS__KADMIN_PORT",
             kadmin_port_s.as_str(),

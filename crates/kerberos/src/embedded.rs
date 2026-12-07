@@ -204,8 +204,15 @@ impl EmbeddedKerberos {
         follow_statuses(&own, None, START_CHUNK, AT_OPEN)?;
         info!("🎟️ Kerberos realm {} opened", settings.realm);
         let ready = Arc::new(AtomicBool::new(true));
+        let kpasswd = match settings.enable_kpasswd {
+            true => format!(
+                ", kpasswd {}:{}",
+                settings.kpasswd_host, settings.kpasswd_port
+            ),
+            false => String::new(),
+        };
         let serving = format!(
-            "🎟️ Kerberos realm {} serving: kdc {}:{}, kadmin {}:{}",
+            "🎟️ Kerberos realm {} serving: kdc {}:{}, kadmin {}:{}{kpasswd}",
             settings.realm,
             settings.kdc_host,
             settings.kdc_port,
@@ -826,6 +833,8 @@ impl Opened {
                     kdc_udp,
                     kdc_tcp,
                     kadmin,
+                    kpasswd_udp,
+                    kpasswd_tcp,
                     rights: _,
                 },
             realm,
@@ -865,8 +874,8 @@ impl Opened {
             let config = KadmindConfig {
                 profile: Arc::new(profile),
                 services: Services {
-                    kpasswd_udp: false,
-                    kpasswd_tcp: false,
+                    kpasswd_udp: !kpasswd_udp.is_empty(),
+                    kpasswd_tcp: !kpasswd_tcp.is_empty(),
                     kadm5: true,
                     iprop: false,
                 },
@@ -880,8 +889,8 @@ impl Opened {
                 iprop: None,
             };
             let listeners = Listeners::from_sockets(
-                Vec::new(),
-                Vec::new(),
+                kpasswd_udp,
+                kpasswd_tcp,
                 vec![kadmin],
                 Programs {
                     kadm: true,
@@ -2312,6 +2321,9 @@ pub(crate) mod tests {
                     kdc_port: 0,
                     kadmin_host: "127.0.0.1".to_owned(),
                     kadmin_port: 0,
+                    enable_kpasswd: true,
+                    kpasswd_host: "127.0.0.1".to_owned(),
+                    kpasswd_port: 0,
                     kadmin_acl: None,
                     data_dir: dir.join("kdc"),
                     admin_keytab: dir.join("kadm5.keytab"),

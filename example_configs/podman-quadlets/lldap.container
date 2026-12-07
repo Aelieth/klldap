@@ -21,10 +21,12 @@ Image=localhost/aelieth/klldap:0.8.4
 Volume=lldap-data.volume:/data:Z
 Volume=lldap-kdc.volume:/var/kerberos/krb5kdc:Z
 
-# Kerberos clients need the KDC on 88; the image listens on 1088. kadmin listens on
-# loopback inside the container and is not published.
+# Kerberos clients need the KDC on 88 and kpasswd on 464; the image listens on 1088 and 1464.
+# kadmin listens on loopback inside the container and is not published.
 PublishPort=88:1088/tcp
 PublishPort=88:1088/udp
+PublishPort=464:1464/tcp
+PublishPort=464:1464/udp
 
 # using multiple networks for traefik and db, not essential
 Network=lldap-frontend.network

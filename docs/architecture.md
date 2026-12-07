@@ -121,6 +121,17 @@ share one decision and the event log sees one row per login. The OU policy items
 a code or an enrolment is asked for, and again with the code; at the web login when the
 sign-in starts (`login_start`), and a refused user's sign-in fails as a wrong password's does.
 
+### LDAP connections
+
+An LDAP connection holds who is bound, not what they may do. Rights are read from the
+database at each operation, so removing a user from a group, or from `lldap_admin`, takes
+effect at that connection's next operation, not at its next bind. A bound user who has
+since been deleted or disabled is refused at the next operation, with result 50
+(insufficientAccessRights): "user not found" if the user is gone, "Account disabled" if
+they are disabled. A failed read of their rights gives result 52 (unavailable): "groups:
+unreadable", or "the database did not answer in time" when the read was given up. The
+connection stays open.
+
 ### JWTs and refresh tokens
 
 When logging in for the first time, users are provided with a refresh token
@@ -137,11 +148,14 @@ logged in, they would only have to type their password once a month.
 
 #### Logout
 
-In order to handle logout correctly, we rely on a blacklist of JWTs. When a
-user logs out, their refresh token is removed from the backend, and all of
-their currently valid JWTs are added to a blacklist. Incoming requests are
-checked against this blacklist (in-memory, faster than calling the database).
-A logout acts only on a refresh token the server holds for that user; any
-other token changes nothing, and the answer still clears the cookies.
-Applications that want to use these JWTs should subscribe to be notified of
-blacklisted JWTs (TODO: implement the PubSub service and API).
+A sign-out removes that user's refresh token and marks the session ended in the
+database. A logout acts only on a refresh token the server holds for that user; any
+other token changes nothing, and the answer still clears the cookies. Each web
+request reads that mark. There is no list of ended sessions kept
+in memory, and nothing to subscribe to. A sign-out on one server is refused on every
+server that shares the database, at that token's next use. A deleted user's old token
+answers "user not found".
+
+When a new password ends a user's sessions and the database write of that end fails,
+the token is not ended on this server either; the password rule still refuses every
+session made before the new password.

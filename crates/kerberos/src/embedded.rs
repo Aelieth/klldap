@@ -37,7 +37,7 @@ use lldap_domain_handlers::warn_limited;
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::panic::{self, AssertUnwindSafe};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock, RwLock, Weak};
 use std::thread::{self, JoinHandle};
@@ -792,7 +792,8 @@ impl KerberosSync for EmbeddedKerberos {
             &hosts.join(" "),
             "keycloak",
             move || {
-                let (keytab, issued) = devices::in_change_rows(&own, |s| {
+                let mut unwritten = None;
+                let rotated = devices::in_change_rows(&own, |s| {
                     let (mut keytab, mut issued) = (krb5_protocol::Keytab::default(), Vec::new());
                     for name in &names {
                         if s.fetch_name(name)?.is_none() {
@@ -805,16 +806,18 @@ impl KerberosSync for EmbeddedKerberos {
                         issued.push((name.components_joined_lossy(), kvno));
                         keytab.entries.extend(one.entries);
                     }
-                    Ok(((keytab, issued), Vec::new()))
-                })
-                .map_err(|e| anyhow!("while rotating the Keycloak service keys: {e}"))?;
-                if let Some(dir) = path.parent() {
-                    std::fs::create_dir_all(dir)
-                        .with_context(|| format!("while creating {}", dir.display()))?;
-                }
-                keytab
-                    .write_file(&path)
-                    .with_context(|| format!("while writing {}", path.display()))?;
+                    if let Err(e) = write_keycloak_keytab(&path, &keytab) {
+                        let why = format!("{e:#}");
+                        unwritten = Some(e);
+                        return Err(StoreError::InvalidArgument(why));
+                    }
+                    Ok((issued, Vec::new()))
+                });
+                let issued = match (rotated, unwritten) {
+                    (_, Some(e)) => return Err(e),
+                    (rotated, None) => rotated
+                        .map_err(|e| anyhow!("while rotating the Keycloak service keys: {e}"))?,
+                };
                 let (by, at) = (
                     devices::by(),
                     lldap_domain_handlers::instant::Timestamp::now(),
@@ -839,6 +842,16 @@ impl KerberosSync for EmbeddedKerberos {
         )
         .await
     }
+}
+
+fn write_keycloak_keytab(path: &Path, keytab: &krb5_protocol::Keytab) -> Result<()> {
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)
+            .with_context(|| format!("while creating {}", dir.display()))?;
+    }
+    keytab
+        .write_file(path)
+        .with_context(|| format!("while writing {}", path.display()))
 }
 
 impl Opened {
@@ -2022,7 +2035,6 @@ pub(crate) mod tests {
     use pretty_assertions::assert_eq;
     use serial_test::serial;
     use std::collections::BTreeMap;
-    use std::path::Path;
     use std::sync::atomic::AtomicUsize;
 
     /// kerber-rust's in-memory host with SqlRealm's verdict, keeping what reaches it.

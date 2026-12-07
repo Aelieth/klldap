@@ -494,7 +494,7 @@ mod tests {
 
     #[tokio::test]
     #[serial]
-    async fn test_an_export_marks_its_keys_issued_only_once_the_file_holds_them() {
+    async fn test_a_failed_export_turns_no_key_and_marks_nothing_issued() {
         let temp = TempRealm::new();
         let (embedded, _store) = temp.embedded();
         let path = &temp.settings.keycloak_keytab;
@@ -525,7 +525,7 @@ mod tests {
                 between,
                 state()
             ),
-            ((Some(2), marked(1)), true, marked(1), (Some(6), marked(3)))
+            ((Some(2), marked(1)), true, marked(1), (Some(4), marked(2)))
         );
     }
 

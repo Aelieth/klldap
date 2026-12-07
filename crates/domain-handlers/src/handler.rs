@@ -125,6 +125,7 @@ pub enum UserRequestFilter {
     SubString(UserColumn, SubStringFilter),
     MemberOf(GroupName),
     MemberOfId(GroupId),
+    MemberOfAnyGroup,
     CustomAttributePresent(AttributeName),
     GreaterOrEqual(UserColumn, chrono::NaiveDateTime),
     LessOrEqual(UserColumn, chrono::NaiveDateTime),

@@ -7,7 +7,7 @@ This reference documents every LDAP search filter attribute supported by `klldap
 A search compiles the client's LDAP filter against the caller's `PublicSchema` separately for users and groups:
 
 - **Users** (`ou=people,...` and custom OUs) and **Groups** (`ou=groups,...` and custom OUs) each resolve attributes in their own entry kind.
-- An attribute that belongs only to the other entry kind (for example `(uid=bob)` on a group search, or `(memberUid=bob)` on a user search) compiles to `False` with no warning.
+- An attribute that belongs only to the other entry kind (for example `(uid=bob)` on a group search, or `(memberUid=bob)` on a user search) compiles to `False` on every operator with no warning.
 - An unknown attribute, or a custom attribute hidden from a restricted caller (`is_visible = false`), compiles to `False`.
 - Boolean combinators simplify eagerly: `And` containing `False` simplifies to `False`, `Or` containing `True` simplifies to `True`, and double `Not` collapses. When a compiled filter simplifies to `False`, the database query for that entry kind is skipped.
 
@@ -36,12 +36,12 @@ A search compiles the client's LDAP filter against the caller's `PublicSchema` s
 | `createTimestamp`, `creationdate`, `creation_date`, `creationTimestamp` | Users, Groups | `Date` | Yes | Yes | Refused (53) | Yes | Generalized Time or RFC 3339; equality matches operand precision span (`>= 1us`); malformed compiles to `False` |
 | `modifyTimestamp`, `modifieddate`, `modified_date`, `modifydate` | Users, Groups | `Date` | Yes | Yes | Refused (53) | Yes | Generalized Time or RFC 3339; equality matches operand precision span (`>= 1us`); malformed compiles to `False` |
 | `pwdChangedTime`, `passwordmodifieddate`, `password_modified_date` | Users | `Date` | Yes | Yes | Refused (53) | Yes | Generalized Time or RFC 3339; malformed compiles to `False` |
-| `memberOf`, `isMemberOf` | Users | `Dn` | Yes | Yes | Refused (53) | Refused (53) | Group DN or plain group name; Users-only (`False` on groups) |
+| `memberOf`, `isMemberOf` | Users | `Dn` | Yes | Yes | Refused (53) | Refused (53) | Group DN or plain group name; `=*` matches users in at least one group; Users-only (`False` on groups) |
 | `member`, `uniqueMember`, `memberUid` | Groups | `Dn` | Yes | Yes | Refused (53) | Refused (53) | User DN or plain user id; Groups-only (`False` on users) |
 | `groupid`, `group_id` | Groups | `Integer` | Yes | Yes | Refused (53) | Refused (53) | Numeric group primary key; non-integer compiles to `False` |
-| `loginDisabled` | Users | `CaseIgnore` | Yes | Yes | Refused (53) | Refused (53) | Synthesized from `lldap_disabled` group (`true`/`1`/`yes` or `=*`) |
-| `accountEnabled` | Users | `CaseIgnore` | Yes | Yes | Refused (53) | Refused (53) | Synthesized inverse of `lldap_disabled` (`true`/`1`/`yes`, `false`/`0`/`no`) |
-| `sudoHost` | Users | `CaseIgnore` | Yes | Yes | Refused (53) | Refused (53) | Synthesized from `lldap_sudohost` group (`*`/`all`/`true`/`1` or `=*`) |
+| `loginDisabled` | Users | `CaseIgnore` | Yes | Yes | Yes | Refused (53) | Synthesized from `lldap_disabled` group (`true`/`1`/`yes`, `=*`, or substring against `"TRUE"`) |
+| `accountEnabled` | Users | `CaseIgnore` | Yes | Yes | Yes | Refused (53) | Synthesized inverse of `lldap_disabled` (`true`/`1`/`yes`, `false`/`0`/`no`, or substring against `"TRUE"`/`"FALSE"`) |
+| `sudoHost` | Users | `CaseIgnore` | Yes | Yes | Yes | Refused (53) | Synthesized from `lldap_sudohost` group (`*`/`all`/`true`/`1`, `=*`, or substring against `"ALL"`) |
 
 ## Built-in EAV and Admin-Added Custom Attributes
 

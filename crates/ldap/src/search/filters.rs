@@ -139,12 +139,12 @@ mod tests {
         ] {
             assert_eq!(run(eq(n, v)), Ok(want), "{n}={v}");
         }
+        let sub = |a: &str, v| F::Substring(a.into(), sf(v));
+        let pres = |a: &str| F::Present(a.into());
+        let grp = |g: &str| Ok(U::MemberOf(g.into()));
         let extra: Vec<(&str, F, Result<U, E>)> = vec![
-            (
-                "accEn pres",
-                F::Present(ACCOUNT_ENABLED.into()),
-                Ok(U::True),
-            ),
+            ("accEn pres", pres(ACCOUNT_ENABLED), Ok(U::True)),
+            ("memOf*", pres("memberOf"), Ok(U::MemberOfAnyGroup)),
             (
                 "date ge",
                 F::GreaterOrEqual("createTimestamp".into(), "20261202193854.5Z".into()),
@@ -164,26 +164,23 @@ mod tests {
                 Ok(U::False),
             ),
             ("list eq", eq("sshPublicKey", "k"), u53.clone()),
-            (
-                "list sub",
-                F::Substring("sshPublicKey".into(), sf("ssh-")),
-                u53.clone(),
-            ),
+            ("list sub", sub("sshPublicKey", "ssh-"), u53.clone()),
             (
                 "sub cn",
-                F::Substring("cn".into(), sf("ae")),
+                sub("cn", "ae"),
                 Ok(U::SubString(C::DisplayName, sf("ae").into())),
             ),
             (
                 "sub given",
-                F::Substring("givenName".into(), sf("jo")),
+                sub("givenName", "jo"),
                 Ok(U::AttributeSubString(A::from("firstname"), sf("jo").into())),
             ),
-            (
-                "sub memOf",
-                F::Substring("memberOf".into(), sf("adm")),
-                u53.clone(),
-            ),
+            ("sub memOf", sub("memberOf", "adm"), u53.clone()),
+            ("sub sudo+", sub("sudoHost", "+"), Ok(U::False)),
+            ("sub sudoA", sub("sudoHost", "AL"), grp("lldap_sudohost")),
+            ("sub disT", sub("loginDisabled", "TR"), grp(DISABLED_GROUP)),
+            ("sub accF", sub(ACCOUNT_ENABLED, "FA"), grp(DISABLED_GROUP)),
+            ("sub accE", sub(ACCOUNT_ENABLED, "E"), Ok(U::True)),
             ("approx", F::Approx("uid".into(), "bob".into()), u53),
             (
                 "and false",
@@ -250,6 +247,8 @@ mod tests {
         ] {
             assert_eq!(run(eq(n, v)), Ok(want), "{n}={v}");
         }
+        let sub = |a: &str, v| F::Substring(a.into(), sf(v));
+        let ge = |a: &str, v: &str| F::GreaterOrEqual(a.into(), v.into());
         for (label, f, want) in [
             (
                 "date bad",
@@ -257,15 +256,13 @@ mod tests {
                 Ok(G::False),
             ),
             (
-                "sub mem",
-                F::Substring("member".into(), sf("bo")),
-                u53.clone(),
-            ),
-            (
-                "sub unk",
-                F::Substring("nope".into(), sf("x")),
+                "pwd ge",
+                ge("pwdChangedTime", "20261202193854Z"),
                 Ok(G::False),
             ),
+            ("memOf*", F::Present("memberOf".into()), Ok(G::False)),
+            ("sub mem", sub("member", "bo"), u53.clone()),
+            ("sub unk", sub("nope", "x"), Ok(G::False)),
             ("approx", F::Approx("cn".into(), "admins".into()), u53),
             (
                 "and false",

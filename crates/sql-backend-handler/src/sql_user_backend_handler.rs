@@ -169,6 +169,17 @@ fn get_user_filter_expr(filter: UserRequestFilter, backend: DbBackend) -> Cond {
                 .eq(group_id)
                 .into_condition(),
         ),
+        MemberOfAnyGroup => Expr::exists(
+            model::Membership::find()
+                .select_only()
+                .column(model::MembershipColumn::UserId)
+                .filter(
+                    Expr::col(model::MembershipColumn::UserId.as_column_ref())
+                        .equals(UserColumn::UserId.as_column_ref()),
+                )
+                .into_query(),
+        )
+        .into_condition(),
         UserIdSubString(filter) => like(
             Expr::col(UserColumn::UserId.as_column_ref()).into(),
             &filter,
@@ -1579,6 +1590,9 @@ mod tests {
         )
         .await;
         assert_eq!(users, vec!["bob", "patrick"]);
+        let users =
+            get_user_names(&fixture.handler, Some(UserRequestFilter::MemberOfAnyGroup)).await;
+        assert_eq!(users, vec!["bob", "john", "patrick"]);
     }
 
     #[tokio::test]

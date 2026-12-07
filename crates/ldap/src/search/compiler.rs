@@ -211,7 +211,7 @@ pub const BUILTIN_ATTRIBUTES: &[AttrSpec] = &[
         scope: KindScope::Users,
         rule: MatchingRule::CaseIgnore,
         backing: Backing::LoginDisabled,
-        supports_substring: false,
+        supports_substring: true,
         supports_ordering: false,
     },
     AttrSpec {
@@ -219,7 +219,7 @@ pub const BUILTIN_ATTRIBUTES: &[AttrSpec] = &[
         scope: KindScope::Users,
         rule: MatchingRule::CaseIgnore,
         backing: Backing::AccountEnabled,
-        supports_substring: false,
+        supports_substring: true,
         supports_ordering: false,
     },
     AttrSpec {
@@ -227,7 +227,7 @@ pub const BUILTIN_ATTRIBUTES: &[AttrSpec] = &[
         scope: KindScope::Users,
         rule: MatchingRule::CaseIgnore,
         backing: Backing::SudoHost,
-        supports_substring: false,
+        supports_substring: true,
         supports_ordering: false,
     },
 ];
@@ -490,6 +490,30 @@ fn log_unknown_group_attr(field: &AttributeName, ldap_info: &LdapInfo) {
     }
 }
 
+fn matches_substring(value: &str, sub: &ldap3_proto::proto::LdapSubstringFilter) -> bool {
+    let val = value.to_ascii_lowercase();
+    let mut rest = val.as_str();
+    if let Some(init) = &sub.initial {
+        let Some(after) = rest.strip_prefix(&init.to_ascii_lowercase()) else {
+            return false;
+        };
+        rest = after;
+    }
+    for part in &sub.any {
+        let part = part.to_ascii_lowercase();
+        let Some(pos) = rest.find(&part) else {
+            return false;
+        };
+        rest = &rest[pos + part.len()..];
+    }
+    if let Some(fin) = &sub.final_
+        && !rest.ends_with(&fin.to_ascii_lowercase())
+    {
+        return false;
+    }
+    true
+}
+
 pub fn compile_user_filter(
     ldap_info: &LdapInfo,
     filter: &LdapFilter,
@@ -639,6 +663,7 @@ fn compile_user_with(
                     Backing::PasswordModifiedDate => Some(UserColumn::PasswordModifiedDate),
                     _ => None,
                 },
+                AttrLookup::WrongKind => return Ok(UserRequestFilter::False),
                 _ => None,
             };
             match col {
@@ -661,6 +686,7 @@ fn compile_user_with(
                     Backing::PasswordModifiedDate => Some(UserColumn::PasswordModifiedDate),
                     _ => None,
                 },
+                AttrLookup::WrongKind => return Ok(UserRequestFilter::False),
                 _ => None,
             };
             match col {
@@ -678,6 +704,7 @@ fn compile_user_with(
             AttrLookup::Builtin(spec) => Ok(match spec.backing {
                 Backing::LoginDisabled => UserRequestFilter::MemberOf(DISABLED_GROUP.into()),
                 Backing::SudoHost => UserRequestFilter::MemberOf(SUDO_HOST_GROUP.into()),
+                Backing::MemberOf => UserRequestFilter::MemberOfAnyGroup,
                 _ => UserRequestFilter::True,
             }),
             AttrLookup::Custom { canonical, .. } => {
@@ -702,6 +729,30 @@ fn compile_user_with(
                         UserColumn::KrbPrincipalName,
                         sub.clone().into(),
                     )),
+                    Backing::LoginDisabled => Ok(if matches_substring("TRUE", sub) {
+                        UserRequestFilter::MemberOf(DISABLED_GROUP.into())
+                    } else {
+                        UserRequestFilter::False
+                    }),
+                    Backing::AccountEnabled => {
+                        let disabled = UserRequestFilter::MemberOf(DISABLED_GROUP.into());
+                        Ok(
+                            match (
+                                matches_substring("TRUE", sub),
+                                matches_substring("FALSE", sub),
+                            ) {
+                                (true, true) => UserRequestFilter::True,
+                                (true, false) => UserRequestFilter::Not(Box::new(disabled)),
+                                (false, true) => disabled,
+                                (false, false) => UserRequestFilter::False,
+                            },
+                        )
+                    }
+                    Backing::SudoHost => Ok(if matches_substring("ALL", sub) {
+                        UserRequestFilter::MemberOf(SUDO_HOST_GROUP.into())
+                    } else {
+                        UserRequestFilter::False
+                    }),
                     _ => Err(LdapError {
                         code: LdapResultCode::UnwillingToPerform,
                         message: format!(
@@ -865,6 +916,7 @@ fn compile_group_with(
                     Backing::ModifiedDate => Some("modifieddate"),
                     _ => None,
                 },
+                AttrLookup::WrongKind => return Ok(GroupRequestFilter::False),
                 _ => None,
             };
             match col {
@@ -888,6 +940,7 @@ fn compile_group_with(
                     Backing::ModifiedDate => Some("modifieddate"),
                     _ => None,
                 },
+                AttrLookup::WrongKind => return Ok(GroupRequestFilter::False),
                 _ => None,
             };
             match col {

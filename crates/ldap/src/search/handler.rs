@@ -1049,18 +1049,22 @@ mod tests {
         mock.expect_get_schema().returning(sql_schema);
         setup_default_ldap_mock(&mut mock);
         mock.expect_list_users()
-            .times(1)
+            .times(2)
             .returning(|_, _| Ok(vec![user_in("bob", "people")]));
         mock.expect_list_groups().times(0);
+        let base = |f| request("dc=example,dc=com", LdapSearchScope::Subtree, f);
         let handler = setup_bound_admin_handler(mock).await;
         let ops = handler
-            .do_search_or_dse(&request(
-                "dc=example,dc=com",
-                LdapSearchScope::Subtree,
-                LdapFilter::And(vec![eq("objectClass", "myUserClass"), eq("uid", "bob")]),
-            ))
+            .do_search_or_dse(&base(LdapFilter::And(vec![
+                eq("objectClass", "myUserClass"),
+                eq("uid", "bob"),
+            ])))
             .await
             .unwrap();
+        let ge = LdapFilter::GreaterOrEqual("pwdChangedTime".into(), "20200101000000Z".into());
+        let pwd = handler.do_search_or_dse(&base(ge)).await.unwrap();
+        assert_eq!(entry_dns(&pwd), vec!["uid=bob,ou=people,dc=example,dc=com"]);
+        assert_eq!(pwd.last(), Some(&make_search_success()));
         let ocs: Vec<String> = ops
             .iter()
             .filter_map(|op| match op {
@@ -1091,12 +1095,19 @@ mod tests {
             .returning(|_| Ok(vec![group_in("admins", "groups")]));
         let handler2 = setup_bound_admin_handler(mock2).await;
         handler2
-            .do_search_or_dse(&request(
-                "dc=example,dc=com",
-                LdapSearchScope::Subtree,
-                LdapFilter::And(vec![eq("objectClass", "posixGroup"), eq("cn", "admins")]),
-            ))
+            .do_search_or_dse(&base(LdapFilter::And(vec![
+                eq("objectClass", "posixGroup"),
+                eq("cn", "admins"),
+            ])))
             .await
             .unwrap();
+        let sub = ldap3_proto::proto::LdapSubstringFilter {
+            initial: Some("+".into()),
+            any: vec![],
+            final_: None,
+        };
+        let f = LdapFilter::Substring("sudoHost".into(), sub);
+        let sudo = handler2.do_search_or_dse(&base(f)).await.unwrap();
+        assert_eq!(sudo, vec![make_search_success()]);
     }
 }

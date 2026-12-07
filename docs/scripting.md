@@ -59,6 +59,23 @@ Group membership, OUs and POSIX settings are managed through GraphQL. Meta-queri
 about the server beyond the root DSE and subschema are out of scope. Anonymous bind
 is not supported.
 
+What the root DSE lists is what the server serves, and nothing else:
+
+- **LDAP version 3 only.** A version 2 bind is answered with error 2 (*protocolError*), and the
+  connection stays open for a version 3 bind.
+- **No SASL.** A SASL bind, whatever its mechanism, is answered with error 7
+  (*authMethodNotSupported*), and the root DSE lists no SASL mechanism. Bind with a name and a
+  password.
+- **Two request controls:** paged results (`1.2.840.113556.1.4.319`) and ManageDsaIT
+  (`2.16.840.1.113730.3.4.2`), which changes nothing here, as the directory holds no referrals.
+  Any other control marked critical is refused with error 12 (*unavailableCriticalExtension*);
+  one that is not marked critical is ignored.
+- **Three extended operations:** password modify, "Who am I" and, where it is on, StartTLS. Any
+  other is answered with error 2.
+- **No rename.** A ModifyDN request is answered with error 53 (*unwillingToPerform*).
+- **A message the server cannot decode** ends the connection, after a notice of disconnection
+  with error 2.
+
 ## `lldap-cli`
 
 The community CLI [Zepmann/lldap-cli](https://github.com/Zepmann/lldap-cli) works

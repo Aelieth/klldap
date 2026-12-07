@@ -4,23 +4,25 @@ use actix_rt::net::TcpStream;
 use actix_server::ServerBuilder;
 use actix_service::{ServiceFactoryExt, fn_service};
 use anyhow::{Context, Result};
-use ldap3_proto::proto::{LdapExtendedResponse, LdapResult, LdapResultCode};
+use ldap3_proto::proto::{LdapExtendedResponse, LdapResult, LdapResultCode, OID_PASSWORD_MODIFY};
 use ldap3_proto::{LdapCodec, control::LdapControl, proto::LdapMsg, proto::LdapOp};
 use lldap_access_control::AccessControlledBackendHandler;
 use lldap_domain_handlers::handler::{BackendHandler, LoginHandler};
 use lldap_domain_handlers::{info_limited, warn_limited};
 use lldap_kerberos::boot::with_port_hint;
-use lldap_ldap::{LdapHandler, LdapInfo, OID_START_TLS, refused_control};
+use lldap_ldap::{LdapHandler, LdapInfo, OID_START_TLS, notice_of_disconnection, refused_control};
 use lldap_opaque_handler::OpaqueHandler;
 use std::net::IpAddr;
 use tokio_rustls::TlsAcceptor as RustlsTlsAcceptor;
-use tokio_util::codec::{FramedRead, FramedWrite};
+use tokio_util::bytes::BytesMut;
+use tokio_util::codec::{Decoder, FramedRead, FramedWrite};
 use tracing::{debug, info, instrument, warn};
 use uuid::Uuid;
 
 #[instrument(skip_all, level = "debug", name = "LDAP request", fields(session_id = %session.session_uuid()))]
 async fn handle_ldap_message<Backend, Writer>(
-    msg: Result<LdapMsg, std::io::Error>,
+    msg: LdapMsg,
+    critical: &[String],
     resp: &mut Writer,
     session: &mut LdapHandler<Backend>,
 ) -> Result<bool>
@@ -30,7 +32,6 @@ where
     <Writer as futures_util::Sink<LdapMsg>>::Error: std::error::Error + Send + Sync + 'static,
 {
     use futures_util::SinkExt;
-    let msg = msg.context("while receiving LDAP op")?;
     for control in msg.ctrl.iter() {
         if let LdapControl::Unknown { oid, .. } = control {
             debug!("Received unknown control: {}, ignoring", oid);
@@ -53,7 +54,7 @@ where
         .ctrl
         .iter()
         .any(|c| matches!(c, LdapControl::SimplePagedResults { .. }));
-    match session.handle_request(msg.op, &msg.ctrl).await {
+    match session.handle_request(msg.op, critical).await {
         None => return Ok(false),
         Some(result) => {
             if result.is_empty() {
@@ -105,9 +106,9 @@ struct Transport {
 /// A client that asks for TLS and then sends nothing is dropped (LDAPS as well).
 const HANDSHAKE_LIMIT: std::time::Duration = std::time::Duration::from_secs(10);
 
-fn is_start_tls(msg: &LdapMsg) -> bool {
+fn is_start_tls(msg: &LdapMsg, critical: &[String]) -> bool {
     let named = matches!(&msg.op, LdapOp::ExtendedRequest(r) if r.name == OID_START_TLS);
-    named && refused_control(&msg.op, &msg.ctrl).is_none()
+    named && refused_control(&msg.op, critical).is_none()
 }
 
 fn start_tls_answer(msgid: i32, code: LdapResultCode, message: &str) -> LdapMsg {
@@ -130,6 +131,223 @@ fn start_tls_answer(msgid: i32, code: LdapResultCode, message: &str) -> LdapMsg 
     }
 }
 
+/// The deepest nesting passed on to the library: the message, its operation, the library's 127
+/// filters, and the sequence inside a substring filter.
+const NESTING_BOUND: usize = 130;
+const BIND_REQUEST: u8 = 0x60;
+const EXTENDED_REQUEST: u8 = 0x77;
+/// The controls whose value ldap3_proto 0.7.1 parses again as BER.
+const PARSED_CONTROL_VALUES: [&str; 9] = [
+    "1.3.6.1.4.1.4203.1.9.1.1",
+    "1.3.6.1.4.1.4203.1.9.1.2",
+    "1.3.6.1.4.1.4203.1.9.1.3",
+    "1.2.840.113556.1.4.841",
+    "1.2.840.113556.1.4.319",
+    "1.2.840.113556.1.4.474",
+    "1.2.840.113556.1.4.1338",
+    "1.2.840.113556.1.4.801",
+    "1.2.840.113556.1.4.529",
+];
+/// The operations a client sends (RFC 4511 4.2 to 4.12); any other is a response.
+const REQUESTS: [u8; 10] = [0x60, 0x42, 0x63, 0x66, 0x68, 0x4a, 0x6c, 0x6e, 0x50, 0x77];
+const UNDECODABLE: &str = "does not decode";
+const TOO_DEEP: &str = "is nested too deep";
+
+enum Frame {
+    /// A message the library decodes, with the OIDs of its controls marked critical.
+    Message(LdapMsg, Vec<String>),
+    /// A bind whose version is not 3: answered, and the connection stays open (RFC 4511 4.2.2).
+    OtherVersion {
+        msgid: i32,
+        name: String,
+        version: i64,
+        critical: Vec<String>,
+    },
+    /// A notice of disconnection, and the session ends (RFC 4511 4.1.1).
+    Refused(&'static str),
+}
+
+/// The frame reader refuses a frame over the size limit or nested too deep before the library
+/// parses it. It reads each control's criticality itself, as the library keeps it for only some.
+struct FrameReader;
+
+impl Decoder for FrameReader {
+    type Item = Frame;
+    type Error = std::io::Error;
+
+    fn decode(&mut self, buf: &mut BytesMut) -> std::io::Result<Option<Frame>> {
+        let size = match header(buf) {
+            Ok(None) => return Ok(None),
+            Ok(Some((_, head, len))) => head.saturating_add(len),
+            Err(()) => return Ok(Some(Frame::Refused(UNDECODABLE))),
+        };
+        if size > ldap3_proto::DEFAULT_MAX_BER_SIZE {
+            return Ok(Some(Frame::Refused("is over the size limit")));
+        }
+        if buf.len() < size {
+            buf.reserve(size - buf.len());
+            return Ok(None);
+        }
+        let mut frame = buf.split_to(size);
+        if let Err(reason) = nesting(&frame) {
+            return Ok(Some(Frame::Refused(reason)));
+        }
+        Ok(Some(match facts(&frame) {
+            Err(reason) => Frame::Refused(reason),
+            Ok(Facts { op, .. }) if !REQUESTS.contains(&op) => Frame::Refused("is not a request"),
+            Ok(Facts {
+                msgid,
+                critical,
+                bind: Some((version, name)),
+                ..
+            }) if version != 3 => Frame::OtherVersion {
+                msgid,
+                name,
+                version,
+                critical,
+            },
+            Ok(Facts { critical, .. }) => match LdapCodec::default().decode(&mut frame) {
+                Ok(Some(msg)) => Frame::Message(msg, critical),
+                _ => Frame::Refused(UNDECODABLE),
+            },
+        }))
+    }
+}
+
+/// A BER element's tag, header size and content size; `Ok(None)` while the header is not all
+/// here. LDAP uses one-byte tags and the definite form of length only (RFC 4511 5.1).
+fn header(bytes: &[u8]) -> Result<Option<(u8, usize, usize)>, ()> {
+    let [tag, first, rest @ ..] = bytes else {
+        return Ok(None);
+    };
+    if tag & 0x1f == 0x1f || *first == 0x80 || *first > 0x84 {
+        return Err(());
+    }
+    if *first < 0x80 {
+        return Ok(Some((*tag, 2, usize::from(*first))));
+    }
+    let n = usize::from(first & 0x7f);
+    let Some(digits) = rest.get(..n) else {
+        return Ok(None);
+    };
+    let len = digits.iter().fold(0, |len, d| (len << 8) | usize::from(*d));
+    Ok(Some((*tag, 2 + n, len)))
+}
+
+/// Refuses a frame nested deeper than the bound, or one whose elements do not fit inside each
+/// other; walked with the list of where each open element ends.
+fn nesting(frame: &[u8]) -> Result<(), &'static str> {
+    let mut open: Vec<usize> = Vec::new();
+    let mut at = 0;
+    while at < frame.len() {
+        let Ok(Some((tag, head, len))) = header(&frame[at..]) else {
+            return Err(UNDECODABLE);
+        };
+        let end = at.saturating_add(head).saturating_add(len);
+        if end > open.last().copied().unwrap_or(frame.len()) {
+            return Err(UNDECODABLE);
+        }
+        if tag & 0x20 == 0 {
+            at = end;
+        } else {
+            open.push(end);
+            if open.len() > NESTING_BOUND {
+                return Err(TOO_DEEP);
+            }
+            at += head;
+        }
+        while open.last() == Some(&at) {
+            open.pop();
+        }
+    }
+    Ok(())
+}
+
+/// A value inside the frame, walked as the frame is: one the library parses again must walk, and
+/// any other must not be nested too deep.
+fn walk_value(bytes: &[u8], parsed: bool) -> Result<(), &'static str> {
+    match nesting(bytes) {
+        Err(UNDECODABLE) if !parsed => Ok(()),
+        walked => walked,
+    }
+}
+
+/// What the frame reader reads itself: the message id, the operation's tag, the OIDs of the
+/// controls marked critical (RFC 4511 4.1.11), and a bind's version and name.
+struct Facts {
+    msgid: i32,
+    op: u8,
+    critical: Vec<String>,
+    bind: Option<(i64, String)>,
+}
+
+/// An element's tag, its content, and what follows it.
+fn element(bytes: &[u8]) -> Option<(u8, &[u8], &[u8])> {
+    let (tag, head, len) = header(bytes).ok()??;
+    let end = head.checked_add(len)?;
+    Some((tag, bytes.get(head..end)?, bytes.get(end..)?))
+}
+
+fn integer(bytes: &[u8]) -> Option<i64> {
+    let sign = if *bytes.first()? >= 0x80 { -1 } else { 0 };
+    (bytes.len() <= 8).then(|| bytes.iter().fold(sign, |n, b| (n << 8) | i64::from(*b)))
+}
+
+fn facts(frame: &[u8]) -> Result<Facts, &'static str> {
+    let Some((0x30, message, _)) = element(frame) else {
+        return Err(UNDECODABLE);
+    };
+    let Some((0x02, id, rest)) = element(message) else {
+        return Err(UNDECODABLE);
+    };
+    let msgid = integer(id).and_then(|id| i32::try_from(id).ok());
+    let (op, body, rest) = element(rest).ok_or(UNDECODABLE)?;
+    let bind = match element(body) {
+        Some((0x02, version, after)) if op == BIND_REQUEST => {
+            let name = element(after).map_or(&[][..], |(_, name, _)| name);
+            let version = integer(version).ok_or(UNDECODABLE)?;
+            Some((version, String::from_utf8_lossy(name).into_owned()))
+        }
+        _ => None,
+    };
+    if op == EXTENDED_REQUEST
+        && let Some((0x80, name, after)) = element(body)
+        && let Some((0x81, value, _)) = element(after)
+    {
+        walk_value(value, name == OID_PASSWORD_MODIFY.as_bytes())?;
+    }
+    let mut critical = Vec::new();
+    let mut controls = match element(rest) {
+        Some((0xa0, controls, _)) => controls,
+        _ => &[][..],
+    };
+    while !controls.is_empty() {
+        let Some((0x30, control, next)) = element(controls) else {
+            return Err(UNDECODABLE);
+        };
+        let Some((0x04, oid, mut rest)) = element(control) else {
+            return Err(UNDECODABLE);
+        };
+        if let Some((0x01, flag, after)) = element(rest) {
+            if flag.first().is_some_and(|b| *b != 0) {
+                critical.push(String::from_utf8_lossy(oid).into_owned());
+            }
+            rest = after;
+        }
+        if let Some((0x04, value, _)) = element(rest) {
+            let parsed = PARSED_CONTROL_VALUES.iter().any(|p| p.as_bytes() == oid);
+            walk_value(value, parsed)?;
+        }
+        controls = next;
+    }
+    Ok(Facts {
+        msgid: msgid.ok_or(UNDECODABLE)?,
+        op,
+        critical,
+        bind,
+    })
+}
+
 /// One stream's requests. An accepted StartTLS ends it with the stream, rejoined, for the
 /// handshake; a second one, or one on a TLS stream, answers operationsError (RFC 4513 3.1.1).
 async fn serve<Stream, Backend>(
@@ -144,15 +362,39 @@ where
     use futures_util::SinkExt;
     use tokio_stream::StreamExt;
     let (r, w) = tokio::io::split(stream);
-    let mut requests = FramedRead::new(r, LdapCodec::default());
+    let mut requests = FramedRead::new(r, FrameReader);
     let mut resp = FramedWrite::new(w, LdapCodec::default());
-    while let Some(msg) = requests.next().await {
-        let asked = match &msg {
-            Ok(m) if starttls && is_start_tls(m) => Some(m.msgid),
-            _ => None,
+    while let Some(frame) = requests.next().await {
+        let frame = (frame.context("while receiving LDAP op"))
+            .context("while handling incoming messages")?;
+        let (msg, critical) = match frame {
+            Frame::Message(msg, critical) => (msg, critical),
+            Frame::OtherVersion {
+                msgid,
+                name,
+                version,
+                critical,
+            } => {
+                for op in session.refuse_bind_version(name, version, &critical).await {
+                    let answer = LdapMsg {
+                        msgid,
+                        op,
+                        ctrl: vec![],
+                    };
+                    resp.send(answer).await.context("while answering a bind")?;
+                }
+                continue;
+            }
+            Frame::Refused(reason) => {
+                let message = format!("The message {reason}");
+                let notice = notice_of_disconnection(LdapResultCode::ProtocolError, message);
+                (resp.send(notice).await).context("while sending a notice of disconnection")?;
+                anyhow::bail!("Refused a message that {reason}, after a notice of disconnection");
+            }
         };
+        let asked = (starttls && is_start_tls(&msg, &critical)).then_some(msg.msgid);
         let Some(msgid) = asked else {
-            if !handle_ldap_message(msg, &mut resp, session)
+            if !handle_ldap_message(msg, &critical, &mut resp, session)
                 .await
                 .context("while handling incoming messages")?
             {
@@ -675,7 +917,7 @@ mod tests {
                 op: whoami.clone(),
                 ctrl: vec![unknown(), unknown()],
             };
-            let served = handle_ldap_message(Ok(msg), &mut answers, &mut session).await;
+            let served = handle_ldap_message(msg, &[], &mut answers, &mut session).await;
             assert!(served.unwrap(), "{msgid}");
         }
         let loud = lines.take_loud();
@@ -740,7 +982,7 @@ mod tests {
         for (label, op, ctrl, want) in rows {
             let mut answers: Vec<LdapMsg> = Vec::new();
             let msg = LdapMsg { msgid: 2, op, ctrl };
-            let served = handle_ldap_message(Ok(msg), &mut answers, &mut session).await;
+            let served = handle_ldap_message(msg, &[], &mut answers, &mut session).await;
             let done: Vec<Vec<LdapControl>> = answers
                 .into_iter()
                 .filter(|m| !matches!(m.op, LdapOp::SearchResultEntry(_)))
@@ -825,6 +1067,166 @@ mod tests {
                 .collect()
                 .await;
             assert_eq!((answers, got_back), (codes, upgraded), "{label}");
+        }
+    }
+
+    // The frame reader on raw bytes: each frame's answers, and whether a Who am I after it is
+    // still answered on the same connection.
+    #[tokio::test]
+    async fn test_the_frame_reader_answers_each_frame_and_ends_only_on_a_refused_one() {
+        use LdapResultCode::{
+            ConfidentialityRequired, InsufficentAccessRights, ProtocolError,
+            UnavailableCriticalExtension,
+        };
+        use lldap_ldap::OID_NOTICE_OF_DISCONNECTION;
+        use lldap_test_utils::MockTestBackendHandler;
+        use tokio::io::AsyncWriteExt;
+        use tokio_stream::StreamExt;
+        let info = LdapInfo::new("dc=example,dc=com", Vec::new(), Vec::new()).unwrap();
+        let info: &'static LdapInfo = Box::leak(Box::new(info));
+        let ber = |tag: u8, parts: &[&[u8]]| -> Vec<u8> {
+            let content = parts.concat();
+            let len = u16::try_from(content.len()).unwrap();
+            let head = match u8::try_from(len) {
+                Ok(n) if n < 0x80 => vec![tag, n],
+                _ => [&[tag, 0x82][..], &len.to_be_bytes()].concat(),
+            };
+            [head, content].concat()
+        };
+        let message = |id: u8, op: &[u8], controls: &[u8]| ber(0x30, &[&[2, 1, id], op, controls]);
+        let whoami = ber(0x77, &[&ber(0x80, &[OID_WHOAMI.as_bytes()])]);
+        let critical = |oid: &str, value: &[u8]| {
+            let control = ber(0x30, &[&ber(4, &[oid.as_bytes()]), &[1, 1, 0xff], value]);
+            ber(0xa0, &[&control])
+        };
+        let dirsync = ber(4, &[&ber(0x30, &[&[2, 1, 0], &[2, 1, 0], &[4, 0]])]);
+        let nest = |tag: u8, levels: usize| (1..levels).fold(ber(tag, &[]), |n, _| ber(tag, &[&n]));
+        let deep = |depth: usize| {
+            let filter = nest(0xa0, depth - 2);
+            let fields: [&[u8]; 6] = [
+                &[4, 0],
+                &[10, 1, 0],
+                &[10, 1, 0],
+                &[2, 1, 0],
+                &[2, 1, 0],
+                &[1, 1, 0],
+            ];
+            message(1, &ber(0x63, &[&fields.concat(), &filter, &[0x30, 0]]), &[])
+        };
+        let dn = b"uid=bob,ou=people,dc=example,dc=com";
+        let bind_v2 = message(
+            1,
+            &ber(0x60, &[&[2, 1, 2], &ber(4, &[dn]), &[0x80, 0]]),
+            &[],
+        );
+        let unbound = |id: i32| {
+            (
+                id,
+                InsufficentAccessRights,
+                "No user currently bound".to_owned(),
+            )
+        };
+        let notice = |reason: &str| vec![(0, ProtocolError, format!("The message {reason}"))];
+        let version = "LDAP version 2 is not supported; this server speaks version 3".to_owned();
+        let tls = "TLS is required for this operation".to_owned();
+        let refused = "Unsupported critical control: 1.2.840.113556.1.4.841".to_owned();
+        let response = message(1, &ber(0x61, &[&[10, 1, 0], &[4, 0], &[4, 0]]), &[]);
+        let name = ber(0x80, &[OID_PASSWORD_MODIFY.as_bytes()]);
+        let change = message(
+            1,
+            &ber(0x77, &[&name, &ber(0x81, &[&nest(0x30, 200)])]),
+            &[],
+        );
+        // (label, TLS required, the frame, the answers)
+        let rows = [
+            (
+                "version 2",
+                false,
+                bind_v2.clone(),
+                vec![(1, ProtocolError, version), unbound(9)],
+            ),
+            (
+                "version 2, TLS required",
+                true,
+                bind_v2,
+                vec![(1, ConfidentialityRequired, tls), unbound(9)],
+            ),
+            (
+                "a critical dirsync",
+                false,
+                message(1, &whoami, &critical("1.2.840.113556.1.4.841", &dirsync)),
+                vec![(1, UnavailableCriticalExtension, refused), unbound(9)],
+            ),
+            (
+                "a critical ManageDsaIT",
+                false,
+                message(1, &whoami, &critical("2.16.840.1.113730.3.4.2", &[])),
+                vec![unbound(1), unbound(9)],
+            ),
+            ("a response", false, response, notice("is not a request")),
+            (
+                "over the size limit",
+                false,
+                vec![0x30, 0x84, 0, 0, 0x80, 1],
+                notice("is over the size limit"),
+            ),
+            (
+                "128 filters, the library's refusal",
+                false,
+                deep(130),
+                notice("does not decode"),
+            ),
+            (
+                "one level more",
+                false,
+                deep(131),
+                notice("is nested too deep"),
+            ),
+            (
+                "a paged value nested 200 deep",
+                false,
+                message(
+                    1,
+                    &whoami,
+                    &critical("1.2.840.113556.1.4.319", &ber(4, &[&nest(0x30, 200)])),
+                ),
+                notice("is nested too deep"),
+            ),
+            (
+                "a password change value nested 200 deep",
+                false,
+                change,
+                notice("is nested too deep"),
+            ),
+        ];
+        for (label, tls_required, frame, want) in rows {
+            let (client, server) = tokio::io::duplex(8192);
+            let (r, mut w) = tokio::io::split(client);
+            let sent = [frame, message(9, &whoami, &[])].concat();
+            w.write_all(&sent).await.unwrap();
+            w.shutdown().await.unwrap();
+            let mut session = new_session(MockTestBackendHandler::new(), info, None);
+            session.set_transport(false, tls_required);
+            let _ = serve(server, &mut session, false).await;
+            let answers: Vec<_> = FramedRead::new(r, LdapCodec::default())
+                .map(|m| match m.unwrap() {
+                    LdapMsg {
+                        msgid,
+                        op: LdapOp::BindResponse(b),
+                        ..
+                    } => (msgid, b.res.code, b.res.message),
+                    LdapMsg {
+                        msgid,
+                        op: LdapOp::ExtendedResponse(e),
+                        ..
+                    } if msgid != 0 || e.name.as_deref() == Some(OID_NOTICE_OF_DISCONNECTION) => {
+                        (msgid, e.res.code, e.res.message)
+                    }
+                    other => panic!("{label}: unexpected answer {other:?}"),
+                })
+                .collect()
+                .await;
+            assert_eq!(answers, want, "{label}");
         }
     }
 }

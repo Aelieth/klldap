@@ -1,94 +1,89 @@
-use ldap3_proto::proto::{
-    LdapOp, LdapSearchRequest, LdapSearchScope, OID_PASSWORD_MODIFY, OID_WHOAMI,
-};
+use crate::registry;
+use ldap3_proto::proto::{LdapOp, LdapSearchRequest, LdapSearchScope};
 use lldap_domain_handlers::kerberos::kerberos_backend;
 
-/// The StartTLS extended operation (RFC 4511 4.14).
-pub const OID_START_TLS: &str = "1.3.6.1.4.1.1466.20037";
+fn values<'a>(values: impl Iterator<Item = &'a str>) -> Vec<Vec<u8>> {
+    values.map(|v| v.as_bytes().to_vec()).collect()
+}
 
 pub fn root_dse_response(base_dn: &str, starttls: bool) -> LdapOp {
-    let mut extensions = vec![
-        OID_PASSWORD_MODIFY.as_bytes().to_vec(),
-        OID_WHOAMI.as_bytes().to_vec(),
-    ];
-    if starttls {
-        extensions.push(OID_START_TLS.as_bytes().to_vec());
-    }
     let realm_bytes = kerberos_backend().realm().as_bytes().to_vec();
     let full_subschema_dn = format!("cn=Subschema,{}", base_dn);
 
+    let mut attributes = vec![
+        ldap3_proto::LdapPartialAttribute {
+            atype: "objectClass".to_string(),
+            vals: vec![b"top".to_vec()],
+        },
+        ldap3_proto::LdapPartialAttribute {
+            atype: "vendorName".to_string(),
+            vals: vec![b"LLDAP".to_vec()],
+        },
+        ldap3_proto::LdapPartialAttribute {
+            atype: "vendorVersion".to_string(),
+            vals: vec![
+                concat!("lldap_", env!("CARGO_PKG_VERSION"))
+                    .to_string()
+                    .into_bytes(),
+            ],
+        },
+        ldap3_proto::LdapPartialAttribute {
+            atype: "supportedLDAPVersion".to_string(),
+            vals: (registry::VERSIONS.iter())
+                .map(|v| v.to_string().into_bytes())
+                .collect(),
+        },
+        ldap3_proto::LdapPartialAttribute {
+            atype: "supportedExtension".to_string(),
+            vals: values(registry::extensions(starttls)),
+        },
+        ldap3_proto::LdapPartialAttribute {
+            atype: "supportedControl".to_string(),
+            vals: values(registry::controls()),
+        },
+        ldap3_proto::LdapPartialAttribute {
+            atype: "defaultNamingContext".to_string(),
+            vals: vec![base_dn.to_string().into_bytes()],
+        },
+        ldap3_proto::LdapPartialAttribute {
+            atype: "namingContexts".to_string(),
+            vals: vec![base_dn.to_string().into_bytes()],
+        },
+        ldap3_proto::LdapPartialAttribute {
+            atype: "schemaNamingContext".to_string(),
+            vals: vec![full_subschema_dn.clone().into_bytes()],
+        },
+        ldap3_proto::LdapPartialAttribute {
+            atype: "configurationNamingContext".to_string(),
+            vals: vec![base_dn.to_string().into_bytes()],
+        },
+        ldap3_proto::LdapPartialAttribute {
+            atype: "isGlobalCatalogReady".to_string(),
+            vals: vec![b"false".to_vec()],
+        },
+        ldap3_proto::LdapPartialAttribute {
+            atype: "subschemaSubentry".to_string(),
+            vals: vec![full_subschema_dn.into_bytes()],
+        },
+        ldap3_proto::LdapPartialAttribute {
+            atype: "krb5RealmName".to_string(),
+            vals: vec![realm_bytes.clone()],
+        },
+        ldap3_proto::LdapPartialAttribute {
+            atype: "defaultRealm".to_string(),
+            vals: vec![realm_bytes],
+        },
+    ];
+    // RFC 4512 5.1.7: with no mechanism, the attribute is absent.
+    if !registry::SASL_MECHANISMS.is_empty() {
+        attributes.push(ldap3_proto::LdapPartialAttribute {
+            atype: "supportedSASLMechanisms".to_string(),
+            vals: values(registry::SASL_MECHANISMS.iter().copied()),
+        });
+    }
     LdapOp::SearchResultEntry(ldap3_proto::LdapSearchResultEntry {
         dn: "".to_string(),
-        attributes: vec![
-            ldap3_proto::LdapPartialAttribute {
-                atype: "objectClass".to_string(),
-                vals: vec![b"top".to_vec()],
-            },
-            ldap3_proto::LdapPartialAttribute {
-                atype: "vendorName".to_string(),
-                vals: vec![b"LLDAP".to_vec()],
-            },
-            ldap3_proto::LdapPartialAttribute {
-                atype: "vendorVersion".to_string(),
-                vals: vec![
-                    concat!("lldap_", env!("CARGO_PKG_VERSION"))
-                        .to_string()
-                        .into_bytes(),
-                ],
-            },
-            ldap3_proto::LdapPartialAttribute {
-                atype: "supportedLDAPVersion".to_string(),
-                vals: vec![b"3".to_vec()],
-            },
-            ldap3_proto::LdapPartialAttribute {
-                atype: "supportedExtension".to_string(),
-                vals: extensions,
-            },
-            ldap3_proto::LdapPartialAttribute {
-                atype: "supportedControl".to_string(),
-                vals: vec![b"1.2.840.113556.1.4.319".to_vec()],
-            },
-            ldap3_proto::LdapPartialAttribute {
-                atype: "defaultNamingContext".to_string(),
-                vals: vec![base_dn.to_string().into_bytes()],
-            },
-            ldap3_proto::LdapPartialAttribute {
-                atype: "namingContexts".to_string(),
-                vals: vec![base_dn.to_string().into_bytes()],
-            },
-            ldap3_proto::LdapPartialAttribute {
-                atype: "schemaNamingContext".to_string(),
-                vals: vec![full_subschema_dn.clone().into_bytes()],
-            },
-            ldap3_proto::LdapPartialAttribute {
-                atype: "configurationNamingContext".to_string(),
-                vals: vec![base_dn.to_string().into_bytes()],
-            },
-            ldap3_proto::LdapPartialAttribute {
-                atype: "isGlobalCatalogReady".to_string(),
-                vals: vec![b"false".to_vec()],
-            },
-            ldap3_proto::LdapPartialAttribute {
-                atype: "subschemaSubentry".to_string(),
-                vals: vec![full_subschema_dn.into_bytes()],
-            },
-            ldap3_proto::LdapPartialAttribute {
-                atype: "krb5RealmName".to_string(),
-                vals: vec![realm_bytes.clone()],
-            },
-            ldap3_proto::LdapPartialAttribute {
-                atype: "supportedSASLMechanisms".to_string(),
-                vals: vec![
-                    b"GSSAPI".to_vec(),
-                    b"GSS-SPNEGO".to_vec(),
-                    b"DIGEST-MD5".to_vec(),
-                ],
-            },
-            ldap3_proto::LdapPartialAttribute {
-                atype: "defaultRealm".to_string(),
-                vals: vec![realm_bytes],
-            },
-        ],
+        attributes,
     })
 }
 
@@ -154,36 +149,35 @@ mod tests {
         );
     }
 
-    // The sync arc is not offered: the server does not apply it.
+    // What the root DSE lists, with StartTLS off and on: what the server serves, and nothing else.
     #[test]
-    fn test_root_dse_offers_only_the_paged_results_control() {
-        let LdapOp::SearchResultEntry(entry) = root_dse_response("dc=example,dc=com", false) else {
-            panic!("expected SearchResultEntry");
-        };
-        let offered = entry
-            .attributes
-            .iter()
-            .find(|a| a.atype == "supportedControl");
-        assert_eq!(
-            offered.map(|a| a.vals.clone()),
-            Some(vec![b"1.2.840.113556.1.4.319".to_vec()])
+    fn test_root_dse_lists_what_the_server_serves_and_nothing_else() {
+        let (modify, whoami, tls) = (
+            "1.3.6.1.4.1.4203.1.11.1",
+            "1.3.6.1.4.1.4203.1.11.3",
+            "1.3.6.1.4.1.1466.20037",
         );
-    }
-
-    // F: the root DSE lists StartTLS only where the plain port offers it.
-    #[test]
-    fn test_root_dse_lists_starttls_only_when_it_is_on() {
-        let listed = |starttls| {
+        let (paged, manage) = ("1.2.840.113556.1.4.319", "2.16.840.1.113730.3.4.2");
+        let rows = [
+            (false, "supportedExtension", Some(vec![modify, whoami])),
+            (true, "supportedExtension", Some(vec![modify, whoami, tls])),
+            (false, "supportedControl", Some(vec![paged, manage])),
+            (false, "supportedLDAPVersion", Some(vec!["3"])),
+            (false, "supportedSASLMechanisms", None),
+        ];
+        for (starttls, name, want) in rows {
             let LdapOp::SearchResultEntry(entry) = root_dse_response("dc=example,dc=com", starttls)
             else {
                 panic!("expected SearchResultEntry");
             };
-            let extensions = entry
-                .attributes
-                .iter()
-                .find(|a| a.atype == "supportedExtension");
-            extensions.is_some_and(|a| a.vals.contains(&OID_START_TLS.as_bytes().to_vec()))
-        };
-        assert_eq!((listed(false), listed(true)), (false, true));
+            let got = (entry.attributes.iter().find(|a| a.atype == name)).map(|a| {
+                a.vals
+                    .iter()
+                    .map(|v| String::from_utf8_lossy(v).into_owned())
+                    .collect::<Vec<_>>()
+            });
+            let want = want.map(|w| w.into_iter().map(str::to_owned).collect::<Vec<_>>());
+            assert_eq!(got, want, "{name}, StartTLS {starttls}");
+        }
     }
 }

@@ -8,17 +8,17 @@ use crate::{
     dn::internal_ou_to_ldap_rdn_chain,
     modify,
     password::{self, do_password_modification},
+    registry::{self, Extension, Refusal},
     search::{
         is_root_dse_request, is_subschema_entry_request, make_ldap_subschema_entry,
         make_search_error, make_search_request, make_search_success, root_dse_response,
     },
 };
-use ldap3_proto::control::LdapControl;
 use ldap3_proto::proto::{
     LdapAddRequest, LdapBindCred, LdapBindRequest, LdapBindResponse, LdapCompareRequest,
-    LdapExtendedRequest, LdapExtendedResponse, LdapFilter, LdapModifyRequest, LdapOp,
+    LdapExtendedRequest, LdapExtendedResponse, LdapFilter, LdapModifyRequest, LdapMsg, LdapOp,
     LdapPartialAttribute, LdapPasswordModifyRequest, LdapResult as LdapResultOp, LdapResultCode,
-    LdapSearchRequest, OID_PASSWORD_MODIFY, OID_WHOAMI,
+    LdapSearchRequest, OID_PASSWORD_MODIFY,
 };
 use lldap_access_control::AccessControlledBackendHandler;
 use lldap_auth::access_control::ValidationResults;
@@ -287,8 +287,8 @@ impl<Backend: BackendHandler + LoginHandler + OpaqueHandler> LdapHandler<Backend
 
     #[instrument(skip_all, level = "debug")]
     async fn do_extended_request(&self, request: &LdapExtendedRequest) -> Vec<LdapOp> {
-        match request.name.as_str() {
-            OID_PASSWORD_MODIFY => match LdapPasswordModifyRequest::try_from(request)
+        match registry::extension(&request.name, self.ldap_info.starttls) {
+            Some(Extension::PasswordModify) => match LdapPasswordModifyRequest::try_from(request)
                 .map(password::PasswordModify::from)
             {
                 Ok(password_request) => {
@@ -312,7 +312,7 @@ impl<Backend: BackendHandler + LoginHandler + OpaqueHandler> LdapHandler<Backend
                     format!("Error while parsing password modify request: {e:#?}"),
                 )],
             },
-            OID_WHOAMI => {
+            Some(Extension::WhoAmI) => {
                 let credentials = match self.get_credentials() {
                     Credentials::Bound(cred) => cred,
                     Credentials::Unbound(err) => return err,
@@ -357,10 +357,10 @@ impl<Backend: BackendHandler + LoginHandler + OpaqueHandler> LdapHandler<Backend
 
                 vec![make_extended_response(LdapResultCode::Success, authz_id)]
             }
-            _ => vec![make_extended_response(
-                LdapResultCode::ProtocolError,
-                format!("Unsupported extended operation: {}", request.name),
-            )],
+            Some(Extension::StartTls) | None => {
+                let (code, message) = Refusal::Extension(&request.name).answer();
+                vec![make_extended_response(code, message)]
+            }
         }
     }
 
@@ -452,19 +452,44 @@ impl<Backend: BackendHandler + LoginHandler + OpaqueHandler> LdapHandler<Backend
     pub async fn handle_request(
         &mut self,
         ldap_op: LdapOp,
-        controls: &[LdapControl],
+        critical: &[String],
+    ) -> Option<Vec<LdapOp>> {
+        self.answer(ldap_op, critical, None).await
+    }
+
+    /// A bind whose version is not 3, read by the server's frame reader: refused with protocolError
+    /// (RFC 4511 4.2.2) after the checks every request gets; the session is anonymous after it.
+    pub async fn refuse_bind_version(
+        &mut self,
+        name: String,
+        version: i64,
+        critical: &[String],
+    ) -> Vec<LdapOp> {
+        let bind = LdapOp::BindRequest(LdapBindRequest {
+            dn: name,
+            cred: LdapBindCred::Simple(String::new()),
+        });
+        let refusal = Some(Refusal::Version(version).answer());
+        self.answer(bind, critical, refusal)
+            .await
+            .unwrap_or_default()
+    }
+
+    /// `otherwise`: the answer when no check refuses the request; with none, it is served.
+    async fn answer(
+        &mut self,
+        ldap_op: LdapOp,
+        critical: &[String],
+        otherwise: Option<(LdapResultCode, String)>,
     ) -> Option<Vec<LdapOp>> {
         let meta = RequestMeta::ldap(self.user_info.as_ref().map(|u| u.user.clone()), self.peer);
-        let refused = match refused_control(&ldap_op, controls) {
-            Some(oid) => Some((
-                LdapResultCode::UnavailableCriticalExtension,
-                format!("Unsupported critical control: {oid}"),
-            )),
+        let refused = match registry::refused_control(&ldap_op, critical) {
+            Some(oid) => Some(Refusal::Control(oid).answer()),
             None if self.tls_required && !self.secure && needs_tls(&ldap_op) => Some((
                 LdapResultCode::ConfidentialityRequired,
                 "TLS is required for this operation".to_owned(),
             )),
-            None => None,
+            None => otherwise,
         };
         with_request(meta, async {
             let response = match refused {
@@ -549,8 +574,32 @@ impl<Backend: BackendHandler + LoginHandler + OpaqueHandler> LdapHandler<Backend
                 .await
                 .unwrap_or_else(|e: LdapError| vec![make_search_error(e.code, e.message)]),
             LdapOp::AbandonRequest(_) => vec![],
-            op => unsupported(&op),
+            op => {
+                let (code, message) = Refusal::Operation(operation_name(&op)).answer();
+                self.refuse(op, code, message)
+            }
         })
+    }
+}
+
+/// The unsolicited notice that the server ends the session (RFC 4511 4.4.1).
+pub fn notice_of_disconnection(code: LdapResultCode, message: String) -> LdapMsg {
+    let res = LdapResultOp {
+        code,
+        matcheddn: String::new(),
+        message,
+        referral: vec![],
+    };
+    let name = Some(registry::OID_NOTICE_OF_DISCONNECTION.to_owned());
+    let op = LdapOp::ExtendedResponse(LdapExtendedResponse {
+        res,
+        name,
+        value: None,
+    });
+    LdapMsg {
+        msgid: 0,
+        op,
+        ctrl: vec![],
     }
 }
 
@@ -571,45 +620,16 @@ fn needs_tls(op: &LdapOp) -> bool {
     }
 }
 
-/// The first control marked critical that this server does not apply. Paged results and
-/// ManageDsaIT are accepted, as are those whose criticality the library drops; an Unbind's
-/// criticality is ignored (RFC 4511 4.1.11).
-pub fn refused_control(op: &LdapOp, controls: &[LdapControl]) -> Option<String> {
-    if matches!(op, LdapOp::UnbindRequest) {
-        return None;
+fn operation_name(op: &LdapOp) -> &'static str {
+    match op {
+        LdapOp::ModifyDNRequest(_) => "ModifyDN",
+        _ => "not a request",
     }
-    controls.iter().find_map(|control| {
-        let oid = match control {
-            LdapControl::SyncRequest {
-                criticality: true, ..
-            } => "1.3.6.1.4.1.4203.1.9.1.1",
-            LdapControl::PasswordPolicyRequest { criticality: true } => "1.3.6.1.4.1.42.2.27.8.5.1",
-            LdapControl::SearchOptions {
-                criticality: true, ..
-            } => "1.2.840.113556.1.4.1338",
-            LdapControl::ShowDeleted { criticality: true } => "1.2.840.113556.1.4.417",
-            LdapControl::SdFlags {
-                criticality: true, ..
-            } => "1.2.840.113556.1.4.801",
-            LdapControl::ExtendedDn {
-                criticality: true, ..
-            } => "1.2.840.113556.1.4.529",
-            LdapControl::Unknown {
-                oid,
-                criticality: true,
-                ..
-            } => oid.as_str(),
-            _ => return None,
-        };
-        Some(oid.to_owned())
-    })
 }
 
 fn unsupported(op: &LdapOp) -> Vec<LdapOp> {
-    vec![make_extended_response(
-        LdapResultCode::UnwillingToPerform,
-        format!("Unsupported operation: {op:#?}"),
-    )]
+    let (code, message) = Refusal::Operation(operation_name(op)).answer();
+    vec![make_extended_response(code, message)]
 }
 
 /// Zeroes in place, when dropped, an Add's or a Modify's `userPassword` values, a
@@ -679,6 +699,7 @@ fn result_of(op: &LdapOp) -> Option<&LdapResultOp> {
 #[cfg(test)]
 pub mod tests {
     use super::*;
+    use ldap3_proto::proto::OID_WHOAMI;
     use lldap_auth::access_control::{Permission, ValidationResults};
     use lldap_domain::types::{GroupDetails, GroupId, UserId, Uuid};
     use lldap_domain_handlers::logging::Protocol;
@@ -966,7 +987,7 @@ pub mod tests {
         let mut handler = LdapHandler::new_for_tests(mock, "dc=example,dc=com");
         handler.peer = Some("198.51.100.3".parse().unwrap());
         let guard = LogGuard::install_on_this_thread();
-
+        let mut codes = vec![];
         for (dn, cred) in [
             (
                 "uid=bob,ou=people,dc=example,dc=com",
@@ -981,17 +1002,41 @@ pub mod tests {
                 }),
             ),
             (
+                "",
+                LdapBindCred::SASL(ldap3_proto::proto::SaslCredentials {
+                    mechanism: "GSSAPI".to_string(),
+                    credentials: vec![],
+                }),
+            ),
+            (
                 "cn=bob,ou=people,dc=other,dc=com",
                 LdapBindCred::Simple("wrong".to_string()),
             ),
         ] {
-            handler
+            let answer = handler
                 .handle_ldap_message(LdapOp::BindRequest(LdapBindRequest {
                     dn: dn.to_string(),
                     cred,
                 }))
-                .await;
+                .await
+                .unwrap();
+            codes.push(result_of_op(&answer[0]).1);
         }
+        use LdapResultCode::{
+            AuthMethodNotSupported, InappropriateAuthentication, InvalidCredentials,
+            NamingViolation,
+        };
+        let sasl = AuthMethodNotSupported;
+        assert_eq!(
+            codes,
+            [
+                InvalidCredentials,
+                InappropriateAuthentication,
+                sasl.clone(),
+                sasl,
+                NamingViolation
+            ]
+        );
 
         let events = events_from(&guard, "198.51.100.3");
         let summary: Vec<_> = events
@@ -1008,6 +1053,7 @@ pub mod tests {
                     Some("uid=bob,ou=people,dc=example,dc=com"),
                     Some("SASL not supported")
                 ),
+                (LogKind::Bind, None, Some("SASL not supported")),
                 (
                     LogKind::Bind,
                     Some("cn=bob,ou=people,dc=other,dc=com"),
@@ -1058,12 +1104,8 @@ pub mod tests {
         })
     }
 
-    fn critical() -> Vec<LdapControl> {
-        vec![LdapControl::Unknown {
-            oid: "1.2.3.4".to_owned(),
-            criticality: true,
-            value: None,
-        }]
+    fn critical() -> Vec<String> {
+        vec!["1.2.3.4".to_owned()]
     }
 
     fn result_of_op(op: &LdapOp) -> (&'static str, LdapResultCode, String) {
@@ -1131,57 +1173,43 @@ pub mod tests {
         }
     }
 
+    // A control marked critical is served only when the registry holds it.
     #[tokio::test]
-    async fn test_accepted_and_non_critical_controls_leave_the_request_served() {
-        let rows = [
-            (
-                "paged",
-                LdapControl::SimplePagedResults {
-                    size: 10,
-                    cookie: vec![],
-                },
-            ),
-            (
-                "ManageDsaIT, critical",
-                LdapControl::ManageDsaIT { criticality: true },
-            ),
-            (
-                "AdDirsync, its flag dropped",
-                LdapControl::AdDirsync {
-                    flags: 0,
-                    max_bytes: 0,
-                    cookie: None,
-                },
-            ),
-            (
-                "unknown, not critical",
-                LdapControl::Unknown {
-                    oid: "1.2.3.4".to_owned(),
-                    criticality: false,
-                    value: None,
-                },
-            ),
-            (
-                "password policy, not critical",
-                LdapControl::PasswordPolicyRequest { criticality: false },
-            ),
-        ];
+    async fn test_a_critical_control_is_served_only_when_the_registry_holds_it() {
         let unbound = || {
             let code = LdapResultCode::InsufficentAccessRights;
-            vec![("extended", code, "No user currently bound".to_owned())]
+            (code, "No user currently bound".to_owned())
         };
-        for (label, control) in rows {
+        let refused = |oid: &str| {
+            let code = LdapResultCode::UnavailableCriticalExtension;
+            (code, format!("Unsupported critical control: {oid}"))
+        };
+        let (sort, dirsync) = ("1.2.840.113556.1.4.473", "1.2.840.113556.1.4.841");
+        let rows = [
+            ("none", vec![], unbound()),
+            ("paged", vec![registry::OID_PAGED_RESULTS], unbound()),
+            ("ManageDsaIT", vec![registry::OID_MANAGE_DSA_IT], unbound()),
+            ("sort", vec![sort], refused(sort)),
+            (
+                "dirsync after paged",
+                vec![registry::OID_PAGED_RESULTS, dirsync],
+                refused(dirsync),
+            ),
+        ];
+        for (label, oids, want) in rows {
             let mut handler =
                 LdapHandler::new_for_tests(MockTestBackendHandler::new(), "dc=example,dc=com");
+            let critical: Vec<String> = oids.into_iter().map(str::to_owned).collect();
             let got = handler
-                .handle_request(whoami(), &[control])
+                .handle_request(whoami(), &critical)
                 .await
                 .expect(label);
-            assert_eq!(
-                got.iter().map(result_of_op).collect::<Vec<_>>(),
-                unbound(),
-                "{label}"
-            );
+            let got: Vec<_> = got
+                .iter()
+                .map(result_of_op)
+                .map(|(_, c, m)| (c, m))
+                .collect();
+            assert_eq!(got, vec![want], "{label}");
         }
     }
 

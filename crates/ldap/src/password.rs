@@ -5,6 +5,7 @@ use crate::{
     },
     dn::get_user_id_from_distinguished_name,
     handler::make_extended_response,
+    registry::Refusal,
 };
 use ldap3_proto::proto::{
     LdapBindCred, LdapBindRequest, LdapOp, LdapPasswordModifyRequest, LdapResultCode,
@@ -27,6 +28,11 @@ pub(crate) fn parse_bind_request<'a>(
     ldap_info: &LdapInfo,
     request: &'a LdapBindRequest,
 ) -> LdapResult<(UserId, &'a str)> {
+    // RFC 4511 4.2: refused before the name, so a SASL bind with no name gets the same answer.
+    let LdapBindCred::Simple(password) = &request.cred else {
+        let (code, message) = Refusal::Sasl.answer();
+        return Err(LdapError { code, message });
+    };
     if request.dn.is_empty() {
         return Err(LdapError {
             code: LdapResultCode::InappropriateAuthentication,
@@ -45,12 +51,6 @@ pub(crate) fn parse_bind_request<'a>(
                 message: e.to_string(),
             });
         }
-    };
-    let LdapBindCred::Simple(password) = &request.cred else {
-        return Err(LdapError {
-            code: LdapResultCode::UnwillingToPerform,
-            message: "SASL not supported".to_string(),
-        });
     };
     Ok((user_id, password))
 }

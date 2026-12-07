@@ -8,12 +8,13 @@ pub(crate) mod dn;
 pub(crate) mod handler;
 pub(crate) mod modify;
 pub(crate) mod password;
+pub(crate) mod registry;
 pub(crate) mod schema;
 pub(crate) mod search;
 
 pub use core::utils::LdapInfo;
-pub use handler::{LdapHandler, refused_control};
-pub use search::root_dse::OID_START_TLS;
+pub use handler::{LdapHandler, notice_of_disconnection};
+pub use registry::{OID_NOTICE_OF_DISCONNECTION, OID_START_TLS, refused_control};
 pub use search::sudo::SUDOERS_OU;
 
 pub use schema::{UserFieldType, map_user_field};

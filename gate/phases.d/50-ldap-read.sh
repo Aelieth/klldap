@@ -133,10 +133,11 @@ else
     p_bad "[A] non-critical unknown control was not result 0"
 fi
 
+MANAGE_DSA_IT_OID="2.16.840.1.113730.3.4.2"
 lsearch -s base -b "" "(objectClass=*)" supportedControl >"$D/a-dse-controls.txt" 2>&1 || true
-mapfile -t controls < <(awk -F': ' '/^[sS]upportedControl:/ {print $2}' "$D/a-dse-controls.txt")
-if [ "${#controls[@]}" -eq 1 ] && [ "${controls[0]}" = "$PAGED_OID" ]; then
-    p_ok "[A] supportedControl lists paged results and nothing else"
+mapfile -t controls < <(awk -F': ' '/^[sS]upportedControl:/ {print $2}' "$D/a-dse-controls.txt" | sort)
+if [ "${controls[*]}" = "$PAGED_OID $MANAGE_DSA_IT_OID" ]; then
+    p_ok "[A] supportedControl lists paged results and ManageDsaIT, and nothing else"
 else
     p_bad "[A] supportedControl is: ${controls[*]:-none}"
 fi

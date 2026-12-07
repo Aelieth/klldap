@@ -678,12 +678,16 @@ impl LoginHandler for SqlBackendHandler {
 
     async fn check_password(&self, request: BindRequest) -> Result<()> {
         let BindRequest { name, password } = request;
+        let kind = LogKind::PasswordChange;
+        if without_password(&password) {
+            logging::record_as(Some(&name), kind, None, false, Some(NO_PASSWORD));
+            return Err(invalid_credentials(&name));
+        }
         let enrolled = self.bind_requirement(&name).await? == Some(MfaRequirement::Totp);
         let password = match split_totp_suffix(&password) {
             Some((password, _)) if enrolled => password,
             _ => password.as_str(),
         };
-        let kind = LogKind::PasswordChange;
         self.match_password(&name, password, kind).await.map(drop)
     }
 }
@@ -2500,7 +2504,7 @@ mod tests {
         let _clock = pin_clock(AT as i64);
         let directory = doors::handler().await.with_mfa_policy(MfaPolicy::Enrolled);
         let users = [
-            ("e3on", "e3ou"),
+            ("e3on", "e3lockou"),
             ("e3off", "e3ou"),
             ("e3lock", "e3lockou"),
             ("e3code", "e3ou"),
@@ -2516,6 +2520,9 @@ mod tests {
             password: n.to_owned().into(),
         };
         directory.bind(wrong("e3lock-wrong-1")).await.unwrap_err();
+        let (none, code_alone) = (bind_request("e3on", ""), bind_request("e3on", ":123456"));
+        directory.check_password(none).await.unwrap_err();
+        directory.check_password(code_alone).await.unwrap_err();
         directory
             .check_password(wrong("e3lock-wrong-2"))
             .await

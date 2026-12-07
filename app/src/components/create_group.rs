@@ -214,11 +214,20 @@ impl Component for CreateGroupForm {
         if self.attributes_schema.is_none() || !self.posix_config_loaded {
             html! { <div>{"Loading schema and POSIX config..."}</div> }
         } else {
+            let group_name_hint = "For example: games, audio, video, users, wheel";
             html! {
                 <div class="row justify-content-center">
                 <form class="form py-3" style="max-width: 636px" ref={self.form_ref.clone()}>
                 <div class="row mb-3">
                 <h5 class="fw-bold">{"Create a group"}</h5>
+                </div>
+                <div class="row mb-3">
+                <div class="col-12" title={group_name_hint}>
+                {"It is recommended not to name groups the same as local system groups."}
+                <button data-bs-placement="right" title={group_name_hint} type="button" class="btn btn-sm btn-link" aria-label="Group name info">
+                <i aria-label="Info" class="bi bi-info-circle"></i>
+                </button>
+                </div>
                 </div>
 
                 <Field<CreateGroupModel>

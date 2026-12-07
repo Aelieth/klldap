@@ -23,15 +23,13 @@ use lldap_auth::{
     kerberos_envelope::EnvelopeUnopened,
     login, password_reset, registration,
 };
-use lldap_domain::types::{
-    GroupDetails, GroupName, LoginOutcome, UserId, is_disabled_group, kerberos_sync_enabled,
-};
+use lldap_domain::types::{GroupDetails, GroupName, LoginOutcome, UserId, kerberos_sync_enabled};
 use lldap_domain_handlers::enforcement::{
     Attempt, Door, admit, door_read, gave_up, refuse_unreadable,
 };
 use lldap_domain_handlers::handler::{
     BackendHandler, BindRequest, LoginHandler, MfaBackendHandler, PolicyBackendHandler,
-    UserRequestFilter,
+    SessionRefusal, SessionUse, UserRequestFilter,
 };
 use lldap_domain_handlers::kerberos::{
     KerberosState, SYNC_OFF_FIRST, kerberos_backend, refusal_while_degraded, settled_state,
@@ -73,8 +71,6 @@ const INVALID_JWT: &str = "Invalid JWT";
 const RESET_TOKEN_ELSEWHERE: &str = "a reset token is taken only to set its user's password";
 const WRONG_RESET_TOKEN: &str = "wrong or expired reset token";
 const RESET_LIMITED: &str = "inside the reset interval: no token, no mail";
-const GROUPS_UNREADABLE: &str = "groups: unreadable";
-const USER_GONE: &str = "user not found";
 const RESET_TOKEN_UNREADABLE: &str = "reset token: unreadable";
 
 fn default_hash<T: Hash + ?Sized>(token: &T) -> u64 {
@@ -193,33 +189,24 @@ where
     if !path.ends_with('/') {
         path.push('/');
     };
-    let facts = door_read(data.get_tcp_handler().session_facts(&user)).await;
-    if let Err(DomainError::EntityNotFound(_)) = facts {
-        logging::record_as(
-            Some(&user),
-            LogKind::TokenRefresh,
-            None,
-            false,
-            Some(USER_GONE),
-        );
-        return Err(TcpError::DomainError(DomainError::AuthenticationError(
-            USER_GONE.to_string(),
-        )));
-    }
-    let (groups, password_set) = facts?;
-    let refused = if is_disabled(&groups) {
-        Some(("account disabled", "Account disabled"))
-    } else if made_before(made, password_set) {
-        Some((PASSWORD_CHANGED, PASSWORD_CHANGED))
-    } else {
-        None
+    let session = SessionUse {
+        made: Some(made),
+        token: None,
     };
-    if let Some((row, answer)) = refused {
-        logging::record_as(Some(&user), LogKind::TokenRefresh, None, false, Some(row));
-        return Err(TcpError::DomainError(DomainError::AuthenticationError(
-            answer.to_string(),
-        )));
-    }
+    let groups = match data.backend_handler.authorise(&user, session).await {
+        Ok((facts, _)) => facts.groups,
+        Err(SessionRefusal::Unreadable(e)) => return Err(e.into()),
+        Err(refusal) => {
+            let row = match refusal {
+                SessionRefusal::Disabled => "account disabled",
+                _ => refusal.detail(),
+            };
+            logging::record_as(Some(&user), LogKind::TokenRefresh, None, false, Some(row));
+            return Err(TcpError::DomainError(DomainError::AuthenticationError(
+                refusal.detail().to_string(),
+            )));
+        }
+    };
     if let Some(cause) =
         refusal_while_degraded(&user, is_admin(&groups), kerberos_backend().unavailable())
     {
@@ -507,11 +494,7 @@ where
     // Only a token the server holds for this user ends anything; the cookies are cleared anyway.
     if door_read(handler.check_token(refresh_token_hash, &user)).await? {
         handler.delete_refresh_tokens(&user).await?;
-        let new_blacklisted_jwt_hashes = handler.blacklist_jwts(&user).await?;
-        let mut jwt_blacklist = data.jwt_blacklist.write().unwrap();
-        for jwt_hash in new_blacklisted_jwt_hashes {
-            jwt_blacklist.insert(jwt_hash);
-        }
+        handler.blacklist_jwts(&user).await?;
         logging::record_as(Some(&user), LogKind::Logout, None, true, None);
     } else {
         debug!(?user, "The refresh token is not one held for this user");
@@ -1088,23 +1071,21 @@ where
     Ok(HttpResponse::Ok().finish())
 }
 
-/// A password set here ends every session of its user, and a reset its own token: here at
-/// once, and in the tables; another server by the session rule (`made_before`, #1541).
+/// A password set here ends every session of its user, and a reset its own token, in the tables
+/// every server reads at each use; one the tables could not mark by the session rule (#1541).
 async fn end_sessions<Backend: TcpBackendHandler>(
     data: &AppState<Backend>,
     user: &UserId,
     reset_token: Option<u64>,
 ) {
     let handler = data.get_tcp_handler();
-    if let Some(jwt_hash) = reset_token {
-        data.jwt_blacklist.write().unwrap().insert(jwt_hash);
-        if let Err(e) = handler.blacklist_jwt(jwt_hash).await {
-            warn!("A reset token was ended here but could not be ended in the table: {e}");
-        }
+    if let Some(jwt_hash) = reset_token
+        && let Err(e) = handler.blacklist_jwt(jwt_hash).await
+    {
+        warn!("A reset token could not be ended in the table: {e}");
     }
-    match handler.blacklist_jwts(user).await {
-        Ok(hashes) => data.jwt_blacklist.write().unwrap().extend(hashes),
-        Err(e) => warn!("A new password could not end the sessions of {user} in the table: {e}"),
+    if let Err(e) = handler.blacklist_jwts(user).await {
+        warn!("A new password could not end the sessions of {user} in the table: {e}");
     }
     if let Err(e) = handler.delete_refresh_tokens(user).await {
         warn!("A new password could not end the refresh tokens of {user}: {e}");
@@ -1180,19 +1161,6 @@ where
     }
 }
 
-fn is_disabled(groups: &HashSet<GroupDetails>) -> bool {
-    groups.iter().any(|g| is_disabled_group(&g.display_name))
-}
-
-const PASSWORD_CHANGED: &str = "session older than the password";
-
-/// #1541: a session made before its user's password was last set is refused. Both in whole
-/// seconds, so a session made in the second of the change is honoured (Addendum D).
-fn made_before(made: NaiveDateTime, password_set: NaiveDateTime) -> bool {
-    use chrono::SubsecRound;
-    made.trunc_subsecs(0) < password_set.trunc_subsecs(0)
-}
-
 /// A token's use at GraphQL, where a reset token is answered as an invalid one.
 #[instrument(skip_all, level = "debug", err(level = "debug"), ret)]
 pub(crate) async fn check_if_token_is_valid<
@@ -1239,49 +1207,35 @@ async fn checked_token<Backend: TcpBackendHandler + BackendHandler + OpaqueHandl
             token.header().algorithm
         )));
     }
-    let jwt_hash = default_hash(token_str);
-    if state.jwt_blacklist.read().unwrap().contains(&jwt_hash) {
-        logging::record_as(
-            Some(&user),
-            LogKind::AccessDenied,
-            None,
-            false,
-            Some("JWT was logged out"),
-        );
-        return Err(ErrorUnauthorized("JWT was logged out"));
-    }
-    let facts = door_read(state.get_tcp_handler().session_facts(&user)).await;
-    let refused = match &facts {
-        Ok((groups, _)) if is_disabled(groups) => Some("Account disabled"),
-        Ok((_, set)) if made_before(token.claims().iat.naive_utc(), *set) => Some(PASSWORD_CHANGED),
-        Ok(_) => None,
-        Err(DomainError::EntityNotFound(_)) => Some(USER_GONE),
-        Err(e) => Some(unread_detail(e, GROUPS_UNREADABLE)),
+    let session = SessionUse {
+        made: Some(token.claims().iat.naive_utc()),
+        token: Some(default_hash(token_str)),
     };
-    if let Some(detail) = refused {
-        logging::record_as(
-            Some(&user),
-            LogKind::AccessDenied,
-            None,
-            false,
-            Some(detail),
-        );
-        return Err(ErrorUnauthorized(detail));
-    }
+    let rights = match state.backend_handler.authorise(&user, session).await {
+        Ok((_, rights)) => rights,
+        Err(refusal) => {
+            let detail = refusal.detail();
+            logging::record_as(
+                Some(&user),
+                LogKind::AccessDenied,
+                None,
+                false,
+                Some(detail),
+            );
+            return Err(ErrorUnauthorized(detail));
+        }
+    };
     // #1516: a session's rights are its user's groups now; a reset token keeps none.
-    let groups = facts.map(|(groups, _)| groups).unwrap_or_default();
-    let names: Vec<GroupName> = match token.claims().password_reset {
-        true => token
-            .claims()
-            .groups
-            .iter()
-            .map(|s| GroupName::from(s.as_str()))
-            .collect(),
-        false => groups.into_iter().map(|g| g.display_name).collect(),
+    let validation = match token.claims().password_reset {
+        true => {
+            let claimed = token.claims().groups.iter();
+            let names: Vec<GroupName> = claimed.map(|s| GroupName::from(s.as_str())).collect();
+            state
+                .backend_handler
+                .get_permissions_from_groups(user, names.iter())
+        }
+        false => rights,
     };
-    let validation = state
-        .backend_handler
-        .get_permissions_from_groups(user, names.iter());
     if let Some(cause) = refusal_while_degraded(
         &validation.user,
         validation.permission == Permission::Admin,
@@ -1417,6 +1371,7 @@ pub(crate) mod tests {
     use super::*;
     use lldap_auth::opaque;
     use lldap_domain::types::{Attribute, User};
+    use lldap_domain_handlers::handler::{SessionFacts, SessionFactsBackendHandler, made_before};
     use lldap_domain_handlers::instant::{Timestamp, days};
     use lldap_domain_handlers::kerberos::CommitError;
     use lldap_domain_handlers::logging::{Protocol, RequestMeta, with_request};
@@ -2430,9 +2385,6 @@ pub(crate) mod tests {
 
     #[async_trait::async_trait]
     impl TcpBackendHandler for MockTestBackendHandler {
-        async fn get_jwt_blacklist(&self) -> anyhow::Result<HashSet<u64>> {
-            unimplemented!()
-        }
         async fn create_refresh_token(
             &self,
             _: &UserId,
@@ -2453,15 +2405,8 @@ pub(crate) mod tests {
         ) -> DomainResult<Option<(bool, NaiveDateTime)>> {
             Ok(Some((true, NaiveDateTime::default())))
         }
-        async fn session_facts(
-            &self,
-            user: &UserId,
-        ) -> DomainResult<(HashSet<GroupDetails>, NaiveDateTime)> {
-            let groups = self.get_user_groups(user).await?;
-            Ok((groups, NaiveDateTime::default()))
-        }
-        async fn blacklist_jwts(&self, _: &UserId) -> DomainResult<HashSet<u64>> {
-            Ok(HashSet::new())
+        async fn blacklist_jwts(&self, _: &UserId) -> DomainResult<()> {
+            Ok(())
         }
         async fn blacklist_jwt(&self, _: u64) -> DomainResult<()> {
             Ok(())
@@ -2493,7 +2438,6 @@ pub(crate) mod tests {
         web::Data::new(AppState {
             backend_handler: lldap_access_control::AccessControlledBackendHandler::new(backend),
             jwt_key: Hmac::new_from_slice(b"a test secret").unwrap(),
-            jwt_blacklist: std::sync::RwLock::new(HashSet::new()),
             server_url: url::Url::parse("http://localhost").unwrap(),
             assets_path: std::path::PathBuf::new(),
             mail_options: crate::configuration::MailOptionsBuilder::default()
@@ -2557,8 +2501,8 @@ pub(crate) mod tests {
         let _guard = EnforcementGuard::none();
         for (sealed_for, status, writes) in [("alice", 200, 1), ("bob", 401, 0)] {
             let mut mock = MockTestBackendHandler::new();
-            mock.expect_get_user_groups()
-                .returning(|_| Ok(HashSet::new()));
+            mock.expect_session_facts()
+                .returning(|_, _| Ok(SessionFacts::default()));
             mock.expect_registration_claim()
                 .withf(|_, by| by.reset && by.actor == UserId::new("alice"))
                 .times(1)
@@ -2814,7 +2758,7 @@ pub(crate) mod tests {
             let ended = (
                 LogKind::AccessDenied,
                 None,
-                Some(PASSWORD_CHANGED.to_owned()),
+                Some(SessionRefusal::PasswordChanged.detail().to_owned()),
             );
             assert_eq!(
                 (taken.0, again, failures(), binds(&handler, ANN, &new).await),
@@ -2842,7 +2786,11 @@ pub(crate) mod tests {
 
         let body = started(&state, &own, ANN, "r2ann-pass-8").await;
         let logged_out = default_hash(own.as_str());
-        state.jwt_blacklist.write().unwrap().insert(logged_out);
+        handler
+            .register_jwt(&ann, logged_out, Utc::now().naive_utc())
+            .await
+            .unwrap();
+        handler.blacklist_jwt(logged_out).await.unwrap();
         let logged_out = finished(&state, Some(&own), &body).await;
         let own = session_token(key, ANN);
         let body = started(&state, &own, ANN, "r2ann-pass-9").await;
@@ -3635,8 +3583,8 @@ pub(crate) mod tests {
                 };
                 let reads = usize::from(allow.is_some());
                 let mut mock = MockTestBackendHandler::new();
-                mock.expect_get_user_groups()
-                    .returning(|_| Ok(HashSet::new()));
+                mock.expect_session_facts()
+                    .returning(|_, _| Ok(SessionFacts::default()));
                 mock.expect_bounded_policy_entry()
                     .with(eq(UserId::new("e0http")))
                     .times(reads)
@@ -3750,8 +3698,8 @@ pub(crate) mod tests {
             for (m, (at, inside)) in instants.into_iter().enumerate() {
                 guard.pin_clock(instant(at));
                 let mut mock = MockTestBackendHandler::new();
-                mock.expect_get_user_groups()
-                    .returning(|_| Ok(HashSet::new()));
+                mock.expect_session_facts()
+                    .returning(|_, _| Ok(SessionFacts::default()));
                 mock.expect_bounded_policy_entry()
                     .with(eq(UserId::new("h2http")))
                     .times(1)
@@ -4001,6 +3949,8 @@ pub(crate) mod tests {
         let handler = sql_handler_with(&users).await;
         let state = app_state(handler.clone());
         let log = LogGuard::install_on_this_thread();
+        let _guard = EnforcementGuard::none();
+        let elsewhere = app_state(handler.clone());
         let (ann, ben) = (UserId::new("o1ann"), UserId::new("o1ben"));
         let rows = [
             ("a held token of the user", Some("HELD+o1ann"), 200, true),
@@ -4024,7 +3974,7 @@ pub(crate) mod tests {
             let (bens, _) = handler.create_refresh_token(&ben, true).await.unwrap();
             let ann_jwt = create_jwt(&handler, &state.jwt_key, &ann, HashSet::new(), false).await;
             let ben_jwt = create_jwt(&handler, &state.jwt_key, &ben, HashSet::new(), false).await;
-            let jwts = [ann_jwt, ben_jwt].map(|token| default_hash(token.unwrap().as_str()));
+            let jwts = [ann_jwt, ben_jwt].map(|token| token.unwrap().as_str().to_owned());
             let _ = log.recorder().take_events();
             let mut request = actix_web::test::TestRequest::get();
             if let Some(presented) = presented {
@@ -4044,9 +3994,10 @@ pub(crate) mod tests {
                 .await;
             let bens = handler.check_token(default_hash(bens.as_str()), &ben).await;
             let others = [anns_other.unwrap(), bens.unwrap()];
-            let stored = handler.get_jwt_blacklist().await.unwrap();
-            let in_memory = state.jwt_blacklist.read().unwrap().clone();
-            let ended = |set: &HashSet<u64>| jwts.map(|hash| set.contains(&hash));
+            let mut ended = [false; 2];
+            for (n, token) in jwts.iter().enumerate() {
+                ended[n] = check_if_token_is_valid(&elsewhere, token).await.is_err();
+            }
             let rows: Vec<_> = log
                 .recorder()
                 .take_events()
@@ -4064,15 +4015,13 @@ pub(crate) mod tests {
                     response.status().as_u16(),
                     cleared,
                     (kept.unwrap(), others),
-                    ended(&stored),
-                    ended(&in_memory),
+                    ended,
                     rows
                 ),
                 (
                     status,
                     cookies,
                     (!acts, [!acts, true]),
-                    [acts, false],
                     [acts, false],
                     Vec::from_iter(row)
                 ),
@@ -4350,8 +4299,8 @@ pub(crate) mod tests {
         let rows = [(Door::Refresh, locked), (Door::TokenUse, given_up)];
         for (n, (door, cause)) in rows.into_iter().enumerate() {
             let mut mock = MockTestBackendHandler::new();
-            mock.expect_get_user_groups()
-                .returning(|_| Ok(HashSet::new()));
+            mock.expect_session_facts()
+                .returning(|_, _| Ok(SessionFacts::default()));
             mock.expect_bounded_policy_entry()
                 .with(eq(UserId::new("k2http")))
                 .times(1)
@@ -4400,8 +4349,8 @@ pub(crate) mod tests {
         for (n, door) in [Door::Refresh, Door::TokenUse].into_iter().enumerate() {
             let unreadable = || DomainError::InternalError("not read yet".to_owned());
             let mut mock = MockTestBackendHandler::new();
-            mock.expect_get_user_groups()
-                .returning(|_| Ok(HashSet::new()));
+            mock.expect_session_facts()
+                .returning(|_, _| Ok(SessionFacts::default()));
             mock.expect_mfa_requirement()
                 .returning(move |_| Err(unreadable()));
             mock.expect_mfa_mode().returning(move |_| Err(unreadable()));
@@ -4546,6 +4495,22 @@ pub(crate) mod tests {
         );
     }
 
+    fn facts(groups: DomainResult<HashSet<GroupDetails>>) -> DomainResult<SessionFacts> {
+        groups.map(|groups| SessionFacts {
+            groups,
+            ..Default::default()
+        })
+    }
+
+    async fn ended_in_table(
+        handler: &lldap_sql_backend_handler::SqlBackendHandler,
+        user: &UserId,
+        token: &str,
+    ) -> bool {
+        let facts = handler.session_facts(user, Some(default_hash(token))).await;
+        facts.unwrap().ended
+    }
+
     fn in_group(name: &str) -> HashSet<GroupDetails> {
         let epoch = chrono::DateTime::from_timestamp(0, 0).unwrap().naive_utc();
         HashSet::from([GroupDetails {
@@ -4589,13 +4554,14 @@ pub(crate) mod tests {
             (
                 "the read failed",
                 failed,
-                refused(401, used, GROUPS_UNREADABLE),
+                refused(401, used, "groups: unreadable"),
                 (500, vec![]),
             ),
         ];
         for (n, (label, groups, at_use, at_refresh)) in rows.into_iter().enumerate() {
             let mut mock = MockTestBackendHandler::new();
-            mock.expect_get_user_groups().returning(move |_| groups());
+            mock.expect_session_facts()
+                .returning(move |_, _| facts(groups()));
             let state = app_state(mock);
             let token = session_token(&state.jwt_key, "e2gone");
             let mut got = Vec::new();
@@ -4899,6 +4865,8 @@ pub(crate) mod tests {
         let _backend = ONE_BACKEND.lock().await;
         let _guard = EnforcementGuard::none();
         let mut mock = MockTestBackendHandler::new();
+        mock.expect_session_facts()
+            .returning(|_, _| facts(Ok(in_group("lldap_admin"))));
         mock.expect_get_user_groups()
             .returning(|_| Ok(in_group("lldap_admin")));
         mock.expect_mfa_mode()
@@ -4934,12 +4902,8 @@ pub(crate) mod tests {
         let refresh = default_hash(&refresh);
         let refreshes = async || handler.check_token(refresh, &ann).await.unwrap();
         let ended = async || {
-            let stored = handler.get_jwt_blacklist().await.unwrap();
-            let in_memory = state.jwt_blacklist.read().unwrap().clone();
-            [&reset, &session].map(|token| {
-                let hash = default_hash(token.as_str());
-                (stored.contains(&hash), in_memory.contains(&hash))
-            })
+            let reset = ended_in_table(&handler, &ann, &reset).await;
+            [reset, ended_in_table(&handler, &ann, &session).await]
         };
         let by_session = started(&state, &session, ANN, "p1ann-pass-1").await;
         let refused = finished(&state, Some(&reset), &by_session).await;
@@ -4963,12 +4927,12 @@ pub(crate) mod tests {
                 starts
             ),
             (
-                (unfinishable(), ([(false, false); 2], true)),
-                (200, ([(true, true); 2], false), true),
+                (unfinishable(), ([false; 2], true)),
+                (200, ([true; 2], false), true),
                 (unauthorized.clone(), unauthorized)
             ),
             "a refused finish ends nothing; the finish that sets the password ends its reset \
-             token and every session of the user, in the tables and here, and the user's \
+             token and every session of the user in the tables, and the user's \
              refresh token; neither token then starts anything"
         );
     }
@@ -5125,8 +5089,8 @@ pub(crate) mod tests {
         let (refresh, _) = handler.create_refresh_token(&ann, true).await.unwrap();
         let body = started(&state, &own, "p3ann", "p3ann-pass-1").await;
         let taken = finished(&state, Some(&own), &body).await.0;
-        let in_memory = state.jwt_blacklist.read().unwrap().clone();
-        let ended = [&own, &other].map(|token| in_memory.contains(&default_hash(token.as_str())));
+        let own = ended_in_table(&handler, &ann, &own).await;
+        let ended = [own, ended_in_table(&handler, &ben, &other).await];
         let kept = handler
             .check_token(default_hash(&refresh), &ann)
             .await
@@ -5134,7 +5098,7 @@ pub(crate) mod tests {
         assert_eq!(
             (taken, ended, kept),
             (200, [true, false], false),
-            "the finish, the two users' access tokens ended here, p3ann's refresh token kept"
+            "the finish, the two users' access tokens ended in the table, p3ann's refresh token kept"
         );
     }
 
@@ -5162,12 +5126,12 @@ pub(crate) mod tests {
         ];
         for (label, reset, in_token, admin_now, want) in rows {
             let mut mock = MockTestBackendHandler::new();
-            mock.expect_get_user_groups().returning(move |_| {
-                Ok(if admin_now {
+            mock.expect_session_facts().returning(move |_, _| {
+                facts(Ok(if admin_now {
                     in_group("lldap_admin")
                 } else {
                     HashSet::new()
-                })
+                }))
             });
             let state = app_state(mock);
             let token = match reset {
@@ -5214,7 +5178,7 @@ pub(crate) mod tests {
             .filter(|e| !e.success && e.kind == LogKind::AccessDenied)
             .map(|e| (e.kind, e.detail))
             .collect();
-        let gone = Some(USER_GONE.to_owned());
+        let gone = Some(SessionRefusal::Gone.detail().to_owned());
         assert_eq!(
             (used, refreshed, rows),
             (Err(401), 401, vec![(LogKind::AccessDenied, gone)]),

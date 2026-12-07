@@ -1,18 +1,15 @@
 use crate::tcp_backend_handler::{ResetStart, TcpBackendHandler};
 use async_trait::async_trait;
 use chrono::{NaiveDateTime, SubsecRound};
-use lldap_domain::types::{GroupDetails, UserId};
+use lldap_domain::types::UserId;
 use lldap_domain_model::{
     error::*,
     model::{self, JwtRefreshStorageColumn, JwtStorageColumn, PasswordResetTokensColumn},
 };
 use lldap_sql_backend_handler::{ResetClaim, SqlBackendHandler};
 use sea_orm::{
-    ActiveModelTrait, ColumnTrait, EntityTrait, IntoActiveModel, ModelTrait, QueryFilter,
-    QuerySelect,
-    sea_query::{Cond, Expr},
+    ActiveModelTrait, ColumnTrait, EntityTrait, IntoActiveModel, QueryFilter, sea_query::Expr,
 };
-use std::collections::HashSet;
 use tracing::{debug, instrument};
 
 /// A refresh token's life; its row's made-at is its end less this.
@@ -32,20 +29,6 @@ fn gen_random_string(len: usize) -> String {
 
 #[async_trait]
 impl TcpBackendHandler for SqlBackendHandler {
-    #[instrument(skip_all, level = "debug")]
-    async fn get_jwt_blacklist(&self) -> anyhow::Result<HashSet<u64>> {
-        Ok(model::JwtStorage::find()
-            .select_only()
-            .column(JwtStorageColumn::JwtHash)
-            .filter(JwtStorageColumn::Blacklisted.eq(true))
-            .into_tuple::<(i64,)>()
-            .all(self.pool())
-            .await?
-            .into_iter()
-            .map(|m| m.0 as u64)
-            .collect::<HashSet<u64>>())
-    }
-
     #[instrument(skip_all, level = "debug")]
     async fn create_refresh_token(
         &self,
@@ -119,39 +102,14 @@ impl TcpBackendHandler for SqlBackendHandler {
     }
 
     #[instrument(skip_all, level = "debug")]
-    async fn session_facts(&self, user: &UserId) -> Result<(HashSet<GroupDetails>, NaiveDateTime)> {
-        let row = model::User::find_by_id(user.clone())
-            .one(self.pool())
-            .await?
-            .ok_or_else(|| DomainError::EntityNotFound(user.to_string()))?;
-        let groups = row.find_linked(model::memberships::UserToGroup);
-        let groups = groups.all(self.pool()).await?.into_iter().map(Into::into);
-        Ok((groups.collect(), row.password_modified_date))
-    }
-
-    #[instrument(skip_all, level = "debug")]
-    async fn blacklist_jwts(&self, user: &UserId) -> Result<HashSet<u64>> {
+    async fn blacklist_jwts(&self, user: &UserId) -> Result<()> {
         debug!(?user);
-        let valid_tokens = model::JwtStorage::find()
-            .select_only()
-            .column(JwtStorageColumn::JwtHash)
-            .filter(
-                Cond::all()
-                    .add(JwtStorageColumn::UserId.eq(user))
-                    .add(JwtStorageColumn::Blacklisted.eq(false)),
-            )
-            .into_tuple::<(i64,)>()
-            .all(self.pool())
-            .await?
-            .into_iter()
-            .map(|t| t.0 as u64)
-            .collect::<HashSet<u64>>();
         model::JwtStorage::update_many()
             .col_expr(JwtStorageColumn::Blacklisted, Expr::value(true))
             .filter(JwtStorageColumn::UserId.eq(user))
             .exec(self.pool())
             .await?;
-        Ok(valid_tokens)
+        Ok(())
     }
 
     #[instrument(skip_all, level = "debug")]

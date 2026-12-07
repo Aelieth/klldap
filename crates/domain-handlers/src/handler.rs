@@ -9,6 +9,7 @@ mod policy_backend_handler;
 mod posix_backend_handler;
 mod read_schema_backend_handler;
 mod schema_backend_handler;
+mod session_facts_backend_handler;
 mod system_config_backend_handler;
 mod user_backend_handler;
 mod user_lister_backend_handler;
@@ -24,6 +25,9 @@ pub use policy_backend_handler::PolicyBackendHandler;
 pub use posix_backend_handler::PosixBackendHandler;
 pub use read_schema_backend_handler::ReadSchemaBackendHandler;
 pub use schema_backend_handler::SchemaBackendHandler;
+pub use session_facts_backend_handler::{
+    SessionFacts, SessionFactsBackendHandler, SessionRefusal, SessionUse, made_before, session_rule,
+};
 pub use system_config_backend_handler::SystemConfigBackendHandler;
 pub use user_backend_handler::UserBackendHandler;
 pub use user_lister_backend_handler::UserListerBackendHandler;
@@ -193,6 +197,7 @@ pub trait BackendHandler:
     + MfaBackendHandler
     + PolicyBackendHandler
     + LockoutBackendHandler
+    + SessionFactsBackendHandler
 {
 }
 

@@ -12,11 +12,14 @@ use lldap_domain::{
         User, UserAndGroups, UserId,
     },
 };
+use lldap_domain_handlers::enforcement::door_read;
 use lldap_domain_handlers::handler::{
     BackendHandler, GroupBackendHandler, GroupListerBackendHandler, GroupRequestFilter,
     KerberosBackendHandler, LockoutBackendHandler, LogBackendHandler, MfaBackendHandler,
     PolicyBackendHandler, PosixBackendHandler, ReadSchemaBackendHandler, SchemaBackendHandler,
+    SessionFacts, SessionFactsBackendHandler, SessionRefusal, SessionUse,
     SystemConfigBackendHandler, UserBackendHandler, UserListerBackendHandler, UserRequestFilter,
+    session_rule,
 };
 use lldap_domain_handlers::policies::{OuPolicyState, Policy, PolicyId, PolicyLevel};
 use lldap_domain_model::error::Result;
@@ -310,10 +313,23 @@ impl<Handler: BackendHandler + OpaqueHandler> AccessControlledBackendHandler<Han
             },
         }
     }
+}
 
-    pub async fn get_permissions_for_user(&self, user_id: UserId) -> Result<ValidationResults> {
-        let user_groups = self.handler.get_user_groups(&user_id).await?;
-        Ok(self.get_permissions_from_groups(user_id, user_groups.iter().map(|g| &g.display_name)))
+impl<Handler> AccessControlledBackendHandler<Handler> {
+    /// The one authoriser of a session's use, at every door: its user's rights now, read at each use.
+    pub async fn authorise(
+        &self,
+        user: &UserId,
+        session: SessionUse,
+    ) -> std::result::Result<(SessionFacts, ValidationResults), SessionRefusal>
+    where
+        Handler: SessionFactsBackendHandler,
+    {
+        let read = door_read(self.handler.session_facts(user, session.token)).await;
+        let facts = session_rule(read, &session)?;
+        let names = facts.groups.iter().map(|g| &g.display_name);
+        let rights = self.get_permissions_from_groups(user.clone(), names);
+        Ok((facts, rights))
     }
 
     pub fn get_permissions_from_groups<Groups, T>(
@@ -339,7 +355,9 @@ impl<Handler: BackendHandler + OpaqueHandler> AccessControlledBackendHandler<Han
             },
         }
     }
+}
 
+impl<Handler: BackendHandler + OpaqueHandler> AccessControlledBackendHandler<Handler> {
     /// No permission check: the LDAP password path calls this only after `can_change_password`.
     pub async fn ensure_kerberos_principal_consistency(
         &self,

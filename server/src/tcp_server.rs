@@ -38,10 +38,9 @@ use lldap_keycloak::KeycloakSettings;
 use lldap_opaque_handler::OpaqueHandler;
 use serde::{Deserialize, Serialize};
 use sha2::Sha512;
-use std::collections::HashSet;
 use std::net::IpAddr;
 use std::path::PathBuf;
-use std::sync::{Arc, RwLock};
+use std::sync::Arc;
 use tracing::{info, warn};
 
 async fn log_request_scope(
@@ -213,7 +212,6 @@ struct WebOptions {
 fn app_state<Backend>(
     backend_handler: Backend,
     jwt_secret: secstr::SecUtf8,
-    jwt_blacklist: HashSet<u64>,
     options: WebOptions,
 ) -> web::Data<AppState<Backend>>
 where
@@ -230,7 +228,6 @@ where
     web::Data::new(AppState::<Backend> {
         backend_handler: AccessControlledBackendHandler::new(backend_handler),
         jwt_key: hmac::Mac::new_from_slice(jwt_secret.unsecure().as_bytes()).unwrap(),
-        jwt_blacklist: RwLock::new(jwt_blacklist),
         server_url,
         assets_path,
         mail_options,
@@ -286,7 +283,6 @@ where
 pub(crate) struct AppState<Backend> {
     pub backend_handler: AccessControlledBackendHandler<Backend>,
     pub jwt_key: Hmac<Sha512>,
-    pub jwt_blacklist: RwLock<HashSet<u64>>,
     pub server_url: url::Url,
     pub assets_path: PathBuf,
     pub mail_options: MailOptions,
@@ -339,10 +335,6 @@ where
     Backend: TcpBackendHandler + BackendHandler + LoginHandler + OpaqueHandler + Clone + 'static,
 {
     let jwt_secret = config.jwt_secret.clone().unwrap();
-    let jwt_blacklist = backend_handler
-        .get_jwt_blacklist()
-        .await
-        .context("while getting the jwt blacklist")?;
     let options = WebOptions {
         server_url: config.http_url.0.clone(),
         assets_path: config.assets_path.clone(),
@@ -366,7 +358,7 @@ where
     }
     info!("Starting the API/web server on port {}", config.http_port);
     let (host, port) = (&config.http_host, config.http_port);
-    let state = app_state(backend_handler, jwt_secret, jwt_blacklist, options);
+    let state = app_state(backend_handler, jwt_secret, options);
     crate::listen::bind(server_builder, "http", host, port, move || {
         let state = state.clone();
         HttpServiceBuilder::default()

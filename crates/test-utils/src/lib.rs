@@ -182,6 +182,10 @@ mockall::mock! {
         async fn list_admin_rights(&self) -> Result<Vec<RightsVersion>>;
         async fn save_admin_rights(&self, text: &str, expected: i64, by: &str) -> Result<Option<i64>>;
     }
+    #[async_trait]
+    impl lldap_domain_handlers::handler::SessionFactsBackendHandler for TestBackendHandler {
+        async fn session_facts(&self, user: &UserId, token: Option<u64>) -> Result<lldap_domain_handlers::handler::SessionFacts>;
+    }
 }
 
 pub fn setup_default_schema(mock: &mut MockTestBackendHandler) {

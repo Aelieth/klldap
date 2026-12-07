@@ -1,8 +1,7 @@
 use async_trait::async_trait;
 use chrono::NaiveDateTime;
-use lldap_domain::types::{GroupDetails, UserId};
+use lldap_domain::types::UserId;
 use lldap_domain_model::error::Result;
-use std::collections::HashSet;
 
 /// What a reset request did.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -17,7 +16,6 @@ pub enum ResetStart {
 
 #[async_trait]
 pub trait TcpBackendHandler: Sync {
-    async fn get_jwt_blacklist(&self) -> anyhow::Result<HashSet<u64>>;
     /// `with_code`: the sign-in verified a second factor's code (Addendum AA).
     async fn create_refresh_token(
         &self,
@@ -37,9 +35,7 @@ pub trait TcpBackendHandler: Sync {
         refresh_token_hash: u64,
         user: &UserId,
     ) -> Result<Option<(bool, NaiveDateTime)>>;
-    /// The user's groups and when their password was last set, from one read of their row.
-    async fn session_facts(&self, user: &UserId) -> Result<(HashSet<GroupDetails>, NaiveDateTime)>;
-    async fn blacklist_jwts(&self, user: &UserId) -> Result<HashSet<u64>>;
+    async fn blacklist_jwts(&self, user: &UserId) -> Result<()>;
     /// Ends one access token, in the store a logout ends each of its user's in.
     async fn blacklist_jwt(&self, jwt_hash: u64) -> Result<()>;
     async fn delete_refresh_token(&self, refresh_token_hash: u64) -> Result<()>;

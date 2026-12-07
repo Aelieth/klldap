@@ -45,10 +45,15 @@ pub struct PushSettings<'a> {
 pub fn public_address(raw: &str) -> Result<Url> {
     let url = Url::parse(raw.trim()).context("http_url is not a valid address")?;
     let host = url.host_str().unwrap_or("").trim_matches(['[', ']']);
-    let loopback = host.is_empty()
-        || host.eq_ignore_ascii_case("localhost")
-        || host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback());
-    if loopback || !matches!(url.scheme(), "http" | "https") {
+    let name = host.trim_end_matches('.');
+    let unreachable = name.is_empty()
+        || name == "localhost"
+        || name.ends_with(".localhost")
+        || host.parse::<IpAddr>().is_ok_and(|ip| {
+            let ip = ip.to_canonical();
+            ip.is_loopback() || ip.is_unspecified()
+        });
+    if unreachable || !matches!(url.scheme(), "http" | "https") {
         bail!(
             "Set http_url to the address users reach KLLDAP at before pushing to Keycloak: the web client accepts only that address, and {url} is not one"
         );
@@ -425,13 +430,10 @@ mod tests {
 
     #[test]
     fn test_a_push_sends_each_guarded_field_and_corrects_an_older_client() {
-        for raw in [
-            "http://localhost",
-            "https://127.0.0.1",
-            "https://[::1]",
-            "ftp://x.example",
-        ] {
-            assert!(public_address(raw).is_err(), "{raw}");
+        let hosts = "localhost a.localhost. 127.1 [::1] 0.0.0.0 [::] [::ffff:127.0.0.1]";
+        let raws = hosts.split(' ').map(|host| format!("https://{host}"));
+        for raw in raws.chain(["ftp://x.example".to_owned()]) {
+            assert!(public_address(&raw).is_err(), "{raw}");
         }
         let public_url = public_address("https://klldap.example.com").unwrap();
         assert!(setup_note(&public_address("http://k.example.com").unwrap()).is_some());

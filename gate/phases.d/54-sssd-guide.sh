@@ -295,9 +295,14 @@ s54_c_auth() {
     if grep -Eq "$2" "$S54_F.auth-$3"; then
         S54_WHY=ok
     else
-        S54_WHY="no '$2' ($S54_KIND.auth-$3, $S54_KIND.pam)"
+        S54_WHY="no '$2' ($S54_KIND.auth-$3, $S54_KIND.pam, $S54_KIND.sssd)"
         t docker exec "$S54_CLIENT" sh -c 'cat /etc/pam.d/s54-check /etc/pam.d/system-auth; ls /usr/lib64/security' \
             >"$S54_F.pam" 2>&1
+        # sssctl goes on to PAM when its InfoPipe lookup fails; the PAM answer's cause is in SSSD's own logs.
+        t docker exec "$S54_CLIENT" sh -c 'rpm -q sssd-common; for p in /proc/[0-9]*; do
+                c="$(cat "$p/comm" 2>/dev/null)"; case "$c" in sssd*|*_child) echo "$(stat -c %U "$p") $c" ;; esac
+            done; ls -l /var/log/sssd; tail -n 80 /var/log/sssd/sssd_pam.log; tail -n 150 /var/log/sssd/sssd_klldap.log' \
+            >"$S54_F.sssd" 2>&1
     fi
 }
 

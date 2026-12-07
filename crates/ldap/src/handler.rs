@@ -301,6 +301,7 @@ impl<Backend: BackendHandler + LoginHandler + OpaqueHandler> LdapHandler<Backend
                         self.ldap_info,
                         &self.backend_handler,
                         self.get_opaque_handler(),
+                        self.get_login_handler(),
                         password_request,
                     )
                     .await

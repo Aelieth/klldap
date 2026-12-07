@@ -45,6 +45,7 @@ mockall::mock! {
     #[async_trait]
     impl LoginHandler for TestBackendHandler {
         async fn bind(&self, request: BindRequest) -> Result<()>;
+        async fn check_password(&self, request: BindRequest) -> Result<()>;
     }
     #[async_trait]
     impl GroupListerBackendHandler for TestBackendHandler {

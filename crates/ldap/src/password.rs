@@ -60,28 +60,33 @@ pub(crate) async fn bind(
     user_id: UserId,
     password: &str,
 ) -> LdapResult<UserId> {
-    match login_handler
-        .bind(BindRequest {
-            name: user_id.clone(),
-            password: password.to_owned().into(),
-        })
+    let request = BindRequest {
+        name: user_id.clone(),
+        password: password.to_owned().into(),
+    };
+    login_handler
+        .bind(request)
         .await
-    {
-        Ok(()) => Ok(user_id),
-        Err(DomainError::KdcUnavailable(cause)) => Err(LdapError {
+        .map(|()| user_id)
+        .map_err(refused)
+}
+
+fn refused(e: DomainError) -> LdapError {
+    match e {
+        DomainError::KdcUnavailable(cause) => LdapError {
             code: LdapResultCode::Unavailable,
             message: cause,
-        }),
-        Err(DomainError::Busy(cause)) => Err(LdapError {
+        },
+        DomainError::Busy(cause) => LdapError {
             code: LdapResultCode::Busy,
             message: cause,
-        }),
-        Err(e) => {
+        },
+        e => {
             say_fault(&e);
-            Err(LdapError {
+            LdapError {
                 code: LdapResultCode::InvalidCredentials,
                 message: totp_diagnostic(&e.to_string()),
-            })
+            }
         }
     }
 }
@@ -93,7 +98,7 @@ fn say_fault(e: &DomainError) {
         DomainError::AuthenticationError(_) | DomainError::AuthenticationProtocolError(_)
     );
     if !refused {
-        warn_limited!("A bind was refused on an error of the server's own: {e}");
+        warn_limited!("A password was refused on an error of the server's own: {e}");
     }
 }
 
@@ -171,7 +176,7 @@ pub(crate) async fn change_password<Handler: BackendHandler + OpaqueHandler>(
 pub(crate) struct PasswordModify {
     user_identity: Option<String>,
     new_password: Option<Zeroizing<String>>,
-    _old_password: Option<Zeroizing<String>>,
+    current_password: Option<Zeroizing<String>>,
 }
 
 impl From<LdapPasswordModifyRequest> for PasswordModify {
@@ -179,77 +184,96 @@ impl From<LdapPasswordModifyRequest> for PasswordModify {
         Self {
             user_identity: request.user_identity,
             new_password: request.new_password.map(Zeroizing::new),
-            _old_password: request.old_password.map(Zeroizing::new),
+            current_password: request.old_password.map(Zeroizing::new),
         }
     }
 }
+
+/// false refuses an administrator's request for another user that carries a current password.
+const CHECK_FOR_ANOTHER: bool = true;
 
 pub(crate) async fn do_password_modification<Handler: BackendHandler + OpaqueHandler>(
     credentials: &ValidationResults,
     ldap_info: &LdapInfo,
     backend_handler: &AccessControlledBackendHandler<Handler>,
     opaque_handler: &impl OpaqueHandler,
+    login_handler: &impl LoginHandler,
     request: PasswordModify,
 ) -> LdapResult<Vec<LdapOp>> {
-    match (&request.user_identity, &request.new_password) {
-        (Some(user), Some(password)) => {
-            match get_user_id_from_distinguished_name(
-                &user.to_ascii_lowercase(),
-                &ldap_info.base_dn,
-                &ldap_info.base_dn_str,
-            ) {
-                Ok(uid) => {
-                    let user_is_admin = backend_handler
-                        .get_readable_handler(credentials, uid.clone())
-                        .ok_or_else(|| LdapError {
-                            code: LdapResultCode::InsufficentAccessRights,
-                            message: format!(
-                                "User `{}` cannot modify user `{}`",
-                                credentials.user.as_str(),
-                                uid.as_str()
-                            ),
-                        })?
-                        .get_user_groups(&uid)
-                        .await
-                        .map_err(|e| LdapError {
-                            code: LdapResultCode::OperationsError,
-                            message: format!(
-                                "Internal error while requesting user's groups: {e:#?}"
-                            ),
-                        })?
-                        .iter()
-                        .any(|g| g.display_name == "lldap_admin".into());
-                    if !credentials.can_change_password(&uid, user_is_admin) {
-                        Err(LdapError {
-                            code: LdapResultCode::InsufficentAccessRights,
-                            message: format!(
-                                r#"User `{}` cannot modify the password of user `{}`"#,
-                                credentials.user, uid
-                            ),
-                        })
-                    } else {
-                        let readable = backend_handler
-                            .get_readable_handler(credentials, uid.clone())
-                            .expect("Unexpected permission error");
-                        change_password(backend_handler, readable, opaque_handler, &uid, password)
-                            .await?;
-                        Ok(vec![make_extended_response(
-                            LdapResultCode::Success,
-                            "".to_string(),
-                        )])
-                    }
-                }
-                Err(e) => Err(LdapError {
-                    code: LdapResultCode::InvalidDNSyntax,
-                    message: format!("Invalid username: {e}"),
-                }),
-            }
-        }
-        _ => Err(LdapError {
+    let PasswordModify {
+        user_identity,
+        new_password,
+        current_password,
+    } = request;
+    let Some(password) = new_password else {
+        return Err(LdapError {
             code: LdapResultCode::ConstraintViolation,
-            message: "Missing either user_id or password".to_string(),
-        }),
+            message: "Missing the new password".to_string(),
+        });
+    };
+    let uid = match user_identity {
+        Some(user) => get_user_id_from_distinguished_name(
+            &user.to_ascii_lowercase(),
+            &ldap_info.base_dn,
+            &ldap_info.base_dn_str,
+        )
+        .map_err(|e| LdapError {
+            code: LdapResultCode::InvalidDNSyntax,
+            message: format!("Invalid username: {e}"),
+        })?,
+        None => credentials.user.clone(),
+    };
+    let user_is_admin = backend_handler
+        .get_readable_handler(credentials, uid.clone())
+        .ok_or_else(|| LdapError {
+            code: LdapResultCode::InsufficentAccessRights,
+            message: format!(
+                "User `{}` cannot modify user `{}`",
+                credentials.user.as_str(),
+                uid.as_str()
+            ),
+        })?
+        .get_user_groups(&uid)
+        .await
+        .map_err(|e| LdapError {
+            code: LdapResultCode::OperationsError,
+            message: format!("Internal error while requesting user's groups: {e:#?}"),
+        })?
+        .iter()
+        .any(|g| g.display_name == "lldap_admin".into());
+    if !credentials.can_change_password(&uid, user_is_admin) {
+        return Err(LdapError {
+            code: LdapResultCode::InsufficentAccessRights,
+            message: format!(
+                r#"User `{}` cannot modify the password of user `{}`"#,
+                credentials.user, uid
+            ),
+        });
     }
+    if let Some(current) = current_password {
+        if !CHECK_FOR_ANOTHER && credentials.user != uid {
+            return Err(LdapError {
+                code: LdapResultCode::UnwillingToPerform,
+                message: "A current password is taken only for one's own password".to_string(),
+            });
+        }
+        let request = BindRequest {
+            name: uid.clone(),
+            password: current,
+        };
+        login_handler
+            .check_password(request)
+            .await
+            .map_err(refused)?;
+    }
+    let readable = backend_handler
+        .get_readable_handler(credentials, uid.clone())
+        .expect("Unexpected permission error");
+    change_password(backend_handler, readable, opaque_handler, &uid, &password).await?;
+    Ok(vec![make_extended_response(
+        LdapResultCode::Success,
+        "".to_string(),
+    )])
 }
 
 #[cfg(test)]
@@ -521,7 +545,8 @@ pub mod tests {
             let mut ldap_handler = setup_bound_handler_with_group(mock, group).await;
             let request = LdapOp::ExtendedRequest(
                 LdapPasswordModifyRequest {
-                    user_identity: Some(format!("uid={target},ou=people,dc=example,dc=com")),
+                    user_identity: (target != "test")
+                        .then(|| format!("uid={target},ou=people,dc=example,dc=com")),
                     old_password: None,
                     new_password: Some("newpassword".to_string()),
                 }
@@ -610,13 +635,10 @@ pub mod tests {
                 ),
             ),
             (
-                "no user",
+                "wrong current",
                 Some("lldap_admin"),
-                request(None),
-                answer(
-                    LdapResultCode::ConstraintViolation,
-                    "Missing either user_id or password",
-                ),
+                request(Some("bob")),
+                answer(LdapResultCode::InvalidCredentials, ""),
             ),
             (
                 "not BER",
@@ -640,6 +662,13 @@ pub mod tests {
         for (label, group, request, expected) in rows {
             let mut mock = MockTestBackendHandler::new();
             setup_default_ldap_mock(&mut mock);
+            let wrong = DomainError::AuthenticationError(String::new());
+            let checked = if label == "wrong current" {
+                Err(wrong)
+            } else {
+                Ok(())
+            };
+            mock.expect_check_password().return_once(|_| checked);
             if expected == success {
                 expect_password_change(&mut mock, "bob");
             }
@@ -968,7 +997,7 @@ pub mod tests {
             ldap_handler.handle_ldap_message(request).await,
             Some(vec![make_extended_response(
                 LdapResultCode::ConstraintViolation,
-                "Missing either user_id or password".to_string(),
+                "Missing the new password".to_string(),
             )])
         );
     }

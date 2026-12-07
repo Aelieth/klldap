@@ -90,6 +90,7 @@ async fn passwords_match(
     stretched(answer.await)
 }
 
+const CURRENT_UNMATCHED: &str = "the current password did not match";
 const LOGIN_STATE_KEY_INFO: &[u8] = b"lldap-opaque-login-state-v1";
 const REGISTRATION_STATE_KEY_INFO: &[u8] = b"lldap-opaque-registration-state-v1";
 /// A finish must follow its start within two minutes.
@@ -307,15 +308,9 @@ pub(crate) fn invalid_credentials(user_id: &UserId) -> DomainError {
     DomainError::AuthenticationError(format!(r#"for user "{}""#, user_id))
 }
 
-fn unknown_user(name: &UserId) -> DomainError {
+fn unknown_user(name: &UserId, kind: LogKind) -> DomainError {
     debug!(r#"User "{}" doesn't exist or has no password"#, name);
-    logging::record_as(
-        Some(name),
-        LogKind::Bind,
-        None,
-        false,
-        Some(UNKNOWN_USER_DETAIL),
-    );
+    logging::record_as(Some(name), kind, None, false, Some(UNKNOWN_USER_DETAIL));
     invalid_credentials(name)
 }
 
@@ -420,11 +415,16 @@ impl SqlBackendHandler {
         lock: Option<&LockState>,
         door: Door,
         now: Timestamp,
+        kind: LogKind,
     ) -> DomainError {
-        let row = |detail| logging::record_as(Some(name), LogKind::Bind, None, false, Some(detail));
+        let row = |detail| logging::record_as(Some(name), kind, None, false, Some(detail));
+        let wrong = match kind {
+            LogKind::Bind => "invalid credentials",
+            _ => CURRENT_UNMATCHED,
+        };
         match unmatched {
             Unmatched::Wrong => {
-                row("invalid credentials");
+                row(wrong);
                 self.count_failure(lock, door, now).await;
                 invalid_credentials(name)
             }
@@ -434,6 +434,35 @@ impl SqlBackendHandler {
             }
             Unmatched::NotRun => DomainError::InternalError(STRETCH_FAILED.to_owned()),
         }
+    }
+
+    async fn match_password(
+        &self,
+        name: &UserId,
+        password: &str,
+        kind: LogKind,
+    ) -> Result<(Option<LockState>, Door, Timestamp)> {
+        let password_file = door_read(self.get_password_file_for_user(name.clone()));
+        let Some(password_hash) = password_file.await? else {
+            return Err(unknown_user(name, kind));
+        };
+        let (now, door) = (lock_clock(), Door::of_bind());
+        let lock = self
+            .lock_state(name)
+            .await
+            .map_err(|e| Self::lock_unreadable(name, kind, e))?;
+        if lock.as_ref().is_some_and(|lock| lock.locked(now)) {
+            self.refuse_locked(name, kind);
+            return Err(invalid_credentials(name));
+        }
+        debug!(r#"Login attempt for "{}""#, name);
+        let (gate, setup) = (self.stretch_gate, &self.opaque_setup);
+        if let Some(unmatched) = passwords_match(gate, &password_hash, password, setup, name).await
+        {
+            let refused = self.refuse_unmatched(name, unmatched, lock.as_ref(), door, now, kind);
+            return Err(refused.await);
+        }
+        Ok((lock, door, now))
     }
 
     /// The bind once its password matched.
@@ -632,7 +661,7 @@ impl LoginHandler for SqlBackendHandler {
             return Err(invalid_credentials(&name));
         }
         let Some(requirement) = self.bind_requirement(&name).await? else {
-            return Err(unknown_user(&name));
+            return Err(unknown_user(&name, LogKind::Bind));
         };
         // An enrolled user binds with password:code; the password is checked first either way.
         let (password, code) = match requirement {
@@ -642,28 +671,20 @@ impl LoginHandler for SqlBackendHandler {
             },
             _ => (password.as_str(), None),
         };
-        let password_file = door_read(self.get_password_file_for_user(name.clone()));
-        let Some(password_hash) = password_file.await? else {
-            return Err(unknown_user(&name));
-        };
-        let (now, door) = (lock_clock(), Door::of_bind());
-        let lock = self
-            .lock_state(&name)
-            .await
-            .map_err(|e| Self::lock_unreadable(&name, LogKind::Bind, e))?;
-        if lock.as_ref().is_some_and(|lock| lock.locked(now)) {
-            self.refuse_locked(&name, LogKind::Bind);
-            return Err(invalid_credentials(&name));
-        }
-        debug!(r#"Login attempt for "{}""#, &name);
-        let (gate, setup) = (self.stretch_gate, &self.opaque_setup);
-        let unmatched = passwords_match(gate, &password_hash, password, setup, &name).await;
-        if let Some(unmatched) = unmatched {
-            let refused = self.refuse_unmatched(&name, unmatched, lock.as_ref(), door, now);
-            return Err(refused.await);
-        }
+        let (lock, door, now) = self.match_password(&name, password, LogKind::Bind).await?;
         let proved = self.bind_proved(&name, requirement, code, lock.as_ref(), door, now);
         logging::proved(proved).await
+    }
+
+    async fn check_password(&self, request: BindRequest) -> Result<()> {
+        let BindRequest { name, password } = request;
+        let enrolled = self.bind_requirement(&name).await? == Some(MfaRequirement::Totp);
+        let password = match split_totp_suffix(&password) {
+            Some((password, _)) if enrolled => password,
+            _ => password.as_str(),
+        };
+        let kind = LogKind::PasswordChange;
+        self.match_password(&name, password, kind).await.map(drop)
     }
 }
 
@@ -2490,11 +2511,15 @@ mod tests {
         let disabled = insert_group(&directory, "lldap_disabled").await;
         insert_membership(&directory, disabled, "e3off").await;
         doors::policy_on(&directory, "e3lockou", &[(THRESHOLD, "2"), (DURATION, "0")]).await;
-        for wrong in ["e3lock-wrong-1", "e3lock-wrong-2"] {
-            doors::bind_as(&directory, "e3lock", wrong)
-                .await
-                .unwrap_err();
-        }
+        let wrong = |n: &str| BindRequest {
+            name: "e3lock".into(),
+            password: n.to_owned().into(),
+        };
+        directory.bind(wrong("e3lock-wrong-1")).await.unwrap_err();
+        directory
+            .check_password(wrong("e3lock-wrong-2"))
+            .await
+            .unwrap_err();
         let seed = enroll(&directory, "e3code", AT).await;
         let (code, _) = fresh_and_wrong(&seed, AT);
         let no_tables =
@@ -3409,7 +3434,8 @@ mod tests {
         q31_rows(&log, USER);
         for (label, answer, detail, error) in rows {
             let (unmatched, door, now) = (stretched(answer).unwrap(), Door::LdapBind, lock_clock());
-            let refused = h.refuse_unmatched(&user, unmatched, lock.as_ref(), door, now);
+            let kind = LogKind::Bind;
+            let refused = h.refuse_unmatched(&user, unmatched, lock.as_ref(), door, now, kind);
             let refused = said(refused.await);
             let row = detail.map(|detail| (LogKind::Bind, false, Some(detail.to_owned())));
             assert_eq!(

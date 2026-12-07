@@ -2,6 +2,7 @@
 
 - [I can't login](#i-cant-log-in)
 - [kinit fails for a user](#kinit-fails-for-a-user)
+- [Can a user be renamed?](#can-a-user-be-renamed)
 - [Migrating from SQLite](#migrating-from-sqlite)
 - How does KLLDAP compare [with LLDAP](#how-does-klldap-compare-with-lldap)? [With OpenLDAP](#how-does-klldap-compare-with-openldap)? [With FreeIPA](#how-does-klldap-compare-with-freeipa)? [With Kanidm](#how-does-klldap-compare-with-kanidm)?
 - [Does KLLDAP support vhosts?](#does-klldap-support-vhosts)
@@ -59,6 +60,15 @@ set isn't working, try the following:
 - Check the client's `krb5.conf` realm and KDC address, and that port 88 (tcp and
   udp) reaches the container. kadmin listens on loopback inside the container and
   is not published. See [kerberos.md](kerberos.md).
+
+## Can a user be renamed?
+
+No. A user's id is fixed when the user is created. The web UI and its API have
+no rename, and an LDAP ModifyDN is answered with result 53 (*unwillingToPerform*).
+
+A person who needs a new sign-in name gets a new user, and the old one is
+deleted. Their groups, their uid and gid numbers and their home directory have
+to be carried over by hand.
 
 ## Migrating from SQLite
 

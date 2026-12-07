@@ -623,8 +623,8 @@ Make these changes in the directory instead:
 - **Disable:** add the user to `lldap_disabled`. Leaving the group enables the
   principal again.
 - **Delete:** turn `kerberosSync` off for the user, or delete the user.
-- **Rename:** the principal's name is the user id, and it changes only with
-  the user.
+- **Rename:** a user cannot be renamed, so a principal's name never changes.
+  See "Can a user be renamed?" in the FAQ.
 - **A principal for a directory user:** turn `kerberosSync` on for the user,
   then set the user's password.
 

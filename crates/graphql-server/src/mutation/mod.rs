@@ -702,9 +702,8 @@ impl<Handler: FullHandler + OpaqueHandler> Mutation<Handler> {
 
     async fn export_keytab_for_keycloak(
         context: &Context<Handler>,
-        hostname: String,
     ) -> FieldResult<ExportKeytabForKeycloakResponse> {
-        kerberos::export_keytab_for_keycloak(context, hostname).await
+        kerberos::export_keytab_for_keycloak(context).await
     }
 
     /// Makes `service/host` with random keys; the answer carries its keytab, once.
@@ -1923,7 +1922,7 @@ mod tests {
     async fn test_export_keytab_goes_through_the_seam() {
         const QUERY: &str = r#"
             mutation {
-                exportKeytabForKeycloak(hostname: "kc.example.com") {
+                exportKeytabForKeycloak {
                     ok
                     path
                 }
@@ -1947,7 +1946,7 @@ mod tests {
         assert_eq!(
             guard.recorder().take_ops(),
             vec![KerberosOp::ExportKeytab {
-                hostname: "kc.example.com".into(),
+                hosts: vec!["keycloak.example.com".into()],
             }]
         );
     }
@@ -1956,8 +1955,7 @@ mod tests {
     #[serial]
     async fn test_export_keytab_is_refused_with_the_cause_while_the_realm_is_closed() {
         use lldap_test_utils::recording_kerberos::{DEGRADED_CAUSE, DegradedGuard};
-        const QUERY: &str =
-            r#"mutation { exportKeytabForKeycloak(hostname: "kc.example.com") { ok errorMsg } }"#;
+        const QUERY: &str = r#"mutation { exportKeytabForKeycloak { ok errorMsg } }"#;
         for directory_only in [false, true] {
             let _kdc = match directory_only {
                 true => DegradedGuard::install_directory_only(),

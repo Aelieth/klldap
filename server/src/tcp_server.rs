@@ -343,6 +343,7 @@ where
             config_file: config.keycloak_options.config_file.clone(),
             admin_pass: config.keycloak_options.admin_pass.clone(),
             public_url: config.http_url.0.to_string(),
+            ca_file: config.keycloak_options.ca_file.clone(),
         }),
     };
     let verbose = config.verbose;

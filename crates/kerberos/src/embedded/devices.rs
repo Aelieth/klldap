@@ -19,8 +19,6 @@ pub(super) const NOT_READY: &str = "the Kerberos realm is not ready; devices cha
      server that holds the realm, while it is ready";
 const EXISTS: &str = "a principal of that name exists";
 const NO_DEVICE: &str = "there is no principal of that name";
-const KEYCLOAK_ONLY: &str = "is the Keycloak principal: its keys change only through the \
-     Federation page's keytab export";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Step {
@@ -111,10 +109,6 @@ pub(super) fn by() -> String {
 }
 
 impl EmbeddedKerberos {
-    fn keycloak_name(&self) -> String {
-        format!("HTTP/keycloak.{}", self.domain)
-    }
-
     fn enctype_names(&self) -> Vec<String> {
         self.enctypes
             .iter()
@@ -144,10 +138,6 @@ impl EmbeddedKerberos {
             why
         };
         let (service, host) = device_parts(name, &self.realm).map_err(denied)?;
-        let local = format!("{service}/{host}");
-        if matches!(step, Step::Make | Step::Rotate) && local == self.keycloak_name() {
-            return Err(denied(format!("{local} {KEYCLOAK_ONLY}")));
-        }
         let principal = PrincipalName::new(PrincipalName::NT_SRV_HST, [service, host]);
         let (store, realm, check) = (self.store.clone(), self.realm.clone(), principal.clone());
         let found = read_store(move || {
@@ -370,6 +360,7 @@ mod tests {
     use super::super::tests::TempRealm;
     use super::*;
     use crate::rotate;
+    use crate::seam::Host;
     use krb5_kdc::{AdminFields, KDB_DISALLOW_ALL_TIX};
     use lldap_domain_handlers::logging::LogEvent;
     use lldap_test_utils::recording_log::LogGuard;
@@ -460,6 +451,43 @@ mod tests {
 
     #[tokio::test]
     #[serial]
+    async fn test_an_export_marks_its_keys_issued_only_once_the_file_holds_them() {
+        let temp = TempRealm::new();
+        let (embedded, _store) = temp.embedded();
+        let path = &temp.settings.keycloak_keytab;
+        let hosts = ["sso.example.com", "kc2.example.com"].map(str::to_owned);
+        let issued = || temp.host.device_records().unwrap();
+        let state = || {
+            let keys = std::fs::read(path).map(|b| Keytab::parse(&b).unwrap().entries.len());
+            (keys.ok(), issued())
+        };
+        let marked = |k| {
+            hosts
+                .iter()
+                .map(|h| (format!("HTTP/{h}"), Some(k)))
+                .collect()
+        };
+        embedded.export_keytab_for_keycloak(&hosts).await.unwrap();
+        let first = state();
+        std::fs::remove_file(path).unwrap();
+        std::fs::create_dir_all(path.join("in-the-way")).unwrap();
+        let failed = embedded.export_keytab_for_keycloak(&hosts).await;
+        let between = issued();
+        std::fs::remove_dir_all(path).unwrap();
+        embedded.export_keytab_for_keycloak(&hosts).await.unwrap();
+        assert_eq!(
+            (
+                first,
+                failed.is_err_and(|e| e.contains("while writing")),
+                between,
+                state()
+            ),
+            ((Some(2), marked(1)), true, marked(1), (Some(6), marked(3)))
+        );
+    }
+
+    #[tokio::test]
+    #[serial]
     async fn test_rotate_replaces_or_keeps_one_old_key() {
         let temp = TempRealm::new();
         let (embedded, store) = temp.embedded();
@@ -542,24 +570,7 @@ mod tests {
             answers.push(embedded.rotate_device(name, false).await.err());
             answers.push(embedded.delete_device(name).await.err());
         }
-        answers.push(
-            embedded
-                .create_device("HTTP", "keycloak.example.com", None)
-                .await
-                .err(),
-        );
-        answers.push(
-            embedded
-                .rotate_device("HTTP/keycloak.example.com", true)
-                .await
-                .err(),
-        );
-        let targets: Vec<&str> = refused
-            .iter()
-            .chain(&protected)
-            .chain(&["HTTP/keycloak.example.com"])
-            .copied()
-            .collect();
+        let targets: Vec<&str> = refused.iter().chain(&protected).copied().collect();
         let events = on(guard.recorder().take_events(), &targets);
         let denied = events
             .iter()

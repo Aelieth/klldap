@@ -297,7 +297,7 @@ pub trait KerberosSync: Send + Sync {
     }
     async fn delete_principal(&self, user: &UserId) -> Result<(), String>;
     async fn set_principal_enabled(&self, user: &UserId, enabled: bool) -> Result<(), String>;
-    async fn export_keytab_for_keycloak(&self, hostname: &str) -> Result<String, String>;
+    async fn export_keytab_for_keycloak(&self, hosts: &[String]) -> Result<String, String>;
     /// The realm's settings for the Kerberos page; None: no realm runs here.
     fn facts(&self) -> Option<KerberosFacts> {
         None
@@ -581,7 +581,7 @@ impl KerberosSync for NoopKerberos {
     async fn set_principal_enabled(&self, _: &UserId, _: bool) -> Result<(), String> {
         Ok(())
     }
-    async fn export_keytab_for_keycloak(&self, _: &str) -> Result<String, String> {
+    async fn export_keytab_for_keycloak(&self, _: &[String]) -> Result<String, String> {
         Err(NOT_REGISTERED.to_owned())
     }
 }
@@ -692,7 +692,7 @@ impl KerberosSync for DegradedKerberos {
     async fn set_principal_enabled(&self, _: &UserId, _: bool) -> Result<(), String> {
         Err(self.cause.clone())
     }
-    async fn export_keytab_for_keycloak(&self, _: &str) -> Result<String, String> {
+    async fn export_keytab_for_keycloak(&self, _: &[String]) -> Result<String, String> {
         Err(self.cause.clone())
     }
     async fn create_device(
@@ -1501,7 +1501,7 @@ mod tests {
         async fn set_principal_enabled(&self, _: &UserId, _: bool) -> Result<(), String> {
             unreachable!()
         }
-        async fn export_keytab_for_keycloak(&self, _: &str) -> Result<String, String> {
+        async fn export_keytab_for_keycloak(&self, _: &[String]) -> Result<String, String> {
             unreachable!()
         }
     }
@@ -1631,7 +1631,7 @@ mod tests {
             let refused = [
                 backend.delete_principal(&bob).await.err(),
                 backend.set_principal_enabled(&bob, true).await.err(),
-                backend.export_keytab_for_keycloak("kc.test").await.err(),
+                backend.export_keytab_for_keycloak(&[]).await.err(),
             ];
             let down = || Some("down".to_owned());
             assert_eq!(refused, [down(), down(), down()], "{mode:?}");
@@ -1654,7 +1654,7 @@ mod tests {
         async fn set_principal_enabled(&self, _: &UserId, _: bool) -> Result<(), String> {
             unreachable!()
         }
-        async fn export_keytab_for_keycloak(&self, _: &str) -> Result<String, String> {
+        async fn export_keytab_for_keycloak(&self, _: &[String]) -> Result<String, String> {
             unreachable!()
         }
     }

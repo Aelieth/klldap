@@ -32,7 +32,7 @@ use lldap_domain_handlers::kerberos::{kerberos_backend, realm_health};
 use lldap_domain_handlers::logging::current_request;
 use lldap_domain_handlers::warn_limited;
 use lldap_domain_model::error::DomainError;
-use lldap_keycloak::{KeycloakConfig, SUGGESTED_HOSTNAME};
+use lldap_keycloak::KeycloakConfig;
 use lldap_opaque_handler::OpaqueHandler;
 use lldap_schema::PublicSchema;
 use std::sync::Arc;
@@ -66,8 +66,7 @@ pub struct KeycloakSuggestedConfig {
     pub realm: String,
     #[graphql(name = "adminUsername")]
     pub admin_username: String,
-    #[graphql(name = "keycloakHostname")]
-    pub keycloak_hostname: String,
+    pub hosts: Vec<String>,
 }
 
 #[derive(GraphQLObject)]
@@ -76,6 +75,7 @@ pub struct KeycloakConfigResponse {
     pub realm: String,
     #[graphql(name = "adminUser")]
     pub admin_user: String,
+    pub hosts: Vec<String>,
 }
 
 #[derive(GraphQLObject, Default)]
@@ -304,7 +304,7 @@ impl<Handler: FullHandler + OpaqueHandler> Query<Handler> {
             url: cfg.url,
             realm: cfg.realm,
             admin_username: cfg.admin_user,
-            keycloak_hostname: SUGGESTED_HOSTNAME.to_owned(),
+            hosts: cfg.hosts,
         })
     }
 
@@ -326,6 +326,7 @@ impl<Handler: FullHandler + OpaqueHandler> Query<Handler> {
             url: cfg.url,
             realm: cfg.realm,
             admin_user: cfg.admin_user,
+            hosts: cfg.hosts,
         })
     }
 
@@ -1874,6 +1875,7 @@ mod tests {
             config_file: std::path::PathBuf::from("/data/keycloak_config.toml"),
             admin_pass: None,
             public_url: "https://klldap.example.com".to_string(),
+            ca_file: None,
         });
         let (value, errors) = execute(QUERY, None, &schema, &Variables::new(), &context)
             .await

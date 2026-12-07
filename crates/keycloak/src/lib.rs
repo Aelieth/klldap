@@ -4,5 +4,5 @@ pub mod config;
 pub mod description;
 
 pub use client::{KeycloakClient, validate_keycloak_url};
-pub use config::{KeycloakConfig, KeycloakSettings, SUGGESTED_HOSTNAME, admin_password};
+pub use config::{KeycloakConfig, KeycloakSettings, admin_password, checked_hosts};
 pub use description::{PushSettings, public_address};

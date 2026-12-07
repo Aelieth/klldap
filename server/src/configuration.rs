@@ -226,6 +226,8 @@ pub struct KeycloakOptions {
     pub keytab: PathBuf,
     #[builder(default)]
     pub admin_pass: Option<SecUtf8>,
+    #[builder(default)]
+    pub ca_file: Option<PathBuf>,
 }
 
 impl std::default::Default for KeycloakOptions {

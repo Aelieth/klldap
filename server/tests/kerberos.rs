@@ -98,6 +98,15 @@ fn client() -> Client {
         .expect("http client")
 }
 
+fn export_to(client: &Client, base: &str, token: &str, host: &str) -> Value {
+    let save = "mutation($h: String!) { saveKeycloakConfig(input: {url: \"http://kc.test\", \
+                realm: \"r\", adminUser: \"a\", hosts: [$h]}) { ok message } }";
+    let saved = gql(client, base, token, save, json!({"h": host}));
+    assert_eq!(saved["data"]["saveKeycloakConfig"]["ok"], true, "{saved}");
+    let export = "mutation { exportKeytabForKeycloak { ok path errorMsg } }";
+    gql(client, base, token, export, json!({}))
+}
+
 fn gql(client: &Client, base_url: &str, token: &str, query: &str, variables: Value) -> Value {
     client
         .post(format!("{base_url}/api/graphql"))
@@ -173,6 +182,7 @@ fn start_realm_seeded(
     let data_dir_s = data_dir.display().to_string();
     let admin_keytab_s = admin_keytab.display().to_string();
     let keycloak_keytab_s = keycloak_keytab.display().to_string();
+    let keycloak_target_s = realm_dir.path().join("keycloak.toml").display().to_string();
     let client_config_s = client_config.display().to_string();
     let mut env = vec![
         ("LLDAP_KERBEROS_OPTIONS__KDC_HOST", "127.0.0.1"),
@@ -189,6 +199,10 @@ fn start_realm_seeded(
             admin_keytab_s.as_str(),
         ),
         ("LLDAP_KEYCLOAK_OPTIONS__KEYTAB", keycloak_keytab_s.as_str()),
+        (
+            "LLDAP_KEYCLOAK_OPTIONS__CONFIG_FILE",
+            keycloak_target_s.as_str(),
+        ),
         (
             "LLDAP_KERBEROS_OPTIONS__CLIENT_CONFIG",
             client_config_s.as_str(),
@@ -419,13 +433,7 @@ fn kerberos_lifecycle() {
         "{gone_text}"
     );
 
-    let exported = gql(
-        &http,
-        &base,
-        &token,
-        "mutation($h: String!) { exportKeytabForKeycloak(hostname: $h) { ok path errorMsg } }",
-        json!({"h": HOST}),
-    );
+    let exported = export_to(&http, &base, &token, HOST);
     assert_eq!(
         exported["data"]["exportKeytabForKeycloak"]["ok"], true,
         "{exported}"
@@ -477,13 +485,7 @@ fn kerberos_disabled_ticket() {
         json!({"id": BOB, "password": PASS}),
     );
     assert_eq!(set["data"]["setUserPassword"]["ok"], true, "{set}");
-    let exported = gql(
-        &http,
-        &base,
-        &token,
-        "mutation($h: String!) { exportKeytabForKeycloak(hostname: $h) { ok path errorMsg } }",
-        json!({"h": SERVICE_HOST}),
-    );
+    let exported = export_to(&http, &base, &token, SERVICE_HOST);
     assert_eq!(
         exported["data"]["exportKeytabForKeycloak"]["ok"], true,
         "{exported}"
@@ -1075,13 +1077,7 @@ fn kerberos_rolls_krbtgt_when_the_first_type_changes() {
     );
     assert_eq!(set["data"]["setUserPassword"]["ok"], true, "{set}");
     let export = |token: &str| {
-        let exported = gql(
-            &http,
-            &base,
-            token,
-            "mutation($h: String!) { exportKeytabForKeycloak(hostname: $h) { ok path errorMsg } }",
-            json!({"h": HOST}),
-        );
+        let exported = export_to(&http, &base, token, HOST);
         assert_eq!(
             exported["data"]["exportKeytabForKeycloak"]["ok"], true,
             "{exported}"
@@ -1144,17 +1140,18 @@ fn kerberos_rolls_krbtgt_when_the_first_type_changes() {
     let listed = realm.krb.run("klist", &["-kte", keytab.as_str()], None);
     expect_ok(&listed, "klist -kte");
     let listed = output_text(&listed);
-    let types: Vec<&str> = listed
+    let types: Vec<(&str, &str)> = listed
         .lines()
         .filter(|line| line.contains(service.as_str()))
-        .filter_map(|line| line.rsplit('(').next())
-        .map(|etype| etype.trim().trim_end_matches(')'))
+        .filter_map(|line| Some((line.split_whitespace().next()?, line.rsplit('(').next()?)))
+        .map(|(kvno, etype)| (kvno, etype.trim().trim_end_matches(')')))
         .collect();
-    assert_eq!(
-        types,
+    let (new, old) = (
         ["aes128-cts-hmac-sha1-96", "aes256-cts-hmac-sha1-96"],
-        "{listed}"
+        "aes256-cts-hmac-sha1-96",
     );
+    let want = [("2", new[0]), ("2", new[1]), ("1", old)];
+    assert_eq!(types, want, "{listed}");
 }
 
 #[test]
@@ -1230,13 +1227,7 @@ fn kerberos_client_case_fold() {
         json!({"id": USER, "password": FIRST}),
     );
     assert_eq!(set["data"]["setUserPassword"]["ok"], true, "{set}");
-    let exported = gql(
-        &http,
-        &base,
-        &token,
-        "mutation($h: String!) { exportKeytabForKeycloak(hostname: $h) { ok path errorMsg } }",
-        json!({"h": HOST}),
-    );
+    let exported = export_to(&http, &base, &token, HOST);
     assert_eq!(
         exported["data"]["exportKeytabForKeycloak"]["ok"], true,
         "{exported}"

@@ -121,7 +121,6 @@ pub const FOLLOW_EVERY: Duration = Duration::from_secs(60);
 
 pub struct EmbeddedKerberos {
     realm: String,
-    domain: String,
     actor: String,
     store: SharedDump,
     host: Arc<dyn Host>,
@@ -241,7 +240,6 @@ impl EmbeddedKerberos {
         let host_rights = host.clone();
         let engine = Self {
             realm: settings.realm.clone(),
-            domain: settings.domain.clone(),
             actor: format!("admin/admin@{}", settings.realm),
             store,
             host,
@@ -776,37 +774,39 @@ impl KerberosSync for EmbeddedKerberos {
     async fn delete_device(&self, name: &str) -> Result<(), String> {
         self.remove_device(name).await
     }
-    async fn export_keytab_for_keycloak(&self, hostname: &str) -> Result<String, String> {
-        let host = match hostname.trim() {
-            "" | "keycloak" => format!("keycloak.{}", self.domain),
-            host => host.to_owned(),
-        };
-        validate_keytab_hostname(&host)?;
+    /// New keys commit with the old kept, and are marked issued only once the file holds them.
+    async fn export_keytab_for_keycloak(&self, hosts: &[String]) -> Result<String, String> {
+        hosts
+            .iter()
+            .try_for_each(|host| validate_keytab_hostname(host))?;
         let own = self.own();
         let (path, etypes) = (self.keycloak_keytab.clone(), self.enctypes.clone());
-        let name = PrincipalName::new(PrincipalName::NT_SRV_HST, ["HTTP", host.as_str()]);
+        let names: Vec<PrincipalName> = hosts
+            .iter()
+            .map(|host| PrincipalName::new(PrincipalName::NT_SRV_HST, ["HTTP", host.as_str()]))
+            .collect();
         logged(
             &self.writes,
             LogKind::KeytabExport,
-            &host,
+            &hosts.join(" "),
             "keycloak",
             move || {
-                let keytab = devices::in_change_rows(&own, |s| {
-                    if s.fetch_name(&name)?.is_none() {
-                        s.insert_new_randkey(&name, &own.realm, &etypes, &own.actor)?;
+                let (keytab, issued) = devices::in_change_rows(&own, |s| {
+                    let (mut keytab, mut issued) = (krb5_protocol::Keytab::default(), Vec::new());
+                    for name in &names {
+                        if s.fetch_name(name)?.is_none() {
+                            s.insert_new_randkey(name, &own.realm, &etypes, &own.actor)?;
+                        } else {
+                            s.chrand_etypes_keepold_in(name, &own.realm, &etypes, 1, &own.actor)?;
+                        }
+                        let one = s.export_keytab_local(name)?;
+                        let kvno = one.entries.iter().map(|e| e.kvno).max().unwrap_or(0);
+                        issued.push((name.components_joined_lossy(), kvno));
+                        keytab.entries.extend(one.entries);
                     }
-                    s.chrand_etypes_keepold_in(&name, &own.realm, &etypes, 0, &own.actor)?;
-                    let keytab = s.export_keytab_local(&name)?;
-                    let change = DeviceChange::Issued {
-                        kvno: keytab.entries.iter().map(|e| e.kvno).max().unwrap_or(0),
-                        by: devices::by(),
-                        at: lldap_domain_handlers::instant::Timestamp::now(),
-                        purpose: Some(KEYCLOAK_PURPOSE.to_owned()),
-                    };
-                    let name = name.components_joined_lossy();
-                    Ok((keytab, vec![HostRow::Device { name, change }]))
+                    Ok(((keytab, issued), Vec::new()))
                 })
-                .map_err(|e| anyhow!("while rotating the Keycloak service key: {e}"))?;
+                .map_err(|e| anyhow!("while rotating the Keycloak service keys: {e}"))?;
                 if let Some(dir) = path.parent() {
                     std::fs::create_dir_all(dir)
                         .with_context(|| format!("while creating {}", dir.display()))?;
@@ -814,6 +814,25 @@ impl KerberosSync for EmbeddedKerberos {
                 keytab
                     .write_file(&path)
                     .with_context(|| format!("while writing {}", path.display()))?;
+                let (by, at) = (
+                    devices::by(),
+                    lldap_domain_handlers::instant::Timestamp::now(),
+                );
+                devices::in_change_rows(&own, |_| {
+                    let purpose = Some(KEYCLOAK_PURPOSE.to_owned());
+                    let rows = issued.into_iter().map(|(name, kvno)| {
+                        let (by, purpose) = (by.clone(), purpose.clone());
+                        let change = DeviceChange::Issued {
+                            kvno,
+                            by,
+                            at,
+                            purpose,
+                        };
+                        HostRow::Device { name, change }
+                    });
+                    Ok(((), rows.collect()))
+                })
+                .map_err(|e| anyhow!("the keytab is written, but not marked as issued: {e}"))?;
                 Ok(path.display().to_string())
             },
         )
@@ -2601,7 +2620,10 @@ pub(crate) mod tests {
                     embedded.reconcile(vec![carol.clone()]).await.unwrap();
                 }
                 "keytab" => {
-                    embedded.export_keytab_for_keycloak("").await.unwrap();
+                    embedded
+                        .export_keytab_for_keycloak(&["kc.example.com".to_owned()])
+                        .await
+                        .unwrap();
                 }
                 "start pass" => {
                     let users = vec![(bob(), true), (carol.clone(), true)];

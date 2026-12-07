@@ -1032,14 +1032,47 @@ configurations.
 
 ## Keycloak
 
-The Federation tab's **Export keytab** creates `HTTP/<hostname>@REALM` with a
-fresh random key and writes `keycloak_options.keytab` (default
-`keytab/keycloak-http.keytab`, the types in `supported_enctypes`).
-The principal is listed on the Kerberos page's Devices tab, marked as Keycloak's; its keys
-change only through this export ([Devices](#devices)).
-Mount that directory read-only into Keycloak; **Push To Keycloak** creates a
-realm with KLLDAP as an LDAP + Kerberos user-federation provider. See
+The Federation tab's **Host Names** are the names browsers reach Keycloak at. They are saved
+with the tab's other settings; a file saved before 0.8.5 has none, and reads as
+`keycloak.<domain>`.
+
+**Export keytab** writes one keytab for every saved host: `HTTP/<host>@REALM` for each, made
+when missing, in `keycloak_options.keytab` (default `keytab/keycloak-http.keytab`, the types in
+`supported_enctypes`). It goes in three steps:
+1. Each principal gets a new key, and keeps the ones it had.
+2. The file is written under a temporary name and moved into place. It holds the old keys and
+   the new, so the tickets browsers hold now still work.
+3. Only then are the new keys marked as issued.
+
+If the file cannot be written, Keycloak's present file and its keys keep working, and the next
+export goes again. The hourly cleanup drops the older keys once the newest is marked issued and
+`ticket_lifetime` plus `renew_lifetime` have passed, as for a device's routine change. The principals are listed on the Kerberos page's Devices tab, marked
+as Keycloak's; their keys change only through this export ([Devices](#devices)).
+
+Mount that directory read-only into Keycloak; **Push To Keycloak** creates a realm with KLLDAP
+as an LDAP + Kerberos user-federation provider, with the host's principal as its Kerberos
+principal. See
 [the SSSD guide, section 7](SSSD_LDAP_Kerberos_Setup_Guide.md#7-keycloak-integration--spnego-sso).
+
+**Keycloak's certificate.** KLLDAP reaches Keycloak at the tab's URL. Over `https` it trusts
+both the bundled roots (Mozilla's) and the system's certificate store. For a certificate
+authority kept elsewhere, set `keycloak_options.ca_file` (`LLDAP_KEYCLOAK_OPTIONS__CA_FILE`) to a
+PEM file of its certificates. **Test Settings** answers with the whole cause, down to the
+certificate's own error.
+
+**To check that SPNEGO works,** ask Keycloak's sign-in page for the account console, once with
+a ticket and once without (`<host>` and `<realm>` are yours; the challenge is RFC 7636's
+example):
+
+```sh
+kinit alice
+curl --negotiate -u : -s -o /dev/null -w '%{http_code}\n' \
+  'https://<host>/realms/<realm>/protocol/openid-connect/auth?client_id=account-console&response_type=code&scope=openid&code_challenge_method=S256&code_challenge=E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM&redirect_uri=https://<host>/realms/<realm>/account/'
+kdestroy
+```
+
+With the ticket the answer is `302`, a redirect that carries a code; without it, `401`, the
+sign-in form. The account page itself answers `200` either way, so it proves nothing.
 
 ## Configuration
 

@@ -1,6 +1,6 @@
 use super::Success;
 use crate::api::{Context, FullHandler, field_error_callback};
-use crate::query::kerberos::{is_keycloak, keycloak_name, row_name};
+use crate::query::kerberos::{is_keycloak, keycloak_names, row_name, saved_target};
 use juniper::FieldResult;
 use lldap_domain_handlers::handler::KerberosBackendHandler;
 use lldap_domain_handlers::kerberos::{IssuedKeytab, KERBEROS_DISABLED, kerberos_backend};
@@ -20,17 +20,20 @@ pub(super) struct ExportKeytabForKeycloakResponse {
 
 pub(super) async fn export_keytab_for_keycloak<Handler: FullHandler + OpaqueHandler>(
     context: &Context<Handler>,
-    hostname: String,
 ) -> FieldResult<ExportKeytabForKeycloakResponse> {
     let span = debug_span!("[GraphQL mutation] export_keytab_for_keycloak");
-    span.in_scope(|| debug!(?hostname));
     context
         .get_admin_handler()
         .ok_or_else(field_error_callback(&span, "Unauthorized keytab export"))?;
-    match kerberos_backend()
-        .export_keytab_for_keycloak(&hostname)
-        .await
-    {
+    let exported = match saved_target(context) {
+        Ok(target) => {
+            kerberos_backend()
+                .export_keytab_for_keycloak(&target.hosts)
+                .await
+        }
+        Err(e) => Err(format!("{e:#}")),
+    };
+    match exported {
         Ok(path) => Ok(ExportKeytabForKeycloakResponse {
             ok: true,
             path,
@@ -85,6 +88,13 @@ fn confirms(typed: &str, name: &str, realm: &str) -> bool {
     local(typed.trim()) == local(name)
 }
 
+fn keycloak_only(name: &str, step: &str) -> juniper::FieldError {
+    let why = format!("{name} {KEYCLOAK_ONLY}");
+    let detail = format!("device {step}: {why}");
+    record_outcome(LogKind::AccessDenied, Some(name), false, Some(&detail));
+    why.into()
+}
+
 fn kerberos_enabled() -> FieldResult<()> {
     match kerberos_backend().enabled() {
         true => Ok(()),
@@ -105,6 +115,10 @@ pub(super) async fn create_kerberos_device<Handler: FullHandler + OpaqueHandler>
         .ok_or_else(field_error_callback(&span, "Unauthorized device change"))?;
     kerberos_enabled()?;
     let note = bounded_note(note)?;
+    let name = format!("{service}/{host}");
+    if keycloak_names(context).contains(&name) {
+        return Err(keycloak_only(&name, "create"));
+    }
     let keytab = kerberos_backend()
         .create_device(&service, &host, note.as_deref())
         .instrument(span)
@@ -124,17 +138,10 @@ pub(super) async fn rotate_kerberos_device_keys<Handler: FullHandler + OpaqueHan
         .get_admin_handler()
         .ok_or_else(field_error_callback(&span, "Unauthorized device change"))?;
     kerberos_enabled()?;
-    let keycloak = keycloak_name(context);
+    let keycloak = keycloak_names(context);
     let row = handler.get_kerberos_principal(&name).await?;
-    if name == keycloak || row.is_some_and(|row| is_keycloak(&row, &keycloak)) {
-        let why = format!("{name} {KEYCLOAK_ONLY}");
-        record_outcome(
-            LogKind::AccessDenied,
-            Some(&name),
-            false,
-            Some(&format!("device rotate: {why}")),
-        );
-        return Err(why.into());
+    if keycloak.contains(&name) || row.is_some_and(|row| is_keycloak(&row, &keycloak)) {
+        return Err(keycloak_only(&name, "rotate"));
     }
     let keytab = kerberos_backend()
         .rotate_device(&name, keep_old)
@@ -277,7 +284,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_the_keycloak_principal_is_refused_a_rotate_by_its_record_and_its_fixed_name() {
+    async fn test_the_keycloak_principal_is_refused_a_make_or_rotate_by_its_record_or_the_target() {
         let _backend = RecordingGuard::install();
         let listing = |name: &str, purpose: Option<&str>| PrincipalListing {
             name: name.to_owned(),
@@ -319,9 +326,12 @@ mod tests {
             let refused = errors(&rotate(name), &context).await;
             got.push(refused.iter().any(|e| e.contains(KEYCLOAK_ONLY)));
         }
+        let make = r#"mutation { createKerberosDevice(service: "HTTP", host: "keycloak.example.com") { kvno } }"#;
+        let made = errors(make, &context).await;
+        got.push(made.iter().any(|e| e.contains(KEYCLOAK_ONLY)));
         assert_eq!(
             got,
-            [true, true, true, true, false],
+            [true, true, true, true, false, true],
             "by its record, with or without @REALM, and by the fixed name; another device is let through"
         );
     }

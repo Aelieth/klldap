@@ -59,6 +59,7 @@ pub struct KeycloakSettings {
     realm: String,
     admin_username: String,
     admin_password: String,
+    hosts: String,
     suggested_url: String,
     suggested_realm: String,
     suggested_admin_username: String,
@@ -84,6 +85,7 @@ pub enum Msg {
     UpdateRealm(String),
     UpdateAdminUsername(String),
     UpdateAdminPassword(String),
+    UpdateHosts(String),
     UpdateNewRealmName(String),
     UpdateLldapUrl(String),
     UpdateSyncUsername(String),
@@ -148,6 +150,12 @@ impl CommonComponent<KeycloakSettings> for KeycloakSettings {
                         url: self.keycloak_url.clone(),
                         realm: self.realm.clone(),
                         admin_user: self.admin_username.clone(),
+                        hosts: self
+                            .hosts
+                            .split(|c: char| c.is_whitespace() || c == ',')
+                            .filter(|host| !host.is_empty())
+                            .map(str::to_owned)
+                            .collect(),
                     },
                 };
                 self.common.call_graphql::<SaveKeycloakConfig, _>(
@@ -179,6 +187,11 @@ impl CommonComponent<KeycloakSettings> for KeycloakSettings {
                 self.admin_password = s;
                 Ok(true)
             }
+            Msg::UpdateHosts(s) => {
+                self.hosts = s;
+                self.loaded_from_toml = true;
+                Ok(true)
+            }
             Msg::UpdateNewRealmName(s) => {
                 self.new_realm_name = s;
                 Ok(true)
@@ -208,9 +221,7 @@ impl CommonComponent<KeycloakSettings> for KeycloakSettings {
                 Ok(true)
             }
             Msg::ExportKeytab => {
-                let variables = export_keytab_for_keycloak::Variables {
-                    hostname: "keycloak".to_string(),
-                };
+                let variables = export_keytab_for_keycloak::Variables {};
                 self.common.call_graphql::<ExportKeytabForKeycloak, _>(
                     ctx,
                     variables,
@@ -258,6 +269,7 @@ impl CommonComponent<KeycloakSettings> for KeycloakSettings {
                     self.keycloak_url = cfg.url;
                     self.realm = cfg.realm;
                     self.admin_username = cfg.admin_user;
+                    self.hosts = cfg.hosts.join(" ");
                     self.loaded_from_toml = true;
                 }
                 Ok(true)
@@ -350,6 +362,7 @@ impl Component for KeycloakSettings {
             realm: "".to_string(),
             admin_username: "admin".to_string(),
             admin_password: "".to_string(),
+            hosts: "".to_string(),
             suggested_url: "".to_string(),
             suggested_realm: "".to_string(),
             suggested_admin_username: "".to_string(),
@@ -395,6 +408,9 @@ impl Component for KeycloakSettings {
         let on_admin_password = ctx
             .link()
             .callback(|e: InputEvent| Msg::UpdateAdminPassword(input_value(&e)));
+        let on_hosts = ctx
+            .link()
+            .callback(|e: InputEvent| Msg::UpdateHosts(input_value(&e)));
 
         let on_new_realm_name = ctx
             .link()
@@ -449,6 +465,11 @@ impl Component for KeycloakSettings {
                                     <div class="d-flex align-items-center mb-3">
                                         <label class="form-label me-3" style="min-width: 140px;">{ "Admin Password" }</label>
                                         <input type="password" class="form-control flex-grow-1" value={self.admin_password.clone()} oninput={on_admin_password} placeholder="LLDAP_KEYCLOAK_OPTIONS__ADMIN_PASS" />
+                                    </div>
+
+                                    <div class="d-flex align-items-center mb-3">
+                                        <label class="form-label me-3" style="min-width: 140px;">{ "Host Names" }</label>
+                                        <input type="text" class="form-control flex-grow-1" value={self.hosts.clone()} oninput={on_hosts} placeholder="sso.example.com kc2.example.com" title="Keycloak's host names; Export keytab makes HTTP/<name> for each saved one" />
                                     </div>
 
                                     <div class="text-end">

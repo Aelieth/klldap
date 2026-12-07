@@ -3,10 +3,11 @@ use chrono::{DateTime, NaiveDateTime, Utc};
 use juniper::{FieldResult, GraphQLEnum, GraphQLObject};
 use lldap_domain_handlers::handler::KerberosBackendHandler;
 use lldap_domain_handlers::kerberos::{
-    KEYCLOAK_PURPOSE, PrincipalClass, PrincipalListing, device_parts, domain_from_base_dn,
-    kerberos_backend, principal_class, realm_health,
+    KEYCLOAK_PURPOSE, PrincipalClass, PrincipalListing, device_parts, kerberos_backend,
+    principal_class, realm_health,
 };
-use tracing::{Instrument, debug_span};
+use lldap_keycloak::KeycloakConfig;
+use tracing::{Instrument, debug_span, warn};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, GraphQLEnum)]
 #[graphql(name = "PrincipalClass")]
@@ -94,24 +95,36 @@ pub(crate) fn row_name(name: &str) -> String {
     name.strip_suffix(&suffix).unwrap_or(name).to_owned()
 }
 
-/// The name the Federation page's export makes for its fixed host, as the realm computes it.
-pub(crate) fn keycloak_name<Handler: FullHandler>(context: &Context<Handler>) -> String {
-    format!(
-        "HTTP/keycloak.{}",
-        domain_from_base_dn(&context.keycloak.base_dn)
-    )
+pub(crate) fn saved_target<Handler: FullHandler>(
+    context: &Context<Handler>,
+) -> anyhow::Result<KeycloakConfig> {
+    let k = &context.keycloak;
+    KeycloakConfig::load(&k.base_dn, kerberos_backend().realm(), &k.config_file)
 }
 
-pub(crate) fn is_keycloak(row: &PrincipalListing, keycloak: &str) -> bool {
+/// An unreadable target names the suggested host.
+pub(crate) fn keycloak_names<Handler: FullHandler>(context: &Context<Handler>) -> Vec<String> {
+    let target = saved_target(context).unwrap_or_else(|e| {
+        warn!("The Keycloak target was not read, so the suggested host names Keycloak: {e:#}");
+        KeycloakConfig::suggested(&context.keycloak.base_dn, kerberos_backend().realm())
+    });
+    target
+        .hosts
+        .iter()
+        .map(|host| format!("HTTP/{host}"))
+        .collect()
+}
+
+pub(crate) fn is_keycloak(row: &PrincipalListing, keycloak: &[String]) -> bool {
     let recorded = row
         .device
         .as_ref()
         .and_then(|d| d.purpose.as_deref())
         .is_some_and(|p| p == KEYCLOAK_PURPOSE);
-    recorded || row.name == keycloak
+    recorded || keycloak.contains(&row.name)
 }
 
-fn principal(row: PrincipalListing, realm: &str, keycloak: &str) -> KerberosPrincipal {
+fn principal(row: PrincipalListing, realm: &str, keycloak: &[String]) -> KerberosPrincipal {
     let class = principal_class(
         &row.name,
         realm,
@@ -156,7 +169,7 @@ pub(super) async fn kerberos_principals<Handler: FullHandler>(
         ))?;
     let (realm, keycloak) = (
         kerberos_backend().realm().to_owned(),
-        keycloak_name(context),
+        keycloak_names(context),
     );
     let rows = handler.list_kerberos_principals().instrument(span).await?;
     Ok(rows
@@ -179,7 +192,7 @@ pub(super) async fn kerberos_device<Handler: FullHandler>(
         ))?;
     let (realm, keycloak) = (
         kerberos_backend().realm().to_owned(),
-        keycloak_name(context),
+        keycloak_names(context),
     );
     let row = handler
         .get_kerberos_principal(&row_name(&name))

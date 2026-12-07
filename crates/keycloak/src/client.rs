@@ -1,9 +1,10 @@
 use anyhow::{Context, Result, anyhow, bail};
-use reqwest::Client as HttpClient;
+use reqwest::{Certificate, Client as HttpClient};
 use serde_json::Value;
+use std::path::Path;
 use tracing::info;
 
-use crate::config::{KeycloakConfig, admin_password};
+use crate::config::{KeycloakConfig, KeycloakSettings, admin_password};
 use crate::description::{
     CLIENT_FIELDS, Description, PROVIDER_FIELDS, PROVIDER_NAME, PushSettings, REALM_FIELDS,
     WEB_CLIENT_ID, corrected, differences, setup_note,
@@ -31,6 +32,24 @@ pub fn validate_keycloak_url(raw: &str) -> Result<()> {
     }
 }
 
+fn http_client(ca_file: Option<&Path>) -> Result<HttpClient> {
+    let mut builder = HttpClient::builder();
+    if let Some(path) = ca_file {
+        let pem = std::fs::read(path)
+            .with_context(|| format!("while reading the CA file {}", path.display()))?;
+        let roots = Certificate::from_pem_bundle(&pem).unwrap_or_default();
+        if roots.is_empty() {
+            bail!("the CA file {} holds no PEM certificate", path.display());
+        }
+        for root in roots {
+            builder = builder.add_root_certificate(root);
+        }
+    }
+    builder
+        .build()
+        .context("while building the Keycloak client")
+}
+
 const LEFT_AS_IS: &str = "The web client lldap-web, made by an earlier push, is left as is: \
 KLLDAP does not use it, so delete it in Keycloak unless an application of yours does.";
 
@@ -49,35 +68,29 @@ pub struct KeycloakClient {
 }
 
 impl KeycloakClient {
-    pub fn new(config: KeycloakConfig, admin_pass: String) -> Self {
-        Self {
-            config,
-            admin_pass,
-            http_client: HttpClient::new(),
-        }
-    }
-
     pub fn from_test_input(
         url: String,
         realm: String,
         admin_user: String,
         admin_pass: String,
-        configured_pass: Option<&str>,
+        settings: &KeycloakSettings,
     ) -> Result<Self> {
         validate_keycloak_url(&url)?;
         let pass = if admin_pass.trim().is_empty() {
-            admin_password(configured_pass)?
+            admin_password(settings.admin_pass_str())?
         } else {
             admin_pass
         };
+        let hosts = Vec::new();
         Ok(Self {
             config: KeycloakConfig {
                 url,
                 realm,
                 admin_user,
+                hosts,
             },
             admin_pass: pass,
-            http_client: HttpClient::new(),
+            http_client: http_client(settings.ca_file.as_deref())?,
         })
     }
 

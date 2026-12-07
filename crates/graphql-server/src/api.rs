@@ -62,6 +62,7 @@ impl<Handler: FullHandler> Context<Handler> {
                 config_file: std::path::PathBuf::from("/data/keycloak_config.toml"),
                 admin_pass: None,
                 public_url: "https://klldap.example.com".to_string(),
+                ca_file: None,
             }),
         }
     }

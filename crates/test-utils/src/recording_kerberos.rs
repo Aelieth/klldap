@@ -29,7 +29,7 @@ pub enum KerberosOp {
         enabled: bool,
     },
     ExportKeytab {
-        hostname: String,
+        hosts: Vec<String>,
     },
 }
 
@@ -171,12 +171,12 @@ impl KerberosSync for RecordingKerberos {
         });
         Ok(())
     }
-    async fn export_keytab_for_keycloak(&self, hostname: &str) -> Result<String, String> {
+    async fn export_keytab_for_keycloak(&self, hosts: &[String]) -> Result<String, String> {
         self.ops
             .lock()
             .expect("ops")
             .push(KerberosOp::ExportKeytab {
-                hostname: hostname.to_owned(),
+                hosts: hosts.to_vec(),
             });
         Ok("/tmp/recording.keytab".into())
     }
@@ -250,7 +250,7 @@ impl KerberosSync for NotReadyKerberos {
     async fn set_principal_enabled(&self, _: &UserId, _: bool) -> Result<(), String> {
         Err("KDC not ready".to_owned())
     }
-    async fn export_keytab_for_keycloak(&self, _: &str) -> Result<String, String> {
+    async fn export_keytab_for_keycloak(&self, _: &[String]) -> Result<String, String> {
         Err("KDC not ready".to_owned())
     }
 }

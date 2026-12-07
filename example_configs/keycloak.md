@@ -33,9 +33,16 @@ Test the connection and authentication, it should work.
 In the "Advanced Settings", you can "Query Supported Extensions", or just
 enable the "LDAPv3 Password Modify Extended Operation".
 
-Turn "Pagination" off.
+Leave "Pagination" on: KLLDAP answers LDAP's paged-results control, and KLLDAP's
+Push To Keycloak leaves it on.
 
 Save the provider.
+
+## Keep a record of sign-ins
+
+Keycloak stores no login events until they are turned on: "Realm settings", the
+"Events" tab, "User events settings", then "Save events". KLLDAP's Push To Keycloak
+leaves them off.
 
 ## Configure group mapping
 

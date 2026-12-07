@@ -1,7 +1,8 @@
 use crate::api::{Context, FullHandler, field_error_callback};
+use crate::query::kerberos::saved_target;
 use juniper::FieldResult;
 use lldap_domain_handlers::logging::{self, LogKind};
-use lldap_keycloak::{KeycloakClient, KeycloakConfig, PushSettings, public_address};
+use lldap_keycloak::{KeycloakClient, KeycloakConfig, PushSettings, checked_hosts, public_address};
 use lldap_opaque_handler::OpaqueHandler;
 use tracing::debug_span;
 
@@ -24,6 +25,7 @@ pub(super) struct SaveKeycloakConfigInput {
     url: String,
     realm: String,
     admin_user: String,
+    hosts: Vec<String>,
 }
 
 #[derive(juniper::GraphQLObject)]
@@ -70,8 +72,9 @@ pub(super) async fn test_keycloak_connection<Handler: FullHandler + OpaqueHandle
         input.realm,
         input.admin_user,
         input.admin_pass,
-        context.keycloak.admin_pass_str(),
-    )?;
+        &context.keycloak,
+    )
+    .map_err(|e| format!("{e:#}"))?;
     let result = client.test_connection().await;
     logging::record_outcome(
         LogKind::KeycloakChange,
@@ -83,7 +86,7 @@ pub(super) async fn test_keycloak_connection<Handler: FullHandler + OpaqueHandle
         Ok(message) => Ok(TestKeycloakConnectionResponse { ok: true, message }),
         Err(e) => Ok(TestKeycloakConnectionResponse {
             ok: false,
-            message: format!("❌ {e}"),
+            message: format!("❌ {e:#}"),
         }),
     }
 }
@@ -100,10 +103,12 @@ pub(super) async fn save_keycloak_config<Handler: FullHandler + OpaqueHandler>(
             "Unauthorized Keycloak config change",
         ))?;
     lldap_keycloak::validate_keycloak_url(&input.url)?;
+    let hosts = checked_hosts(&input.hosts).map_err(|e| format!("{e:#}"))?;
     let config = KeycloakConfig {
         url: input.url,
         realm: input.realm,
         admin_user: input.admin_user,
+        hosts,
     };
     let result = config.save(&context.keycloak.config_file);
     logging::record_outcome(
@@ -122,7 +127,7 @@ pub(super) async fn save_keycloak_config<Handler: FullHandler + OpaqueHandler>(
         }),
         Err(e) => Ok(SaveKeycloakConfigResponse {
             ok: false,
-            message: format!("❌ Failed to save config: {e}"),
+            message: format!("❌ Failed to save config: {e:#}"),
         }),
     }
 }
@@ -144,11 +149,13 @@ pub(super) async fn push_realm_to_keycloak<Handler: FullHandler + OpaqueHandler>
         input.realm,
         input.admin_user,
         input.admin_pass,
-        context.keycloak.admin_pass_str(),
-    )?;
+        &context.keycloak,
+    )
+    .map_err(|e| format!("{e:#}"))?;
     let dry_run = input.dry_run.unwrap_or(false);
     let result = async {
         let public_url = public_address(&context.keycloak.public_url)?;
+        let target = saved_target(context)?;
         let settings = PushSettings {
             base_dn: &context.keycloak.base_dn,
             ldap_url: &input.lldap_url,
@@ -158,6 +165,7 @@ pub(super) async fn push_realm_to_keycloak<Handler: FullHandler + OpaqueHandler>
             enable_hsts: input.enable_hsts,
             enable_brute_force: input.enable_brute_force,
             web_client: input.web_client.unwrap_or(false),
+            hosts: &target.hosts,
         };
         client.setup_realm(&settings, dry_run).await
     }
@@ -170,6 +178,6 @@ pub(super) async fn push_realm_to_keycloak<Handler: FullHandler + OpaqueHandler>
     );
     Ok(PushRealmResponse {
         ok: true,
-        message: result?,
+        message: result.map_err(|e| format!("{e:#}"))?,
     })
 }

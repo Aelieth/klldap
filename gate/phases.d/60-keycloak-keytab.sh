@@ -3,10 +3,10 @@
 # the HTTP service principal and modern enctypes.
 
 D="$(phase_dir)"
-KC_HOST="keycloak.gate.test"
+KC_HOST="keycloak.gate.test" # the suggested target's one host: the gate saves none
 
-if graphql 'mutation($h: String!) { exportKeytabForKeycloak(hostname: $h) { ok path errorMsg } }' \
-    '{"h": "'"$KC_HOST"'"}' >"$D/export.json" 2>"$D/export.err"; then
+if graphql 'mutation { exportKeytabForKeycloak { ok path errorMsg } }' \
+    >"$D/export.json" 2>"$D/export.err"; then
     ok="$(json_get exportKeytabForKeycloak.ok <"$D/export.json")"
     path="$(json_get exportKeytabForKeycloak.path <"$D/export.json")"
     if [ "$ok" = "True" ] || [ "$ok" = "true" ]; then

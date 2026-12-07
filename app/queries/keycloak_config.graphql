@@ -3,5 +3,6 @@ query KeycloakConfig {
     url
     realm
     adminUser
+    hosts
   }
 }

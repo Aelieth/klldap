@@ -21,6 +21,7 @@ pub const PROVIDER_FIELDS: &[&str] = &[
     "/config/editMode",
     "/config/customUserSearchFilter",
     "/config/useKerberosForPasswordAuthentication",
+    "/config/serverPrincipal",
 ];
 pub const CLIENT_FIELDS: &[&str] = &[
     "/publicClient",
@@ -41,6 +42,15 @@ pub struct PushSettings<'a> {
     pub enable_hsts: bool,
     pub enable_brute_force: bool,
     pub web_client: bool,
+    pub hosts: &'a [String],
+}
+
+/// Several hosts: `*`, which the JDK's Krb5LoginModule acceptor takes as any keytab principal.
+fn server_principal(hosts: &[String], realm: &str) -> String {
+    match hosts {
+        [host] => format!("HTTP/{host}@{}", realm.to_uppercase()),
+        _ => "*".to_owned(),
+    }
 }
 
 pub fn public_address(raw: &str) -> Result<Url> {
@@ -227,7 +237,7 @@ fn provider_document(realm: &str, settings: &PushSettings) -> Value {
             "pagination": ["true"],
             "allowKerberosAuthentication": ["true"],
             "kerberosRealm": [realm.to_uppercase()],
-            "serverPrincipal": [format!("HTTP/keycloak.{realm}@{}", realm.to_uppercase())],
+            "serverPrincipal": [server_principal(settings.hosts, realm)],
             "keyTab": ["/keytab/keycloak-http.keytab"],
             "krbPrincipalAttribute": ["krbPrincipalName"],
             "useKerberosForPasswordAuthentication": ["false"],
@@ -450,6 +460,7 @@ mod tests {
             enable_hsts: true,
             enable_brute_force: true,
             web_client: true,
+            hosts: &["sso.example.com".to_owned()],
         };
         let d = Description::new("example", &settings);
         let off = PushSettings {
@@ -465,7 +476,8 @@ mod tests {
         let provider = json!({"config": {"connectionUrl": ["ldap://klldap.example.com:3890"],
             "bindDn": ["uid=keycloak,ou=people,dc=example,dc=com"], "editMode": ["READ_ONLY"],
             "customUserSearchFilter": ["(&(!(objectClass=organizationalUnit))(kerberossync=1))"],
-            "useKerberosForPasswordAuthentication": ["false"]}});
+            "useKerberosForPasswordAuthentication": ["false"],
+            "serverPrincipal": ["HTTP/sso.example.com@EXAMPLE"]}});
         let client = json!({"publicClient": true, "standardFlowEnabled": true,
             "implicitFlowEnabled": false, "directAccessGrantsEnabled": false,
             "redirectUris": ["https://klldap.example.com/"],

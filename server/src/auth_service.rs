@@ -2506,6 +2506,7 @@ pub(crate) mod tests {
                 config_file: std::path::PathBuf::new(),
                 admin_pass: None,
                 public_url: "https://klldap.example.com".to_string(),
+                ca_file: None,
             }),
         })
     }

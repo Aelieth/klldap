@@ -1,5 +1,5 @@
-use anyhow::{Context, Result};
-use lldap_domain_handlers::kerberos::domain_from_base_dn;
+use anyhow::{Context, Result, anyhow, bail};
+use lldap_domain_handlers::kerberos::{domain_from_base_dn, validate_keytab_hostname};
 use secstr::SecUtf8;
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File, OpenOptions};
@@ -14,6 +14,7 @@ pub struct KeycloakSettings {
     pub config_file: PathBuf,
     pub admin_pass: Option<SecUtf8>,
     pub public_url: String,
+    pub ca_file: Option<PathBuf>,
 }
 
 impl KeycloakSettings {
@@ -27,17 +28,18 @@ pub struct KeycloakConfig {
     pub url: String,
     pub realm: String,
     pub admin_user: String,
+    #[serde(default)]
+    pub hosts: Vec<String>,
 }
 
 impl KeycloakConfig {
     pub fn suggested(base_dn: &str, realm: &str) -> Self {
+        let host = format!("{SUGGESTED_HOSTNAME}.{}", domain_from_base_dn(base_dn));
         Self {
-            url: format!(
-                "http://{SUGGESTED_HOSTNAME}.{}",
-                domain_from_base_dn(base_dn)
-            ),
+            url: format!("http://{host}"),
             realm: realm.to_lowercase(),
             admin_user: "admin".to_owned(),
+            hosts: vec![host],
         }
     }
 
@@ -47,7 +49,12 @@ impl KeycloakConfig {
         }
         let contents = std::fs::read_to_string(path)
             .with_context(|| format!("while reading {}", path.display()))?;
-        toml::from_str(&contents).with_context(|| format!("while parsing {}", path.display()))
+        let mut config: Self = toml::from_str(&contents)
+            .with_context(|| format!("while parsing {}", path.display()))?;
+        if config.hosts.is_empty() {
+            config.hosts = Self::suggested(base_dn, realm).hosts;
+        }
+        Ok(config)
     }
 
     pub fn save(&self, path: &Path) -> Result<PathBuf> {
@@ -110,6 +117,21 @@ fn write_synced(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     Ok(())
 }
 
+pub fn checked_hosts(hosts: &[String]) -> Result<Vec<String>> {
+    let mut checked: Vec<String> = Vec::new();
+    for host in hosts.iter().map(|h| h.trim().to_ascii_lowercase()) {
+        if host.is_empty() || checked.contains(&host) {
+            continue;
+        }
+        validate_keytab_hostname(&host).map_err(|e| anyhow!("{host}: {e}"))?;
+        checked.push(host);
+    }
+    if checked.is_empty() {
+        bail!("Keycloak needs at least one host name");
+    }
+    Ok(checked)
+}
+
 pub fn admin_password(value: Option<&str>) -> Result<String> {
     value
         .map(str::trim)
@@ -138,15 +160,19 @@ mod tests {
     #[test]
     fn save_then_load_round_trips_through_a_temporary_path() {
         let path = std::env::temp_dir().join(format!("kco-save-load-{}.toml", std::process::id()));
-        let cfg = KeycloakConfig {
-            url: "http://keycloak.gate.test".into(),
-            realm: "gate.test".into(),
-            admin_user: "admin".into(),
-        };
+        let cfg = sample();
         cfg.save(&path).unwrap();
         let loaded = KeycloakConfig::load("dc=other,dc=com", "OTHER.COM", &path).unwrap();
+        fs::write(&path, "url = \"k\"\nrealm = \"r\"\nadmin_user = \"a\"\n").unwrap();
+        let older = KeycloakConfig::load("dc=other,dc=com", "OTHER.COM", &path).unwrap();
         let _ = std::fs::remove_file(&path);
-        assert_eq!(loaded, cfg);
+        assert_eq!(
+            (loaded, older.hosts),
+            (cfg, ["keycloak.other.com".to_owned()].to_vec())
+        );
+        let raw = [" SSO.gate.test ", "", "sso.gate.test", "a b"].map(str::to_owned);
+        assert_eq!(checked_hosts(&raw[..3]).unwrap(), ["sso.gate.test"]);
+        assert!(checked_hosts(&raw).is_err() && checked_hosts(&raw[1..2]).is_err());
     }
 
     fn scratch(name: &str) -> PathBuf {
@@ -161,6 +187,7 @@ mod tests {
             url: "http://keycloak.gate.test".into(),
             realm: "gate.test".into(),
             admin_user: "admin".into(),
+            hosts: vec!["sso.gate.test".into()],
         }
     }
 

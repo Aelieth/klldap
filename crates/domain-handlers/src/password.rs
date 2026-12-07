@@ -768,7 +768,7 @@ mod tests {
         async fn set_principal_enabled(&self, _: &UserId, _: bool) -> Result<(), String> {
             unreachable!()
         }
-        async fn export_keytab_for_keycloak(&self, _: &str) -> Result<String, String> {
+        async fn export_keytab_for_keycloak(&self, _: &[String]) -> Result<String, String> {
             unreachable!()
         }
     }
@@ -1134,7 +1134,7 @@ mod tests {
         async fn set_principal_enabled(&self, _: &UserId, _: bool) -> Result<(), String> {
             unreachable!()
         }
-        async fn export_keytab_for_keycloak(&self, _: &str) -> Result<String, String> {
+        async fn export_keytab_for_keycloak(&self, _: &[String]) -> Result<String, String> {
             unreachable!()
         }
     }

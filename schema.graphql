@@ -223,6 +223,7 @@ input SaveKeycloakConfigInput {
   url: String!
   realm: String!
   adminUser: String!
+  hosts: [String!]!
 }
 
 input TestKeycloakConnectionInput {
@@ -425,13 +426,14 @@ type KeycloakConfigResponse {
   url: String!
   realm: String!
   adminUser: String!
+  hosts: [String!]!
 }
 
 type KeycloakSuggestedConfig {
   url: String!
   realm: String!
   adminUsername: String!
-  keycloakHostname: String!
+  hosts: [String!]!
 }
 
 """
@@ -515,7 +517,7 @@ type Mutation {
   addGroupObjectClass(name: String!): Success!
   deleteUserObjectClass(name: String!): Success!
   deleteGroupObjectClass(name: String!): Success!
-  exportKeytabForKeycloak(hostname: String!): ExportKeytabForKeycloakResponse!
+  exportKeytabForKeycloak: ExportKeytabForKeycloakResponse!
   "Makes `service/host` with random keys; the answer carries its keytab, once."
   createKerberosDevice(service: String!, host: String!, note: String): IssuedKeytabResponse!
   "`keep_old`: the old key version stays until tickets made with it run out."

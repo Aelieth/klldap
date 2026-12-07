@@ -434,8 +434,8 @@ else
     k8_unauth delete 'mutation { deleteKerberosDevice(name: "host/a.example.com", confirmName: "host/a.example.com") { ok } }'
 fi
 
-if graphql 'mutation($h: String!) { exportKeytabForKeycloak(hostname: $h) { ok path errorMsg } }' \
-    '{"h": "'"$K8_KC"'"}' >"$D/export.json" 2>"$D/export.err"; then
+if graphql 'mutation { exportKeytabForKeycloak { ok path errorMsg } }' \
+    >"$D/export.json" 2>"$D/export.err"; then
     ok="$(json_get exportKeytabForKeycloak.ok <"$D/export.json")"
     if [ "$ok" = "True" ] || [ "$ok" = "true" ]; then
         p_ok "exportKeytabForKeycloak reports success"

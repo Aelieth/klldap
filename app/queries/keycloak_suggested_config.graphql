@@ -3,6 +3,6 @@ query KeycloakSuggestedConfig {
     url
     realm
     adminUsername
-    keycloakHostname
+    hosts
   }
 }

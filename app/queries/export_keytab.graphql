@@ -1,5 +1,5 @@
-mutation ExportKeytabForKeycloak($hostname: String!) {
-  exportKeytabForKeycloak(hostname: $hostname) {
+mutation ExportKeytabForKeycloak {
+  exportKeytabForKeycloak {
     ok
     path
     errorMsg

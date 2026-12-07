@@ -335,9 +335,11 @@ client_config = "/data/krb5.conf"
 ## A secret may also be read from a file: LLDAP_KEYCLOAK_OPTIONS__ADMIN_PASS_FILE
 ## If both are set, the plain value wins.
 [keycloak_options]
-## Where the Federation tab stores the URL, realm and admin user.
+## Where the Federation tab stores the URL, realm, admin user and Keycloak's host names.
 config_file = "/data/keycloak_config.toml"
-## Keycloak HTTP keytab, written by Export keytab.
+## Keycloak HTTP keytab, written by Export keytab: HTTP/<host> for each saved host name.
 keytab = "/data/keytab/keycloak-http.keytab"
+## PEM certificates trusted for Keycloak besides the bundled roots and the system's store.
+#ca_file = "/data/keycloak-ca.pem"
 ## Keycloak admin password. No default. Not written into the file above.
 #admin_pass = "changeme"

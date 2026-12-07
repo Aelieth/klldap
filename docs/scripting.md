@@ -72,7 +72,8 @@ Beyond LLDAP's users, groups, attributes and object classes, the schema exposes:
   `reassignUserLoginshells`, `reassignGidNumbers`).
 - Kerberos: `kerberosInfo` (whether Kerberos is enabled and the realm's state; the key a
   synced user's password is sealed to comes only from a start, see below and
-  [kerberos.md](kerberos.md)), `exportKeytabForKeycloak`.
+  [kerberos.md](kerberos.md)), `exportKeytabForKeycloak` (no argument: the saved target's
+  host names, one keytab).
 - Keycloak: `keycloakSuggestedConfig`, `keycloakConfig`, `testKeycloakConnection`,
   `saveKeycloakConfig`, `pushRealmToKeycloak`.
 - Event log (admin-only): `logs(filter, limit, beforeId, afterId)` for rows,

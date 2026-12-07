@@ -25,6 +25,9 @@ S54_MERGED='^Messages generated during configuration merging: 0$'
 S54_ALLOWED="Attribute 'ldap_auth_disable_tls_never_use_in_production' is not allowed in section 'domain/klldap'"
 S54_AUTH_OK='pam_authenticate for user \[s54ann\]: Success'
 S54_AUTH_BAD='pam_authenticate for user \[s54ann\]: Authentication failure'
+S54_PAM='auth required pam_sss.so
+account required pam_sss.so
+'
 S54_VALIDATED="TGT verified using key for [host/$S54_HOST@$REALM]"
 S54_DOCKERFILE='FROM quay.io/almalinuxorg/10-minimal
 RUN microdnf install -y --assumeyes sssd-ldap sssd-krb5 sssd-tools sssd-client authselect \
@@ -131,7 +134,8 @@ s54_client_up() {
         "$S54_IMAGE" infinity >/dev/null 2>>"$S54_D/client.err" || return 1
     printf '[libdefaults]\n default_realm = %s\n dns_lookup_kdc = false\n dns_lookup_realm = false\n udp_preference_limit = 1\n rdns = false\n dns_canonicalize_hostname = false\n[realms]\n %s = {\n  kdc = %s:%s\n }\n' \
         "$REALM" "$REALM" "$CONTAINER" "$KDC_INNER_PORT" |
-        t docker exec -i "$S54_CLIENT" sh -c 'cat >/etc/krb5.conf'
+        t docker exec -i "$S54_CLIENT" sh -c 'cat >/etc/krb5.conf' &&
+        printf '%s' "$S54_PAM" | t docker exec -i "$S54_CLIENT" sh -c 'cat >/etc/pam.d/s54-check'
 }
 
 s54_block() {
@@ -286,9 +290,15 @@ s54_c_id() {
 }
 
 s54_c_auth() {
-    printf '%s\n' "$1" | t docker exec -i "$S54_CLIENT" sssctl user-checks s54ann -a auth -s system-auth \
+    printf '%s\n' "$1" | t docker exec -i "$S54_CLIENT" sssctl user-checks s54ann -a auth -s s54-check \
         >"$S54_F.auth-$3" 2>&1
-    if grep -Eq "$2" "$S54_F.auth-$3"; then S54_WHY=ok; else S54_WHY="no '$2' ($S54_KIND.auth-$3)"; fi
+    if grep -Eq "$2" "$S54_F.auth-$3"; then
+        S54_WHY=ok
+    else
+        S54_WHY="no '$2' ($S54_KIND.auth-$3, $S54_KIND.pam)"
+        t docker exec "$S54_CLIENT" sh -c 'cat /etc/pam.d/s54-check /etc/pam.d/system-auth; ls /usr/lib64/security' \
+            >"$S54_F.pam" 2>&1
+    fi
 }
 
 s54_c_validated() {

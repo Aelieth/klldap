@@ -65,6 +65,22 @@ set isn't working, try the following:
 If you started with an SQLite database and would like to migrate to PostgreSQL or
 MySQL/MariaDB, check out the [DB migration docs](database_migration.md).
 
+## How many requests can one server answer?
+
+By default the server answers with one worker and, on SQLite, through one database
+connection. On a four-core virtual machine with SQLite, thirty web sessions reading at
+once were answered about 690 times a second in all; one session alone waited 1.4 to
+1.7 ms for each answer. On SQLite more workers do not raise that figure, because every
+read waits for the one connection.
+
+`workers` (`LLDAP_WORKERS`, up to the number of cores) and `database_max_connections`
+(`LLDAP_DATABASE_MAX_CONNECTIONS`, 5 by default) let a server on PostgreSQL or
+MySQL/MariaDB answer in parallel; that has not been measured yet. SQLite takes one
+connection only, and the server does not start with more.
+
+An application that binds over LDAP for each request should keep its connection open
+and reuse it.
+
 ## How does KLLDAP compare with LLDAP?
 
 KLLDAP is LLDAP plus a Kerberos KDC and kadmin inside the `lldap` process, POSIX accounts and groups, admin-managed

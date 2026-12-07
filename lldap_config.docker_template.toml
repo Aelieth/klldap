@@ -147,6 +147,17 @@
 ## This can be overridden with the LLDAP_DATABASE_URL env variable.
 database_url = "sqlite:////data/users.db?mode=rwc"
 
+## Workers answering LDAP, LDAPS and HTTP; 1 by default, up to the number of
+## cores. On SQLite more workers do not raise the read rate: every read waits
+## for the one database connection.
+## This can be overridden with the LLDAP_WORKERS env variable.
+#workers = 1
+
+## The database pool's size. Unset, it is 1 on SQLite and 5 on PostgreSQL or
+## MySQL/MariaDB. SQLite takes one connection only: more stops the start.
+## This can be overridden with the LLDAP_DATABASE_MAX_CONNECTIONS env variable.
+#database_max_connections = 5
+
 ## Private key file.
 ## Not recommended, use key_seed instead.
 ## Contains the secret private key used to store the passwords safely.

@@ -382,6 +382,10 @@ pub struct Configuration {
     pub trusted_proxies: String,
     #[builder(default = r#"DatabaseUrl::from("sqlite://users.db?mode=rwc")"#)]
     pub database_url: DatabaseUrl,
+    #[builder(default = "1")]
+    pub workers: usize,
+    #[builder(default)]
+    pub database_max_connections: Option<u32>,
     #[builder(default)]
     pub ignored_user_attributes: Vec<AttributeName>,
     #[builder(default)]
@@ -478,6 +482,19 @@ impl Configuration {
         let longest = ticket.max(renew);
         let settings = ProofSettings::server_wide(window, options.mfa_proof_same_address, longest);
         Ok(options.enabled.then_some(settings))
+    }
+
+    pub fn database_connections(&self) -> Result<u32> {
+        let sqlite = self.database_url.db_type() == "sqlite";
+        match self.database_max_connections {
+            None => Ok(if sqlite { 1 } else { 5 }),
+            Some(0) => bail!("database_max_connections = 0 is refused: set 1 or more"),
+            Some(n) if sqlite && n > 1 => bail!(
+                "database_max_connections = {n} is refused: SQLite takes one connection; \
+                 leave it unset, or use PostgreSQL or MySQL/MariaDB"
+            ),
+            Some(n) => Ok(n),
+        }
     }
 
     /// The explicit server-wide value: present in the file, the environment or the command line.
@@ -1164,6 +1181,10 @@ where
     overrides.override_config(&mut config);
     config.kerberos_settings()?;
     config.proof_settings()?;
+    config.database_connections()?;
+    if config.workers == 0 {
+        bail!("workers = 0 is refused: set 1 or more");
+    }
     if config.verbose {
         println!("Configuration: {:#?}", config);
     }

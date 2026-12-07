@@ -475,13 +475,8 @@ async fn setup_read_pool(
         .context("while opening the read-only pool for log lookups")
 }
 
-/// One connection on SQLite and five elsewhere; a wait for one is bounded on every backend.
-fn main_pool_options(database_url: &DatabaseUrl) -> sea_orm::ConnectOptions {
-    let num_connections = if database_url.db_type() == "sqlite" {
-        1
-    } else {
-        5
-    };
+/// A wait for a connection is bounded on every backend.
+fn main_pool_options(database_url: &DatabaseUrl, num_connections: u32) -> sea_orm::ConnectOptions {
     let mut sql_opt = sea_orm::ConnectOptions::new(database_url.to_connect_string());
     sql_opt
         .max_connections(num_connections)
@@ -494,8 +489,9 @@ fn main_pool_options(database_url: &DatabaseUrl) -> sea_orm::ConnectOptions {
     sql_opt
 }
 
-async fn setup_sql_tables(database_url: &DatabaseUrl) -> Result<DatabaseConnection> {
-    let sql_pool = Database::connect(main_pool_options(database_url)).await?;
+async fn setup_sql_tables(config: &Configuration) -> Result<DatabaseConnection> {
+    let options = main_pool_options(&config.database_url, config.database_connections()?);
+    let sql_pool = Database::connect(options).await?;
     sql_tables::init_table(&sql_pool)
         .await
         .context("while creating base tables")?;
@@ -747,7 +743,7 @@ async fn set_up_server(
     let server_builder = ldap_server::build_ldap_server(
         &config,
         backend_handler.clone(),
-        actix_server::Server::build(),
+        actix_server::Server::build().workers(config.workers),
     )
     .context("while binding the LDAP server")?;
     let server_builder = tcp_server::build_tcp_server(&config, backend_handler, server_builder)
@@ -936,7 +932,7 @@ async fn serve(
         }
         return realm_lost(lost);
     }
-    let server = server.workers(1).run();
+    let server = server.run();
     match (realm, lost) {
         (None, None) => server.await.context("while starting the server"),
         (None, Some(mut lost)) => tokio::select! {
@@ -999,7 +995,7 @@ async fn run_server_command(opts: RunOpts) -> Result<()> {
     logging::init(&config)?;
     info!("Starting LLDAP version {}", env!("CARGO_PKG_VERSION"));
 
-    let sql_pool = setup_sql_tables(&config.database_url).await?;
+    let sql_pool = setup_sql_tables(&config).await?;
     let enabled = config.kerberos_options.enabled;
     let marked_open = !enabled && realm_marked_open(&sql_pool).await;
     if let Some(text) = open_realm_warning(enabled, marked_open) {
@@ -1103,7 +1099,7 @@ async fn create_schema_command(opts: RunOpts) -> Result<()> {
     debug!("CLI: {:#?}", &opts);
     let config = configuration::init(opts)?;
     logging::init(&config)?;
-    let sql_pool = setup_sql_tables(&config.database_url).await?;
+    let sql_pool = setup_sql_tables(&config).await?;
     info!("Schema created successfully.");
     if let Err(e) = sql_pool.close().await {
         error!("Error closing database connection pool: {}", e);
@@ -1116,7 +1112,7 @@ async fn unlock_command(opts: UnlockOpts) -> Result<()> {
     let user = UserId::new(&opts.user);
     let config = configuration::init(opts)?;
     logging::init(&config)?;
-    let sql_pool = setup_sql_tables(&config.database_url).await?;
+    let sql_pool = setup_sql_tables(&config).await?;
     let row = event(
         LogKind::AccountUnlock,
         Some(user.as_str()),
@@ -1138,7 +1134,7 @@ async fn reenable_command(opts: ReenableOpts) -> Result<()> {
     let user = UserId::new(&opts.user);
     let config = configuration::init(opts)?;
     logging::init(&config)?;
-    let sql_pool = setup_sql_tables(&config.database_url).await?;
+    let sql_pool = setup_sql_tables(&config).await?;
     let row = event(
         LogKind::AccountReenable,
         Some(user.as_str()),
@@ -1160,7 +1156,7 @@ async fn policy_unlink_command(opts: PolicyUnlinkOpts) -> Result<()> {
     let ou = opts.ou.clone();
     let config = configuration::init(opts)?;
     logging::init(&config)?;
-    let sql_pool = setup_sql_tables(&config.database_url).await?;
+    let sql_pool = setup_sql_tables(&config).await?;
     let unlinked = unlink_ou_policy_on(&sql_pool, &ou).await;
     if let Err(e) = sql_pool.close().await {
         error!("Error closing database connection pool: {}", e);
@@ -1841,7 +1837,13 @@ mod tests {
             "mysql://db.example/lldap",
         ];
         for (url, connections) in urls.into_iter().zip([1, 5, 5]) {
-            let options = main_pool_options(&DatabaseUrl::from(url));
+            let config = crate::configuration::ConfigurationBuilder::default()
+                .key_seed(Some("seed".into()))
+                .database_url(DatabaseUrl::from(url))
+                .build()
+                .unwrap();
+            let n = config.database_connections().unwrap();
+            let options = main_pool_options(&config.database_url, n);
             assert_eq!(
                 (options.get_acquire_timeout(), options.get_max_connections()),
                 (Some(Duration::from_secs(10)), Some(connections)),

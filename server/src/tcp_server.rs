@@ -199,7 +199,7 @@ async fn get_settings<Backend>(data: web::Data<AppState<Backend>>) -> HttpRespon
     })
 }
 
-// The configuration every worker copies into its AppState.
+// Built once into the one AppState every worker shares, so an ended session is ended on all.
 #[derive(Clone)]
 struct WebOptions {
     server_url: url::Url,
@@ -210,13 +210,13 @@ struct WebOptions {
     keycloak: Arc<KeycloakSettings>,
 }
 
-fn http_config<Backend>(
-    cfg: &mut web::ServiceConfig,
+fn app_state<Backend>(
     backend_handler: Backend,
     jwt_secret: secstr::SecUtf8,
     jwt_blacklist: HashSet<u64>,
     options: WebOptions,
-) where
+) -> web::Data<AppState<Backend>>
+where
     Backend: TcpBackendHandler + BackendHandler + LoginHandler + OpaqueHandler + Clone + 'static,
 {
     let WebOptions {
@@ -227,49 +227,60 @@ fn http_config<Backend>(
         domain,
         keycloak,
     } = options;
-    let enable_password_reset = mail_options.enable_password_reset;
-    cfg.app_data(web::Data::new(AppState::<Backend> {
+    web::Data::new(AppState::<Backend> {
         backend_handler: AccessControlledBackendHandler::new(backend_handler),
         jwt_key: hmac::Mac::new_from_slice(jwt_secret.unsecure().as_bytes()).unwrap(),
         jwt_blacklist: RwLock::new(jwt_blacklist),
         server_url,
-        assets_path: assets_path.clone(),
+        assets_path,
         mail_options,
         mfa_policy,
         domain,
         keycloak,
-    }))
-    .route("/health", web::get().to(async || health(&realm_health())))
-    .route("/settings", web::get().to(get_settings::<Backend>))
-    .service(
-        web::scope("/auth")
-            .configure(|cfg| auth_service::configure_server::<Backend>(cfg, enable_password_reset)),
-    )
-    // API endpoint.
-    .service(
-        web::scope("/api")
-            .wrap(auth_service::CookieToHeaderTranslatorFactory)
-            .configure(crate::graphql_server::configure_endpoint::<Backend>),
-    )
-    .service(
-        web::resource("/pkg/lldap_app_bg.wasm.gz")
-            .route(web::route().to(wasm_handler_compressed::<Backend>)),
-    )
-    .service(
-        web::resource("/pkg/lldap_app_bg.wasm").route(web::route().to(wasm_handler::<Backend>)),
-    )
-    .service(web::resource("/static/main.js").route(web::route().to(main_js_handler::<Backend>)))
-    // Serve the /pkg path with the compiled WASM app.
-    .service(Files::new("/pkg", assets_path.join("pkg")))
-    // Serve static files
-    .service(Files::new("/static", assets_path.join("static")))
-    // Serve static fonts
-    .service(Files::new(
-        "/static/fonts",
-        assets_path.join("static/fonts"),
-    ))
-    // Default to serve index.html for unknown routes, to support routing.
-    .default_service(web::route().guard(guard::Get()).to(index::<Backend>));
+    })
+}
+
+fn http_config<Backend>(cfg: &mut web::ServiceConfig, state: web::Data<AppState<Backend>>)
+where
+    Backend: TcpBackendHandler + BackendHandler + LoginHandler + OpaqueHandler + Clone + 'static,
+{
+    let enable_password_reset = state.mail_options.enable_password_reset;
+    let assets_path = state.assets_path.clone();
+    cfg.app_data(state)
+        .route("/health", web::get().to(async || health(&realm_health())))
+        .route("/settings", web::get().to(get_settings::<Backend>))
+        .service(
+            web::scope("/auth").configure(|cfg| {
+                auth_service::configure_server::<Backend>(cfg, enable_password_reset)
+            }),
+        )
+        // API endpoint.
+        .service(
+            web::scope("/api")
+                .wrap(auth_service::CookieToHeaderTranslatorFactory)
+                .configure(crate::graphql_server::configure_endpoint::<Backend>),
+        )
+        .service(
+            web::resource("/pkg/lldap_app_bg.wasm.gz")
+                .route(web::route().to(wasm_handler_compressed::<Backend>)),
+        )
+        .service(
+            web::resource("/pkg/lldap_app_bg.wasm").route(web::route().to(wasm_handler::<Backend>)),
+        )
+        .service(
+            web::resource("/static/main.js").route(web::route().to(main_js_handler::<Backend>)),
+        )
+        // Serve the /pkg path with the compiled WASM app.
+        .service(Files::new("/pkg", assets_path.join("pkg")))
+        // Serve static files
+        .service(Files::new("/static", assets_path.join("static")))
+        // Serve static fonts
+        .service(Files::new(
+            "/static/fonts",
+            assets_path.join("static/fonts"),
+        ))
+        // Default to serve index.html for unknown routes, to support routing.
+        .default_service(web::route().guard(guard::Get()).to(index::<Backend>));
 }
 
 pub(crate) struct AppState<Backend> {
@@ -355,11 +366,9 @@ where
     }
     info!("Starting the API/web server on port {}", config.http_port);
     let (host, port) = (&config.http_host, config.http_port);
+    let state = app_state(backend_handler, jwt_secret, jwt_blacklist, options);
     crate::listen::bind(server_builder, "http", host, port, move || {
-        let backend_handler = backend_handler.clone();
-        let jwt_secret = jwt_secret.clone();
-        let jwt_blacklist = jwt_blacklist.clone();
-        let options = options.clone();
+        let state = state.clone();
         HttpServiceBuilder::default()
             .finish(map_config(
                 App::new()
@@ -368,9 +377,7 @@ where
                         verbose,
                         tracing_actix_web::TracingLogger::<CustomRootSpanBuilder>::new(),
                     ))
-                    .configure(move |cfg| {
-                        http_config(cfg, backend_handler, jwt_secret, jwt_blacklist, options)
-                    }),
+                    .configure(move |cfg| http_config(cfg, state)),
                 |_| AppConfig::default(),
             ))
             .tcp()

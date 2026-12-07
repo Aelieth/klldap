@@ -114,6 +114,8 @@ Use this configuration during initial testing or in trusted internal networks.
 
 ### `sssd.conf` – Insecure Template
 
+The file is `example_configs/sssd/sssd-insecure.conf`:
+
 ```ini
 [sssd]
 services = nss, pam
@@ -124,53 +126,52 @@ filter_users = root,daemon,bin,sys,adm,disk,mem,kmem,wheel
 filter_groups = root,bin,daemon,sys,adm,disk,mem,kmem,wheel
 
 [domain/klldap]
-    # === Identity Provider (LDAP) ===
-    id_provider = ldap
-    ldap_uri = ldap://192.0.2.10:3890
-    ldap_search_base = dc=example,dc=com
-    ldap_user_search_base = ou=people,dc=example,dc=com
-    ldap_group_search_base = ou=groups,dc=example,dc=com
+# === Identity Provider (LDAP) ===
+id_provider = ldap
+ldap_uri = ldap://192.0.2.10:3890
+ldap_search_base = dc=example,dc=com
+# Users and groups of a custom OU sit beside people and groups, not below them.
+ldap_user_search_base = dc=example,dc=com
+ldap_group_search_base = dc=example,dc=com
 
-    ldap_schema = rfc2307bis
-    ldap_user_object_class = posixAccount
-    ldap_user_name = uid
-    ldap_user_uid_number = uidNumber
-    ldap_user_gid_number = gidNumber
-    ldap_user_home_directory = homeDirectory
-    ldap_user_shell = loginShell
+ldap_schema = rfc2307bis
+ldap_user_object_class = posixAccount
+ldap_user_name = uid
+ldap_user_uid_number = uidNumber
+ldap_user_gid_number = gidNumber
+ldap_user_home_directory = homeDirectory
+ldap_user_shell = loginShell
 
-    ldap_group_object_class = posixGroup
-    ldap_group_name = cn
-    ldap_group_gid_number = gidNumber
-    # rfc2307 (SSSD default) also works: KLLDAP emits memberUid (login names)
-    # and gecos (= displayName). Set ldap_user_uuid = entryUUID only if you
-    # want UUIDs; not required for getent/login.
+ldap_group_object_class = posixGroup
+ldap_group_name = cn
+ldap_group_gid_number = gidNumber
+# Set ldap_user_uuid = entryUUID only if you want UUIDs; not required for getent/login.
 
-    ldap_default_bind_dn = uid=admin,ou=people,dc=example,dc=com
-    ldap_default_authtok = YourSecureAdminPassword
+ldap_default_bind_dn = uid=admin,ou=people,dc=example,dc=com
+ldap_default_authtok = YourSecureAdminPassword
 
-    # Disable TLS checks for plain LDAP
-    ldap_id_use_start_tls = false
-    ldap_tls_reqcert = never
-    ldap_auth_disable_tls_never_use_in_production = true
-    ldap_id_mapping = false
+# Disable TLS checks for plain LDAP
+ldap_id_use_start_tls = false
+ldap_tls_reqcert = never
+ldap_auth_disable_tls_never_use_in_production = true
+ldap_id_mapping = false
 
-    # === Authentication Provider (Kerberos) ===
-    auth_provider = krb5
-    krb5_server = 192.0.2.10
-    krb5_realm = EXAMPLE.COM
-    krb5_validate = false
-    krb5_store_password_if_offline = true
+# === Authentication Provider (Kerberos) ===
+auth_provider = krb5
+krb5_server = 192.0.2.10
+krb5_realm = EXAMPLE.COM
+krb5_validate = false
+krb5_store_password_if_offline = true
 
-    # Password changes go through KLLDAP's LDAP password-modify operation
-    # (RFC 3062, self-service), which also updates the KDC principal;
-    # kpasswd is not published by the image.
-    chpass_provider = ldap
+# Password changes go through KLLDAP's LDAP password-modify operation
+# (RFC 3062, self-service), which also updates the KDC principal;
+# kpasswd is not published by the image.
+chpass_provider = ldap
 
-    access_provider = permit
-    enumerate = false
-    cache_credentials = true
-    use_fully_qualified_names = false
+access_provider = permit
+enumerate = false
+cache_credentials = true
+use_fully_qualified_names = false
 ```
 
 This template sets `ldap_id_use_start_tls = false` because it is for testing on plain LDAP. On
@@ -210,6 +211,8 @@ For either one the client checks the server's certificate, so two things must be
 
 ### Minimal Secure Production Template
 
+The file is `example_configs/sssd/sssd-secure.conf`:
+
 ```ini
 [sssd]
 services = nss, pam
@@ -220,47 +223,50 @@ filter_users = root,daemon,bin,sys,adm,disk,mem,kmem,wheel
 filter_groups = root,bin,daemon,sys,adm,disk,mem,kmem,wheel
 
 [domain/klldap]
-    # === Identity from LDAP ===
-    id_provider = ldap
-    ldap_uri = ldaps://ldap.example.com:6360          # Use ldaps:// for LDAPS
-    ldap_search_base = dc=example,dc=com
-    ldap_user_search_base = ou=people,dc=example,dc=com
-    ldap_group_search_base = ou=groups,dc=example,dc=com
+# === Identity from LDAP ===
+id_provider = ldap
+# Use ldaps:// for LDAPS
+ldap_uri = ldaps://ldap.example.com:6360
+ldap_search_base = dc=example,dc=com
+# Users and groups of a custom OU sit beside people and groups, not below them.
+ldap_user_search_base = dc=example,dc=com
+ldap_group_search_base = dc=example,dc=com
 
-    ldap_schema = rfc2307bis
-    ldap_user_object_class = posixAccount
-    ldap_user_name = uid
-    ldap_user_uid_number = uidNumber
-    ldap_user_gid_number = gidNumber
-    ldap_user_home_directory = homeDirectory
-    ldap_user_shell = loginShell
+ldap_schema = rfc2307bis
+ldap_user_object_class = posixAccount
+ldap_user_name = uid
+ldap_user_uid_number = uidNumber
+ldap_user_gid_number = gidNumber
+ldap_user_home_directory = homeDirectory
+ldap_user_shell = loginShell
 
-    ldap_group_object_class = posixGroup
-    ldap_group_name = cn
-    ldap_group_gid_number = gidNumber
-    # rfc2307 (SSSD default) also works: KLLDAP emits memberUid and gecos.
+ldap_group_object_class = posixGroup
+ldap_group_name = cn
+ldap_group_gid_number = gidNumber
 
-    ldap_default_bind_dn = uid=binduser,ou=people,dc=example,dc=com
-    ldap_default_authtok = YourSecureBindPassword
+ldap_default_bind_dn = uid=binduser,ou=people,dc=example,dc=com
+ldap_default_authtok = YourSecureBindPassword
 
-    # === TLS / Security Settings ===
-    # ldap_id_use_start_tls is for ldap:// only; see "StartTLS instead of LDAPS" below.
-    ldap_tls_reqcert = demand
-    # ldap_tls_cacert = /etc/pki/tls/certs/ca-bundle.crt   # Uncomment if using custom CA
+# === TLS / Security Settings ===
+# ldap_id_use_start_tls is for ldap:// only; see "StartTLS instead of LDAPS" below.
+ldap_tls_reqcert = demand
+# ldap_tls_cacert = /etc/pki/tls/certs/ca-bundle.crt   # Uncomment if using custom CA
 
-    # === Kerberos Authentication ===
-    auth_provider = krb5
-    krb5_server = ldap.example.com
-    krb5_realm = EXAMPLE.COM
-    krb5_validate = true                    # Recommended in production (requires host keytab)
-    krb5_store_password_if_offline = true
+# === Kerberos Authentication ===
+auth_provider = krb5
+krb5_server = ldap.example.com
+krb5_realm = EXAMPLE.COM
+# Recommended in production (requires host keytab)
+krb5_validate = true
+krb5_store_password_if_offline = true
 
-    chpass_provider = ldap
+chpass_provider = ldap
 
-    access_provider = permit                # Consider "ldap" or "simple" for stricter control
-    enumerate = false
-    cache_credentials = true
-    use_fully_qualified_names = false
+# Consider "ldap" or "simple" for stricter control
+access_provider = permit
+enumerate = false
+cache_credentials = true
+use_fully_qualified_names = false
 ```
 
 **StartTLS instead of LDAPS.** Change two lines of the template:

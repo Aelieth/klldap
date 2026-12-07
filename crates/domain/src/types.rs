@@ -648,7 +648,7 @@ pub fn user_ou(attributes: &[Attribute]) -> String {
 }
 
 pub const DISABLED_GROUP: &str = "lldap_disabled";
-pub const LOGIN_ENABLED: &str = "loginEnabled";
+pub const ACCOUNT_ENABLED: &str = "accountEnabled";
 
 /// Built-in groups whose exact names are load-bearing; never renamed or deleted.
 pub const BUILTIN_GROUPS: &[&str] = &[

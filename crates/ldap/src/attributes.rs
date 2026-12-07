@@ -7,8 +7,8 @@ use chrono::{NaiveDateTime, TimeZone};
 use ldap3_proto::{LdapPartialAttribute, LdapSearchResultEntry};
 pub use lldap_domain::types::get_ou_from_attributes;
 use lldap_domain::types::{
-    Attribute, AttributeName, AttributeValue, Cardinality, Group, GroupDetails, GroupMember,
-    LOGIN_ENABLED, LdapObjectClass, User, UserId, is_disabled_group, user_ou,
+    ACCOUNT_ENABLED, Attribute, AttributeName, AttributeValue, Cardinality, Group, GroupDetails,
+    GroupMember, LdapObjectClass, User, UserId, is_disabled_group, user_ou,
 };
 use lldap_schema::{AttributeList, PublicSchema};
 use std::collections::HashSet;
@@ -258,7 +258,7 @@ pub fn get_user_attribute(
                     return None;
                 }
             }
-            s if s.eq_ignore_ascii_case(LOGIN_ENABLED) => {
+            s if s.eq_ignore_ascii_case(ACCOUNT_ENABLED) => {
                 match groups?.iter().any(|g| is_disabled_group(&g.display_name)) {
                     true => vec![b"FALSE".to_vec()],
                     false => vec![b"TRUE".to_vec()],
@@ -771,8 +771,8 @@ mod tests {
         let (disabled, sudo) = (Some(vec![b"TRUE".to_vec()]), Some(vec![b"ALL".to_vec()]));
         let (on, off) = (Some(vec![b"TRUE".to_vec()]), Some(vec![b"FALSE".to_vec()]));
         let rows = [
-            (LOGIN_ENABLED, "LLDAP_Disabled", off),
-            (LOGIN_ENABLED, "lldap_disabled_x", on),
+            (ACCOUNT_ENABLED, "LLDAP_Disabled", off),
+            (ACCOUNT_ENABLED, "lldap_disabled_x", on),
             ("loginDisabled", "lldap_disabled", disabled.clone()),
             ("loginDisabled", "LLDAP_Disabled", disabled.clone()),
             ("loginDisabled", "LLDAP_DISABLED", disabled),

@@ -6,7 +6,7 @@ use tracing::info;
 
 use crate::config::{KeycloakConfig, KeycloakSettings, admin_password};
 use crate::description::{
-    CLIENT_FIELDS, Description, LOGIN_MAPPER, MAPPER_FIELDS, PROVIDER_FIELDS, PROVIDER_NAME,
+    ACCOUNT_MAPPER, CLIENT_FIELDS, Description, MAPPER_FIELDS, PROVIDER_FIELDS, PROVIDER_NAME,
     PushSettings, REALM_FIELDS, WEB_CLIENT_ID, corrected, differences, setup_note,
 };
 
@@ -165,11 +165,11 @@ impl KeycloakClient {
         };
         let has = |m: &Value| present.iter().any(|(name, _)| m["name"] == name.as_str());
         let missing: Vec<&Value> = mappers.iter().filter(|m| !has(m)).collect();
-        let login = present.iter().find(|(name, _)| name == LOGIN_MAPPER);
-        let login = login.zip(mappers.iter().find(|m| m["name"] == LOGIN_MAPPER));
-        let login = login.map(|((_, id), wanted)| {
+        let account = present.iter().find(|(name, _)| name == ACCOUNT_MAPPER);
+        let account = account.zip(mappers.iter().find(|m| m["name"] == ACCOUNT_MAPPER));
+        let account = account.map(|((_, id), wanted)| {
             let path = Some(format!("/components/{id}"));
-            (LOGIN_MAPPER, path, wanted, MAPPER_FIELDS)
+            (ACCOUNT_MAPPER, path, wanted, MAPPER_FIELDS)
         });
         let objects = [
             (
@@ -187,7 +187,7 @@ impl KeycloakClient {
         ]
         .into_iter()
         .chain(client)
-        .chain(login);
+        .chain(account);
         let mut found = Vec::new();
         let mut report = Vec::new();
         for (object, path, wanted, fields) in objects {

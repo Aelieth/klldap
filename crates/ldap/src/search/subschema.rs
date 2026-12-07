@@ -1,7 +1,7 @@
 use crate::schema::SchemaManager;
 use chrono::Utc;
 use ldap3_proto::{LdapPartialAttribute, LdapSearchResultEntry, proto::LdapOp};
-use lldap_domain::types::LOGIN_ENABLED;
+use lldap_domain::types::ACCOUNT_ENABLED;
 use std::collections::HashSet;
 
 fn attr_type_to_ldap_syntax(attr: &lldap_schema::AttributeSchema) -> (String, bool, bool) {
@@ -191,7 +191,7 @@ pub fn make_ldap_subschema_entry(schema_manager: &SchemaManager, base_dn_str: &s
         "pwdChangedTime",
         "memberOf",
         "loginDisabled",
-        LOGIN_ENABLED,
+        ACCOUNT_ENABLED,
         "sudoHost",
     ] {
         let lower = extra.to_ascii_lowercase();
@@ -203,7 +203,7 @@ pub fn make_ldap_subschema_entry(schema_manager: &SchemaManager, base_dn_str: &s
     let inet_may_str = inet_may.join(" $ ");
 
     let posix_user_may = format!(
-        "userPassword $ loginShell $ gecos $ description $ sshPublicKey $ avatar $ kerberosSync $ loginDisabled $ {LOGIN_ENABLED} $ sudoHost"
+        "userPassword $ loginShell $ gecos $ description $ sshPublicKey $ avatar $ kerberosSync $ loginDisabled $ {ACCOUNT_ENABLED} $ sudoHost"
     );
     let posix_group_may = "userPassword $ memberUid $ description $ gidNumber".to_string();
 
@@ -389,6 +389,7 @@ mod tests {
         for (oid, name) in [
             ("1.3.6.1.4.1.15953.9.1.2", "sudoHost"),
             ("2.16.840.1.113719.1.1.4.1.7", "loginDisabled"),
+            ("( 10.3 NAME 'accountEnabled' ", "'accountEnabled'"),
             ("1.3.6.1.1.1.1.12", "memberUid"),
             ("1.3.6.1.1.1.1.2", "'gecos'"),
         ] {

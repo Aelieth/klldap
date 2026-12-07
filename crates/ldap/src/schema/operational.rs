@@ -6,7 +6,7 @@
 //! not make a name operational: objectClass, dn, loginDisabled and sudoHost are here with
 //! `always_operational: false`.
 
-use lldap_domain::types::LOGIN_ENABLED;
+use lldap_domain::types::ACCOUNT_ENABLED;
 
 // LDAP syntax OIDs (RFC 4517 + UUID draft).
 const SYN_DIR_STRING: &str = "1.3.6.1.4.1.1466.115.121.1.15";
@@ -344,7 +344,7 @@ pub static OPERATIONAL_ATTRS: &[OperationalAttr] = &[
         }),
     },
     OperationalAttr {
-        wire_name: LOGIN_ENABLED,
+        wire_name: ACCOUNT_ENABLED,
         aliases: &[],
         resolver_aliases: &[],
         logical: OpLogical::Operational,

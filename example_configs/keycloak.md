@@ -80,7 +80,7 @@ Find or create the "first name" mapper (it should have type `user-attribute-ldap
 
 ## A disabled user
 
-Push To Keycloak makes a "login enabled" mapper (type `user-attribute-ldap-mapper`, "LDAP
-Attribute" `loginEnabled`, "User Model Attribute" `enabled`, read-only, always read from LDAP), so
-Keycloak shows a member of `lldap_disabled` as disabled. To set it up by hand, create that mapper
+Push To Keycloak makes an "account enabled" mapper (type `user-attribute-ldap-mapper`, "LDAP
+Attribute" `accountEnabled`, "User Model Attribute" `enabled`, read-only, always read from LDAP),
+so Keycloak shows a member of `lldap_disabled` as disabled. To set it up by hand, create that mapper
 on the "Mappers" tab. How soon a change shows in Keycloak depends on Keycloak's cache of the user.

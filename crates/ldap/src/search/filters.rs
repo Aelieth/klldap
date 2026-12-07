@@ -14,7 +14,7 @@ use chrono::{Duration, NaiveDateTime};
 use ldap3_proto::LdapFilter;
 use lldap_domain::{
     deserialize::deserialize_attribute_value,
-    types::{AttributeName, AttributeType, DISABLED_GROUP, GroupId, LOGIN_ENABLED, UserId, Uuid},
+    types::{ACCOUNT_ENABLED, AttributeName, AttributeType, DISABLED_GROUP, GroupId, UserId, Uuid},
 };
 use lldap_domain_handlers::handler::{GroupRequestFilter, UserRequestFilter};
 use lldap_domain_model::model::UserColumn;
@@ -192,7 +192,7 @@ pub fn convert_user_filter(
                     return Ok(UserRequestFilter::False);
                 }
             }
-            if fname.eq_ignore_ascii_case(LOGIN_ENABLED) {
+            if fname.eq_ignore_ascii_case(ACCOUNT_ENABLED) {
                 let disabled = UserRequestFilter::MemberOf(DISABLED_GROUP.into());
                 return Ok(match value_lc.as_str() {
                     "true" | "1" | "yes" => UserRequestFilter::Not(Box::new(disabled)),
@@ -325,7 +325,7 @@ pub fn convert_user_filter(
             if fname.eq_ignore_ascii_case("logindisabled") {
                 return Ok(UserRequestFilter::MemberOf(DISABLED_GROUP.into()));
             }
-            if fname.eq_ignore_ascii_case(LOGIN_ENABLED) {
+            if fname.eq_ignore_ascii_case(ACCOUNT_ENABLED) {
                 return Ok(UserRequestFilter::True);
             }
             if fname.eq_ignore_ascii_case("sudohost") {
@@ -834,8 +834,8 @@ mod tests {
         ));
         let disabled = UserRequestFilter::MemberOf(DISABLED_GROUP.into());
         let enabled = UserRequestFilter::Not(Box::new(disabled.clone()));
-        let eq = |v: &str| LdapFilter::Equality(LOGIN_ENABLED.into(), v.into());
-        let present = LdapFilter::Present(LOGIN_ENABLED.into());
+        let eq = |v: &str| LdapFilter::Equality(ACCOUNT_ENABLED.into(), v.into());
+        let present = LdapFilter::Present(ACCOUNT_ENABLED.into());
         let rows = [
             (eq("TRUE"), enabled),
             (eq("no"), disabled),

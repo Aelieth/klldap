@@ -420,6 +420,8 @@ type KerberosPrincipal {
   issuedBy: String
   "The Federation page's Keycloak export owns this principal's keys."
   keycloak: Boolean!
+  "A device's names, its first name first; any other principal's own name alone."
+  names: [String!]!
 }
 
 type KeycloakConfigResponse {
@@ -518,8 +520,8 @@ type Mutation {
   deleteUserObjectClass(name: String!): Success!
   deleteGroupObjectClass(name: String!): Success!
   exportKeytabForKeycloak: ExportKeytabForKeycloakResponse!
-  "Makes `service/host` with random keys; the answer carries its keytab, once."
-  createKerberosDevice(service: String!, host: String!, note: String): IssuedKeytabResponse!
+  "Makes one device of `service/<host>` for each host; the answer carries its keytab, once."
+  createKerberosDevice(service: String!, host: String!, note: String, otherHosts: [String!]): IssuedKeytabResponse!
   "`keep_old`: the old key version stays until tickets made with it run out."
   rotateKerberosDeviceKeys(name: String!, keepOld: Boolean!): IssuedKeytabResponse!
   setKerberosDeviceEnabled(name: String!, enabled: Boolean!): Success!

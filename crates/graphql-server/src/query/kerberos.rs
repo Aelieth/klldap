@@ -7,6 +7,7 @@ use lldap_domain_handlers::kerberos::{
     principal_class, realm_health,
 };
 use lldap_keycloak::KeycloakConfig;
+use std::collections::HashMap;
 use tracing::{Instrument, debug_span, warn};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, GraphQLEnum)]
@@ -55,6 +56,8 @@ pub struct KerberosPrincipal {
     pub issued_by: Option<String>,
     /// The Federation page's Keycloak export owns this principal's keys.
     pub keycloak: bool,
+    /// A device's names, its first name first; any other principal's own name alone.
+    pub names: Vec<String>,
 }
 
 #[derive(GraphQLObject)]
@@ -124,7 +127,33 @@ pub(crate) fn is_keycloak(row: &PrincipalListing, keycloak: &[String]) -> bool {
     recorded || keycloak.contains(&row.name)
 }
 
-fn principal(row: PrincipalListing, realm: &str, keycloak: &[String]) -> KerberosPrincipal {
+fn principals(
+    rows: Vec<PrincipalListing>,
+    realm: &str,
+    keycloak: &[String],
+) -> Vec<KerberosPrincipal> {
+    let first = |row: &PrincipalListing| row.device.as_ref().and_then(|d| d.of.clone());
+    let mut others: HashMap<String, Vec<String>> = HashMap::new();
+    for row in &rows {
+        if let Some(of) = first(row) {
+            others.entry(of).or_default().push(row.name.clone());
+        }
+    }
+    rows.into_iter()
+        .map(|row| {
+            let mut names = vec![first(&row).unwrap_or_else(|| row.name.clone())];
+            names.extend(others.get(&names[0]).into_iter().flatten().cloned());
+            principal(row, realm, keycloak, names)
+        })
+        .collect()
+}
+
+fn principal(
+    row: PrincipalListing,
+    realm: &str,
+    keycloak: &[String],
+    names: Vec<String>,
+) -> KerberosPrincipal {
     let class = principal_class(
         &row.name,
         realm,
@@ -152,6 +181,7 @@ fn principal(row: PrincipalListing, realm: &str, keycloak: &[String]) -> Kerbero
         issued_at: device.issued_at.map(utc),
         issued_by: device.issued_by,
         keycloak,
+        names,
         name: row.name,
     }
 }
@@ -172,11 +202,9 @@ pub(super) async fn kerberos_principals<Handler: FullHandler>(
         keycloak_names(context),
     );
     let rows = handler.list_kerberos_principals().instrument(span).await?;
-    Ok(rows
-        .into_iter()
-        .map(|row| principal(row, &realm, &keycloak))
-        .filter(|p| class.is_none_or(|class| p.class == class))
-        .collect())
+    let mut listed = principals(rows, &realm, &keycloak);
+    listed.retain(|p| class.is_none_or(|class| p.class == class));
+    Ok(listed)
 }
 
 pub(super) async fn kerberos_device<Handler: FullHandler>(
@@ -194,11 +222,10 @@ pub(super) async fn kerberos_device<Handler: FullHandler>(
         kerberos_backend().realm().to_owned(),
         keycloak_names(context),
     );
-    let row = handler
-        .get_kerberos_principal(&row_name(&name))
-        .instrument(span)
-        .await?;
-    Ok(row.map(|row| principal(row, &realm, &keycloak)))
+    let rows = handler.list_kerberos_principals().instrument(span).await?;
+    let name = row_name(&name);
+    let listed = principals(rows, &realm, &keycloak);
+    Ok(listed.into_iter().find(|p| p.name == name))
 }
 
 pub(super) async fn kerberos_overview<Handler: FullHandler>(

@@ -14,9 +14,9 @@ use crate::sql_tables::DbConnection;
 use lldap_domain::types::{AttributeName, MFA_TYPE_TOTP, UserId, kerberos_sync_enabled};
 use lldap_domain_handlers::instant::{Timestamp, to_naive};
 use lldap_domain_handlers::kerberos::{
-    ANSWER_UNSETTLED, AliasOnto, CREATED_FIRST, DIRECTORY_TARGET, DIRECTORY_USER, HostRow,
-    KerberosStore, KerberosStoreError, LoadedRealm, NoopKerberosStore, RealmBatch, RealmState,
-    SYNC_CHANGED, SyncedStatus, UNREAD_AFTER_COMMIT, USER_GONE, set_kerberos_store,
+    ANSWER_UNSETTLED, AliasOnto, CREATED_FIRST, DIRECTORY_TARGET, DIRECTORY_USER, DeviceRows,
+    HostRow, KerberosStore, KerberosStoreError, LoadedRealm, NoopKerberosStore, RealmBatch,
+    RealmState, SYNC_CHANGED, SyncedStatus, UNREAD_AFTER_COMMIT, USER_GONE, set_kerberos_store,
 };
 use lldap_domain_handlers::password::{ANSWER_LOST, kill_point};
 use lldap_domain_model::error::DomainError;
@@ -77,7 +77,7 @@ impl std::fmt::Display for KerberosLost {
 
 type HoldReply = oneshot::Sender<Result<bool, KerberosStoreError>>;
 
-type DeviceRecords = Result<Vec<(String, Option<u32>)>, KerberosStoreError>;
+type DeviceRecords = Result<DeviceRows, KerberosStoreError>;
 
 enum Job {
     Load(oneshot::Sender<Result<LoadedRealm, KerberosStoreError>>),
@@ -211,7 +211,7 @@ impl KerberosStore for CommitterStore {
         rx.blocking_recv().map_err(|_| stopped())?
     }
 
-    fn device_records(&self) -> Result<Vec<(String, Option<u32>)>, KerberosStoreError> {
+    fn device_records(&self) -> DeviceRecords {
         let (tx, rx) = oneshot::channel();
         self.tx
             .blocking_send(Job::Devices(tx))

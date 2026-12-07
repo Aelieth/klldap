@@ -14,6 +14,7 @@ query GetKerberosDevice($name: String!) {
     issuedAt
     issuedBy
     keycloak
+    names
   }
   kerberosInfo {
     realm

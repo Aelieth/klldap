@@ -4,7 +4,7 @@ use async_trait::async_trait;
 use lldap_domain_handlers::admin_rights::RightsVersion;
 use lldap_domain_handlers::handler::KerberosBackendHandler;
 use lldap_domain_handlers::instant::to_naive;
-use lldap_domain_handlers::kerberos::{DeviceChange, DeviceRecord, PrincipalListing};
+use lldap_domain_handlers::kerberos::{DeviceChange, DeviceRecord, DeviceRows, PrincipalListing};
 use lldap_domain_model::error::Result as DomainResult;
 use sea_orm::sea_query::{Alias, Expr, OnConflict, Order, Query, SelectStatement};
 use sea_orm::{ConnectionTrait, DbErr, QueryResult, Value};
@@ -23,6 +23,12 @@ pub(crate) async fn write_device(
     let text = |value: Option<&str>| Value::String(value.map(|v| Box::new(v.to_owned())));
     let set = match change {
         DeviceChange::Gone => {
+            let unlink = Query::update()
+                .table(D::Table)
+                .value(D::Device, Value::String(None))
+                .and_where(Expr::col(D::Device).eq(name))
+                .to_owned();
+            db.execute(backend.build(&unlink)).await?;
             let delete = Query::delete()
                 .from_table(D::Table)
                 .and_where(Expr::col(D::Name).eq(name))
@@ -30,8 +36,9 @@ pub(crate) async fn write_device(
             db.execute(backend.build(&delete)).await?;
             return Ok(());
         }
-        DeviceChange::Made { note, by, at } => vec![
+        DeviceChange::Made { note, by, at, of } => vec![
             (D::Note, text(note.as_deref())),
+            (D::Device, text(of.as_deref())),
             (D::CreatedBy, text(Some(by.as_str()))),
             (D::CreatedAt, time(*at)),
             (D::IssuedKvno, Value::BigInt(None)),
@@ -72,13 +79,15 @@ pub(crate) async fn write_device(
     Ok(())
 }
 
-/// Each device record's name and issued key version, for the hourly purge of old keys.
-pub(crate) async fn device_records(
-    db: &impl ConnectionTrait,
-) -> Result<Vec<(String, Option<u32>)>, DbErr> {
+/// Each device record's name, issued key version and first name.
+pub(crate) async fn device_records(db: &impl ConnectionTrait) -> Result<DeviceRows, DbErr> {
     let backend = db.get_database_backend();
     let query = Query::select()
-        .columns([KerberosDevices::Name, KerberosDevices::IssuedKvno])
+        .columns([
+            KerberosDevices::Name,
+            KerberosDevices::IssuedKvno,
+            KerberosDevices::Device,
+        ])
         .from(KerberosDevices::Table)
         .order_by(KerberosDevices::Name, Order::Asc)
         .to_owned();
@@ -89,6 +98,7 @@ pub(crate) async fn device_records(
             Ok((
                 row.try_get_by_index(0)?,
                 kvno.and_then(|k| u32::try_from(k).ok()),
+                row.try_get_by_index(2)?,
             ))
         })
         .collect()
@@ -120,6 +130,7 @@ fn principals_query() -> SelectStatement {
         (D::IssuedAt, "issued_at"),
         (D::IssuedBy, "issued_by"),
         (D::Purpose, "purpose"),
+        (D::Device, "device_of"),
     ] {
         query.expr_as(Expr::col((D::Table, column)), Alias::new(alias));
     }
@@ -143,6 +154,7 @@ fn principal_row(row: &QueryResult) -> Result<PrincipalListing, DbErr> {
             issued_at: row.try_get("", "issued_at")?,
             issued_by: row.try_get("", "issued_by")?,
             purpose: row.try_get("", "purpose")?,
+            of: row.try_get("", "device_of")?,
         }),
     };
     Ok(PrincipalListing {
@@ -272,7 +284,7 @@ mod tests {
     #[tokio::test]
     async fn test_a_device_record_follows_its_changes() {
         let db = get_initialized_db().await;
-        let name = "host/nas.example.com";
+        let (name, other) = ("host/nas.example.com", "host/nas");
         principal(&db, name).await;
         let at = Timestamp::from_second(1_800_000_000).unwrap();
         let write = |change: DeviceChange| {
@@ -289,12 +301,15 @@ mod tests {
             let db = &db;
             async move { get_principal(db, name).await.unwrap().unwrap().device }
         };
-        write(DeviceChange::Made {
+        let made = |of: Option<&str>| DeviceChange::Made {
             note: Some("rack".to_owned()),
             by: "admin".to_owned(),
             at,
-        })
-        .await;
+            of: of.map(str::to_owned),
+        };
+        write(made(None)).await;
+        principal(&db, other).await;
+        write_device(&db, other, &made(Some(name))).await.unwrap();
         write(issued(1, None)).await;
         write(DeviceChange::Note(Some("the rack".to_owned()))).await;
         let made = record().await;
@@ -320,11 +335,15 @@ mod tests {
                     issued_at: Some(to_naive(at)),
                     issued_by: Some("admin".to_owned()),
                     purpose: None,
+                    of: None,
                 }),
                 Some(KEYCLOAK_PURPOSE.to_owned()),
-                vec![(name.to_owned(), Some(3))],
+                vec![
+                    (other.to_owned(), None, Some(name.to_owned())),
+                    (name.to_owned(), Some(3), None)
+                ],
                 None,
-                Vec::new(),
+                vec![(other.to_owned(), None, None)],
             )
         );
     }

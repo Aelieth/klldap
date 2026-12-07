@@ -58,7 +58,7 @@ pub(crate) fn purge_old_keys(
         warn!("The device records were not read; their old keys wait for the next hour: {e}");
         Vec::new()
     });
-    let devices = devices.iter().filter_map(|(row, issued)| {
+    let devices = devices.iter().filter_map(|(row, issued, _)| {
         let (name, in_realm) = krb5_types::principal_from_unparsed(row, realm).ok()?;
         (in_realm == realm && device_parts(row, realm).is_ok()).then_some((name, Some((*issued)?)))
     });

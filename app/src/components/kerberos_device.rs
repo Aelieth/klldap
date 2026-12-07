@@ -393,6 +393,7 @@ impl KerberosDeviceDetails {
             }}
             <h5 class="fw-bold">{"Device details"}</h5>
             <StaticValue label="Kind" id="device-kind">{kind}</StaticValue>
+            <StaticValue label="Names" id="device-names">{device.names.join(", ")}</StaticValue>
             <StaticValue label="Key version" id="device-kvno">
               {device.kvno.map(|k| k.to_string()).unwrap_or_default()}
             </StaticValue>

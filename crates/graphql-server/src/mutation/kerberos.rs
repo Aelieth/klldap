@@ -107,6 +107,7 @@ pub(super) async fn create_kerberos_device<Handler: FullHandler + OpaqueHandler>
     service: String,
     host: String,
     note: Option<String>,
+    other_hosts: Option<Vec<String>>,
 ) -> FieldResult<IssuedKeytabResponse> {
     let span = debug_span!("[GraphQL mutation] create_kerberos_device");
     span.in_scope(|| debug!(%service, %host));
@@ -115,12 +116,18 @@ pub(super) async fn create_kerberos_device<Handler: FullHandler + OpaqueHandler>
         .ok_or_else(field_error_callback(&span, "Unauthorized device change"))?;
     kerberos_enabled()?;
     let note = bounded_note(note)?;
-    let name = format!("{service}/{host}");
-    if keycloak_names(context).contains(&name) {
-        return Err(keycloak_only(&name, "create"));
+    let others = other_hosts.unwrap_or_default();
+    let keycloak = keycloak_names(context);
+    for name in std::iter::once(&host)
+        .chain(&others)
+        .map(|h| format!("{service}/{h}"))
+    {
+        if keycloak.contains(&name) {
+            return Err(keycloak_only(&name, "create"));
+        }
     }
     let keytab = kerberos_backend()
-        .create_device(&service, &host, note.as_deref())
+        .create_device(&service, &host, &others, note.as_deref())
         .instrument(span)
         .await?;
     Ok(issued(keytab))

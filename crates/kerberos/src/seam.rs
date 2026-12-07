@@ -13,8 +13,8 @@ use lldap_domain::types::UserId;
 use lldap_domain_handlers::handler::PolicyBackendHandler;
 use lldap_domain_handlers::instant::Timestamp;
 use lldap_domain_handlers::kerberos::{
-    self as directory, AliasOnto, DIRECTORY_TARGET, DIRECTORY_USER, DeviceChange, HostRow,
-    SyncedStatus, device_parts,
+    self as directory, AliasOnto, DIRECTORY_TARGET, DIRECTORY_USER, DeviceChange, DeviceRows,
+    HostRow, SyncedStatus, device_parts,
 };
 use lldap_domain_handlers::lockout::{UNLOCKED_BY_KADMIN, lock_clock, lockout};
 use lldap_domain_handlers::logging::{self, LogKind};
@@ -169,7 +169,7 @@ pub(crate) trait Host: KerberosStore {
     }
     /// Each device record's row name and the key version last issued here; none where the
     /// host keeps no directory rows.
-    fn device_records(&self) -> Result<Vec<(String, Option<u32>)>, KerberosStoreError> {
+    fn device_records(&self) -> Result<DeviceRows, KerberosStoreError> {
         Ok(Vec::new())
     }
     /// Until the start pass has committed, only the bootstrap may come from outside.
@@ -845,7 +845,7 @@ impl Host for SqlRealm {
         self.store.delete_marks().map_err(store_error)
     }
 
-    fn device_records(&self) -> Result<Vec<(String, Option<u32>)>, KerberosStoreError> {
+    fn device_records(&self) -> Result<DeviceRows, KerberosStoreError> {
         self.store.device_records().map_err(store_error)
     }
 

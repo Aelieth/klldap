@@ -12,6 +12,7 @@ query ListKerberosPrincipals($class: PrincipalClass) {
     issuedAt
     issuedBy
     keycloak
+    names
   }
   kerberosInfo {
     realm

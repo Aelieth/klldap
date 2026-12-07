@@ -87,6 +87,23 @@ pub(super) fn in_change_rows<T>(
     )?
 }
 
+fn device_names(own: &Own, name: &PrincipalName) -> Result<Vec<PrincipalName>> {
+    let rows = own
+        .host
+        .device_records()
+        .map_err(|e| anyhow!("while reading the device's names: {e}"))?;
+    let name = name.components_joined_lossy();
+    let first = rows
+        .iter()
+        .find(|row| row.0 == name)
+        .and_then(|row| row.2.clone());
+    let first = first.unwrap_or(name);
+    let others = rows.iter().filter(|row| row.2.as_ref() == Some(&first));
+    let names = std::iter::once(first.clone()).chain(others.map(|row| row.0.clone()));
+    let principal = |n: String| PrincipalName::new(PrincipalName::NT_SRV_HST, n.split('/'));
+    Ok(names.map(principal).collect())
+}
+
 fn issued(
     name: &PrincipalName,
     realm: &str,
@@ -193,45 +210,66 @@ impl EmbeddedKerberos {
         &self,
         service: &str,
         host: &str,
+        others: &[String],
         note: Option<&str>,
     ) -> Result<IssuedKeytab, String> {
-        let name = format!("{service}/{host}");
-        let principal = self.device_checked(&name, Step::Make).await?;
-        let (etypes, names, note) = (
+        let mut principals = Vec::new();
+        for host in std::iter::once(host).chain(others.iter().map(String::as_str)) {
+            let principal = self
+                .device_checked(&format!("{service}/{host}"), Step::Make)
+                .await?;
+            if !principals.contains(&principal) {
+                principals.push(principal);
+            }
+        }
+        let (etypes, kinds, note) = (
             self.enctypes.clone(),
             self.enctype_names(),
             note.map(str::to_owned),
         );
-        let pn = principal.clone();
-        self.device_logged(&principal, Step::Make, move |own| {
+        let first = principals[0].clone();
+        self.device_logged(&first, Step::Make, move |own| {
             let made = in_change_rows(own, |s| {
-                if s.fetch_name(&pn)?.is_some() {
-                    return Err(StoreError::InvalidArgument(EXISTS.to_owned()));
+                let (mut keytab, mut rows) = (Keytab::default(), Vec::new());
+                let (by, at, id) = (
+                    by(),
+                    Timestamp::now(),
+                    principals[0].components_joined_lossy(),
+                );
+                for pn in &principals {
+                    if s.fetch_name(pn)?.is_some() {
+                        return Err(StoreError::InvalidArgument(EXISTS.to_owned()));
+                    }
+                    s.insert_new_randkey(pn, &own.realm, &etypes, &own.actor)?;
+                    let one = s.export_keytab_local(pn)?;
+                    let name = pn.components_joined_lossy();
+                    let of = (name != id).then(|| id.clone());
+                    let note = of.is_none().then(|| note.clone()).flatten();
+                    let kvno = one.entries.iter().map(|e| e.kvno).max().unwrap_or(0);
+                    let (by, purpose) = (by.clone(), None);
+                    let made = DeviceChange::Made {
+                        note,
+                        by: by.clone(),
+                        at,
+                        of,
+                    };
+                    let given = DeviceChange::Issued {
+                        kvno,
+                        by,
+                        at,
+                        purpose,
+                    };
+                    rows.push(HostRow::Device {
+                        name: name.clone(),
+                        change: made,
+                    });
+                    rows.push(HostRow::Device {
+                        name,
+                        change: given,
+                    });
+                    keytab.entries.extend(one.entries);
                 }
-                s.insert_new_randkey(&pn, &own.realm, &etypes, &own.actor)?;
-                let keytab = s.export_keytab_local(&pn)?;
-                let made = issued(&pn, &own.realm, &keytab, names);
-                let (by, at, id) = (by(), Timestamp::now(), pn.components_joined_lossy());
-                let rows = vec![
-                    HostRow::Device {
-                        name: id.clone(),
-                        change: DeviceChange::Made {
-                            note,
-                            by: by.clone(),
-                            at,
-                        },
-                    },
-                    HostRow::Device {
-                        name: id,
-                        change: DeviceChange::Issued {
-                            kvno: made.kvno,
-                            by,
-                            at,
-                            purpose: None,
-                        },
-                    },
-                ];
-                Ok((made, rows))
+                Ok((issued(&principals[0], &own.realm, &keytab, kinds), rows))
             })
             .map_err(|e| anyhow!("while making the device: {e}"))?;
             let detail = format!("keytab issued, key version {}", made.kvno);
@@ -246,38 +284,40 @@ impl EmbeddedKerberos {
         keep_old: bool,
     ) -> Result<IssuedKeytab, String> {
         let principal = self.device_checked(name, Step::Rotate).await?;
-        let (etypes, names, pn) = (
+        let (etypes, kinds, pn) = (
             self.enctypes.clone(),
             self.enctype_names(),
             principal.clone(),
         );
         self.device_logged(&principal, Step::Rotate, move |own| {
+            let names = device_names(own, &pn)?;
             let made = in_change_rows(own, |s| {
-                let top = device_in_store(s, &pn, &own.realm)?.top_kvno();
-                if let Some(top) = top.filter(|_| keep_old) {
-                    let top = i32::try_from(top).unwrap_or(i32::MAX);
-                    s.purgekeys_in(&pn, &own.realm, top, &own.actor)?;
+                let (mut keytab, mut rows) = (Keytab::default(), Vec::new());
+                let (by, at) = (by(), Timestamp::now());
+                for pn in &names {
+                    let top = device_in_store(s, pn, &own.realm)?.top_kvno();
+                    if let Some(top) = top.filter(|_| keep_old) {
+                        let top = i32::try_from(top).unwrap_or(i32::MAX);
+                        s.purgekeys_in(pn, &own.realm, top, &own.actor)?;
+                    }
+                    let keepold = u32::from(keep_old);
+                    s.chrand_etypes_keepold_in(pn, &own.realm, &etypes, keepold, &own.actor)?;
+                    let one = s.export_keytab_local(pn)?;
+                    let kvno = one.entries.iter().map(|e| e.kvno).max().unwrap_or(0);
+                    let (by, purpose) = (by.clone(), None);
+                    let change = DeviceChange::Issued {
+                        kvno,
+                        by,
+                        at,
+                        purpose,
+                    };
+                    rows.push(HostRow::Device {
+                        name: pn.components_joined_lossy(),
+                        change,
+                    });
+                    keytab.entries.extend(one.entries);
                 }
-                s.chrand_etypes_keepold_in(
-                    &pn,
-                    &own.realm,
-                    &etypes,
-                    u32::from(keep_old),
-                    &own.actor,
-                )?;
-                let keytab = s.export_keytab_local(&pn)?;
-                let made = issued(&pn, &own.realm, &keytab, names);
-                let change = DeviceChange::Issued {
-                    kvno: made.kvno,
-                    by: by(),
-                    at: Timestamp::now(),
-                    purpose: None,
-                };
-                let row = HostRow::Device {
-                    name: pn.components_joined_lossy(),
-                    change,
-                };
-                Ok((made, vec![row]))
+                Ok((issued(&names[0], &own.realm, &keytab, kinds), rows))
             })
             .map_err(|e| anyhow!("while changing the device's keys: {e}"))?;
             let detail = match keep_old {
@@ -300,9 +340,12 @@ impl EmbeddedKerberos {
         let principal = self.device_checked(name, step).await?;
         let pn = principal.clone();
         self.device_logged(&principal, step, move |own| {
+            let names = device_names(own, &pn)?;
             in_change_rows(own, |s| {
-                let pw_expire = device_in_store(s, &pn, &own.realm)?.pw_expire;
-                s.set_status(&pn, !enabled, pw_expire, &own.actor)?;
+                for pn in &names {
+                    let pw_expire = device_in_store(s, pn, &own.realm)?.pw_expire;
+                    s.set_status(pn, !enabled, pw_expire, &own.actor)?;
+                }
                 Ok(((), Vec::new()))
             })
             .map_err(|e| anyhow!("while setting the device's status: {e}"))?;
@@ -335,17 +378,16 @@ impl EmbeddedKerberos {
         let principal = self.device_checked(name, Step::Remove).await?;
         let pn = principal.clone();
         self.device_logged(&principal, Step::Remove, move |own| {
+            let names = device_names(own, &pn)?;
             in_change_rows(own, |s| {
-                device_in_store(s, &pn, &own.realm)?;
-                s.remove_in(&pn, &own.realm)?;
-                let name = pn.components_joined_lossy();
-                Ok((
-                    (),
-                    vec![HostRow::Device {
-                        name,
-                        change: DeviceChange::Gone,
-                    }],
-                ))
+                let mut rows = Vec::new();
+                for pn in &names {
+                    device_in_store(s, pn, &own.realm)?;
+                    s.remove_in(pn, &own.realm)?;
+                    let (name, change) = (pn.components_joined_lossy(), DeviceChange::Gone);
+                    rows.push(HostRow::Device { name, change });
+                }
+                Ok(((), rows))
             })
             .map_err(|e| anyhow!("while removing the device: {e}"))?;
             Ok(((), "removed".to_owned()))
@@ -407,10 +449,11 @@ mod tests {
         let temp = TempRealm::new();
         let (embedded, _store) = temp.embedded();
         let made = embedded
-            .create_device("nfs", "nas.example.com", Some("the rack"))
+            .create_device("nfs", "nas.example.com", &[], Some("the rack"))
             .await
             .unwrap();
-        let again = embedded.create_device("nfs", "nas.example.com", None).await;
+        let again = embedded.create_device("nfs", "nas.example.com", &[], None);
+        let again = again.await;
         let host_rows: Vec<String> = temp
             .host
             .rows()
@@ -464,7 +507,7 @@ mod tests {
         let marked = |k| {
             hosts
                 .iter()
-                .map(|h| (format!("HTTP/{h}"), Some(k)))
+                .map(|h| (format!("HTTP/{h}"), Some(k), None))
                 .collect()
         };
         embedded.export_keytab_for_keycloak(&hosts).await.unwrap();
@@ -488,11 +531,34 @@ mod tests {
 
     #[tokio::test]
     #[serial]
+    async fn test_a_device_of_two_names_is_made_rotated_suspended_and_removed_as_one() {
+        let temp = TempRealm::new();
+        let (e, store) = temp.embedded();
+        let (first, other, o) = ("host/nas.test", "host/nas", ["nas".to_owned()]);
+        let made = e.create_device("host", "nas.test", &o, None).await.unwrap();
+        let rotated = e.rotate_device(other, false).await.unwrap();
+        e.set_device_enabled(first, false).await.unwrap();
+        let off = |id: &str| {
+            let read = store.read().unwrap();
+            read.get_raw(&format!("{id}@{REALM}"))
+                .map(|p| p.attributes & KDB_DISALLOW_ALL_TIX != 0)
+        };
+        let suspended = [off(first), off(other)];
+        e.delete_device(other).await.unwrap();
+        let rows = temp.host.device_records().unwrap();
+        assert_eq!(
+            (kvnos(&made), kvnos(&rotated), suspended, off(first), rows),
+            (vec![1, 1], vec![2, 2], [Some(true); 2], None, Vec::new())
+        );
+    }
+
+    #[tokio::test]
+    #[serial]
     async fn test_rotate_replaces_or_keeps_one_old_key() {
         let temp = TempRealm::new();
         let (embedded, store) = temp.embedded();
         embedded
-            .create_device("host", "nas.example.com", None)
+            .create_device("host", "nas.example.com", &[], None)
             .await
             .unwrap();
         let name = "host/nas.example.com";
@@ -596,7 +662,7 @@ mod tests {
         let (embedded, store) = temp.embedded();
         let name = "HTTP/wiki.example.com";
         embedded
-            .create_device("HTTP", "wiki.example.com", None)
+            .create_device("HTTP", "wiki.example.com", &[], None)
             .await
             .unwrap();
         embedded.rotate_device(name, false).await.unwrap();
@@ -618,7 +684,7 @@ mod tests {
         embedded.delete_device(name).await.unwrap();
         let removed = disabled();
         let made = embedded
-            .create_device("HTTP", "wiki.example.com", None)
+            .create_device("HTTP", "wiki.example.com", &[], None)
             .await
             .unwrap();
         let rows: Vec<String> = temp
@@ -657,7 +723,7 @@ mod tests {
         embedded.ready.store(false, Ordering::Relaxed);
         assert_eq!(
             embedded
-                .create_device("host", "nas.example.com", None)
+                .create_device("host", "nas.example.com", &[], None)
                 .await
                 .err(),
             Some(NOT_READY.to_owned())
@@ -670,7 +736,8 @@ mod tests {
         let temp = TempRealm::new();
         let (embedded, store) = temp.embedded();
         for host in ["nas.example.com", "changed.example.com"] {
-            embedded.create_device("host", host, None).await.unwrap();
+            let made = embedded.create_device("host", host, &[], None);
+            made.await.unwrap();
             let name = format!("host/{host}");
             embedded.rotate_device(&name, true).await.unwrap();
         }

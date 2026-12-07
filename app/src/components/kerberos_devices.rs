@@ -141,6 +141,7 @@ impl KerberosDevices {
     fn filtered(&self) -> Vec<Principal> {
         let term = self.search_term.to_lowercase();
         let mut rows = self.principals.clone().unwrap_or_default();
+        rows.retain(|p| p.names.first().is_none_or(|first| *first == p.name));
         if !term.is_empty() {
             rows.retain(|p| {
                 let text = match self.search_field.as_str() {
@@ -148,7 +149,7 @@ impl KerberosDevices {
                     "Status" => status(p).to_owned(),
                     "Keytab" => principal_keytab(p),
                     "Changed" => p.modified_date.naive_local().date().to_string(),
-                    _ => p.name.clone(),
+                    _ => p.names.join(" "),
                 };
                 text.to_lowercase().contains(&term)
             });
@@ -343,7 +344,13 @@ impl KerberosDevices {
         };
         let named = match (&p.class, &p.service, &p.host, &p.user_id) {
             (PrincipalClass::DEVICE, Some(service), Some(host), _) => html! {
-              <Link to={AppRoute::KerberosDevice { service: service.clone(), host: host.clone() }}>{&p.name}</Link>
+              <>
+                <Link to={AppRoute::KerberosDevice { service: service.clone(), host: host.clone() }}>{&p.name}</Link>
+                { match p.names.get(1..).filter(|others| !others.is_empty()) {
+                    Some(others) => html! { <span class="text-muted">{format!(" (also {})", others.join(", "))}</span> },
+                    None => html! {},
+                }}
+              </>
             },
             (PrincipalClass::USER, _, _, Some(user)) => html! {
               <Link to={AppRoute::UserDetails { user_id: user.clone() }}>{&p.name}</Link>

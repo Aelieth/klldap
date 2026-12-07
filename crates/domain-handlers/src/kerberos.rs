@@ -200,6 +200,7 @@ pub enum DeviceChange {
         note: Option<String>,
         by: String,
         at: Timestamp,
+        of: Option<String>,
     },
     Issued {
         kvno: u32,
@@ -212,6 +213,9 @@ pub enum DeviceChange {
 }
 
 pub const KEYCLOAK_PURPOSE: &str = "keycloak";
+
+/// Each device row's name, the key version issued here, and the device's first name.
+pub type DeviceRows = Vec<(String, Option<u32>, Option<String>)>;
 
 /// A principal as the `kerberos_principals` table's clear columns show it, any server, any state.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -237,6 +241,7 @@ pub struct DeviceRecord {
     pub issued_at: Option<chrono::NaiveDateTime>,
     pub issued_by: Option<String>,
     pub purpose: Option<String>,
+    pub of: Option<String>,
 }
 
 #[async_trait]
@@ -307,6 +312,7 @@ pub trait KerberosSync: Send + Sync {
         &self,
         _service: &str,
         _host: &str,
+        _others: &[String],
         _note: Option<&str>,
     ) -> Result<IssuedKeytab, String> {
         Err(NOT_REGISTERED.to_owned())
@@ -699,6 +705,7 @@ impl KerberosSync for DegradedKerberos {
         &self,
         _: &str,
         _: &str,
+        _: &[String],
         _: Option<&str>,
     ) -> Result<IssuedKeytab, String> {
         Err(self.cause.clone())
@@ -902,7 +909,7 @@ pub trait KerberosStore: Send + Sync {
         Ok(self.admin_rights()?.map(|(version, _)| version))
     }
     /// Each `kerberos_devices` row's name and issued key version; none without directory rows.
-    fn device_records(&self) -> Result<Vec<(String, Option<u32>)>, KerberosStoreError> {
+    fn device_records(&self) -> Result<DeviceRows, KerberosStoreError> {
         Ok(Vec::new())
     }
     /// Whether this server holds the realm's row, answered once its look for another holder has

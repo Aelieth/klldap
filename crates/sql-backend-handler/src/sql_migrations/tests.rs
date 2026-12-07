@@ -4448,16 +4448,19 @@ async fn test_mysql_carries_require_mfa_over_to_enable_mfa_once() {
 }
 
 #[tokio::test]
-async fn test_the_factor_columns_of_users_come_back_with_the_additions() {
+async fn test_the_added_columns_come_back_with_the_additions() {
     let pool = get_in_memory_db().await;
     init_table(&pool).await.unwrap();
     insert_directory_user(&pool, "kept", "22222222-2222-2222-2222-222222222222").await;
-    for column in ["code_at_kinit", "mfa_changed_at"] {
-        let dropped = raw_statement(&format!("ALTER TABLE users DROP COLUMN {column}"));
+    let columns = "users.code_at_kinit users.mfa_changed_at kerberos_devices.device";
+    for (table, column) in columns.split(' ').filter_map(|c| c.split_once('.')) {
+        let dropped = raw_statement(&format!("ALTER TABLE {table} DROP COLUMN {column}"));
         pool.execute(dropped).await.unwrap();
     }
     ensure_v13_additions(&pool).await.unwrap();
     ensure_v13_additions(&pool).await.unwrap();
+    let devices = raw_statement("SELECT device FROM kerberos_devices");
+    assert!(pool.execute(devices).await.is_ok());
     #[derive(FromQueryResult, Debug, PartialEq)]
     struct Factor {
         code_at_kinit: bool,

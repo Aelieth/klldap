@@ -275,6 +275,7 @@ pub(crate) enum KerberosDevices {
     IssuedAt,
     IssuedBy,
     Purpose,
+    Device,
 }
 
 // Metadata about the SQL DB.
@@ -2146,6 +2147,7 @@ pub(crate) async fn ensure_v13_additions(pool: &DbConnection) -> Result<(), DbEr
     ensure_mfa_changed_at(&transaction, backend).await?;
     ensure_kerberos_delete_marks(&transaction, backend).await?;
     ensure_kerberos_devices(&transaction, backend).await?;
+    ensure_device_first_names(&transaction, backend).await?;
     ensure_kerberos_admin_rights(&transaction, backend).await?;
     transaction.commit().await
 }
@@ -2174,6 +2176,22 @@ async fn ensure_mfa_changed_at(
         .null()
         .to_owned();
     let (table, name) = (Users::Table.into_iden(), Users::MfaChangedAt.into_iden());
+    ensure_column(transaction, backend, table, name, column).await
+}
+
+/// A device's other names point to its first name; none on a device of one name.
+async fn ensure_device_first_names(
+    transaction: &DatabaseTransaction,
+    backend: sea_orm::DbBackend,
+) -> Result<(), DbErr> {
+    let column = ColumnDef::new(KerberosDevices::Device)
+        .string_len(255)
+        .null()
+        .to_owned();
+    let (table, name) = (
+        KerberosDevices::Table.into_iden(),
+        KerberosDevices::Device.into_iden(),
+    );
     ensure_column(transaction, backend, table, name, column).await
 }
 

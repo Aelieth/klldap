@@ -758,9 +758,10 @@ impl KerberosSync for EmbeddedKerberos {
         &self,
         service: &str,
         host: &str,
+        others: &[String],
         note: Option<&str>,
     ) -> Result<IssuedKeytab, String> {
-        self.make_device(service, host, note).await
+        self.make_device(service, host, others, note).await
     }
     async fn rotate_device(&self, name: &str, keep_old: bool) -> Result<IssuedKeytab, String> {
         self.rotate_device_keys(name, keep_old).await
@@ -2014,7 +2015,7 @@ pub(crate) mod tests {
     use krb5_kdc::host::{
         Denial, HostChange, KerberosStore, KerberosStoreError, LoadedRealm, MemoryRealm, Operation,
     };
-    use lldap_domain_handlers::kerberos::{CREATED_FIRST, HostRow};
+    use lldap_domain_handlers::kerberos::{CREATED_FIRST, DeviceRows, HostRow};
     use lldap_domain_handlers::logging::{RequestMeta, with_request};
     use lldap_domain_handlers::password::PASSWORD_HAS_NUL;
     use lldap_test_utils::recording_log::LogGuard;
@@ -2046,7 +2047,7 @@ pub(crate) mod tests {
         logged: std::sync::Mutex<Vec<logging::LogEvent>>,
         marks: std::sync::Mutex<Vec<String>>,
         marks_unread: AtomicBool,
-        pub(crate) devices: std::sync::Mutex<Vec<(String, Option<u32>)>>,
+        pub(crate) devices: std::sync::Mutex<DeviceRows>,
         pub(crate) rights: std::sync::Mutex<Option<(i64, String)>>,
     }
 
@@ -2210,18 +2211,18 @@ pub(crate) mod tests {
                     }
                     HostRow::Device { name, change } => {
                         let mut devices = self.devices.lock().unwrap();
-                        let kept = devices
-                            .iter()
-                            .find(|(device, _)| device == name)
-                            .map(|d| d.1);
-                        devices.retain(|(device, _)| device != name);
+                        let kept = devices.iter().find(|d| d.0 == *name);
+                        let (issued, of) = kept.map(|d| (d.1, d.2.clone())).unwrap_or_default();
+                        devices.retain(|d| d.0 != *name);
                         match change {
                             DeviceChange::Gone => {}
-                            DeviceChange::Made { .. } => devices.push((name.clone(), None)),
-                            DeviceChange::Issued { kvno, .. } => {
-                                devices.push((name.clone(), Some(*kvno)));
+                            DeviceChange::Made { of, .. } => {
+                                devices.push((name.clone(), None, of.clone()));
                             }
-                            DeviceChange::Note(_) => devices.push((name.clone(), kept.flatten())),
+                            DeviceChange::Issued { kvno, .. } => {
+                                devices.push((name.clone(), Some(*kvno), of));
+                            }
+                            DeviceChange::Note(_) => devices.push((name.clone(), issued, of)),
                         }
                     }
                     _ => {}
@@ -2282,7 +2283,7 @@ pub(crate) mod tests {
             Ok(present.cloned().collect())
         }
 
-        fn device_records(&self) -> Result<Vec<(String, Option<u32>)>, KerberosStoreError> {
+        fn device_records(&self) -> Result<DeviceRows, KerberosStoreError> {
             Ok(self.devices.lock().unwrap().clone())
         }
 

@@ -36,6 +36,7 @@ pub struct AddDeviceModel {
     other_service: String,
     #[validate(length(min = 1, message = "A host name is required"))]
     host: String,
+    other_hosts: String,
     note: String,
 }
 
@@ -46,6 +47,7 @@ impl Default for AddDeviceModel {
             service: SERVICES[0].to_owned(),
             other_service: String::new(),
             host: String::new(),
+            other_hosts: String::new(),
             note: String::new(),
         }
     }
@@ -58,6 +60,13 @@ impl AddDeviceModel {
             (_, "other") => self.other_service.trim().to_owned(),
             (_, service) => service.to_owned(),
         }
+    }
+
+    fn other_hosts(&self) -> Vec<String> {
+        let hosts = self
+            .other_hosts
+            .split(|c: char| c.is_whitespace() || c == ',');
+        hosts.filter(|h| !h.is_empty()).map(str::to_owned).collect()
     }
 }
 
@@ -101,6 +110,7 @@ impl CommonComponent<AddDevice> for AddDevice {
                         service: model.service(),
                         host: model.host.trim().to_owned(),
                         note,
+                        other_hosts: Some(model.other_hosts()),
                     },
                     Msg::Created,
                     "Error trying to add the device",
@@ -229,12 +239,21 @@ impl AddDevice {
               field_name="host"
               oninput={link.callback(|_| Msg::Update)} />
             <Field<AddDeviceModel>
+              label="Other host names"
+              form={&self.form}
+              field_name="other_hosts"
+              oninput={link.callback(|_| Msg::Update)} />
+            <Field<AddDeviceModel>
               label="Note"
               form={&self.form}
               field_name="note"
               oninput={link.callback(|_| Msg::Update)} />
             <StaticValue label="Will be made" id="device-principal">
-              {format!("{}/{}@{}", model.service(), model.host.trim(), self.realm)}
+              {std::iter::once(model.host.trim().to_owned())
+                .chain(model.other_hosts())
+                .map(|host| format!("{}/{host}@{}", model.service(), self.realm))
+                .collect::<Vec<_>>()
+                .join(", ")}
             </StaticValue>
             {not_https_warning()}
             <Submit

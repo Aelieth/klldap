@@ -706,14 +706,15 @@ impl<Handler: FullHandler + OpaqueHandler> Mutation<Handler> {
         kerberos::export_keytab_for_keycloak(context).await
     }
 
-    /// Makes `service/host` with random keys; the answer carries its keytab, once.
+    /// Makes one device of `service/<host>` for each host; the answer carries its keytab, once.
     async fn create_kerberos_device(
         context: &Context<Handler>,
         service: String,
         host: String,
         note: Option<String>,
+        other_hosts: Option<Vec<String>>,
     ) -> FieldResult<IssuedKeytabResponse> {
-        kerberos::create_kerberos_device(context, service, host, note).await
+        kerberos::create_kerberos_device(context, service, host, note, other_hosts).await
     }
 
     /// `keep_old`: the old key version stays until tickets made with it run out.

@@ -342,6 +342,7 @@ where
             base_dn: config.ldap_base_dn.clone(),
             config_file: config.keycloak_options.config_file.clone(),
             admin_pass: config.keycloak_options.admin_pass.clone(),
+            public_url: config.http_url.0.to_string(),
         }),
     };
     let verbose = config.verbose;

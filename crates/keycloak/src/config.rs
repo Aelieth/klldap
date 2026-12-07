@@ -13,6 +13,7 @@ pub struct KeycloakSettings {
     pub base_dn: String,
     pub config_file: PathBuf,
     pub admin_pass: Option<SecUtf8>,
+    pub public_url: String,
 }
 
 impl KeycloakSettings {

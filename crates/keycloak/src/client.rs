@@ -1,23 +1,13 @@
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, anyhow, bail};
 use reqwest::Client as HttpClient;
-use serde_json::json;
+use serde_json::Value;
 use tracing::info;
 
 use crate::config::{KeycloakConfig, admin_password};
-
-struct LldapProviderDns {
-    bind_dn: String,
-    users_dn: String,
-    groups_dn: String,
-}
-
-fn lldap_provider_dns(base_dn: &str, sync_username: &str) -> LldapProviderDns {
-    LldapProviderDns {
-        bind_dn: format!("uid={sync_username},ou=people,{base_dn}"),
-        users_dn: format!("ou=people,{base_dn}"),
-        groups_dn: format!("ou=groups,{base_dn}"),
-    }
-}
+use crate::description::{
+    CLIENT_FIELDS, Description, PROVIDER_FIELDS, PROVIDER_NAME, PushSettings, REALM_FIELDS,
+    WEB_CLIENT_ID, corrected, differences, setup_note,
+};
 
 /// The server fetches this URL; only http(s) are accepted so a crafted
 /// `file://` or `gopher://` target cannot be used as an SSRF trampoline.
@@ -81,58 +71,224 @@ impl KeycloakClient {
         })
     }
 
-    pub async fn setup_realm(
-        &self,
-        base_dn: &str,
-        lldap_url: String,
-        sync_username: String,
-        sync_password: String,
-        enable_hsts: bool,
-        enable_brute_force: bool,
-    ) -> Result<String> {
+    pub async fn setup_realm(&self, settings: &PushSettings<'_>, dry_run: bool) -> Result<String> {
+        let message = self.push(settings, dry_run).await?;
+        Ok(match setup_note(settings.public_url) {
+            Some(note) => format!("{message} {note}"),
+            None => message,
+        })
+    }
+
+    async fn push(&self, settings: &PushSettings<'_>, dry_run: bool) -> Result<String> {
+        let realm = &self.config.realm;
         info!(
             "🔄 PushRealm starting - Realm: '{}', LLDAP URL: '{}'",
-            self.config.realm, lldap_url
+            realm, settings.ldap_url
         );
+        let description = Description::new(realm, settings);
         let token = self.acquire_token().await?;
         if self.realm_exists(&token).await? {
-            return Err(anyhow::anyhow!(
-                "Realm '{}' already exists. Delete the realm manually in Keycloak admin console to proceed.",
-                self.config.realm
+            return self.update_realm(&token, &description, dry_run).await;
+        }
+        if dry_run {
+            return Ok(format!(
+                "Realm '{realm}' does not exist yet: a push creates it"
             ));
         }
-        self.create_realm(&token, enable_hsts, enable_brute_force)
+        info!("   → Creating realm '{}'...", realm);
+        let realms_url = format!("{}/admin/realms", self.config.url);
+        self.post(&token, &realms_url, &description.realm, "Realm creation")
             .await?;
-        let provider_id = self
-            .create_ldap_kerberos_component(
-                &token,
-                base_dn,
-                &lldap_url,
-                &sync_username,
-                &sync_password,
-            )
-            .await?;
-        self.clear_default_mappers(&token, &provider_id).await?;
-        self.create_custom_mappers(&token, &provider_id).await?;
-        self.add_lldap_web_client(&token).await?;
+        self.create_provider(&token, &description).await?;
+        self.post(
+            &token,
+            &self.realm_url("/clients"),
+            &description.client,
+            "Client creation",
+        )
+        .await?;
         let msg = format!(
             "✅ Realm '{}' set up with LLDAP + Kerberos! Custom attribute mappers applied. SSO ready!",
-            self.config.realm
+            realm
         );
         info!("{}", msg);
         Ok(msg)
     }
 
+    async fn update_realm(
+        &self,
+        token: &str,
+        description: &Description,
+        dry_run: bool,
+    ) -> Result<String> {
+        let realm = &self.config.realm;
+        let provider_query = format!("/components?providerId=ldap&name={PROVIDER_NAME}");
+        let client_query = format!("/clients?clientId={WEB_CLIENT_ID}");
+        let provider = self
+            .find_id(token, &provider_query, "name", PROVIDER_NAME)
+            .await?;
+        let client = self
+            .find_id(token, &client_query, "clientId", WEB_CLIENT_ID)
+            .await?;
+        let objects = [
+            (
+                "realm",
+                Some(String::new()),
+                &description.realm,
+                REALM_FIELDS,
+            ),
+            (
+                "provider",
+                provider.map(|id| format!("/components/{id}")),
+                &description.provider,
+                PROVIDER_FIELDS,
+            ),
+            (
+                "client",
+                client.map(|id| format!("/clients/{id}")),
+                &description.client,
+                CLIENT_FIELDS,
+            ),
+        ];
+        let mut found = Vec::new();
+        let mut report = Vec::new();
+        for (object, path, wanted, fields) in objects {
+            let current = match path {
+                Some(path) => {
+                    let current = self.get(token, &self.realm_url(&path)).await?;
+                    let found = differences(object, &current, wanted, fields);
+                    report.extend(found.iter().map(ToString::to_string));
+                    Some((path, current))
+                }
+                None => {
+                    report.push(format!("{object}: missing, a push creates it"));
+                    None
+                }
+            };
+            found.push((object, current, wanted, fields));
+        }
+        if report.is_empty() {
+            return Ok(format!(
+                "✅ Realm '{realm}' already matches what KLLDAP sets"
+            ));
+        }
+        if dry_run {
+            return Ok(format!(
+                "Realm '{realm}' exists; a push would change: {}",
+                report.join("; ")
+            ));
+        }
+        for (object, current, wanted, fields) in found {
+            match current {
+                Some((path, current)) => {
+                    if differences(object, &current, wanted, fields).is_empty() {
+                        continue;
+                    }
+                    let url = self.realm_url(&path);
+                    self.put(token, &url, &corrected(&current, wanted, fields), object)
+                        .await?;
+                    let left = differences(object, &self.get(token, &url).await?, wanted, fields);
+                    if !left.is_empty() {
+                        let left: Vec<String> = left.iter().map(ToString::to_string).collect();
+                        bail!("Keycloak did not keep: {}", left.join("; "));
+                    }
+                }
+                None if object == "provider" => self.create_provider(token, description).await?,
+                None => {
+                    self.post(
+                        token,
+                        &self.realm_url("/clients"),
+                        wanted,
+                        "Client creation",
+                    )
+                    .await?
+                }
+            }
+        }
+        info!("   → Realm '{}' updated", realm);
+        Ok(format!("✅ Realm '{realm}' updated: {}", report.join("; ")))
+    }
+
+    fn realm_url(&self, path: &str) -> String {
+        format!(
+            "{}/admin/realms/{}{path}",
+            self.config.url, self.config.realm
+        )
+    }
+
     async fn realm_exists(&self, token: &str) -> Result<bool> {
-        let url = format!("{}/admin/realms/{}", self.config.url, self.config.realm);
         let resp = self
             .http_client
-            .get(&url)
+            .get(self.realm_url(""))
             .bearer_auth(token)
             .send()
             .await
             .context("while checking whether the realm exists")?;
         Ok(resp.status().is_success())
+    }
+
+    async fn get(&self, token: &str, url: &str) -> Result<Value> {
+        let resp = self
+            .http_client
+            .get(url)
+            .bearer_auth(token)
+            .send()
+            .await
+            .with_context(|| format!("while reading {url}"))?;
+        let status = resp.status();
+        if !status.is_success() {
+            bail!("Reading {url} failed: {status}");
+        }
+        resp.json().await.context("Invalid JSON from Keycloak")
+    }
+
+    async fn find_id(
+        &self,
+        token: &str,
+        query: &str,
+        key: &str,
+        value: &str,
+    ) -> Result<Option<String>> {
+        let list = self.get(token, &self.realm_url(query)).await?;
+        Ok(list
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|item| item.get(key).and_then(Value::as_str) == Some(value))
+            .and_then(|item| item.get("id").and_then(Value::as_str))
+            .map(str::to_string))
+    }
+
+    async fn post(&self, token: &str, url: &str, body: &Value, what: &str) -> Result<()> {
+        let resp = self
+            .http_client
+            .post(url)
+            .bearer_auth(token)
+            .json(body)
+            .send()
+            .await?;
+        let status = resp.status();
+        if status.is_success() || status.as_u16() == 409 {
+            return Ok(());
+        }
+        let text = resp.text().await.unwrap_or_default();
+        bail!("{what} failed: {status} - {text}")
+    }
+
+    async fn put(&self, token: &str, url: &str, body: &Value, what: &str) -> Result<()> {
+        let resp = self
+            .http_client
+            .put(url)
+            .bearer_auth(token)
+            .json(body)
+            .send()
+            .await?;
+        let status = resp.status();
+        if status.is_success() {
+            return Ok(());
+        }
+        let text = resp.text().await.unwrap_or_default();
+        bail!("Updating the {what} failed: {status} - {text}")
     }
 
     async fn acquire_token(&self) -> Result<String> {
@@ -161,158 +317,28 @@ impl KeycloakClient {
         Ok(token)
     }
 
-    async fn create_realm(
-        &self,
-        token: &str,
-        enable_hsts: bool,
-        enable_brute_force: bool,
-    ) -> Result<()> {
-        info!("   → Creating realm '{}'...", self.config.realm);
-        let realm_json = json!({
-            "realm": self.config.realm,
-            "enabled": true,
-            "sslRequired": "none",
-            "registrationAllowed": false,
-            "resetPasswordAllowed": false,
-            "rememberMe": true,
-            "editUsernameAllowed": false,
-            "verifyEmail": false,
-            "loginWithEmailAllowed": false,
-            "duplicateEmailsAllowed": false,
-            "ssoSessionMaxLifespan": 43200,
-            "accessTokenLifespan": 900,
-            "browserSecurityHeaders": {
-                "strictTransportSecurity": if enable_hsts {
-                    "max-age=31536000; includeSubDomains"
-                } else {
-                    ""
-                },
-                "xFrameOptions": "SAMEORIGIN",
-                "contentSecurityPolicy": "frame-src 'self'; frame-ancestors 'self'; object-src 'none';",
-                "xContentTypeOptions": "nosniff",
-                "referrerPolicy": "no-referrer"
-            },
-            "bruteForceProtected": enable_brute_force
-        });
-        let resp = self
-            .http_client
-            .post(format!("{}/admin/realms", self.config.url))
-            .bearer_auth(token)
-            .header("Content-Type", "application/json")
-            .json(&realm_json)
-            .send()
-            .await?;
-        let status = resp.status();
-        if status.is_success() || status.as_u16() == 409 {
-            info!("   → Realm created (or already reported created)");
-            Ok(())
-        } else {
-            let body = resp.text().await.unwrap_or_default();
-            Err(anyhow::anyhow!(
-                "Realm creation failed: {} - {}",
-                status,
-                body
-            ))
-        }
-    }
-
-    /// Returns the component ID of the new provider; custom mappers are parented to it.
-    async fn create_ldap_kerberos_component(
-        &self,
-        token: &str,
-        base_dn: &str,
-        lldap_url: &str,
-        sync_username: &str,
-        sync_password: &str,
-    ) -> Result<String> {
+    async fn create_provider(&self, token: &str, description: &Description) -> Result<()> {
         info!("   → Adding LDAP+Kerberos provider...");
-        let dns = lldap_provider_dns(base_dn, sync_username);
-        let component_json = json!({
-            "name": "lldap-with-kerberos",
-            "providerId": "ldap",
-            "providerType": "org.keycloak.storage.UserStorageProvider",
-            "config": {
-                "vendor": ["other"],
-                "connectionUrl": [lldap_url],
-                "bindDn": [dns.bind_dn],
-                "bindCredential": [sync_password],
-                "usersDn": [dns.users_dn],
-                "groupsDn": [dns.groups_dn],
-                "userObjectClasses": ["top, person, inetOrgPerson, posixAccount, ldapPublicKey"],
-                "rdnLDAPAttribute": ["uid"],
-                "uuidLDAPAttribute": ["entryUUID"],
-                "usernameLDAPAttribute": ["uid"],
-                "customUserSearchFilter": ["(&(!(objectClass=organizationalUnit))(kerberossync=1))"],
-                "searchScope": ["2"],
-                "validatePasswordPolicy": ["false"],
-                "trustEmail": ["true"],
-                "syncRegistrations": ["true"],
-                "fullSyncPeriod": ["86400"],
-                "changedSyncPeriod": ["300"],
-                "editMode": ["READ_ONLY"],
-                "importEnabled": ["true"],
-                "pagination": ["true"],
-                "allowKerberosAuthentication": ["true"],
-                "kerberosRealm": [self.config.realm.to_uppercase()],
-                "serverPrincipal": [format!("HTTP/keycloak.{}@{}", self.config.realm, self.config.realm.to_uppercase())],
-                "keyTab": ["/keytab/keycloak-http.keytab"],
-                "krbPrincipalAttribute": ["krbPrincipalName"],
-                "useKerberosForPasswordAuthentication": ["false"],
-                "useTruststoreSpi": ["always"],
-                "connectionPooling": ["true"],
-                "cachePolicy": ["DEFAULT"],
-                "usePasswordModifyExtendedOp": ["false"],
-                "connectionTrace": ["false"]
-            }
-        });
-        let resp = self
-            .http_client
-            .post(format!(
-                "{}/admin/realms/{}/components",
-                self.config.url, self.config.realm
-            ))
-            .bearer_auth(token)
-            .header("Content-Type", "application/json")
-            .json(&component_json)
-            .send()
-            .await?;
-        let status = resp.status();
-        if !(status.is_success() || status.as_u16() == 409) {
-            let body = resp.text().await.unwrap_or_default();
-            return Err(anyhow::anyhow!(
-                "Component creation failed: {} - {}",
-                status,
-                body
-            ));
-        }
-
+        let components = self.realm_url("/components");
+        self.post(
+            token,
+            &components,
+            &description.provider,
+            "Component creation",
+        )
+        .await?;
         // Keycloak does not always echo the new component's ID in the POST body.
-        let list_url = format!(
-            "{}/admin/realms/{}/components?providerId=ldap&name=lldap-with-kerberos",
-            self.config.url, self.config.realm
-        );
-        let components: Vec<serde_json::Value> = self
-            .http_client
-            .get(&list_url)
-            .bearer_auth(token)
-            .send()
-            .await
-            .context("while querying the created LDAP component")?
-            .json()
-            .await
-            .context("Invalid component list JSON")?;
-        let provider_id = components
-            .iter()
-            .find(|c| c.get("name").and_then(|n| n.as_str()) == Some("lldap-with-kerberos"))
-            .and_then(|c| c.get("id").and_then(|i| i.as_str()))
+        let query = format!("/components?providerId=ldap&name={PROVIDER_NAME}");
+        let provider_id = self
+            .find_id(token, &query, "name", PROVIDER_NAME)
+            .await?
             .ok_or_else(|| {
-                anyhow::anyhow!(
-                    "Could not locate ID of newly created 'lldap-with-kerberos' component"
-                )
-            })?
-            .to_string();
+                anyhow!("Could not locate ID of newly created '{PROVIDER_NAME}' component")
+            })?;
         info!("   → LDAP+Kerberos component ready (ID: {})", provider_id);
-        Ok(provider_id)
+        self.clear_default_mappers(token, &provider_id).await?;
+        self.create_custom_mappers(token, &description.mappers(&provider_id))
+            .await
     }
 
     async fn clear_default_mappers(&self, token: &str, provider_id: &str) -> Result<()> {
@@ -370,194 +396,18 @@ impl KeycloakClient {
         Ok(())
     }
 
-    async fn create_custom_mappers(&self, token: &str, provider_id: &str) -> Result<()> {
+    async fn create_custom_mappers(&self, token: &str, mappers: &[Value]) -> Result<()> {
         info!("   → Creating custom schema-aligned mappers...");
-        let custom_mappers = vec![
-            json!({
-                "name": "first name",
-                "providerId": "user-attribute-ldap-mapper",
-                "providerType": "org.keycloak.storage.ldap.mappers.LDAPStorageMapper",
-                "parentId": provider_id,
-                "config": {
-                    "ldap.attribute": ["givenName"],
-                    "user.model.attribute": ["firstName"],
-                    "read.only": ["true"],
-                    "always.read.value.from.ldap": ["true"],
-                    "is.mandatory.in.ldap": ["false"]
-                }
-            }),
-            json!({
-                "name": "last name",
-                "providerId": "user-attribute-ldap-mapper",
-                "providerType": "org.keycloak.storage.ldap.mappers.LDAPStorageMapper",
-                "parentId": provider_id,
-                "config": {
-                    "ldap.attribute": ["sn"],
-                    "user.model.attribute": ["lastName"],
-                    "read.only": ["true"],
-                    "always.read.value.from.ldap": ["true"],
-                    "is.mandatory.in.ldap": ["false"]
-                }
-            }),
-            json!({
-                "name": "email",
-                "providerId": "user-attribute-ldap-mapper",
-                "providerType": "org.keycloak.storage.ldap.mappers.LDAPStorageMapper",
-                "parentId": provider_id,
-                "config": {
-                    "ldap.attribute": ["mail"],
-                    "user.model.attribute": ["email"],
-                    "read.only": ["true"],
-                    "always.read.value.from.ldap": ["true"],
-                    "is.mandatory.in.ldap": ["false"]
-                }
-            }),
-            json!({
-                "name": "username",
-                "providerId": "user-attribute-ldap-mapper",
-                "providerType": "org.keycloak.storage.ldap.mappers.LDAPStorageMapper",
-                "parentId": provider_id,
-                "config": {
-                    "ldap.attribute": ["uid"],
-                    "user.model.attribute": ["username"],
-                    "read.only": ["true"],
-                    "always.read.value.from.ldap": ["true"],
-                    "is.mandatory.in.ldap": ["true"]
-                }
-            }),
-            json!({
-                "name": "display name",
-                "providerId": "user-attribute-ldap-mapper",
-                "providerType": "org.keycloak.storage.ldap.mappers.LDAPStorageMapper",
-                "parentId": provider_id,
-                "config": {
-                    "ldap.attribute": ["cn"],
-                    "user.model.attribute": ["displayName"],
-                    "read.only": ["true"],
-                    "always.read.value.from.ldap": ["true"],
-                    "is.mandatory.in.ldap": ["false"]
-                }
-            }),
-            json!({
-                "name": "uid number",
-                "providerId": "user-attribute-ldap-mapper",
-                "providerType": "org.keycloak.storage.ldap.mappers.LDAPStorageMapper",
-                "parentId": provider_id,
-                "config": {
-                    "ldap.attribute": ["uidNumber"],
-                    "user.model.attribute": ["uidNumber"],
-                    "read.only": ["true"],
-                    "always.read.value.from.ldap": ["true"],
-                    "is.mandatory.in.ldap": ["false"]
-                }
-            }),
-            json!({
-                "name": "gid number",
-                "providerId": "user-attribute-ldap-mapper",
-                "providerType": "org.keycloak.storage.ldap.mappers.LDAPStorageMapper",
-                "parentId": provider_id,
-                "config": {
-                    "ldap.attribute": ["gidNumber"],
-                    "user.model.attribute": ["gidNumber"],
-                    "read.only": ["true"],
-                    "always.read.value.from.ldap": ["true"],
-                    "is.mandatory.in.ldap": ["false"]
-                }
-            }),
-            json!({
-                "name": "home directory",
-                "providerId": "user-attribute-ldap-mapper",
-                "providerType": "org.keycloak.storage.ldap.mappers.LDAPStorageMapper",
-                "parentId": provider_id,
-                "config": {
-                    "ldap.attribute": ["homeDirectory"],
-                    "user.model.attribute": ["homeDirectory"],
-                    "read.only": ["true"],
-                    "always.read.value.from.ldap": ["true"],
-                    "is.mandatory.in.ldap": ["false"]
-                }
-            }),
-            json!({
-                "name": "login shell",
-                "providerId": "user-attribute-ldap-mapper",
-                "providerType": "org.keycloak.storage.ldap.mappers.LDAPStorageMapper",
-                "parentId": provider_id,
-                "config": {
-                    "ldap.attribute": ["loginShell"],
-                    "user.model.attribute": ["loginShell"],
-                    "read.only": ["true"],
-                    "always.read.value.from.ldap": ["true"],
-                    "is.mandatory.in.ldap": ["false"]
-                }
-            }),
-            json!({
-                "name": "krb principal name",
-                "providerId": "user-attribute-ldap-mapper",
-                "providerType": "org.keycloak.storage.ldap.mappers.LDAPStorageMapper",
-                "parentId": provider_id,
-                "config": {
-                    "ldap.attribute": ["krbPrincipalName"],
-                    "user.model.attribute": ["krbPrincipalName"],
-                    "read.only": ["true"],
-                    "always.read.value.from.ldap": ["true"],
-                    "is.mandatory.in.ldap": ["false"]
-                }
-            }),
-            json!({
-                "name": "ssh public key",
-                "providerId": "user-attribute-ldap-mapper",
-                "providerType": "org.keycloak.storage.ldap.mappers.LDAPStorageMapper",
-                "parentId": provider_id,
-                "config": {
-                    "ldap.attribute": ["sshPublicKey"],
-                    "user.model.attribute": ["sshPublicKey"],
-                    "read.only": ["true"],
-                    "always.read.value.from.ldap": ["true"],
-                    "is.mandatory.in.ldap": ["false"],
-                    "multivalued": ["true"]
-                }
-            }),
-            json!({
-                "name": "ou",
-                "providerId": "user-attribute-ldap-mapper",
-                "providerType": "org.keycloak.storage.ldap.mappers.LDAPStorageMapper",
-                "parentId": provider_id,
-                "config": {
-                    "ldap.attribute": ["ou"],
-                    "user.model.attribute": ["ou"],
-                    "read.only": ["true"],
-                    "always.read.value.from.ldap": ["true"],
-                    "is.mandatory.in.ldap": ["false"]
-                }
-            }),
-            json!({
-                "name": "kerberos sync",
-                "providerId": "user-attribute-ldap-mapper",
-                "providerType": "org.keycloak.storage.ldap.mappers.LDAPStorageMapper",
-                "parentId": provider_id,
-                "config": {
-                    "ldap.attribute": ["kerberossync"],
-                    "user.model.attribute": ["kerberosSync"],
-                    "read.only": ["true"],
-                    "always.read.value.from.ldap": ["true"],
-                    "is.mandatory.in.ldap": ["false"]
-                }
-            }),
-        ];
-        for mapper in custom_mappers {
+        for mapper in mappers {
             let name = mapper
                 .get("name")
                 .and_then(|v| v.as_str())
                 .unwrap_or("unnamed");
             let resp = self
                 .http_client
-                .post(format!(
-                    "{}/admin/realms/{}/components",
-                    self.config.url, self.config.realm
-                ))
+                .post(self.realm_url("/components"))
                 .bearer_auth(token)
-                .header("Content-Type", "application/json")
-                .json(&mapper)
+                .json(mapper)
                 .send()
                 .await?;
             let status = resp.status();
@@ -575,44 +425,6 @@ impl KeycloakClient {
             "   → All custom mappers created. Attribute resolution for KLLDAP schema implemented."
         );
         Ok(())
-    }
-
-    async fn add_lldap_web_client(&self, token: &str) -> Result<()> {
-        info!("   → Adding lldap-web client...");
-        let client_json = json!({
-            "clientId": "lldap-web",
-            "name": "LLDAP Web Apps",
-            "enabled": true,
-            "protocol": "openid-connect",
-            "publicClient": true,
-            "standardFlowEnabled": true,
-            "implicitFlowEnabled": true,
-            "directAccessGrantsEnabled": true,
-            "redirectUris": ["*"],
-            "webOrigins": ["+"]
-        });
-        let resp = self
-            .http_client
-            .post(format!(
-                "{}/admin/realms/{}/clients",
-                self.config.url, self.config.realm
-            ))
-            .bearer_auth(token)
-            .header("Content-Type", "application/json")
-            .json(&client_json)
-            .send()
-            .await?;
-        let status = resp.status();
-        if status.is_success() || status.as_u16() == 409 {
-            Ok(())
-        } else {
-            let body = resp.text().await.unwrap_or_default();
-            Err(anyhow::anyhow!(
-                "Client creation failed: {} - {}",
-                status,
-                body
-            ))
-        }
     }
 
     pub async fn test_connection(&self) -> Result<String> {
@@ -641,20 +453,7 @@ impl KeycloakClient {
 }
 #[cfg(test)]
 mod tests {
-    use super::{lldap_provider_dns, validate_keycloak_url};
-    use pretty_assertions::assert_eq;
-
-    #[test]
-    fn test_provider_dns_uses_the_lldap_base_dn() {
-        let dns = lldap_provider_dns("dc=gate,dc=test", "syncuser");
-        assert_eq!(dns.bind_dn, "uid=syncuser,ou=people,dc=gate,dc=test");
-        assert_eq!(dns.users_dn, "ou=people,dc=gate,dc=test");
-        assert_eq!(dns.groups_dn, "ou=groups,dc=gate,dc=test");
-        assert!(
-            !dns.users_dn.contains("dc=master"),
-            "must not derive DNs from a Keycloak realm name"
-        );
-    }
+    use super::validate_keycloak_url;
 
     #[test]
     fn test_validate_keycloak_url() {

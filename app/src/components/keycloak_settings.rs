@@ -90,7 +90,7 @@ pub enum Msg {
     ToggleHsts,
     ToggleBruteForce,
     ExportKeytab,
-    PushRealmToKeycloak,
+    PushRealmToKeycloak { dry_run: bool },
     ConfigResponse(Result<keycloak_config::ResponseData>),
     SuggestedResponse(Result<keycloak_suggested_config::ResponseData>),
     TestResponse(Result<test_keycloak_connection::ResponseData>),
@@ -215,7 +215,7 @@ impl CommonComponent<KeycloakSettings> for KeycloakSettings {
                 self.status_class = "bg-info".to_string();
                 Ok(true)
             }
-            Msg::PushRealmToKeycloak => {
+            Msg::PushRealmToKeycloak { dry_run } => {
                 let variables = push_realm_to_keycloak::Variables {
                     input: push_realm_to_keycloak::PushRealmToKeycloakInput {
                         url: self.keycloak_url.clone(),
@@ -227,6 +227,7 @@ impl CommonComponent<KeycloakSettings> for KeycloakSettings {
                         sync_password: self.sync_password.clone(),
                         enable_hsts: self.enable_hsts,
                         enable_brute_force: self.enable_brute_force,
+                        dry_run: Some(dry_run),
                     },
                 };
                 self.common.call_graphql::<PushRealmToKeycloak, _>(
@@ -235,7 +236,12 @@ impl CommonComponent<KeycloakSettings> for KeycloakSettings {
                     Msg::PushResponse,
                     "Error pushing realm",
                 );
-                self.connection_status = "Pushing realm to Keycloak...".to_string();
+                self.connection_status = if dry_run {
+                    "Checking the realm in Keycloak..."
+                } else {
+                    "Pushing realm to Keycloak..."
+                }
+                .to_string();
                 self.status_class = "bg-info".to_string();
                 Ok(true)
             }
@@ -362,7 +368,12 @@ impl Component for KeycloakSettings {
         let on_test = ctx.link().callback(|_| Msg::TestConnection);
         let on_save = ctx.link().callback(|_| Msg::SaveSettings);
         let on_export = ctx.link().callback(|_| Msg::ExportKeytab);
-        let on_push = ctx.link().callback(|_| Msg::PushRealmToKeycloak);
+        let on_push = ctx
+            .link()
+            .callback(|_| Msg::PushRealmToKeycloak { dry_run: false });
+        let on_check = ctx
+            .link()
+            .callback(|_| Msg::PushRealmToKeycloak { dry_run: true });
 
         let on_keycloak_url = ctx
             .link()
@@ -471,6 +482,9 @@ impl Component for KeycloakSettings {
 
                                             <div>
                                                 <button onclick={on_export} class="btn btn-primary me-2">{ "Export keytab" }</button>
+                                                <button onclick={on_check} class={if push_enabled { "btn btn-outline-secondary me-2" } else { "btn btn-secondary disabled" }} disabled={!push_enabled}>
+                                                    { "Check what a push would change" }
+                                                </button>
                                                 <button onclick={on_push} class={if push_enabled { "btn btn-danger" } else { "btn btn-secondary disabled" }} disabled={!push_enabled}>
                                                     { "Push To Keycloak" }
                                                 </button>

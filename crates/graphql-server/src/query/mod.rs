@@ -1873,6 +1873,7 @@ mod tests {
             base_dn: "dc=gate,dc=test".into(),
             config_file: std::path::PathBuf::from("/data/keycloak_config.toml"),
             admin_pass: None,
+            public_url: "https://klldap.example.com".to_string(),
         });
         let (value, errors) = execute(QUERY, None, &schema, &Variables::new(), &context)
             .await

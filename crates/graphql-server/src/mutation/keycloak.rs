@@ -1,7 +1,7 @@
 use crate::api::{Context, FullHandler, field_error_callback};
 use juniper::FieldResult;
 use lldap_domain_handlers::logging::{self, LogKind};
-use lldap_keycloak::{KeycloakClient, KeycloakConfig};
+use lldap_keycloak::{KeycloakClient, KeycloakConfig, PushSettings, public_address};
 use lldap_opaque_handler::OpaqueHandler;
 use tracing::debug_span;
 
@@ -49,6 +49,7 @@ pub(super) struct PushRealmToKeycloakInput {
     sync_password: String,
     enable_hsts: bool,
     enable_brute_force: bool,
+    dry_run: Option<bool>,
 }
 
 pub(super) async fn test_keycloak_connection<Handler: FullHandler + OpaqueHandler>(
@@ -144,21 +145,26 @@ pub(super) async fn push_realm_to_keycloak<Handler: FullHandler + OpaqueHandler>
         input.admin_pass,
         context.keycloak.admin_pass_str(),
     )?;
-    let result = client
-        .setup_realm(
-            &context.keycloak.base_dn,
-            input.lldap_url,
-            input.sync_username,
-            input.sync_password,
-            input.enable_hsts,
-            input.enable_brute_force,
-        )
-        .await;
+    let dry_run = input.dry_run.unwrap_or(false);
+    let result = async {
+        let public_url = public_address(&context.keycloak.public_url)?;
+        let settings = PushSettings {
+            base_dn: &context.keycloak.base_dn,
+            ldap_url: &input.lldap_url,
+            public_url: &public_url,
+            sync_username: &input.sync_username,
+            sync_password: &input.sync_password,
+            enable_hsts: input.enable_hsts,
+            enable_brute_force: input.enable_brute_force,
+        };
+        client.setup_realm(&settings, dry_run).await
+    }
+    .await;
     logging::record_outcome(
         LogKind::KeycloakChange,
         Some(&realm),
         result.is_ok(),
-        Some("push realm"),
+        Some(if dry_run { "check realm" } else { "push realm" }),
     );
     Ok(PushRealmResponse {
         ok: true,

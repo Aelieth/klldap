@@ -515,6 +515,11 @@ services:
 
 Inside Keycloak, the keytab will be available at `/keytab/keycloak-http.keytab`.
 
+It holds `HTTP/<host>` for each host name saved on the Federation page. A new export
+keeps the previous keys beside the new ones, so Keycloak still reads tickets made
+before it; the hourly cleanup drops the older keys once `ticket_lifetime` plus
+`renew_lifetime` have passed.
+
 If the containers are on different machines, you will need to securely copy the keytab
 and update the path in Keycloak.
 
@@ -535,18 +540,26 @@ the admin account.
    - Fill in your Keycloak URL, Realm (usually `master`), and Admin credentials.
    - The admin password can come from `keycloak_options.admin_pass`
      (`LLDAP_KEYCLOAK_OPTIONS__ADMIN_PASS`).
+   - If Keycloak's certificate comes from a private CA, set
+     `keycloak_options.ca_file` (`LLDAP_KEYCLOAK_OPTIONS__CA_FILE`) to a PEM file
+     holding that CA. KLLDAP trusts its bundled Mozilla roots and the system's
+     certificate store as well. When the test fails, the message gives the whole cause.
    - Click **Test Settings**. This tests against the master realm.
 3. Once the test succeeds, the right side ("New Realm Settings") becomes active.
 4. Fill in:
    - **Realm Name** (auto-suggested)
+   - **Host Names**: the names browsers reach Keycloak at, separated by spaces or
+     commas. With none saved, `keycloak.<domain>`.
    - **LLDAP URL** (e.g. `ldap://klldap:3890` or external address)
    - **Sync Username** → the dedicated user you created in the `lldap_strict_readonly`
      group
    - **Sync Password**
    - Optional: Enable HSTS and Brute Force Protection
 5. Click the buttons:
-   - **Export keytab** — creates/updates the Keycloak service keytab in the shared
-     volume (`/data/keytab/keycloak-http.keytab`, principal `HTTP/<hostname>@REALM`).
+   - **Export keytab** — writes `HTTP/<host>@REALM` for each saved host name into one
+     keytab in the shared volume (`/data/keytab/keycloak-http.keytab`). Save the
+     settings first: the export uses the saved names. If the file cannot be written,
+     the export changes nothing: the keys and the file already there stay as they were.
    - **Push To Keycloak** — creates a new realm in Keycloak pre-configured with your
      KLLDAP as an LDAP + Kerberos User Federation provider, along with sensible mappers.
 

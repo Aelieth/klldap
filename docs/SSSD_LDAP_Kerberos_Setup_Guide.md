@@ -56,6 +56,7 @@ includedir /etc/krb5.conf.d/
 [realms]
     EXAMPLE.COM = {
         kdc = 192.0.2.10
+        kpasswd_server = 192.0.2.10
     }
 
 [domain_realm]
@@ -83,6 +84,7 @@ includedir /etc/krb5.conf.d/
 [realms]
     EXAMPLE.COM = {
         kdc = 192.0.2.10:88
+        kpasswd_server = 192.0.2.10:464
     }
 
 [domain_realm]
@@ -93,11 +95,13 @@ includedir /etc/krb5.conf.d/
 This version explicitly prefers **AES256** encryption, which helps avoid the "Cannot
 find key of appropriate type" errors with Java applications like Keycloak.
 
-KLLDAP's image publishes the KDC (88) and not kpasswd (464): passwords are changed
-through KLLDAP (web UI, GraphQL, or LDAP), which updates the KDC. Leave
-`kpasswd_server` out. kadmin listens on loopback inside the container, so these
-client files set no `admin_server`. An `admin_server` line applies only if the
-operator has changed `kadmin_host` or `kadmin_port`.
+KLLDAP's image publishes the KDC (88) and kpasswd (464, UDP and TCP). A user
+changes their own password with `kpasswd`, or with `passwd` through SSSD, and
+KLLDAP keeps the directory and the KDC in step. Another user's password is set in
+KLLDAP. These client files set no `admin_server` and do not look the KDC up in
+DNS, so name kpasswd in the realm's section: `kpasswd_server = <KLLDAP host>`.
+kadmin listens on loopback inside the container; an `admin_server` line applies
+only if the operator has changed `kadmin_host` or `kadmin_port`.
 
 Test it:
 
@@ -164,8 +168,8 @@ krb5_validate = false
 krb5_store_password_if_offline = true
 
 # Password changes go through KLLDAP's LDAP password-modify operation
-# (RFC 3062, self-service), which also updates the KDC principal;
-# kpasswd is not published by the image.
+# (RFC 3062, self-service), which also updates the KDC principal.
+# kpasswd on port 464 works as well.
 chpass_provider = ldap
 
 access_provider = permit

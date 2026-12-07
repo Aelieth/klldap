@@ -2,7 +2,9 @@ use crate::api::{Context, FullHandler, field_error_callback};
 use crate::query::kerberos::saved_target;
 use juniper::FieldResult;
 use lldap_domain_handlers::logging::{self, LogKind};
-use lldap_keycloak::{KeycloakClient, KeycloakConfig, PushSettings, checked_hosts, public_address};
+use lldap_keycloak::{
+    KeycloakClient, KeycloakConfig, PushSettings, checked_hosts, web_client_address,
+};
 use lldap_opaque_handler::OpaqueHandler;
 use tracing::debug_span;
 
@@ -154,17 +156,17 @@ pub(super) async fn push_realm_to_keycloak<Handler: FullHandler + OpaqueHandler>
     .map_err(|e| format!("{e:#}"))?;
     let dry_run = input.dry_run.unwrap_or(false);
     let result = async {
-        let public_url = public_address(&context.keycloak.public_url)?;
+        let wanted = input.web_client.unwrap_or(false);
+        let web_client = web_client_address(&context.keycloak.public_url, wanted)?;
         let target = saved_target(context)?;
         let settings = PushSettings {
             base_dn: &context.keycloak.base_dn,
             ldap_url: &input.lldap_url,
-            public_url: &public_url,
             sync_username: &input.sync_username,
             sync_password: &input.sync_password,
             enable_hsts: input.enable_hsts,
             enable_brute_force: input.enable_brute_force,
-            web_client: input.web_client.unwrap_or(false),
+            web_client: web_client.as_ref(),
             hosts: &target.hosts,
         };
         client.setup_realm(&settings, dry_run).await

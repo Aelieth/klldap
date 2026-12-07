@@ -98,7 +98,7 @@ impl KeycloakClient {
 
     pub async fn setup_realm(&self, settings: &PushSettings<'_>, dry_run: bool) -> Result<String> {
         let message = self.push(settings, dry_run).await?;
-        Ok(match setup_note(settings.public_url) {
+        Ok(match settings.web_client.and_then(setup_note) {
             Some(note) if message.ends_with(['.', '!']) => format!("{message} {note}"),
             Some(note) => format!("{message}. {note}"),
             None => message,

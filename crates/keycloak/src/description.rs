@@ -44,12 +44,12 @@ pub const CLIENT_FIELDS: &[&str] = &[
 pub struct PushSettings<'a> {
     pub base_dn: &'a str,
     pub ldap_url: &'a str,
-    pub public_url: &'a Url,
     pub sync_username: &'a str,
     pub sync_password: &'a str,
     pub enable_hsts: bool,
     pub enable_brute_force: bool,
-    pub web_client: bool,
+    /// The web client's address, when the page asks for the client.
+    pub web_client: Option<&'a Url>,
     pub hosts: &'a [String],
 }
 
@@ -61,7 +61,12 @@ fn server_principal(hosts: &[String], realm: &str) -> String {
     }
 }
 
-pub fn public_address(raw: &str) -> Result<Url> {
+/// Only the web client reads http_url, so a push without it never refuses on it.
+pub fn web_client_address(raw: &str, wanted: bool) -> Result<Option<Url>> {
+    wanted.then(|| public_address(raw)).transpose()
+}
+
+fn public_address(raw: &str) -> Result<Url> {
     let url = Url::parse(raw.trim()).context("http_url is not a valid address")?;
     let host = url.host_str().unwrap_or("").trim_matches(['[', ']']);
     let name = host.trim_end_matches('.');
@@ -74,7 +79,7 @@ pub fn public_address(raw: &str) -> Result<Url> {
         });
     if unreachable || !matches!(url.scheme(), "http" | "https") {
         bail!(
-            "Set http_url to the address users reach KLLDAP at before pushing to Keycloak: the web client accepts only that address, and {url} is not one"
+            "Set http_url to the address users reach KLLDAP at before you create the web client lldap-web: it accepts only that address, and {url} is not one"
         );
     }
     Ok(url)
@@ -98,9 +103,7 @@ impl Description {
         Self {
             realm: realm_document(realm, settings),
             provider: provider_document(realm, settings),
-            client: settings
-                .web_client
-                .then(|| client_document(settings.public_url)),
+            client: settings.web_client.map(client_document),
             mappers: mappers(),
         }
     }
@@ -468,23 +471,24 @@ mod tests {
         for raw in raws.chain(["ftp://x.example".to_owned()]) {
             assert!(public_address(&raw).is_err(), "{raw}");
         }
+        assert_eq!(web_client_address("http://localhost", false).unwrap(), None);
+        assert!(web_client_address("http://localhost", true).is_err());
         let public_url = public_address("https://klldap.example.com").unwrap();
         assert!(setup_note(&public_address("http://k.example.com").unwrap()).is_some());
         assert_eq!(setup_note(&public_url), None);
         let settings = PushSettings {
             base_dn: "dc=example,dc=com",
             ldap_url: "ldap://klldap.example.com:3890",
-            public_url: &public_url,
             sync_username: "keycloak",
             sync_password: "sync",
             enable_hsts: true,
             enable_brute_force: true,
-            web_client: true,
+            web_client: Some(&public_url),
             hosts: &["sso.example.com".to_owned()],
         };
         let d = Description::new("example", &settings);
         let off = PushSettings {
-            web_client: false,
+            web_client: None,
             ..settings
         };
         assert!(Description::new("example", &off).client.is_none());

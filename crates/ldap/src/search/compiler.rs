@@ -6,7 +6,7 @@ use crate::{
     },
     dn::{
         get_group_id_from_distinguished_name_or_plain_name,
-        get_user_id_from_distinguished_name_or_plain_name,
+        get_user_id_from_distinguished_name_or_plain_name, parse_distinguished_name,
     },
 };
 use chrono::{Duration, NaiveDateTime};
@@ -490,6 +490,11 @@ fn log_unknown_group_attr(field: &AttributeName, ldap_info: &LdapInfo) {
     }
 }
 
+fn is_well_formed_dn(value: &str) -> bool {
+    parse_distinguished_name(value)
+        .is_ok_and(|parts| parts.iter().all(|(k, v)| !k.is_empty() && !v.is_empty()))
+}
+
 fn matches_substring(value: &str, sub: &ldap3_proto::proto::LdapSubstringFilter) -> bool {
     let val = value.to_ascii_lowercase();
     let mut rest = val.as_str();
@@ -841,7 +846,9 @@ fn compile_group_with(
                     )
                     .map(GroupRequestFilter::DisplayName)
                     .unwrap_or_else(|_| {
-                        warn!("Invalid dn filter on group: {}", value_lc);
+                        if !is_well_formed_dn(&value_lc) {
+                            warn!("Invalid dn filter on group: {}", value_lc);
+                        }
                         GroupRequestFilter::False
                     })),
                     Backing::DisplayName => Ok(GroupRequestFilter::DisplayName(value_lc.into())),
@@ -865,7 +872,9 @@ fn compile_group_with(
                     )
                     .map(GroupRequestFilter::Member)
                     .unwrap_or_else(|e| {
-                        warn!("Invalid member filter on group: {}", e);
+                        if !is_well_formed_dn(&value_lc) {
+                            warn!("Invalid member filter on group: {}", e);
+                        }
                         GroupRequestFilter::False
                     })),
                     Backing::CreationDate => Ok(match parse_date(&attr, value) {

@@ -1109,5 +1109,29 @@ mod tests {
         let f = LdapFilter::Substring("sudoHost".into(), sub);
         let sudo = handler2.do_search_or_dse(&base(f)).await.unwrap();
         assert_eq!(sudo, vec![make_search_success()]);
+
+        let (lines, _guard) = lldap_domain_handlers::logging::capture::Lines::capture();
+        for (f, want) in [
+            (eq("member", "cn=admins,ou=groups,dc=example,dc=com"), 0),
+            (
+                LdapFilter::And(vec![
+                    eq("objectClass", "groupOfNames"),
+                    eq("dn", "uid=bob,ou=people,dc=example,dc=com"),
+                ]),
+                0,
+            ),
+            (eq("member", "foo=bar,baz"), 1),
+        ] {
+            assert_eq!(
+                handler2.do_search_or_dse(&base(f)).await.unwrap(),
+                vec![make_search_success()]
+            );
+            let warns = lines
+                .take()
+                .into_iter()
+                .filter(|l| l.level == tracing::Level::WARN)
+                .count();
+            assert_eq!(warns, want);
+        }
     }
 }

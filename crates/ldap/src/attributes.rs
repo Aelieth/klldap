@@ -10,6 +10,7 @@ use lldap_domain::types::{
     ACCOUNT_ENABLED, Attribute, AttributeName, AttributeValue, Cardinality, Group, GroupDetails,
     GroupMember, LdapObjectClass, User, UserId, is_disabled_group, user_ou,
 };
+use lldap_schema::public_schema::{BUILTIN_GROUP_OBJECT_CLASSES, BUILTIN_USER_OBJECT_CLASSES};
 use lldap_schema::{AttributeList, PublicSchema};
 use std::collections::HashSet;
 use std::sync::LazyLock;
@@ -122,27 +123,65 @@ pub(crate) fn inject_operational_attributes(
     }
 }
 
-pub fn get_default_user_object_classes_bytes(schema: &PublicSchema) -> Vec<Vec<u8>> {
-    let mut classes: Vec<Vec<u8>> = vec![b"top".to_vec(), b"person".to_vec()];
-    classes.extend(
-        schema
-            .get_schema()
-            .extra_user_object_classes
+fn append_unique_classes(classes: &mut Vec<Vec<u8>>, extra: &[String]) {
+    for c in extra {
+        let bytes = c.as_bytes();
+        if !classes
             .iter()
-            .map(|c| c.as_str().as_bytes().to_vec()),
-    );
+            .any(|existing| existing.eq_ignore_ascii_case(bytes))
+        {
+            classes.push(bytes.to_vec());
+        }
+    }
+}
+
+pub(crate) fn user_has_posix_account(user: &User) -> bool {
+    user.attributes
+        .iter()
+        .any(|a| a.name.as_str().eq_ignore_ascii_case("uidnumber"))
+}
+
+pub(crate) fn group_has_posix_group(group: &Group) -> bool {
+    group
+        .attributes
+        .iter()
+        .any(|a| a.name.as_str().eq_ignore_ascii_case("gidnumber"))
+}
+
+pub fn get_default_user_object_classes_bytes(schema: &PublicSchema) -> Vec<Vec<u8>> {
+    let mut classes: Vec<Vec<u8>> = BUILTIN_USER_OBJECT_CLASSES
+        .iter()
+        .map(|c| c.as_bytes().to_vec())
+        .collect();
+    append_unique_classes(&mut classes, &schema.get_schema().extra_user_object_classes);
     classes
 }
 
 pub fn get_default_group_object_classes_bytes(schema: &PublicSchema) -> Vec<Vec<u8>> {
-    let mut classes: Vec<Vec<u8>> = vec![b"groupOfUniqueNames".to_vec(), b"groupOfNames".to_vec()];
-    classes.extend(
-        schema
-            .get_schema()
-            .extra_group_object_classes
-            .iter()
-            .map(|c| c.as_str().as_bytes().to_vec()),
+    let mut classes: Vec<Vec<u8>> = BUILTIN_GROUP_OBJECT_CLASSES
+        .iter()
+        .map(|c| c.as_bytes().to_vec())
+        .collect();
+    append_unique_classes(
+        &mut classes,
+        &schema.get_schema().extra_group_object_classes,
     );
+    classes
+}
+
+pub fn user_object_classes_bytes(user: &User, schema: &PublicSchema) -> Vec<Vec<u8>> {
+    let mut classes = get_default_user_object_classes_bytes(schema);
+    if !user_has_posix_account(user) {
+        classes.retain(|c| !c.eq_ignore_ascii_case(b"posixaccount"));
+    }
+    classes
+}
+
+pub fn group_object_classes_bytes(group: &Group, schema: &PublicSchema) -> Vec<Vec<u8>> {
+    let mut classes = get_default_group_object_classes_bytes(schema);
+    if !group_has_posix_group(group) {
+        classes.retain(|c| !c.eq_ignore_ascii_case(b"posixgroup"));
+    }
     classes
 }
 
@@ -183,7 +222,7 @@ pub fn get_user_attribute(
     let attribute_values = match crate::schema::get_schema_manager()
         .map_user_field(&attribute, schema)
     {
-        UserFieldType::ObjectClass => get_default_user_object_classes_bytes(schema),
+        UserFieldType::ObjectClass => user_object_classes_bytes(user, schema),
         UserFieldType::Dn => return None,
         UserFieldType::EntryDn => {
             let internal_ou = get_user_ou(user);
@@ -310,7 +349,7 @@ pub fn get_group_attribute(
     let attribute_values = match crate::schema::get_schema_manager()
         .map_group_field(attribute, schema)
     {
-        GroupFieldType::ObjectClass => get_default_group_object_classes_bytes(schema),
+        GroupFieldType::ObjectClass => group_object_classes_bytes(group, schema),
         GroupFieldType::Dn => return None,
         GroupFieldType::EntryDn => {
             let internal_ou = get_group_ou(group);
@@ -937,5 +976,43 @@ mod tests {
             PublicSchema::shared(),
         );
         assert!(atype_vals(&entry, "gecos").is_none());
+    }
+
+    #[test]
+    fn test_object_classes_include_builtins_and_gate_posix() {
+        let mut schema = PublicSchema::get();
+        schema.0.extra_user_object_classes = vec!["myUserClass".into(), "person".into()];
+        schema.0.extra_group_object_classes = vec!["myGroupClass".into()];
+
+        let mut u = sample_user();
+        let classes_no_uid = user_object_classes_bytes(&u, &schema);
+        assert!(classes_no_uid.contains(&b"inetOrgPerson".to_vec()));
+        assert!(classes_no_uid.contains(&b"myUserClass".to_vec()));
+        assert!(!classes_no_uid.contains(&b"posixAccount".to_vec()));
+        assert_eq!(
+            classes_no_uid
+                .iter()
+                .filter(|c| c.eq_ignore_ascii_case(b"person"))
+                .count(),
+            1
+        );
+
+        u.attributes.push(Attribute {
+            name: "uidnumber".into(),
+            value: 1000i64.into(),
+        });
+        assert!(user_object_classes_bytes(&u, &schema).contains(&b"posixAccount".to_vec()));
+
+        let mut g = sample_group();
+        let g_no_gid = group_object_classes_bytes(&g, &schema);
+        assert!(g_no_gid.contains(&b"groupOfNames".to_vec()));
+        assert!(g_no_gid.contains(&b"myGroupClass".to_vec()));
+        assert!(!g_no_gid.contains(&b"posixGroup".to_vec()));
+
+        g.attributes.push(Attribute {
+            name: "gidnumber".into(),
+            value: 2000i64.into(),
+        });
+        assert!(group_object_classes_bytes(&g, &schema).contains(&b"posixGroup".to_vec()));
     }
 }

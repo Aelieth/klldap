@@ -35,6 +35,7 @@ use lldap_domain_model::{
     error::{DomainError, Result},
     model::{self, GroupColumn, UserColumn, codec, system_config},
 };
+use lldap_schema::schema::MatchingRule;
 use lldap_schema::{KERBEROS_SYNC, PublicSchema};
 use sea_orm::DbBackend;
 use sea_orm::{
@@ -48,18 +49,25 @@ use sea_orm::{
 use std::collections::HashSet;
 use tracing::{debug, instrument};
 
-fn attribute_condition(name: AttributeName, value: Option<&AttributeValue>) -> Cond {
+fn attribute_condition(
+    name: AttributeName,
+    value: Option<&AttributeValue>,
+    backend: DbBackend,
+) -> Cond {
+    let value_expr = match value {
+        Some(AttributeValue::String(Cardinality::Singleton(s))) => {
+            lower_value_text(model::UserAttributesColumn::Value, backend).eq(s.to_lowercase())
+        }
+        Some(v) => model::UserAttributesColumn::Value.eq(attribute_value_to_db_bytes(v)),
+        None => SimpleExpr::Constant(true.into()),
+    };
     Expr::in_subquery(
         Expr::col(UserColumn::UserId.as_column_ref()),
         model::UserAttributes::find()
             .select_only()
             .column(model::UserAttributesColumn::UserId)
             .filter(model::UserAttributesColumn::AttributeName.eq(name))
-            .filter(
-                value
-                    .map(|v| model::UserAttributesColumn::Value.eq(attribute_value_to_db_bytes(v)))
-                    .unwrap_or_else(|| SimpleExpr::Constant(true.into())),
-            )
+            .filter(value_expr)
             .into_query(),
     )
     .into_condition()
@@ -99,6 +107,27 @@ fn user_id_subcondition(filter: Cond) -> Cond {
     .into_condition()
 }
 
+fn user_column_matching_rule(column: &UserColumn) -> MatchingRule {
+    let name = match column {
+        UserColumn::DisplayName => Some("displayname"),
+        UserColumn::KrbPrincipalName => Some("krbprincipalname"),
+        UserColumn::Uuid => Some("uuid"),
+        UserColumn::CreationDate => Some("creationdate"),
+        UserColumn::ModifiedDate => Some("modifieddate"),
+        UserColumn::PasswordModifiedDate => Some("passwordmodifieddate"),
+        UserColumn::UserId
+        | UserColumn::Email
+        | UserColumn::LowercaseEmail
+        | UserColumn::PasswordHash
+        | UserColumn::TotpSecret
+        | UserColumn::MfaType
+        | UserColumn::CodeAtKinit
+        | UserColumn::MfaChangedAt => None,
+    };
+    name.and_then(|n| PublicSchema::shared().matching_rule_for_user_attribute(n))
+        .unwrap_or(MatchingRule::Exact)
+}
+
 fn get_user_filter_expr(filter: UserRequestFilter, backend: DbBackend) -> Cond {
     use UserRequestFilter::*;
     let group_table = Alias::new("r1");
@@ -112,19 +141,24 @@ fn get_user_filter_expr(filter: UserRequestFilter, backend: DbBackend) -> Cond {
         Equality(column, value) => {
             if column == UserColumn::UserId {
                 panic!("User id should be wrapped")
-            } else if column == UserColumn::Email {
-                ColumnTrait::eq(&UserColumn::LowercaseEmail, value.as_str().to_lowercase())
-                    .into_condition()
-            } else if column == UserColumn::DisplayName {
-                // cn/displayName is caseIgnoreMatch: lower both sides (as the substring path does).
-                SimpleExpr::FunctionCall(Func::lower(Expr::col(column.as_column_ref())))
-                    .eq(value.to_lowercase())
-                    .into_condition()
+            } else if matches!(column, UserColumn::Email | UserColumn::LowercaseEmail) {
+                ColumnTrait::eq(&UserColumn::LowercaseEmail, value.to_lowercase()).into_condition()
             } else {
-                ColumnTrait::eq(&column, value).into_condition()
+                match user_column_matching_rule(&column) {
+                    MatchingRule::CaseIgnore => {
+                        SimpleExpr::FunctionCall(Func::lower(Expr::col(column.as_column_ref())))
+                            .eq(value.to_lowercase())
+                            .into_condition()
+                    }
+                    MatchingRule::Exact
+                    | MatchingRule::Integer
+                    | MatchingRule::Date
+                    | MatchingRule::Dn
+                    | MatchingRule::Uuid => ColumnTrait::eq(&column, value).into_condition(),
+                }
             }
         }
-        AttributeEquality(column, value) => attribute_condition(column, Some(&value)),
+        AttributeEquality(column, value) => attribute_condition(column, Some(&value), backend),
         MemberOf(group) => user_id_subcondition(
             Expr::col((group_table, GroupColumn::LowercaseDisplayName))
                 .eq(group.as_str().to_lowercase())
@@ -145,7 +179,7 @@ fn get_user_filter_expr(filter: UserRequestFilter, backend: DbBackend) -> Cond {
             &filter,
             backend,
         ),
-        CustomAttributePresent(name) => attribute_condition(name, None),
+        CustomAttributePresent(name) => attribute_condition(name, None, backend),
 
         GreaterOrEqual(column, value) => match column {
             UserColumn::CreationDate
@@ -1441,6 +1475,23 @@ mod tests {
         )
         .await;
         assert_eq!(users, vec!["bob"]);
+        model::users::ActiveModel {
+            user_id: ActiveValue::Set(UserId::new("bob")),
+            krb_principal_name: ActiveValue::Set(Some("bob@EXAMPLE.COM".to_string())),
+            ..Default::default()
+        }
+        .update(&fixture.handler.sql_pool)
+        .await
+        .unwrap();
+        let krb = get_user_names(
+            &fixture.handler,
+            Some(UserRequestFilter::Equality(
+                UserColumn::KrbPrincipalName,
+                "BOB@example.com".to_string(),
+            )),
+        )
+        .await;
+        assert_eq!(krb, vec!["bob"]);
     }
 
     #[tokio::test]

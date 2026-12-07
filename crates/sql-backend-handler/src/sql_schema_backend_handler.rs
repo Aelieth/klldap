@@ -17,6 +17,12 @@ use sea_orm::{ActiveModelTrait, ConnectionTrait, EntityTrait, QueryOrder, Set, T
 #[async_trait]
 impl ReadSchemaBackendHandler for SqlBackendHandler {
     async fn get_schema(&self) -> Result<PublicSchema> {
+        self.schema_copy
+            .get_or_load(|| self.get_schema_fresh())
+            .await
+    }
+
+    async fn get_schema_fresh(&self) -> Result<PublicSchema> {
         Ok(self
             .sql_pool
             .transaction::<_, PublicSchema, DomainError>(|transaction| {
@@ -77,6 +83,7 @@ impl SchemaBackendHandler for SqlBackendHandler {
                 })
             })
             .await?;
+        self.schema_copy.invalidate();
         logging::record(
             LogKind::SchemaChange,
             Some(name.as_str()),
@@ -113,6 +120,7 @@ impl SchemaBackendHandler for SqlBackendHandler {
                 })
             })
             .await?;
+        self.schema_copy.invalidate();
         logging::record(
             LogKind::SchemaChange,
             Some(name.as_str()),
@@ -126,6 +134,7 @@ impl SchemaBackendHandler for SqlBackendHandler {
         model::UserAttributeSchema::delete_by_id(name.clone())
             .exec(&self.sql_pool)
             .await?;
+        self.schema_copy.invalidate();
         logging::record(
             LogKind::SchemaChange,
             Some(name.as_str()),
@@ -139,6 +148,7 @@ impl SchemaBackendHandler for SqlBackendHandler {
         model::GroupAttributeSchema::delete_by_id(name.clone())
             .exec(&self.sql_pool)
             .await?;
+        self.schema_copy.invalidate();
         logging::record(
             LogKind::SchemaChange,
             Some(name.as_str()),
@@ -157,6 +167,7 @@ impl SchemaBackendHandler for SqlBackendHandler {
         }
         .insert(&self.sql_pool)
         .await?;
+        self.schema_copy.invalidate();
         logging::record(
             LogKind::SchemaChange,
             Some(name.as_str()),
@@ -175,6 +186,7 @@ impl SchemaBackendHandler for SqlBackendHandler {
         }
         .insert(&self.sql_pool)
         .await?;
+        self.schema_copy.invalidate();
         logging::record(
             LogKind::SchemaChange,
             Some(name.as_str()),
@@ -188,6 +200,7 @@ impl SchemaBackendHandler for SqlBackendHandler {
         model::UserObjectClasses::delete_by_id(name.as_str().to_ascii_lowercase())
             .exec(&self.sql_pool)
             .await?;
+        self.schema_copy.invalidate();
         logging::record(
             LogKind::SchemaChange,
             Some(name.as_str()),
@@ -201,6 +214,7 @@ impl SchemaBackendHandler for SqlBackendHandler {
         model::GroupObjectClasses::delete_by_id(name.as_str().to_ascii_lowercase())
             .exec(&self.sql_pool)
             .await?;
+        self.schema_copy.invalidate();
         logging::record(
             LogKind::SchemaChange,
             Some(name.as_str()),
@@ -268,17 +282,27 @@ impl SqlBackendHandler {
             }
         };
 
-        full.extra_user_object_classes = Self::get_user_object_classes(transaction)
-            .await?
-            .into_iter()
-            .map(|oc| oc.into_string())
-            .collect();
+        for oc in Self::get_user_object_classes(transaction).await? {
+            let name = oc.into_string();
+            if !full
+                .extra_user_object_classes
+                .iter()
+                .any(|existing| existing.eq_ignore_ascii_case(&name))
+            {
+                full.extra_user_object_classes.push(name);
+            }
+        }
 
-        full.extra_group_object_classes = Self::get_group_object_classes(transaction)
-            .await?
-            .into_iter()
-            .map(|oc| oc.into_string())
-            .collect();
+        for oc in Self::get_group_object_classes(transaction).await? {
+            let name = oc.into_string();
+            if !full
+                .extra_group_object_classes
+                .iter()
+                .any(|existing| existing.eq_ignore_ascii_case(&name))
+            {
+                full.extra_group_object_classes.push(name);
+            }
+        }
 
         Ok(PublicSchema(full))
     }
@@ -565,6 +589,12 @@ mod tests {
     async fn test_user_object_class_add_and_delete() {
         let fixture = TestFixture::new().await;
         let new_object_class = LdapObjectClass::new("newObjectClass");
+        let builtins: Vec<String> = lldap_schema::public_schema::BUILTIN_EXTRA_USER_OBJECT_CLASSES
+            .iter()
+            .map(|c| (*c).to_string())
+            .collect();
+        let mut with_extra = builtins.clone();
+        with_extra.push("newObjectClass".to_string());
 
         fixture
             .handler
@@ -573,10 +603,7 @@ mod tests {
             .unwrap();
 
         let schema = fixture.handler.get_schema().await.unwrap();
-        assert_eq!(
-            schema.0.extra_user_object_classes,
-            vec!["newObjectClass".to_string()]
-        );
+        assert_eq!(schema.0.extra_user_object_classes, with_extra);
 
         fixture
             .handler
@@ -585,10 +612,7 @@ mod tests {
             .expect_err("Should not be able to add the same object class twice");
 
         let schema = fixture.handler.get_schema().await.unwrap();
-        assert_eq!(
-            schema.0.extra_user_object_classes,
-            vec!["newObjectClass".to_string()]
-        );
+        assert_eq!(schema.0.extra_user_object_classes, with_extra);
 
         fixture
             .handler
@@ -597,7 +621,7 @@ mod tests {
             .unwrap();
 
         let schema = fixture.handler.get_schema().await.unwrap();
-        assert!(schema.0.extra_user_object_classes.is_empty());
+        assert_eq!(schema.0.extra_user_object_classes, builtins);
     }
 
     #[tokio::test]

@@ -98,6 +98,7 @@ impl<Handler: BackendHandler + OpaqueHandler> Schema<Handler> {
                 .get_schema()
                 .extra_user_object_classes
                 .iter()
+                .filter(|s| !PublicSchema::is_builtin_user_object_class(s))
                 .map(|s| lldap_domain::types::LdapObjectClass::from(s.as_str()))
                 .collect(),
         )
@@ -111,6 +112,7 @@ impl<Handler: BackendHandler + OpaqueHandler> Schema<Handler> {
                 .get_schema()
                 .extra_group_object_classes
                 .iter()
+                .filter(|s| !PublicSchema::is_builtin_group_object_class(s))
                 .map(|s| lldap_domain::types::LdapObjectClass::from(s.as_str()))
                 .collect(),
         )

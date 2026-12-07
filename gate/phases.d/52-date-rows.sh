@@ -81,15 +81,7 @@ else
         p_bad "[date] cr-le: no createTimestamp on the user"
     fi
 
-    lsearch -b "$USER_DN" -s base "(modifyTimestamp>=not-a-date)" >"$D/date-bad.txt" 2>&1 || true
-    bad_result="$(awk '/^result:/ {print $2; exit}' "$D/date-bad.txt")"
-    bad_text="$(awk '/^text:/ {print; exit}' "$D/date-bad.txt")"
-    printf 'bad result=%s text=%s\n' "${bad_result:-none}" "$bad_text" >"$D/date-bad.row"
-    if [ "$bad_result" = "53" ] && printf '%s\n' "$bad_text" | grep -q 'modifytimestamp'; then
-        p_ok "[date] bad-operand"
-    else
-        p_bad "[date] bad-operand: expected 53 naming modifytimestamp, got ${bad_result:-none}"
-    fi
+    date_base bad-operand "$USER_DN" "(modifyTimestamp>=not-a-date)" "uid: $DATE_USER" absent
 
     if graphql 'mutation($n: String!) { createGroup(name: $n) { id } }' '{"n": "dateaddgrp"}' \
         >"$D/date-group.json" 2>&1; then

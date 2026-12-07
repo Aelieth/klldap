@@ -40,7 +40,9 @@ impl PosixBackendHandler for SqlBackendHandler {
         let json = serde_json::to_string(&settings).map_err(|e| {
             DomainError::InternalError(format!("Failed to serialize posix_settings: {}", e))
         })?;
-        self.set_system_config("posix_settings", json).await
+        self.set_system_config("posix_settings", json).await?;
+        self.schema_copy.invalidate();
+        Ok(())
     }
 
     #[instrument(skip(self), level = "info", err)]

@@ -1,3 +1,4 @@
+pub mod compiler;
 mod date;
 pub mod filters;
 pub mod handler;

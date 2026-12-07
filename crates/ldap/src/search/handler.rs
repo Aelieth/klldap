@@ -14,7 +14,8 @@ use ldap3_proto::{LdapFilter, LdapPartialAttribute, LdapResultCode, LdapSearchRe
 use lldap_access_control::UserAndGroupListerBackendHandler;
 use lldap_domain::types::{Group, UserAndGroups};
 use lldap_domain_handlers::handler::{
-    GroupListerBackendHandler, ReadSchemaBackendHandler, UserListerBackendHandler,
+    GroupListerBackendHandler, GroupRequestFilter, ReadSchemaBackendHandler,
+    UserListerBackendHandler, UserRequestFilter,
 };
 use lldap_domain_handlers::warn_limited;
 use lldap_schema::PublicSchema;
@@ -31,6 +32,9 @@ pub(crate) async fn get_user_list<Backend: UserListerBackendHandler>(
 ) -> LdapResult<Vec<UserAndGroups>> {
     let filters = convert_user_filter(ldap_info, ldap_filter, schema)?;
     debug!(?filters);
+    if filters == UserRequestFilter::False {
+        return Ok(vec![]);
+    }
     backend
         .list_users(Some(filters), request_groups)
         .await
@@ -53,6 +57,9 @@ pub(crate) async fn get_groups_list<Backend: GroupListerBackendHandler>(
 ) -> LdapResult<Vec<Group>> {
     let filters = convert_group_filter(ldap_info, ldap_filter, schema)?;
     debug!(?filters);
+    if filters == GroupRequestFilter::False {
+        return Ok(vec![]);
+    }
     backend
         .list_groups(Some(filters))
         .await
@@ -149,25 +156,13 @@ pub(crate) fn root_base_entry(
     }
 }
 
-/// Whether a filter names an attribute the built-in list does not resolve.
-fn names_an_unknown_attribute(filter: &LdapFilter) -> bool {
-    let unknown = |name: &str| {
-        let known = crate::schema::get_schema_manager().resolve_attribute(name);
-        known.is_none() && !name.eq_ignore_ascii_case("gecos")
-    };
-    match filter {
-        LdapFilter::And(parts) | LdapFilter::Or(parts) => {
-            parts.iter().any(names_an_unknown_attribute)
-        }
-        LdapFilter::Not(inner) => names_an_unknown_attribute(inner),
-        LdapFilter::Equality(name, _)
-        | LdapFilter::Substring(name, _)
-        | LdapFilter::GreaterOrEqual(name, _)
-        | LdapFilter::LessOrEqual(name, _)
-        | LdapFilter::Approx(name, _)
-        | LdapFilter::Present(name) => unknown(name),
-        LdapFilter::Extensible(_) => false,
-    }
+async fn read_schema<Backend: ReadSchemaBackendHandler>(
+    backend: &Backend,
+) -> LdapResult<PublicSchema> {
+    backend.get_schema().await.map_err(|e| LdapError {
+        code: LdapResultCode::Other,
+        message: format!("Unable to read the schema: {e:#}"),
+    })
 }
 
 pub async fn do_search<Backend>(
@@ -186,17 +181,6 @@ where
     };
 
     let scope = get_search_scope(base_dn, &dn_parts, &request.scope, allowed_ous);
-    let schema = PublicSchema::shared();
-    // 4.3: a filter naming an attribute an admin made resolves it in the database's schema, as
-    // this caller may see it (S2: one who cannot read everything does not see a hidden one).
-    let stored = match names_an_unknown_attribute(&request.filter) {
-        true => Some(backend.get_schema().await.map_err(|e| LdapError {
-            code: LdapResultCode::Other,
-            message: format!("Unable to read the schema: {e:#}"),
-        })?),
-        false => None,
-    };
-    let filter_schema = stored.as_ref().unwrap_or(schema);
     let include_op = include_operational(&request.attrs);
 
     match scope {
@@ -220,36 +204,32 @@ where
             let mut results = build_ou_entries(&ous_to_add, &ldap_info.base_dn_str, include_op);
 
             if request.scope == LdapSearchScope::Subtree {
+                let schema = read_schema(backend).await?;
                 let user_results = get_user_list(
                     ldap_info,
                     &request.filter,
                     true,
                     &request.base,
                     backend,
-                    filter_schema,
+                    &schema,
                 )
                 .await?;
                 results.extend(convert_users_to_ldap_op(
                     user_results,
                     &request.attrs,
                     ldap_info,
-                    schema,
+                    &schema,
                 ));
 
-                let group_results = get_groups_list(
-                    ldap_info,
-                    &request.filter,
-                    &request.base,
-                    backend,
-                    filter_schema,
-                )
-                .await?;
+                let group_results =
+                    get_groups_list(ldap_info, &request.filter, &request.base, backend, &schema)
+                        .await?;
                 results.extend(convert_groups_to_ldap_op(
                     group_results,
                     &request.attrs,
                     ldap_info,
                     &None,
-                    schema,
+                    &schema,
                 ));
             }
 
@@ -276,6 +256,7 @@ where
                     results.push(LdapOp::SearchResultEntry(ou_entry));
                 }
             } else {
+                let schema = read_schema(backend).await?;
                 let child_ous: Vec<String> = if request.scope == LdapSearchScope::OneLevel {
                     crate::dn::get_direct_child_ous(&internal_ou, allowed_ous)
                 } else {
@@ -307,27 +288,22 @@ where
                     true,
                     &request.base,
                     backend,
-                    filter_schema,
+                    &schema,
                 )
                 .await?;
                 let mut user_ops: Vec<LdapOp> =
-                    convert_users_to_ldap_op(user_results, &request.attrs, ldap_info, schema)
+                    convert_users_to_ldap_op(user_results, &request.attrs, ldap_info, &schema)
                         .collect();
 
-                let group_results = get_groups_list(
-                    ldap_info,
-                    &request.filter,
-                    &request.base,
-                    backend,
-                    filter_schema,
-                )
-                .await?;
+                let group_results =
+                    get_groups_list(ldap_info, &request.filter, &request.base, backend, &schema)
+                        .await?;
                 let mut group_ops: Vec<LdapOp> = convert_groups_to_ldap_op(
                     group_results,
                     &request.attrs,
                     ldap_info,
                     &None,
-                    schema,
+                    &schema,
                 )
                 .collect();
 
@@ -352,32 +328,19 @@ where
             ) else {
                 return Ok(vec![make_search_success()]);
             };
+            let schema = read_schema(backend).await?;
             let probe = LdapFilter::Equality("uid".to_string(), user_id.to_string());
-            if get_user_list(
-                ldap_info,
-                &probe,
-                false,
-                &request.base,
-                backend,
-                filter_schema,
-            )
-            .await?
-            .is_empty()
+            if get_user_list(ldap_info, &probe, false, &request.base, backend, &schema)
+                .await?
+                .is_empty()
             {
                 return Err(no_such_object());
             }
             let filter = LdapFilter::And(vec![probe, request.filter.clone()]);
-            let users = get_user_list(
-                ldap_info,
-                &filter,
-                true,
-                &request.base,
-                backend,
-                filter_schema,
-            )
-            .await?;
+            let users =
+                get_user_list(ldap_info, &filter, true, &request.base, backend, &schema).await?;
             let mut results: Vec<LdapOp> =
-                convert_users_to_ldap_op(users, &request.attrs, ldap_info, schema).collect();
+                convert_users_to_ldap_op(users, &request.attrs, ldap_info, &schema).collect();
             retain_exact_dn(&mut results, &request.base);
             results.push(make_search_success());
             Ok(results)
@@ -390,8 +353,9 @@ where
             ) else {
                 return Ok(vec![make_search_success()]);
             };
+            let schema = read_schema(backend).await?;
             let probe = LdapFilter::Equality("cn".to_string(), group_name.to_string());
-            if get_groups_list(ldap_info, &probe, &request.base, backend, filter_schema)
+            if get_groups_list(ldap_info, &probe, &request.base, backend, &schema)
                 .await?
                 .is_empty()
             {
@@ -399,9 +363,9 @@ where
             }
             let filter = LdapFilter::And(vec![probe, request.filter.clone()]);
             let groups =
-                get_groups_list(ldap_info, &filter, &request.base, backend, filter_schema).await?;
+                get_groups_list(ldap_info, &filter, &request.base, backend, &schema).await?;
             let mut results: Vec<LdapOp> =
-                convert_groups_to_ldap_op(groups, &request.attrs, ldap_info, &None, schema)
+                convert_groups_to_ldap_op(groups, &request.attrs, ldap_info, &None, &schema)
                     .collect();
             retain_exact_dn(&mut results, &request.base);
             results.push(make_search_success());
@@ -1015,7 +979,7 @@ mod tests {
                 "a hidden one, restricted",
                 "regular",
                 eq("secret", "s3"),
-                Ok("False"),
+                Ok(""),
             ),
         ];
         for (label, group, filter, want) in rows {
@@ -1057,14 +1021,82 @@ mod tests {
                 Err(e) => Err(e.code),
             };
             match want {
+                Ok("") => assert_eq!(
+                    got,
+                    Ok(String::new()),
+                    "{label}: list_users must be skipped"
+                ),
                 Ok(node) => assert!(
-                    got.as_ref().is_ok_and(
-                        |f| f.contains(node) && !(node == "False" && f.contains("secret"))
-                    ),
+                    got.as_ref().is_ok_and(|f| f.contains(node)),
                     "{label}: {got:?}"
                 ),
                 Err(code) => assert_eq!(got.map(drop), Err(code), "{label}"),
             }
         }
+    }
+
+    #[tokio::test]
+    async fn test_search_uses_one_sql_shaped_schema_and_skips_false_queries() {
+        let sql_schema = || {
+            let mut s = PublicSchema::get();
+            s.0.extra_user_object_classes = vec!["myUserClass".into()];
+            s.0.extra_group_object_classes = vec!["myGroupClass".into()];
+            Ok(s)
+        };
+        let eq = |n: &str, v: &str| LdapFilter::Equality(n.to_owned(), v.to_owned());
+
+        let mut mock = MockTestBackendHandler::new();
+        mock.expect_get_schema().returning(sql_schema);
+        setup_default_ldap_mock(&mut mock);
+        mock.expect_list_users()
+            .times(1)
+            .returning(|_, _| Ok(vec![user_in("bob", "people")]));
+        mock.expect_list_groups().times(0);
+        let handler = setup_bound_admin_handler(mock).await;
+        let ops = handler
+            .do_search_or_dse(&request(
+                "dc=example,dc=com",
+                LdapSearchScope::Subtree,
+                LdapFilter::And(vec![eq("objectClass", "myUserClass"), eq("uid", "bob")]),
+            ))
+            .await
+            .unwrap();
+        let ocs: Vec<String> = ops
+            .iter()
+            .filter_map(|op| match op {
+                LdapOp::SearchResultEntry(e) if e.dn.contains("uid=bob") => e
+                    .attributes
+                    .iter()
+                    .find(|a| a.atype == "objectClass")
+                    .map(|a| {
+                        a.vals
+                            .iter()
+                            .map(|v| String::from_utf8_lossy(v).into_owned())
+                            .collect::<Vec<_>>()
+                    }),
+                _ => None,
+            })
+            .flatten()
+            .collect();
+        assert!(ocs.iter().any(|c| c == "inetOrgPerson") && ocs.iter().any(|c| c == "myUserClass"));
+        assert!(!ocs.iter().any(|c| c == "posixAccount"));
+
+        let mut mock2 = MockTestBackendHandler::new();
+        mock2.expect_get_schema().returning(sql_schema);
+        setup_default_ldap_mock(&mut mock2);
+        mock2.expect_list_users().times(0);
+        mock2
+            .expect_list_groups()
+            .times(1)
+            .returning(|_| Ok(vec![group_in("admins", "groups")]));
+        let handler2 = setup_bound_admin_handler(mock2).await;
+        handler2
+            .do_search_or_dse(&request(
+                "dc=example,dc=com",
+                LdapSearchScope::Subtree,
+                LdapFilter::And(vec![eq("objectClass", "posixGroup"), eq("cn", "admins")]),
+            ))
+            .await
+            .unwrap();
     }
 }

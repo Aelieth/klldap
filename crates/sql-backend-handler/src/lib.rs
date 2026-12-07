@@ -19,6 +19,7 @@ pub(crate) mod sql_policy_read;
 pub(crate) mod sql_posix_backend_handler;
 pub(crate) mod sql_reset_requests;
 pub(crate) mod sql_schema_backend_handler;
+pub(crate) mod sql_schema_copy;
 pub(crate) mod sql_totp_steps;
 pub(crate) mod sql_used_proofs;
 pub(crate) mod sql_used_starts;

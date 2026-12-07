@@ -1,4 +1,5 @@
 use crate::sql_policy_read::StatementBound;
+use crate::sql_schema_copy::SchemaCopy;
 use crate::sql_tables::DbConnection;
 use itertools::Itertools;
 use lldap_auth::opaque::server::ServerSetup;
@@ -105,6 +106,7 @@ pub struct SqlBackendHandler {
     pub(crate) stretch_gate: &'static StretchGate,
     policy_changes: Arc<AtomicU64>,
     pub(crate) statement_bound: Arc<OnceLock<StatementBound>>,
+    pub(crate) schema_copy: Arc<SchemaCopy>,
 }
 
 impl SqlBackendHandler {
@@ -121,6 +123,7 @@ impl SqlBackendHandler {
             stretch_gate: enforcement::stretch_gate(),
             policy_changes: Arc::default(),
             statement_bound: Arc::default(),
+            schema_copy: Arc::new(SchemaCopy::new()),
         }
     }
 

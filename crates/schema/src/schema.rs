@@ -30,6 +30,16 @@ pub enum AttributeType {
     DateTime,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MatchingRule {
+    CaseIgnore,
+    Exact,
+    Integer,
+    Date,
+    Dn,
+    Uuid,
+}
+
 #[derive(PartialEq, Eq, Debug, Serialize, Deserialize, Clone)]
 #[serde(rename_all = "camelCase")]
 pub struct Schema {
@@ -89,12 +99,25 @@ impl AttributeSchema {
         Self::new(name, attribute_type)
     }
 
-    /// Admin-only and readonly.
+    /// Hidden from callers who cannot read all (custom attributes only); readonly.
     pub fn hidden(name: &str, attribute_type: AttributeType) -> Self {
         Self {
             is_visible: false,
             is_readonly: true,
             ..Self::new(name, attribute_type)
+        }
+    }
+
+    pub fn matching_rule(&self) -> MatchingRule {
+        if self.name.eq_ignore_ascii_case("uuid") {
+            MatchingRule::Uuid
+        } else {
+            match self.attribute_type {
+                AttributeType::String => MatchingRule::CaseIgnore,
+                AttributeType::Integer => MatchingRule::Integer,
+                AttributeType::DateTime => MatchingRule::Date,
+                AttributeType::Avatar => MatchingRule::Exact,
+            }
         }
     }
 

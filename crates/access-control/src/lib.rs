@@ -358,12 +358,16 @@ pub struct UserRestrictedListerBackendHandler<'a, Handler> {
 }
 
 fn restrict_to_visible_attributes(schema: &mut PublicSchema) {
-    schema.0.user_attributes.attributes.retain(|a| a.is_visible);
+    schema
+        .0
+        .user_attributes
+        .attributes
+        .retain(|a| a.is_visible || a.is_hardcoded);
     schema
         .0
         .group_attributes
         .attributes
-        .retain(|a| a.is_visible);
+        .retain(|a| a.is_visible || a.is_hardcoded);
 }
 
 #[async_trait]
@@ -371,7 +375,17 @@ impl<Handler: ReadSchemaBackendHandler + Sync> ReadSchemaBackendHandler
     for UserRestrictedListerBackendHandler<'_, Handler>
 {
     async fn get_schema(&self) -> Result<PublicSchema> {
-        let mut public_schema = self.handler.get_schema().await?;
+        if self.user_filter.is_some() {
+            let mut public_schema = self.handler.get_schema_fresh().await?;
+            restrict_to_visible_attributes(&mut public_schema);
+            Ok(public_schema)
+        } else {
+            self.handler.get_schema().await
+        }
+    }
+
+    async fn get_schema_fresh(&self) -> Result<PublicSchema> {
+        let mut public_schema = self.handler.get_schema_fresh().await?;
         if self.user_filter.is_some() {
             restrict_to_visible_attributes(&mut public_schema);
         }
@@ -395,7 +409,7 @@ async fn hidden_custom<Handler: ReadSchemaBackendHandler + Sync>(
     handler: &Handler,
     of_users: bool,
 ) -> Result<HashSet<AttributeName>> {
-    let schema = handler.get_schema().await?;
+    let schema = handler.get_schema_fresh().await?;
     let schema = schema.get_schema();
     let list = if of_users {
         &schema.user_attributes
@@ -547,45 +561,59 @@ impl<Inner: OpaqueHandler + Send + Sync> OpaqueHandler for AccessControlledBacke
 #[cfg(test)]
 mod tests {
     use super::*;
+    use lldap_schema::{AttributeSchema, AttributeType};
 
     #[test]
-    fn test_restrict_to_visible_attributes_drops_hidden_entries() {
+    fn test_restrict_to_visible_attributes_drops_hidden_custom_entries() {
         let mut schema = PublicSchema::get();
-        assert!(
-            schema
-                .user_attributes()
-                .get_by_name_or_alias("krbprincipalname")
-                .is_some(),
-            "precondition: krbprincipalname is in the full schema"
-        );
+        schema.0.user_attributes.attributes.push(AttributeSchema {
+            is_visible: false,
+            is_hardcoded: false,
+            ..AttributeSchema::editable("secret_user", AttributeType::String)
+        });
+        schema.0.group_attributes.attributes.push(AttributeSchema {
+            is_visible: false,
+            is_hardcoded: false,
+            ..AttributeSchema::editable("secret_group", AttributeType::String)
+        });
         restrict_to_visible_attributes(&mut schema);
         assert!(
             schema
                 .user_attributes()
                 .get_by_name_or_alias("krbprincipalname")
-                .is_none(),
-            "hidden krbprincipalname must be dropped for restricted users"
+                .is_some()
         );
         assert!(
             schema
                 .user_attributes()
                 .get_by_name_or_alias("mail")
-                .is_some(),
-            "visible mail must be retained"
+                .is_some()
+        );
+        assert!(
+            schema
+                .user_attributes()
+                .get_by_name_or_alias("secret_user")
+                .is_none()
+        );
+        assert!(
+            schema
+                .group_attributes()
+                .get_by_name_or_alias("secret_group")
+                .is_none()
         );
         assert!(
             schema
                 .user_attributes()
                 .attributes
                 .iter()
-                .all(|a| a.is_visible)
+                .all(|a| a.is_visible || a.is_hardcoded)
         );
         assert!(
             schema
                 .group_attributes()
                 .attributes
                 .iter()
-                .all(|a| a.is_visible)
+                .all(|a| a.is_visible || a.is_hardcoded)
         );
     }
 }

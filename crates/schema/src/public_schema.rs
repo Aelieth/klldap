@@ -1,11 +1,29 @@
 //! The mutation path checks `is_readonly` before `is_editable`, so `readonly` freezes a value
 //! for everyone while `generated` blocks only regular users.
-use crate::schema::{AttributeList, AttributeSchema, AttributeType, PosixSettings, Schema};
+use crate::schema::{
+    AttributeList, AttributeSchema, AttributeType, MatchingRule, PosixSettings, Schema,
+};
 use serde::{Deserialize, Serialize};
 use std::sync::LazyLock;
 
 /// Per-user switch for KDC principal sync; the schema attribute name behind `kerberosSync`.
 pub const KERBEROS_SYNC: &str = "kerberossync";
+
+pub const BUILTIN_USER_OBJECT_CLASSES: &[&str] = &[
+    "top",
+    "person",
+    "inetOrgPerson",
+    "posixAccount",
+    "ldapPublicKey",
+];
+
+pub const BUILTIN_GROUP_OBJECT_CLASSES: &[&str] =
+    &["groupOfUniqueNames", "groupOfNames", "posixGroup"];
+
+pub const BUILTIN_EXTRA_USER_OBJECT_CLASSES: &[&str] =
+    &["inetOrgPerson", "posixAccount", "ldapPublicKey"];
+
+pub const BUILTIN_EXTRA_GROUP_OBJECT_CLASSES: &[&str] = &["posixGroup"];
 
 #[derive(PartialEq, Eq, Debug, Serialize, Deserialize, Clone)]
 pub struct PublicSchema(pub Schema);
@@ -163,13 +181,39 @@ impl PublicSchema {
                 group_gidnumber_start: 3001,
                 group_gidnumber_max: 3999,
             },
-            extra_user_object_classes: vec![
-                "inetOrgPerson".into(),
-                "posixAccount".into(),
-                "ldapPublicKey".into(),
-            ],
-            extra_group_object_classes: vec!["posixGroup".into()],
+            extra_user_object_classes: BUILTIN_EXTRA_USER_OBJECT_CLASSES
+                .iter()
+                .map(|c| (*c).into())
+                .collect(),
+            extra_group_object_classes: BUILTIN_EXTRA_GROUP_OBJECT_CLASSES
+                .iter()
+                .map(|c| (*c).into())
+                .collect(),
         })
+    }
+
+    pub fn is_builtin_user_object_class(name: &str) -> bool {
+        BUILTIN_USER_OBJECT_CLASSES
+            .iter()
+            .any(|c| c.eq_ignore_ascii_case(name))
+    }
+
+    pub fn is_builtin_group_object_class(name: &str) -> bool {
+        BUILTIN_GROUP_OBJECT_CLASSES
+            .iter()
+            .any(|c| c.eq_ignore_ascii_case(name))
+    }
+
+    pub fn matching_rule_for_user_attribute(&self, name: &str) -> Option<MatchingRule> {
+        self.user_attributes()
+            .get_by_name_or_alias(name)
+            .map(AttributeSchema::matching_rule)
+    }
+
+    pub fn matching_rule_for_group_attribute(&self, name: &str) -> Option<MatchingRule> {
+        self.group_attributes()
+            .get_by_name_or_alias(name)
+            .map(AttributeSchema::matching_rule)
     }
 
     pub fn get_schema(&self) -> &Schema {

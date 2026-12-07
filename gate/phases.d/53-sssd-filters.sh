@@ -95,7 +95,7 @@ if [ "$setup_ok" = 1 ]; then
         || { p_bad "[53] create plain group failed"; setup_ok=0; }
 fi
 if [ "$setup_ok" = 1 ]; then
-    PGRP_ID="$(jq -r '.data.createGroup.id' "$D/setup-pgrp.json")"
+    PGRP_ID="$(json_get createGroup.id <"$D/setup-pgrp.json")"
     graphql 'mutation($g: UpdateGroupInput!) { updateGroup(group: $g) { ok } }' \
         '{"g": {"id": '"$PGRP_ID"', "insertAttributes": [{"name": "gidnumber", "value": ["46001"]}]}}' \
         >"$D/setup-pgrp-gid.json" 2>&1 || { p_bad "[53] set gidnumber failed"; setup_ok=0; }

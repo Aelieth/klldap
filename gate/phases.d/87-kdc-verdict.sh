@@ -14,6 +14,7 @@ EXTRA_VOLUMES+=("$KDC_VOL" "$KDC_KVOL")
 ADMIN="admin/admin@$REALM"
 AS=k1as
 HOLD=k1hold
+OLD=k1old
 GONE=k1gone
 SVC=k1svc/k1
 S4U_SVC=k1s4u/gate.test
@@ -23,6 +24,7 @@ S4U_OFF=k1s4uoff
 S4U_KT=/tmp/k1s4u.keytab
 S4U_CC=/tmp/k1s4u
 PASS=K1asPass2026!
+PASS2=K1asPass2026!b
 old_http="$HTTP_PORT"
 old_ldap="$LDAP_PORT"
 old_token="$TOKEN"
@@ -240,7 +242,7 @@ else
     p_bad "boot order failed: $(tr '\n' ' ' <"$D/boot.err")"
 fi
 
-for user in "$AS" "$HOLD" "$GONE" "$S4U_OK" "$S4U_LIST" "$S4U_OFF"; do
+for user in "$AS" "$HOLD" "$OLD" "$GONE" "$S4U_OK" "$S4U_LIST" "$S4U_OFF"; do
     # shellcheck disable=SC2016
     graphql 'mutation($u: CreateUserInput!) { createUser(user: $u) { id } }' \
         '{"u": {"id": "'"$user"'", "email": "'"$user"'@gate.test",
@@ -426,6 +428,62 @@ elif grep -qi 'revoked' "$D/kvno-hold.log"; then
     p_ok "$HOLD was refused a service ticket"
 else
     p_bad "$HOLD service ticket did not say revoked (see kvno-hold.log)"
+fi
+
+# A ticket older than the password: its renewal and a new service ticket are refused with 20, each with one
+# access_denied row naming the cause and the client's address; a new kinit with the new password is served.
+if kdc_kinit_renew "$OLD@$REALM" "$PASS" /tmp/k1old >"$D/kinit-old.log" 2>&1; then
+    p_ok "$OLD has a renewable ticket"
+else
+    p_bad "$OLD kinit failed (see kinit-old.log)"
+fi
+sleep 2
+graphql '{ logs(limit: 1) { id } }' >"$D/mark-old.json" 2>&1 || p_bad "could not read the newest log row before $OLD's change"
+old_mark="$(json_get logs.0.id <"$D/mark-old.json" 2>/dev/null)"
+# shellcheck disable=SC2016
+graphql 'mutation($id: String!, $pw: String!) { setUserPassword(userId: $id, password: $pw) { ok } }' \
+    '{"id": "'"$OLD"'", "pw": "'"$PASS2"'"}' >"$D/setpw-old-change.json" 2>&1 \
+    || p_bad "setUserPassword $OLD (the change) failed"
+sleep 1
+if gexec_in "$KDC_C" sh -c 'KRB5CCNAME=/tmp/k1old kinit -R' >"$D/renew-old.log" 2>&1; then
+    p_bad "$OLD renewed a ticket older than the password"
+elif grep -q 'TGT has been revoked' "$D/renew-old.log"; then
+    p_ok "$OLD renewal of a ticket older than the password: TGT has been revoked (20)"
+else
+    p_bad "$OLD renewal did not say 'TGT has been revoked' (see renew-old.log)"
+fi
+# shellcheck disable=SC2016
+if gexec_in "$KDC_C" sh -c 'KRB5CCNAME=/tmp/k1old kvno --no-store "$0"' "$SVC@$REALM" \
+    >"$D/kvno-old.log" 2>&1; then
+    p_bad "$OLD got a service ticket with a ticket older than the password"
+elif grep -q 'TGT has been revoked' "$D/kvno-old.log"; then
+    p_ok "$OLD service ticket with a ticket older than the password: TGT has been revoked (20)"
+else
+    p_bad "$OLD service ticket did not say 'TGT has been revoked' (see kvno-old.log)"
+fi
+sleep 2
+# shellcheck disable=SC2016
+graphql 'query($id: ID!) { logs(filter: {kinds: [ACCESS_DENIED]}, afterId: $id, limit: 100) { actor target protocol peer detail } }' \
+    '{"id": "'"${old_mark:-0}"'"}' >"$D/rows-old.json" 2>&1 || p_bad "could not read the access_denied rows after $OLD's change"
+# One row per refusal while fewer than 8 from this address and protocol fill the flood window (docs/logging.md:22).
+if NAME="$OLD" python3 - "$D/rows-old.json" <<'PY'
+import json, os, sys
+rows = json.load(open(sys.argv[1], encoding="utf-8")).get("logs") or []
+name = os.environ["NAME"]
+mine = [r for r in rows if name in (r.get("actor"), r.get("target"))]
+hits = [r for r in mine if r.get("detail") == "the ticket was issued before the password last changed"
+        and r.get("peer") in ("127.0.0.1", "::ffff:127.0.0.1") and r.get("protocol") == "KERBEROS"]
+sys.exit(0 if len(hits) == 2 and len(mine) == 2 else 1)
+PY
+then
+    p_ok "$OLD: two access_denied rows, 'the ticket was issued before the password last changed', from 127.0.0.1"
+else
+    p_bad "$OLD: not exactly two such access_denied rows (see rows-old.json)"
+fi
+if kdc_kinit "$OLD@$REALM" "$PASS2" /tmp/k1old-new >"$D/kinit-old-new.log" 2>&1; then
+    p_ok "$OLD: a new kinit with the new password is served"
+else
+    p_bad "$OLD: a new kinit with the new password failed (see kinit-old-new.log)"
 fi
 
 if kdc_kinit_renew "$GONE@$REALM" "$PASS" /tmp/k1gone >"$D/kinit-gone.log" 2>&1; then

@@ -189,9 +189,6 @@ impl From<LdapPasswordModifyRequest> for PasswordModify {
     }
 }
 
-/// false refuses an administrator's request for another user that carries a current password.
-const CHECK_FOR_ANOTHER: bool = true;
-
 pub(crate) async fn do_password_modification<Handler: BackendHandler + OpaqueHandler>(
     credentials: &ValidationResults,
     ldap_info: &LdapInfo,
@@ -251,7 +248,7 @@ pub(crate) async fn do_password_modification<Handler: BackendHandler + OpaqueHan
         });
     }
     if let Some(current) = current_password {
-        if !CHECK_FOR_ANOTHER && credentials.user != uid {
+        if credentials.user != uid {
             return Err(LdapError {
                 code: LdapResultCode::UnwillingToPerform,
                 message: "A current password is taken only for one's own password".to_string(),
@@ -606,14 +603,14 @@ pub mod tests {
     #[tokio::test]
     #[serial]
     async fn test_the_encoded_passwords_of_a_password_modify_are_zeroed_on_every_exit() {
-        let request = |user: Option<&str>| {
+        let request = |user: &str, current: Option<&str>| {
             LdapExtendedRequest::from(LdapPasswordModifyRequest {
-                user_identity: user.map(|u| format!("uid={u},ou=people,dc=example,dc=com")),
-                old_password: Some("oldpassword".to_string()),
+                user_identity: Some(format!("uid={user},ou=people,dc=example,dc=com")),
+                old_password: current.map(str::to_string),
                 new_password: Some("newpassword".to_string()),
             })
         };
-        let mut cut = request(Some("bob"));
+        let mut cut = request("bob", Some("oldpassword"));
         let value = cut.value.as_mut().unwrap();
         value.truncate(value.len() - 1);
         let answer = |code, message: &str| make_extended_response(code, message.to_string());
@@ -622,22 +619,31 @@ pub mod tests {
             (
                 "changed",
                 Some("lldap_admin"),
-                request(Some("bob")),
+                request("bob", None),
                 success.clone(),
             ),
             (
                 "refused",
                 Some("regular"),
-                request(Some("bob")),
+                request("bob", Some("oldpassword")),
                 answer(
                     LdapResultCode::InsufficentAccessRights,
                     "User `test` cannot modify user `bob`",
                 ),
             ),
             (
+                "another, with one",
+                Some("lldap_admin"),
+                request("bob", Some("oldpassword")),
+                answer(
+                    LdapResultCode::UnwillingToPerform,
+                    "A current password is taken only for one's own password",
+                ),
+            ),
+            (
                 "wrong current",
                 Some("lldap_admin"),
-                request(Some("bob")),
+                request("test", Some("oldpassword")),
                 answer(LdapResultCode::InvalidCredentials, ""),
             ),
             (
@@ -652,7 +658,7 @@ pub mod tests {
             (
                 "unbound",
                 None,
-                request(Some("bob")),
+                request("bob", Some("oldpassword")),
                 answer(
                     LdapResultCode::InsufficentAccessRights,
                     "No user currently bound",
@@ -668,7 +674,11 @@ pub mod tests {
             } else {
                 Ok(())
             };
-            mock.expect_check_password().return_once(|_| checked);
+            if label == "another, with one" {
+                mock.expect_check_password().never();
+            } else {
+                mock.expect_check_password().return_once(|_| checked);
+            }
             if expected == success {
                 expect_password_change(&mut mock, "bob");
             }

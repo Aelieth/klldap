@@ -692,6 +692,7 @@ mod tests {
             locked,
             locked_until,
             inactive_since,
+            ..DomainSignInState::default()
         };
         let unread = DomainError::InternalError("inactivity-days: unreadable".to_owned());
         let rows = [

@@ -88,8 +88,12 @@ read waits for the one connection.
 MySQL/MariaDB answer in parallel; that has not been measured yet. SQLite takes one
 connection only, and the server does not start with more.
 
-An application that binds over LDAP for each request should keep its connection open
-and reuse it.
+A bind costs more than a read: each password is stretched with Argon2, about 50 MB, on one
+of the server's key-stretching slots, one for each core the server may use and at least 4.
+The slots are shared fairly by client address, so one busy address does not starve the
+others; a bind that waits more than 2 seconds for a slot is answered busy (LDAP result 51)
+([policies.md](policies.md#lockout)). An application that binds over LDAP for each request
+should keep its connection open and reuse it.
 
 ## How does KLLDAP compare with LLDAP?
 

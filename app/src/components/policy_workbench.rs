@@ -189,6 +189,7 @@ pub struct PolicyWorkbench {
     mode: Mode,
     draft: Option<PolicyDraft>,
     pending_update: Option<PendingUpdate>,
+    created_warnings: Vec<String>,
     modal: ModalHandle,
     saved: Vec<(&'static str, String)>,
     client_address: Option<Option<String>>,
@@ -349,7 +350,7 @@ impl CommonComponent<PolicyWorkbench> for PolicyWorkbench {
             Msg::SubmitDraft => self.submit_draft(ctx),
             Msg::CreateResponse(response) => {
                 let created = response?.create_policy;
-                let id = created.id;
+                let (id, warnings) = (created.id, created.warnings);
                 let name = created.name.clone();
                 let attach = self.draft.as_ref().is_some_and(|d| d.attach_after);
                 if let Some(policies) = &mut self.policies {
@@ -371,6 +372,7 @@ impl CommonComponent<PolicyWorkbench> for PolicyWorkbench {
                 self.draft = None;
                 self.mode = Mode::View;
                 if attach {
+                    self.created_warnings = warnings;
                     let ou = self.selected.clone();
                     let callback_ou = ou.clone();
                     self.common.call_graphql::<SetOuPolicyQuery, _>(
@@ -382,7 +384,7 @@ impl CommonComponent<PolicyWorkbench> for PolicyWorkbench {
                         "Error trying to set OU policy",
                     );
                 } else {
-                    self.finish_mutation(ctx, format!("Policy {name} created"), Vec::new());
+                    self.finish_mutation(ctx, format!("Policy {name} created"), warnings);
                 }
                 Ok(true)
             }
@@ -425,12 +427,13 @@ impl CommonComponent<PolicyWorkbench> for PolicyWorkbench {
                 Ok(true)
             }
             Msg::SetResponse(ou, id, name, response) => {
+                let mut warnings = std::mem::take(&mut self.created_warnings);
                 if response.is_err() {
                     // The policy may exist without the link (create→attach chain):
                     // resync instead of guessing.
                     self.refetch_states_and_policies(ctx);
                 }
-                let warnings = response?.set_ou_policy.warnings;
+                warnings.extend(response?.set_ou_policy.warnings);
                 self.direct.insert(ou.clone(), (id, name.clone()));
                 let display = ou_display_name(&ou, ctx.props().domain.as_deref());
                 self.finish_mutation(ctx, format!("Policy {name} set on {display}"), warnings);
@@ -543,6 +546,7 @@ impl Component for PolicyWorkbench {
             mode: Mode::View,
             draft: None,
             pending_update: None,
+            created_warnings: Vec::new(),
             modal: ModalHandle::new(),
             saved: Vec::new(),
             client_address: None,
@@ -1545,6 +1549,12 @@ mod tests {
         ))
         .unwrap();
         assert_eq!(update.update_policy.warnings, warnings);
+        let create: create_policy::ResponseData = serde_json::from_value(serde_json::json!(
+            {"createPolicy": {"id": 1, "name": "p", "description": "", "items": [],
+                "linkedOus": [], "warnings": [warned]}}
+        ))
+        .unwrap();
+        assert_eq!(create.create_policy.warnings, warnings);
         let set: set_ou_policy_query::ResponseData = serde_json::from_value(serde_json::json!(
             {"setOuPolicy": {"ok": true, "warnings": [warned]}}
         ))

@@ -9,7 +9,7 @@ use lldap_domain_handlers::logging::current_request;
 use lldap_domain_handlers::networks::author_warnings;
 use lldap_domain_handlers::policies::{
     CreatePolicyRequest, PolicyId, ROOT_OU_KEY, UpdatePolicyRequest, canonical_ou_key,
-    validate_items, validate_policy_name,
+    lockout_warnings, validate_items, validate_policy_name,
 };
 use lldap_domain_model::error::Result as DomainResult;
 use lldap_opaque_handler::OpaqueHandler;
@@ -115,6 +115,7 @@ pub(super) async fn update_policy<Handler: FullHandler + OpaqueHandler>(
         .map(|n| validate_policy_name(&n).map_err(|e| anyhow!(e)))
         .transpose()?;
     let items = items.map(|i| fold_items(Some(i))).transpose()?;
+    let mut warnings = items.as_ref().map(lockout_warnings).unwrap_or_default();
     if let Some(name) = &name {
         let lower = name.to_lowercase();
         if handler
@@ -137,9 +138,8 @@ pub(super) async fn update_policy<Handler: FullHandler + OpaqueHandler>(
         .instrument(span)
         .await
         .map_err(|e| anyhow!("Failed to update policy: {e}"))?;
-    Ok(Success::with_warnings(
-        own_list_warnings(context, handler).await,
-    ))
+    warnings.extend(own_list_warnings(context, handler).await);
+    Ok(Success::with_warnings(warnings))
 }
 
 pub(super) async fn delete_policy<Handler: FullHandler + OpaqueHandler>(

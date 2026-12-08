@@ -2157,7 +2157,59 @@ pub(crate) async fn ensure_v13_additions(pool: &DbConnection) -> Result<(), DbEr
     ensure_device_first_names(&transaction, backend).await?;
     ensure_kerberos_admin_rights(&transaction, backend).await?;
     ensure_posix_number_marks(&transaction, backend).await?;
+    ensure_login_lockout_sources(&transaction, backend).await?;
     transaction.commit().await
+}
+
+#[derive(DeriveIden, Clone, Copy)]
+enum LoginLockoutSources {
+    Table,
+    UserId,
+    Source,
+    FailCount,
+    LastFailed,
+    LockLogged,
+}
+
+/// Under slow-source, each account's failures by address (an IPv6 /64; empty for none).
+async fn ensure_login_lockout_sources(
+    transaction: &DatabaseTransaction,
+    backend: sea_orm::DbBackend,
+) -> Result<(), DbErr> {
+    let table = LoginLockoutSources::Table;
+    if !relation_missing(transaction, backend, table.into_iden()).await? {
+        return Ok(());
+    }
+    let stamp = |column| {
+        fractional_time(ColumnDef::new(column), backend)
+            .null()
+            .to_owned()
+    };
+    let column = |column| ColumnDef::new(column).not_null().to_owned();
+    let create = Table::create()
+        .table(table)
+        .if_not_exists()
+        .col(column(LoginLockoutSources::UserId).string_len(255))
+        .col(column(LoginLockoutSources::Source).string_len(64))
+        .col(column(LoginLockoutSources::FailCount).integer().default(0))
+        .col(stamp(LoginLockoutSources::LastFailed))
+        .col(stamp(LoginLockoutSources::LockLogged))
+        .primary_key(
+            Index::create()
+                .col(LoginLockoutSources::UserId)
+                .col(LoginLockoutSources::Source),
+        )
+        .foreign_key(
+            ForeignKey::create()
+                .name("LoginLockoutSourcesUserForeignKey")
+                .from(table, LoginLockoutSources::UserId)
+                .to(Users::Table, Users::UserId)
+                .on_delete(ForeignKeyAction::Cascade)
+                .on_update(ForeignKeyAction::Cascade),
+        )
+        .to_owned();
+    transaction.execute(backend.build(&create)).await?;
+    Ok(())
 }
 
 /// The highest automatic uidNumber and gidNumber given; a removal never lowers them.

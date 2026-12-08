@@ -57,7 +57,8 @@ The script also dumps `policies`, `ou_policies`, `kerberos_policies`,
 `kerberos_realm`, `kerberos_principals`, `kerberos_delete_marks` (the principals of synced
 users deleted while the realm was closed, which its next opening removes), `kerberos_devices`
 (what the Kerberos page records of each device it made), `kerberos_admin_rights` (each version
-of the kadmin rights saved from the page), `login_lockouts`, `password_reset_requests` (each
+of the kadmin rights saved from the page), `login_lockouts`, `login_lockout_sources`,
+`password_reset_requests` (each
 user's last e-mail reset that sent mail, for the reset interval),
 `user_activity` (each user's last successful sign-in and re-enable, for `inactivity-days`) and
 `mfa_windows` (the windows a second factor opened for Kerberos). It leaves out `totp_steps`,
@@ -72,7 +73,8 @@ cause in its log says to restore the stash from the backup taken with the
 database. See
 [When the realm cannot open](kerberos.md#when-the-realm-cannot-open).
 
-The directory's failed-login counts are the table `login_lockouts` (a lock is computed from a
+The directory's failed-login counts are the table `login_lockouts` (its counts by source under
+`lockout-action` `slow-source` are in `login_lockout_sources`; a lock is computed from a
 count and the OU's policy), which the
 script dumps; it follows `users`. The other principals' failed-login counts live in the file
 `lockout` in that same directory.

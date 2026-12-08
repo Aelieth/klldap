@@ -54,6 +54,7 @@ enum LogKind {
   MFA_RESET
   POLICY_CHANGE
   ACCOUNT_LOCK
+  SOURCE_REFUSED
   ACCOUNT_UNLOCK
   ACCOUNT_REENABLE
   SIGN_IN_FLOOD
@@ -584,6 +585,8 @@ type Policy {
   items: [PolicyItem!]!
   "Lowercase OU keys; the empty string is the domain root."
   linkedOus: [String!]!
+  "Guidance on the policy's own items, as a save of them gets it."
+  warnings: [String!]!
 }
 
 type PolicyCatalogItem {
@@ -739,6 +742,8 @@ type SignInState {
   inactive: Boolean!
   "When the idle time passed the limit; null when not inactive."
   inactiveSince: DateTime
+  "Under lockout-action slow-source, the addresses refused for this user now."
+  refusedSources: Int!
 }
 
 type Success {

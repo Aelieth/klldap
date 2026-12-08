@@ -179,6 +179,16 @@ pub fn catalog_text(key: &str) -> Option<CatalogText> {
             "How long a locked account stays locked",
             "",
         ),
+        "lockout-action" => (
+            "At the threshold",
+            "lock: the account locks · slow-source: only the address the failures came from is refused",
+            "",
+        ),
+        "lockout-ceiling" => (
+            "Failed logins before lockout, any address",
+            "Under slow-source, the account itself locks at this many in a row; 1 to 1000",
+            "",
+        ),
         "password-min-length" => (
             "Minimum password length",
             "Fewest characters in a new password, 8 to 128",
@@ -260,6 +270,7 @@ pub fn format_item_value(key: &str, value: &str) -> String {
         "lockout-threshold" if value == "0" => "off".to_owned(),
         "lockout-threshold" => format!("{value} tries"),
         "lockout-duration-seconds" => format!("{value} s"),
+        "lockout-ceiling" => format!("{value} tries"),
         "mfa-proof-window-seconds" if value == "0" => "never".to_owned(),
         "mfa-proof-window-seconds" => format!("{value} s"),
         "password-min-length" => format!("{value} {PASSWORD_LENGTH_UNIT}"),
@@ -613,6 +624,13 @@ mod tests {
             ("inactivity gets a unit", "inactivity-days", "90", "90 days"),
             ("zero threshold is off", "lockout-threshold", "0", "off"),
             ("threshold gets tries", "lockout-threshold", "5", "5 tries"),
+            ("ceiling gets tries", "lockout-ceiling", "100", "100 tries"),
+            (
+                "the action verbatim",
+                "lockout-action",
+                "slow-source",
+                "slow-source",
+            ),
             (
                 "duration gets seconds",
                 "lockout-duration-seconds",

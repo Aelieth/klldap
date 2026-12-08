@@ -17,8 +17,8 @@ pub use lldap_auth::{
 use lldap_domain::requests::CreateUserRequest;
 use lldap_domain::types::UserId;
 use lldap_domain_model::error::DomainError;
+use lldap_opaque_handler::OpaqueHandler;
 use lldap_opaque_handler::registration::ClientRegistrationFinishRequest;
-use lldap_opaque_handler::{OpaqueHandler, prepare_registration};
 use tracing::warn;
 
 pub const PASSWORD_CHANGE_IN_PROGRESS: &str = "a password change is in progress, try again";
@@ -121,6 +121,16 @@ pub fn min_length_in(items: &[EffectiveItem]) -> Result<usize, DomainError> {
     min.ok_or_else(|| DomainError::InternalError(MIN_LENGTH_NOT_A_NUMBER.to_owned()))
 }
 
+/// The client's half of a registration, stretched in this request's turn at the shared gate.
+pub async fn prepare_registration(
+    handler: &(impl OpaqueHandler + ?Sized),
+    user: UserId,
+    password: &[u8],
+) -> Result<(Vec<u8>, ClientRegistrationFinishRequest), DomainError> {
+    let admission = crate::enforcement::admission();
+    lldap_opaque_handler::prepare_registration(handler, user, password, admission).await
+}
+
 #[cfg(feature = "kill-points")]
 pub fn kill_point(name: &str) {
     if std::env::var("LLDAP_TEST_KILL_POINT").is_ok_and(|point| point == name) {
@@ -195,6 +205,8 @@ pub enum PasswordChangeError {
     /// Kerberos refused the password or the name; nothing was written.
     Refused(String),
     InProgress,
+    /// No stretch permit came within the gate's wait; nothing was written.
+    Busy(String),
     Unavailable(String),
     NoSuchUser,
     Failed(String),
@@ -211,6 +223,7 @@ impl std::fmt::Display for PasswordChangeError {
             Self::PolicyUnreadable => f.write_str(PASSWORD_POLICY_UNREADABLE),
             Self::Refused(reason) => write!(f, "refused by Kerberos: {reason}"),
             Self::InProgress => f.write_str(PASSWORD_CHANGE_IN_PROGRESS),
+            Self::Busy(cause) => f.write_str(cause),
             Self::Unavailable(cause) => write!(f, "Kerberos KDC unavailable: {cause}"),
             Self::NoSuchUser => f.write_str("password change failed: no such user"),
             Self::Failed(cause) => write!(f, "password change failed: {cause}"),
@@ -226,6 +239,7 @@ impl std::error::Error for PasswordChangeError {}
 fn change_error(e: DomainError) -> PasswordChangeError {
     match e {
         DomainError::KdcUnavailable(cause) => PasswordChangeError::Unavailable(cause),
+        DomainError::Busy(cause) => PasswordChangeError::Busy(cause),
         DomainError::InternalError(why) if why == SYNC_CHANGED => PasswordChangeError::SyncChanged,
         e => PasswordChangeError::Failed(e.to_string()),
     }
@@ -299,15 +313,26 @@ pub async fn change_password_everywhere(
     min: usize,
 ) -> Result<(), PasswordChangeError> {
     if sync == PasswordSync::Off {
-        let kind = LogKind::PasswordChange;
-        realm_ready(kind, user)?;
-        password_rules(password, min).map_err(|e| refused_with_row(kind, user, e))?;
-        let (_, request) = prepare_registration(handler, user.clone(), password.as_bytes())
-            .await
-            .map_err(|e| refused_with_row(kind, user, change_error(e)))?;
+        let request = prepare_plain(handler, user, password, min, LogKind::PasswordChange).await?;
         return finish_plain(handler, user, request).await.map(drop);
     }
     commit_synced(handler, user, password, None, min).await
+}
+
+/// A plain set's checks and stretch, before anything is written: the registration to finish.
+pub async fn prepare_plain(
+    handler: &(impl OpaqueHandler + ?Sized),
+    user: &UserId,
+    password: &str,
+    min: usize,
+    kind: LogKind,
+) -> Result<ClientRegistrationFinishRequest, PasswordChangeError> {
+    realm_ready(kind, user)?;
+    password_rules(password, min).map_err(|e| refused_with_row(kind, user, e))?;
+    let (_, request) = prepare_registration(handler, user.clone(), password.as_bytes())
+        .await
+        .map_err(|e| refused_with_row(kind, user, change_error(e)))?;
+    Ok(request)
 }
 
 /// The one write of a password the switch keeps plain: upstream's `registration_finish`, held.
@@ -790,6 +815,16 @@ mod tests {
             ))
         };
         assert_eq!((short, nul), (starting(), starting()));
+    }
+
+    #[tokio::test]
+    async fn test_a_password_set_stretches_under_its_admission() {
+        use lldap_opaque_handler::{Admission, STRETCH_BUSY, StretchGate, prepare_registration};
+        let key = lldap_auth::opaque::server::generate_random_private_key();
+        let web = Deriving(key, None);
+        let full = StretchGate::with_permits(0, false, 0, std::time::Duration::ZERO);
+        let set = prepare_registration(&web, UserId::new("bob"), b"x", Admission::new(&full, None));
+        assert!(matches!(set.await, Err(DomainError::Busy(text)) if text == STRETCH_BUSY));
     }
 
     #[tokio::test]

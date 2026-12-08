@@ -2,8 +2,8 @@
 
 KLLDAP can attach a named policy of **items** to an OU, including the domain root
 (`dc=example,dc=com` → the empty key `""`). An object resolves each item by walking its
-OU chain. The lockout items (`lockout-threshold`, `lockout-duration-seconds`) are
-enforced at every door ([Lockout](#lockout)), `enable-mfa` at the directory's doors
+OU chain. The lockout items (`lockout-threshold`, `lockout-duration-seconds`,
+`lockout-action`, `lockout-ceiling`) are enforced at every door ([Lockout](#lockout)), `enable-mfa` at the directory's doors
 ([Second factor](#second-factor)), `password-min-length` wherever a new password is
 set ([Password length](#password-length)), `login-hours` at every sign-in door ([Login
 hours](#login-hours)), `allowed-networks` at every door but a service's request for a user
@@ -266,9 +266,21 @@ start still held included, within a second, so a sign-in in progress at that mom
 last second or so of counts, a count whose write took longer than 250 ms or that the KDC took
 while the database was not keeping that bound, and up to the last 10 seconds of web starts.
 
-A bind that gets none of the server's four key-stretching slots within 2 seconds, or finds 32
-binds already waiting for one, is answered busy (LDAP result 51, HTTP 503) with one failed
-`bind` row, `server busy`; it counts as no failure. A name that is no user is remembered as
+Each password checked or set at the directory's doors is stretched with Argon2, about 50 MB
+each, on one of the server's key-stretching slots. There is one slot for each core the process
+may use (its CPU affinity or quota, not its memory limit), at least 4, and one more that only
+`/auth/simple/login` takes, for an address holding no other slot, when the others are full.
+So 16 cores stretch with up to 850 MB at once, where the four slots before took 200 MB. The
+slots are shared by client address (an IPv6 address by its /64; the requests with no address
+share one turn): while others wait, no address holds or waits for more than its share, and a
+freed slot goes to the next address in turn. Password changes through kpasswd and kadmin carry
+no address to the slots, so they share that one turn. A bind that gets no slot within 2
+seconds is answered busy (LDAP result 51, HTTP 503) with one failed `bind` row, `server busy`;
+it counts as no failure. At most 32 wait at once: past that, a newcomer from an address
+waiting in at least two fewer places than the most crowded one takes the most crowded
+address's newest place, which is answered busy, and any other newcomer is answered busy at
+once. A password set that gets no slot is answered the same way (51, 503); kpasswd answers it
+with its hard error, result code 2. A name that is no user is remembered as
 such for 5 seconds on the server that read it: a user created on another server within those
 seconds of a sign-in attempt for its name is answered `unknown user` there until they pass.
 
@@ -283,6 +295,51 @@ starts about a second later instead of 30. A pass whose policy read fails before
 the rows counts the same. After three in a row, every door the lockout judges refuses
 (`policy: unreadable`), the KDC included, until a read succeeds; the counts the server holds
 are kept.
+
+### Slowing one source instead of locking
+
+`lockout-action` chooses what the threshold does: `lock`, the default, locks the user as above;
+`slow-source` refuses one source instead. A source is the client address a door judges (an
+IPv6 address by its /64, as for `allowed-networks`; the requests with no address are one
+source), for that user. Under `slow-source`:
+
+- A source that reaches the threshold of failures in a row for the user is refused for the
+  duration (0: until an unlock), at every door the lockout judges, as a lock is: before the
+  password work, with a lock's answers (49, 401, the web login's first step as for a name with
+  no password, a refused token refresh or use, error 18 for kinit, a renewal or a service
+  ticket). Its rows say `source refused` where a lock's say `locked out`. Other sources still
+  get the password work.
+- The user's own count rises with every failure, from any source, and the user locks at
+  `lockout-ceiling` failures in a row (1 to 1000, default 100), with everything said above for
+  a lock. The ceiling is not read under `lock`, nor at threshold 0.
+- A failed answer to a source that already failed for the user within the duration comes
+  1 second late, after the password work, holding no slot. A web login start from such a
+  source, or from one with a start of the user's still in progress, is answered 1 second late;
+  a start from a refused source is refused at once, and a finish never waits. Kerberos answers
+  at once.
+- A web login start in progress counts toward its source's threshold as it does toward the
+  user's count.
+- A success clears the user's count and its own source; the other sources keep their counts,
+  and a refused one stays refused to the end of its duration. An unlock clears every source
+  with the count.
+- Each user keeps at most 64 sources: a new one takes the place of the source with the oldest
+  failure among those not refused. When all 64 are refused, a failure from another address
+  counts on the user alone, with no source kept and no delay, and toward the ceiling. A
+  source's row stays after its duration ends, until a success from that source, an unlock or
+  that eviction.
+- The counts by source are in the table `login_lockout_sources`, beside `login_lockouts`, and a
+  restart keeps them. With several servers, each counts the sources it sees and the servers
+  agree within 30 seconds. A server whose write of a user's row loses to another server's keeps
+  the sources it holds, refusals included, and does not write the source failures it had not
+  yet written, as it does not write the user's.
+- The user's page says "Sign-ins refused from N addresses; Unlock clears them" while sources
+  are refused, and GraphQL `signInState { refusedSources }` gives the count. The addresses are
+  in the log: one `source_refused` row when a source becomes refused ([logging.md](logging.md#rows)).
+
+A policy whose `lockout-ceiling` is above 100, or at or below its own `lockout-threshold`, is
+saved with a warning, neither at threshold 0. NIST SP 800-63B §5.2.2 allows no more than 100
+consecutive failed attempts on one account, and a ceiling at or under the threshold locks the
+user before any source is slowed.
 
 ## Password length
 

@@ -13,8 +13,9 @@ use lldap_domain_handlers::handler::{LockoutBackendHandler, SignInState};
 use lldap_domain_handlers::inactivity::REENABLED_BY_ADMIN;
 use lldap_domain_handlers::instant::{Timestamp, from_naive, to_naive};
 use lldap_domain_handlers::lockout::{
-    BATCH_LIMIT, LOCKED_OUT, LockRow, LockState, LockStore, LockWrite, SplitMark, Step, StoredLock,
-    UNLOCKED_BY_ADMIN, Written, lock_clock, record_account_lock, sets_threshold,
+    BATCH_LIMIT, LOCKED_OUT, LockRow, LockState, LockStore, LockWrite, SOURCE_DELAY,
+    SOURCE_REFUSED, SplitMark, Step, StoredLock, StoredSource, UNLOCKED_BY_ADMIN, Written,
+    lock_clock, record_step, sets_threshold,
 };
 use lldap_domain_handlers::logging::{self, LogEvent, LogKind};
 use lldap_domain_handlers::warn_limited;
@@ -24,6 +25,7 @@ use lldap_domain_model::{
         self, LoginLockoutsColumn, OuPoliciesColumn, PoliciesColumn, UserColumn, system_config,
     },
 };
+use lldap_opaque_handler::AddressKey;
 use sea_orm::{
     ActiveValue::Set, ColumnTrait, Condition, ConnectionTrait, DbBackend, EntityTrait, QueryFilter,
     QueryOrder, QuerySelect, Select, Statement, TransactionTrait, Value, sea_query::OnConflict,
@@ -142,6 +144,55 @@ pub(crate) fn put_statement(
         }
     };
     Statement::from_sql_and_values(backend, numbered(backend, &sql), binds)
+}
+
+/// A source's row as it stands, or its delete; run only where its user's row was stored as written.
+fn source_statement(
+    backend: DbBackend,
+    user: &UserId,
+    key: AddressKey,
+    row: Option<&LockRow>,
+) -> Statement {
+    let source = Value::from(key.address().map_or_else(String::new, |a| a.to_string()));
+    let Some(row) = row else {
+        let sql = "DELETE FROM login_lockout_sources WHERE user_id = ? AND source = ?";
+        let binds = vec![name(user), source];
+        return Statement::from_sql_and_values(backend, numbered(backend, sql), binds);
+    };
+    let [count, failed, _, logged, _] = values(row);
+    let mut binds = vec![
+        name(user),
+        source,
+        count.clone(),
+        failed.clone(),
+        logged.clone(),
+    ];
+    let set = match backend {
+        DbBackend::MySql => {
+            binds.extend([count, failed, logged]);
+            "ON DUPLICATE KEY UPDATE fail_count = ?, last_failed = ?, lock_logged = ?"
+        }
+        DbBackend::Postgres | DbBackend::Sqlite => {
+            "ON CONFLICT (user_id, source) DO UPDATE SET fail_count = excluded.fail_count, \
+             last_failed = excluded.last_failed, lock_logged = excluded.lock_logged"
+        }
+    };
+    let sql = format!(
+        "INSERT INTO login_lockout_sources (user_id, source, fail_count, last_failed, \
+         lock_logged) VALUES (?, ?, ?, ?, ?) {set}"
+    );
+    Statement::from_sql_and_values(backend, numbered(backend, &sql), binds)
+}
+
+fn sources_deleted(backend: DbBackend, user: Option<&UserId>) -> Statement {
+    let sql = "DELETE FROM login_lockout_sources";
+    match user {
+        Some(user) => {
+            let sql = format!("{sql} WHERE user_id = ?");
+            Statement::from_sql_and_values(backend, numbered(backend, &sql), [name(user)])
+        }
+        None => Statement::from_string(backend, sql),
+    }
 }
 
 fn split_column(mark: SplitMark) -> i64 {
@@ -292,8 +343,9 @@ impl CountingStart {
         raise_period(conn).await?;
         let sql = "UPDATE login_lockouts SET fail_count = 0, lock_logged = NULL \
                    WHERE fail_count <> 0 OR lock_logged IS NOT NULL";
-        conn.execute(Statement::from_string(conn.get_database_backend(), sql))
-            .await?;
+        let backend = conn.get_database_backend();
+        conn.execute(Statement::from_string(backend, sql)).await?;
+        conn.execute(sources_deleted(backend, None)).await?;
         Ok(true)
     }
 }
@@ -420,6 +472,39 @@ impl LockStore for SqlBackendHandler {
         Ok(found.and_then(|row| row.split_start).map(split_of_column))
     }
 
+    async fn read_sources(&self, users: &[UserId]) -> Result<Vec<StoredSource>> {
+        if users.is_empty() {
+            return Ok(Vec::new());
+        }
+        let backend = self.sql_pool.get_database_backend();
+        let marks = vec!["?"; users.len()].join(", ");
+        let sql = format!(
+            "SELECT user_id, source, fail_count, last_failed, lock_logged \
+             FROM login_lockout_sources WHERE user_id IN ({marks})"
+        );
+        let binds = users.iter().map(name);
+        let read = Statement::from_sql_and_values(backend, numbered(backend, &sql), binds);
+        let mut found = Vec::new();
+        for stored in self.sql_pool.query_all(read).await? {
+            let source: String = stored.try_get_by_index(1)?;
+            let address = match source.as_str() {
+                "" => None,
+                text => match text.parse() {
+                    Ok(address) => Some(address),
+                    Err(_) => continue,
+                },
+            };
+            let row = LockRow {
+                fail_count: u32::try_from(stored.try_get_by_index::<i32>(2)?).unwrap_or(0),
+                last_failed: stored.try_get_by_index::<Option<_>>(3)?.map(from_naive),
+                lock_logged: stored.try_get_by_index::<Option<_>>(4)?.map(from_naive),
+                ..LockRow::default()
+            };
+            found.push((stored.try_get_by_index(0)?, AddressKey::of(address), row));
+        }
+        Ok(found)
+    }
+
     async fn read_period(&self) -> Result<String> {
         period_in(&self.sql_pool).await
     }
@@ -481,6 +566,22 @@ impl LockStore for SqlBackendHandler {
             .await?
             .into_iter()
             .collect();
+        let same = |write: &LockWrite| {
+            let uuid = accounts.get(&write.user);
+            uuid.is_some_and(|uuid| write.uuid.as_ref().is_none_or(|held| held == uuid))
+        };
+        let stored_as_written = |write: &&LockWrite| {
+            let found = stored.get(&write.user).cloned().map(row_of);
+            same(write) && write.row.is_some() && found == write.row
+        };
+        if current == period {
+            for write in writes.iter().filter(stored_as_written) {
+                for (key, row) in &write.sources {
+                    let put = source_statement(backend, &write.user, *key, row.as_ref());
+                    txn.execute(put).await?;
+                }
+            }
+        }
         txn.commit().await?;
         let mut written = Written {
             period: current,
@@ -488,10 +589,7 @@ impl LockStore for SqlBackendHandler {
         };
         for write in writes {
             let user = &write.user;
-            let same = accounts
-                .get(user)
-                .is_some_and(|uuid| write.uuid.as_ref().is_none_or(|held| held == uuid));
-            if !same {
+            if !same(write) {
                 written.kept.push((user.clone(), None));
                 continue;
             }
@@ -525,8 +623,9 @@ pub async fn unlock_login_on(
     {
         return Err(DomainError::EntityNotFound(format!("No user named {user}")));
     }
-    txn.execute(unlock_statement(txn.get_database_backend(), user, at))
-        .await?;
+    let backend = txn.get_database_backend();
+    txn.execute(unlock_statement(backend, user, at)).await?;
+    txn.execute(sources_deleted(backend, Some(user))).await?;
     model::Logs::insert(to_active_model(row))
         .exec_without_returning(&txn)
         .await?;
@@ -567,12 +666,15 @@ impl LockoutBackendHandler for SqlBackendHandler {
     async fn sign_in_state(&self, user_id: &UserId) -> Result<SignInState> {
         let now = lock_clock();
         let lock = self.lock_state(user_id).await?;
-        let lock = lock.filter(|lock| lock.locked(now));
+        let refused = |lock: &LockState| self.lockout.refused_sources(lock, now);
+        let refused_sources = lock.as_ref().map_or(0, refused);
+        let lock = lock.filter(|lock| lock.account_locked(now));
         let idle = inactive_since(self, self.policy_cache, user_id, now).await?;
         Ok(SignInState {
             locked: lock.is_some(),
             locked_until: lock.and_then(|lock| lock.row.lock_end(lock.policy)),
             inactive_since: idle,
+            refused_sources,
         })
     }
 }
@@ -590,15 +692,16 @@ impl SqlBackendHandler {
     }
 
     /// The refusal's own row; a refusal counts nothing and logs no lock.
-    pub(crate) fn refuse_locked(&self, user: &UserId, kind: LogKind) {
-        debug!(r#"Login attempt refused for "{user}": {LOCKED_OUT}"#);
-        logging::record_as(Some(user), kind, None, false, Some(LOCKED_OUT));
+    pub(crate) fn refuse_locked(&self, lock: &LockState, kind: LogKind, now: Timestamp) {
+        let source = lock.source_refused(now) && !lock.account_locked(now);
+        let detail = if source { SOURCE_REFUSED } else { LOCKED_OUT };
+        let user = &lock.user;
+        debug!(r#"Login attempt refused for "{user}": {detail}"#);
+        logging::record_as(Some(user), kind, None, false, Some(detail));
     }
 
     pub(crate) async fn carry_lock(&self, lock: &LockState, step: Step, door: Door) {
-        if step.lock_logged {
-            record_account_lock(&lock.user, door);
-        }
+        record_step(&lock.user, step, door);
         self.lockout.carry(self, &lock.user, step).await;
     }
 
@@ -606,6 +709,9 @@ impl SqlBackendHandler {
         if let Some(lock) = lock {
             self.carry_lock(lock, self.lockout.failure(lock, at), door)
                 .await;
+            if lock.source_waits(at) && !matches!(door, Door::WebLogin) {
+                tokio::time::sleep(SOURCE_DELAY).await;
+            }
         }
     }
 
@@ -645,7 +751,8 @@ pub(crate) mod tests {
     };
     use lldap_domain_handlers::instant::{SignedDuration, days};
     use lldap_domain_handlers::lockout::{
-        DURATION, Lockout, LockoutPolicy, THRESHOLD, lock_detail,
+        ACTION, CEILING, DURATION, Lockout, LockoutPolicy, SLOW_SOURCE, THRESHOLD, lock_detail,
+        source_detail,
     };
     use lldap_domain_handlers::logging::{Protocol, RequestMeta, with_request, without_session};
     use lldap_domain_handlers::mfa::{
@@ -842,6 +949,7 @@ pub(crate) mod tests {
             uuid: None,
             row: Some(row),
             split: None,
+            sources: Vec::new(),
         }
     }
 
@@ -1408,7 +1516,7 @@ pub(crate) mod tests {
     async fn test_the_sign_in_state_says_locked_until_inactive_since_or_neither() {
         let guard = EnforcementGuard::default_checks();
         let h = handler().await;
-        let users = ["e7lock", "e7hold", "e7idle"];
+        let users = ["e7lock", "e7hold", "e7idle", "e7slow"];
         for user in users {
             user_in(&h, user, &format!("{user}ou")).await;
         }
@@ -1417,7 +1525,13 @@ pub(crate) mod tests {
         policy_on(&h, "e7lockou", &[(THRESHOLD, "2"), (DURATION, "600")]).await;
         policy_on(&h, "e7holdou", &[(THRESHOLD, "1"), (DURATION, "0")]).await;
         policy_on(&h, "e7idleou", &[(INACTIVITY_DAYS, "1")]).await;
-        for (user, wrong) in [("e7lock", 2), ("e7hold", 1)] {
+        policy_on(
+            &h,
+            "e7slowou",
+            &[(THRESHOLD, "2"), (DURATION, "0"), (ACTION, SLOW_SOURCE)],
+        )
+        .await;
+        for (user, wrong) in [("e7lock", 2), ("e7hold", 1), ("e7slow", 2)] {
             for _ in 0..wrong {
                 assert!(!bind(&h, user, "nope-7").await, "{user}");
             }
@@ -1425,7 +1539,9 @@ pub(crate) mod tests {
         let at_t = sign_in_states(&h, &users).await;
         guard.pin_clock(t + days(2));
         let two_days_on = sign_in_states(&h, &users).await;
-        h.unlock_user(&UserId::new("e7hold")).await.unwrap();
+        for user in ["e7hold", "e7slow"] {
+            h.unlock_user(&UserId::new(user)).await.unwrap();
+        }
         h.reenable_user(&UserId::new("e7idle")).await.unwrap();
         let after_both = sign_in_states(&h, &users).await;
         let neither = SignInState::default();
@@ -1438,15 +1554,19 @@ pub(crate) mod tests {
             inactive_since: Some(t + days(1)),
             ..neither
         };
+        let refused = SignInState {
+            refused_sources: 1,
+            ..neither
+        };
         assert_eq!(
             (at_t, two_days_on, after_both),
             (
-                vec![locked(Some(600)), locked(None), neither],
-                vec![neither, locked(None), inactive],
-                vec![neither, neither, neither],
+                vec![locked(Some(600)), locked(None), neither, refused],
+                vec![neither, locked(None), inactive, refused],
+                vec![neither; 4],
             ),
             "a lock ends 600 s after the last failure or holds until an unlock; inactive one day \
-             after the item went live; each admin action clears its state"
+             after the item went live; a refused source holds; each admin action clears its state"
         );
         let nobody = h.sign_in_state(&UserId::new("e7nobody")).await;
         assert!(
@@ -1591,6 +1711,7 @@ pub(crate) mod tests {
         let policy = LockoutPolicy {
             threshold: 3,
             duration_seconds: 600,
+            ..LockoutPolicy::default()
         };
         let now = lock_clock();
         assert_eq!(
@@ -1659,43 +1780,75 @@ pub(crate) mod tests {
     async fn test_bind_counts_refuses_a_locked_user_before_the_password_and_a_success_clears() {
         let log = LogGuard::install_on_this_thread();
         let h = handler().await;
-        user_in(&h, "e1bind", "e1bindou").await;
-        threshold(&h, "e1bindou", "3").await;
-        let meta = RequestMeta::ldap(None, Some("10.71.0.1".parse().unwrap()));
-        with_request(meta, async {
-            let steps = [
-                ("wrong", "nope-1", false, Some(1)),
-                ("wrong again", "nope-2", false, Some(2)),
-                ("the right password clears", RIGHT, true, Some(0)),
-                ("wrong", "nope-3", false, Some(1)),
-                ("wrong", "nope-4", false, Some(2)),
-                ("the third locks", "nope-5", false, Some(3)),
-                ("the right password while locked", RIGHT, false, Some(3)),
-                (
-                    "a wrong one while locked is not counted",
-                    "nope-6",
-                    false,
-                    Some(3),
-                ),
-            ];
-            for (label, password, ok, count) in steps {
-                let got = bind(&h, "e1bind", password).await;
-                assert_eq!((got, stored(&h, "e1bind").await), (ok, count), "{label}");
-            }
-        })
-        .await;
-        let user = Some("e1bind".to_owned());
-        let refused = |detail: &str| (LogKind::Bind, user.clone(), Some(detail.to_owned()));
-        let mut expected = vec![refused("invalid credentials"); 2];
-        expected.push((LogKind::Bind, user.clone(), None));
-        expected.extend(vec![refused("invalid credentials"); 3]);
-        expected.push((
-            LogKind::AccountLock,
-            user.clone(),
-            Some("locked: ldap bind".to_owned()),
-        ));
-        expected.extend(vec![refused(LOCKED_OUT); 2]);
-        assert_eq!(rows(&log, &[LogKind::Bind, LogKind::AccountLock]), expected);
+        let slow = [(THRESHOLD, "5"), (ACTION, SLOW_SOURCE), (CEILING, "3")];
+        for (name, items) in [("e1bind", &[(THRESHOLD, "3")][..]), ("e1slow", &slow)] {
+            user_in(&h, name, &format!("{name}ou")).await;
+            policy_on(
+                &h,
+                &format!("{name}ou"),
+                &[items, &[(DURATION, "0")]].concat(),
+            )
+            .await;
+            let meta = RequestMeta::ldap(None, Some("10.71.0.1".parse().unwrap()));
+            with_request(meta, async {
+                let steps = [
+                    ("wrong", "nope-1", false, Some(1)),
+                    ("wrong again", "nope-2", false, Some(2)),
+                    ("the right password clears", RIGHT, true, Some(0)),
+                    ("wrong", "nope-3", false, Some(1)),
+                    ("wrong", "nope-4", false, Some(2)),
+                    ("the third locks", "nope-5", false, Some(3)),
+                    ("the right password while locked", RIGHT, false, Some(3)),
+                    (
+                        "a wrong one while locked is not counted",
+                        "nope-6",
+                        false,
+                        Some(3),
+                    ),
+                ];
+                for (label, password, ok, count) in steps {
+                    let got = bind(&h, name, password).await;
+                    assert_eq!(
+                        (got, stored(&h, name).await),
+                        (ok, count),
+                        "{name}: {label}"
+                    );
+                }
+            })
+            .await;
+            let user = Some(name.to_owned());
+            let refused = |detail: &str| (LogKind::Bind, user.clone(), Some(detail.to_owned()));
+            let mut expected = vec![refused("invalid credentials"); 2];
+            expected.push((LogKind::Bind, user.clone(), None));
+            expected.extend(vec![refused("invalid credentials"); 3]);
+            expected.push((
+                LogKind::AccountLock,
+                user.clone(),
+                Some("locked: ldap bind".to_owned()),
+            ));
+            expected.extend(vec![refused(LOCKED_OUT); 2]);
+            assert_eq!(rows(&log, &[LogKind::Bind, LogKind::AccountLock]), expected);
+        }
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn test_a_failure_from_a_source_that_failed_before_waits_a_second_after_its_count() {
+        let h = handler().await;
+        user_in(&h, "e1wait", "e1waitou").await;
+        policy_on(&h, "e1waitou", &[(THRESHOLD, "5"), (ACTION, SLOW_SOURCE)]).await;
+        let mut waited = Vec::new();
+        for _ in 0..2 {
+            let lock = h
+                .lockout
+                .state(&h, h.policy_cache, &UserId::new("e1wait"))
+                .await;
+            let started = Instant::now();
+            h.count_failure(lock.unwrap().as_ref(), Door::LdapBind, lock_clock())
+                .await;
+            waited.push(started.elapsed() >= SOURCE_DELAY);
+        }
+        assert_eq!((waited, viewed(&h, "e1wait")), (vec![false, true], 2));
     }
 
     #[tokio::test]
@@ -2428,6 +2581,27 @@ pub(crate) mod tests {
                 Err(invalid_credentials(&UserId::new("e1same")).to_string())
             ),
             "bind and simple login: the right and a wrong password"
+        );
+        user_in(&h, "e1src", "e1srcou").await;
+        policy_on(&h, "e1srcou", &[(THRESHOLD, "2"), (ACTION, SLOW_SOURCE)]).await;
+        let log = LogGuard::install_on_this_thread();
+        for password in ["nope-1", "nope-2", RIGHT, "nope-3"] {
+            let got = bind_as(&h, "e1src", password).await.map_err(text);
+            assert_eq!(
+                got,
+                Err(invalid_credentials(&UserId::new("e1src")).to_string())
+            );
+        }
+        let row = |kind, detail: &str| (kind, Some("e1src".to_owned()), Some(detail.to_owned()));
+        let (failed, refused) = (
+            row(LogKind::Bind, "invalid credentials"),
+            row(LogKind::Bind, SOURCE_REFUSED),
+        );
+        let source = row(LogKind::SourceRefused, &source_detail(Door::SimpleLogin));
+        let expected = [failed.clone(), failed, source, refused.clone(), refused];
+        assert_eq!(
+            rows(&log, &[LogKind::Bind, LogKind::SourceRefused]),
+            expected
         );
     }
 

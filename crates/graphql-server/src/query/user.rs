@@ -72,6 +72,8 @@ pub struct SignInState {
     inactive: bool,
     /// When the idle time passed the limit; null when not inactive.
     inactive_since: Option<DateTime<Utc>>,
+    /// Under lockout-action slow-source, the addresses refused for this user now.
+    refused_sources: i32,
 }
 
 impl From<DomainSignInState> for SignInState {
@@ -81,6 +83,7 @@ impl From<DomainSignInState> for SignInState {
             locked_until: state.locked_until.map(to_utc),
             inactive: state.inactive_since.is_some(),
             inactive_since: state.inactive_since.map(to_utc),
+            refused_sources: i32::try_from(state.refused_sources).unwrap_or(i32::MAX),
         }
     }
 }

@@ -192,8 +192,8 @@ import json, os
 c = json.loads(os.environ["PMA"])["data"]["policyItemCatalog"]
 print(len(c), ",".join(sorted(i["key"] for i in c if i["enforced"] is True)), all(isinstance(i["enforced"], bool) for i in c),
       not any("Not yet enforced" in i["description"] for i in c))')"
-    pm_row "$([ "$got" = "9 allowed-networks,enable-mfa,inactivity-days,lockout-duration-seconds,lockout-threshold,login-hours,mfa-proof-address,mfa-proof-window-seconds,password-min-length True True" ] && echo 0 || echo 1)" \
-        "catalog lists nine items, all nine enforced, and no description says 'Not yet enforced'" "got $got"
+    pm_row "$([ "$got" = "11 allowed-networks,enable-mfa,inactivity-days,lockout-action,lockout-ceiling,lockout-duration-seconds,lockout-threshold,login-hours,mfa-proof-address,mfa-proof-window-seconds,password-min-length True True" ] && echo 0 || echo 1)" \
+        "catalog lists eleven items, all eleven enforced, and no description says 'Not yet enforced'" "got $got"
     want="Refuses sign-in to a user with no successful sign-in for this many days; 0 turns it off. An admin re-enables the user."
     got="$(PMA="$a" python3 -c '
 import json, os

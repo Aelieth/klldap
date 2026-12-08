@@ -15,7 +15,7 @@ use lldap_domain_handlers::kerberos::{
     KerberosState, LDAP_ADMINS_ONLY, kerberos_backend, kerberos_state, refusal_while_degraded,
     require_kdc_ready,
 };
-use lldap_domain_handlers::lockout::{LockState, Step, lock_clock};
+use lldap_domain_handlers::lockout::{LockState, SOURCE_DELAY, Step, lock_clock};
 use lldap_domain_handlers::logging::{self, LogKind, NO_PASSWORD};
 use lldap_domain_handlers::mfa::MfaRequirement;
 use lldap_domain_handlers::password::refuse_unfinishable;
@@ -26,7 +26,7 @@ use lldap_domain_model::{
 };
 use lldap_mfa::{MFA_ENROLLMENT_REQUIRED, TOTP_CODE_REQUIRED, split_totp_suffix, without_password};
 use lldap_opaque_handler::{
-    OpaqueHandler, STRETCH_BUSY, STRETCH_FAILED, StretchError, StretchGate, login, registration,
+    Admission, OpaqueHandler, STRETCH_BUSY, STRETCH_FAILED, StretchError, login, registration,
 };
 use sea_orm::{
     ActiveModelTrait, ActiveValue, ConnectionTrait, DbErr, EntityTrait, QuerySelect,
@@ -56,7 +56,7 @@ fn stretched(answer: std::result::Result<Result<()>, StretchError>) -> Option<Un
 
 #[instrument(skip_all, level = "debug", fields(username = %username.as_str()))]
 async fn passwords_match(
-    gate: &StretchGate,
+    admission: Admission<'_>,
     password_file_bytes: &[u8],
     clear_password: &str,
     opaque_setup: &opaque::server::ServerSetup,
@@ -66,7 +66,7 @@ async fn passwords_match(
     let clear_password = lldap_auth::zeroize::Zeroizing::new(clear_password.to_owned());
     let opaque_setup = opaque_setup.clone();
     let username = username.clone();
-    let answer = gate.stretch(move || -> Result<()> {
+    let answer = admission.stretch(move || -> Result<()> {
         use opaque::{client, server};
         let mut rng = rand::rngs::OsRng;
         let client_login_start_result = client::login::start_login(&clear_password, &mut rng)?;
@@ -451,13 +451,17 @@ impl SqlBackendHandler {
             .lock_state(name)
             .await
             .map_err(|e| Self::lock_unreadable(name, kind, e))?;
-        if lock.as_ref().is_some_and(|lock| lock.locked(now)) {
-            self.refuse_locked(name, kind);
+        if let Some(lock) = lock.as_ref().filter(|lock| lock.locked(now)) {
+            self.refuse_locked(lock, kind, now);
             return Err(invalid_credentials(name));
         }
         debug!(r#"Login attempt for "{}""#, name);
-        let (gate, setup) = (self.stretch_gate, &self.opaque_setup);
-        if let Some(unmatched) = passwords_match(gate, &password_hash, password, setup, name).await
+        let address = logging::current_request().client_address;
+        let reserve = kind == LogKind::Bind && door == Door::SimpleLogin;
+        let admission = Admission::new(self.stretch_gate, address).with_reserve(reserve);
+        let setup = &self.opaque_setup;
+        if let Some(unmatched) =
+            passwords_match(admission, &password_hash, password, setup, name).await
         {
             let refused = self.refuse_unmatched(name, unmatched, lock.as_ref(), door, now, kind);
             return Err(refused.await);
@@ -729,7 +733,7 @@ impl SqlBackendHandler {
             .transpose()?;
         let now = lock_clock();
         let mut rng = rand::rngs::OsRng;
-        let mut overlay = None;
+        let (mut overlay, mut wait) = (None, false);
         let lock = match maybe_password_file {
             Some(_) => self
                 .lock_state(&user_id)
@@ -743,15 +747,16 @@ impl SqlBackendHandler {
             Some(lock) => {
                 let id = rand::RngCore::next_u64(&mut rng);
                 if lock.locked(now) {
-                    self.refuse_locked(&user_id, LogKind::Login);
+                    self.refuse_locked(&lock, LogKind::Login, now);
                     None
                 } else if !self.admitted_at_start(&user_id, now).await {
                     None
                 } else if !self.lockout.start(&lock, id, now) {
-                    self.refuse_locked(&user_id, LogKind::Login);
+                    self.refuse_locked(&lock, LogKind::Login, now);
                     None
                 } else {
                     overlay = Some(id);
+                    wait = lock.source_waits(now);
                     maybe_password_file
                 }
             }
@@ -781,7 +786,9 @@ impl SqlBackendHandler {
             id,
         };
         let encrypted_state = orion::aead::seal(&secret_key, &bincode::serialize(&server_data)?)?;
-
+        if wait {
+            tokio::time::sleep(SOURCE_DELAY).await;
+        }
         Ok(login::ServerLoginStartResponse {
             server_data: base64::engine::general_purpose::STANDARD.encode(encrypted_state),
             credential_response: start_response.message,
@@ -860,8 +867,8 @@ impl OpaqueHandler for SqlOpaqueHandler {
             lock => lock.map_err(|e| Self::lock_unreadable(&username, LogKind::Login, e))?,
         };
         // Judged before the proof's result shows: a locked user gets the failed proof's answer.
-        if lock.as_ref().is_some_and(|lock| lock.locked(now)) {
-            self.refuse_locked(&username, LogKind::Login);
+        if let Some(lock) = lock.as_ref().filter(|lock| lock.locked(now)) {
+            self.refuse_locked(lock, LogKind::Login, now);
             return Err(opaque::AuthenticationError::failed_proof().into());
         }
         if let Err(e) = verified {
@@ -1111,13 +1118,13 @@ mod tests {
 
     #[tokio::test]
     async fn test_the_prepared_record_is_the_one_registration_stores() {
+        use lldap_domain_handlers::password::prepare_registration;
         let sql_pool = get_initialized_db().await;
         let handler = SqlBackendHandler::new(generate_random_private_key(), sql_pool);
         insert_user_no_password(&handler, "bob").await;
-        let (record, request) =
-            lldap_opaque_handler::prepare_registration(&handler, UserId::new("bob"), b"bob00")
-                .await
-                .unwrap();
+        let (record, request) = prepare_registration(&handler, UserId::new("bob"), b"bob00")
+            .await
+            .unwrap();
         handler.registration_finish(request).await.unwrap();
         let stored = handler
             .get_password_file_for_user(UserId::new("bob"))
@@ -3217,7 +3224,10 @@ mod tests {
         const USER: &str = "q31once";
         let _clock = pin_clock(AT as i64);
         let log = LogGuard::install_on_this_thread();
-        let hours = [("login-hours", "mon 08:00-18:00")];
+        let hours = [
+            ("login-hours", "mon 08:00-18:00"),
+            ("lockout-action", "slow-source"),
+        ];
         let (handler, guard) = q31_user(USER, MfaPolicy::Enrolled, &hours, hours_on()).await;
         let seed = enroll(&handler, USER, AT).await;
         let code = |at: u64| format_code(totp_code(&seed, at).unwrap());
@@ -3226,6 +3236,21 @@ mod tests {
         let wrong = doors::bind_as(&handler, USER, "Wrong-Pass-1");
         let wrong = with_request(RequestMeta::ldap(None, None), wrong).await;
         let failed = (wrong.is_err(), counted(&handler, USER));
+        let started = doors::start(&handler, USER, doors::RIGHT).await;
+        let wrong_code = fresh_and_wrong(&seed, AT).1;
+        let request = doors::finish_request(started, doors::RIGHT, Some(&wrong_code)).unwrap();
+        let wrong =
+            with_request(RequestMeta::http(None, None), handler.login_finish(request)).await;
+        let sources = handler.lockout.user_state(&UserId::new(USER)).sources;
+        let by_source: Vec<_> = sources
+            .iter()
+            .map(|(key, row)| (key.address(), row.fail_count))
+            .collect();
+        assert_eq!(
+            (wrong.is_err(), by_source),
+            (true, vec![(None, 2)]),
+            "a bind's and a code's failure, one source"
+        );
         q31_rows(&log, USER);
         let stored = async || {
             let row = handler.read_lock(&UserId::new(USER)).await.unwrap();
@@ -3386,9 +3411,8 @@ mod tests {
         doors::policy_on(&h, "r1busyou", &[(THRESHOLD, "3"), (DURATION, "0")]).await;
         q31_rows(&log, USER);
         for (label, waiters) in [("no place to wait", 0), ("no permit within the wait", 1)] {
-            let permits = std::sync::Arc::new(tokio::sync::Semaphore::new(0));
             let wait = std::time::Duration::from_millis(50);
-            let gate = StretchGate::on(permits, waiters, wait);
+            let gate = lldap_opaque_handler::StretchGate::with_permits(0, false, waiters, wait);
             let h = h.clone().with_stretch_gate(Box::leak(Box::new(gate)));
             let answered = doors::bind_as(&h, USER, doors::RIGHT).await;
             let busy = DomainError::Busy(STRETCH_BUSY.to_owned());
@@ -3408,6 +3432,30 @@ mod tests {
                 "{label}: the right password under a threshold; the one row, nothing counted"
             );
         }
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn test_only_a_sign_in_bind_over_http_takes_the_reserve() {
+        use crate::sql_lockout_handler::tests as doors;
+        let h = doors::handler().await;
+        doors::user_in(&h, "r1reserve", "r1reserveou").await;
+        let gate = lldap_opaque_handler::StretchGate::with_permits(0, true, 0, Default::default());
+        let h = h.with_stretch_gate(Box::leak(Box::new(gate)));
+        let (http, ldap) = (RequestMeta::http(None, None), RequestMeta::ldap(None, None));
+        let right = || bind_request("r1reserve", doors::RIGHT);
+        let answers = [
+            with_request(http.clone(), h.bind(right())).await,
+            with_request(ldap, h.bind(right())).await,
+            with_request(http, h.check_password(right())).await,
+        ];
+        let busy = said(DomainError::Busy(STRETCH_BUSY.to_owned()));
+        let expected = [Ok(()), Err(busy.clone()), Err(busy)];
+        assert_eq!(
+            answers.map(|a| a.map_err(said)),
+            expected,
+            "web bind, LDAP bind, check"
+        );
     }
 
     #[tokio::test]

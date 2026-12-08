@@ -1012,6 +1012,9 @@ right to change that password is refused by kerber-rust itself
 which refuses it whatever the rights, says `kpasswd changes only your own
 password`, and writes an `access_denied` row. A target that is an alias of the
 caller counts as another principal.
+When every key-stretching slot is taken for 2 seconds, kpasswd answers with its hard error
+(result code 2); kpasswd's and kadmin's password changes share one slot turn, as requests with
+no address do ([policies.md](policies.md#lockout)).
 `enable_kpasswd = false` binds nothing. As for kadmin, kpasswd's rows carry no
 client address yet, and a request kerber-rust refuses before KLLDAP is asked
 (a ticket that is not initial, a password changed too soon) writes no row.

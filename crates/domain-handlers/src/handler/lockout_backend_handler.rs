@@ -8,6 +8,7 @@ pub struct SignInState {
     pub locked: bool,
     pub locked_until: Option<Timestamp>,
     pub inactive_since: Option<Timestamp>,
+    pub refused_sources: usize,
 }
 
 #[async_trait]

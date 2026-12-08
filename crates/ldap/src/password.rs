@@ -125,6 +125,7 @@ pub(crate) fn password_change_error(e: PasswordChangeError) -> LdapError {
         | PasswordChangeError::SyncChanged
         | PasswordChangeError::KerberosDisabled(_) => LdapResultCode::UnwillingToPerform,
         PasswordChangeError::InProgress => LdapResultCode::Busy,
+        PasswordChangeError::Busy(_) => LdapResultCode::Busy,
         PasswordChangeError::Unavailable(_) => LdapResultCode::Unavailable,
         PasswordChangeError::NoSuchUser => LdapResultCode::NoSuchObject,
         PasswordChangeError::Failed(_) | PasswordChangeError::Unknown => LdapResultCode::Other,

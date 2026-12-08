@@ -104,6 +104,24 @@ pub static POLICY_ITEM_CATALOG: &[PolicyItemSpec] = &[
         description: "How long a lockout lasts, in seconds; 0 holds it until an admin unlocks.",
     },
     PolicyItemSpec {
+        key: "lockout-action",
+        scope: PolicyScope::User,
+        value_type: PolicyValueType::Enum {
+            allowed: &["lock", "slow-source"],
+        },
+        default_value: "lock",
+        enforced: true,
+        description: "What the threshold does: lock the account (lock), or refuse only the address the failures came from, for that account (slow-source).",
+    },
+    PolicyItemSpec {
+        key: "lockout-ceiling",
+        scope: PolicyScope::User,
+        value_type: PolicyValueType::Int { min: 1, max: 1000 },
+        default_value: "100",
+        enforced: true,
+        description: "Under slow-source, failed logins in a row from any addresses before the account itself locks; 1 to 1000. Not judged under lock, nor at threshold 0.",
+    },
+    PolicyItemSpec {
         key: "password-min-length",
         scope: PolicyScope::User,
         value_type: PolicyValueType::Int { min: 8, max: 128 },
@@ -324,6 +342,30 @@ pub fn validate_items(items: &BTreeMap<String, String>) -> Result<(), String> {
     Ok(())
 }
 
+/// The guidance a policy's own lockout items get when saved; neither is a refusal.
+pub fn lockout_warnings(items: &BTreeMap<String, String>) -> Vec<String> {
+    use crate::lockout::{CEILING, THRESHOLD};
+    let number = |key| items.get(key).and_then(|value| value.parse::<u32>().ok());
+    let threshold = number(THRESHOLD);
+    let Some(ceiling) = number(CEILING).filter(|_| threshold != Some(0)) else {
+        return Vec::new();
+    };
+    let mut warnings = Vec::new();
+    if ceiling > 100 {
+        warnings.push(format!(
+            "{CEILING} {ceiling} is above 100, the most failed sign-ins in a row NIST SP 800-63B \
+             allows on one account"
+        ));
+    }
+    if let Some(threshold) = threshold.filter(|threshold| ceiling <= *threshold) {
+        warnings.push(format!(
+            "{CEILING} {ceiling} is at or below {THRESHOLD} {threshold}: the account locks \
+             before per-source slowing begins"
+        ));
+    }
+    warnings
+}
+
 pub fn resolve_effective_items(
     specs: &[PolicyItemSpec],
     levels: &[PolicyLevel],
@@ -507,6 +549,20 @@ mod tests {
         err(&[("lockout-threshold", "x")], "base-10");
         err(&[("lockout-threshold", "101")], "between");
         err(&[("lockout-threshold", "-1")], "between");
+        err(&[("lockout-ceiling", "0")], "between");
+        err(&[("lockout-ceiling", "1001")], "between");
+        err(&[("lockout-action", "slow")], "must be one of");
+        ok(&[("lockout-ceiling", "1")]);
+        ok(&[("lockout-ceiling", "1000")]);
+        ok(&[("lockout-action", "slow-source")]);
+        let warns = |pairs: &[(&str, &str)], n| {
+            assert_eq!(lockout_warnings(&items(pairs)).len(), n, "{pairs:?}");
+        };
+        warns(&[("lockout-ceiling", "100")], 0);
+        warns(&[("lockout-ceiling", "101")], 1);
+        warns(&[("lockout-ceiling", "101"), ("lockout-threshold", "0")], 0);
+        warns(&[("lockout-ceiling", "6"), ("lockout-threshold", "5")], 0);
+        warns(&[("lockout-ceiling", "5"), ("lockout-threshold", "5")], 1);
         err(&[("allowed-networks", "10.0.0.0")], "explicit prefix");
         err(&[("allowed-networks", "10.0.0.0/+24")], "must be a number");
         err(&[("allowed-networks", "10.0.0.0/33")], "IPv4 prefix");
@@ -643,6 +699,16 @@ mod tests {
                 .map(|i| i.value.as_str())
                 .unwrap()
         }
+
+        let key = "lockout-ceiling";
+        let set = |id, ou: &str, v| level(ou, false, Some(attached(id, ou, &[(key, v)])));
+        let levels = [set(1, "", "50"), set(2, "a", "20")];
+        let ceiling = resolve_effective_items(POLICY_ITEM_CATALOG, &levels);
+        assert_eq!(
+            value(&ceiling, key),
+            "20",
+            "the ceiling: an OU's over the root's"
+        );
 
         let defaults = resolve_effective_items(&catalog, &[]);
         assert_eq!(value(&defaults, "color"), "red", "all-defaults");
@@ -826,7 +892,7 @@ mod tests {
 
     #[test]
     fn test_catalog_v1_shape() {
-        assert_eq!(POLICY_ITEM_CATALOG.len(), 9);
+        assert_eq!(POLICY_ITEM_CATALOG.len(), 11);
         assert!(
             POLICY_ITEM_CATALOG
                 .iter()
@@ -845,6 +911,8 @@ mod tests {
                 "mfa-proof-address",
                 "lockout-threshold",
                 "lockout-duration-seconds",
+                "lockout-action",
+                "lockout-ceiling",
                 "password-min-length",
                 "login-hours",
                 "allowed-networks",

@@ -8,5 +8,6 @@ mutation CreatePolicy($name: String!, $description: String, $items: [PolicyItemI
       value
     }
     linkedOus
+    warnings
   }
 }

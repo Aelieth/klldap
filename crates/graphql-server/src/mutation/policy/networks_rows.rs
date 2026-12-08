@@ -7,7 +7,7 @@ use lldap_domain::types::UserId;
 use lldap_domain_handlers::enforcement::{ALLOWED_NETWORKS, ItemFlags};
 use lldap_domain_handlers::logging::{RequestMeta, with_request};
 use lldap_domain_handlers::networks::{parse_list, resolve_client};
-use lldap_domain_handlers::policies::{AttachedPolicy, PolicyLevel};
+use lldap_domain_handlers::policies::{AttachedPolicy, Policy, PolicyLevel};
 use lldap_domain_model::error::DomainError;
 use lldap_test_utils::enforcement::EnforcementGuard;
 use lldap_test_utils::{MockTestBackendHandler, user_named};
@@ -109,7 +109,7 @@ async fn test_a_policy_save_warns_when_the_authors_own_list_refuses_them() {
     let saves = [
         (
             "updatePolicy",
-            r#"mutation { updatePolicy(policyId: 9, items: [{key: "allowed-networks", value: "10.73.0.0/16"}]) { ok warnings } }"#,
+            r#"mutation { updatePolicy(policyId: 9, items: [{key: "allowed-networks", value: "10.73.0.0/16"}, {key: "lockout-ceiling", value: "101"}]) { ok warnings } }"#,
         ),
         (
             "setOuPolicy",
@@ -131,6 +131,10 @@ async fn test_a_policy_save_warns_when_the_authors_own_list_refuses_them() {
     let warned = "allowed-networks: the list that now applies to you does not contain the address \
                   the server sees you as (192.0.2.5). The way back, on the host: lldap \
                   policy-unlink --config-file <config> '(root)'";
+    let ceiling = lockout_warnings(&BTreeMap::from([(
+        "lockout-ceiling".to_owned(),
+        "101".to_owned(),
+    )]));
     type Row<'a> = (&'a str, bool, Option<bool>, &'a str, &'a [&'a str]);
     let rows: [Row; 4] = [
         (
@@ -190,7 +194,9 @@ async fn test_a_policy_save_warns_when_the_authors_own_list_refuses_them() {
             let variables = Variables::new();
             let asked = execute(query, None, &schema, &variables, &context);
             let (value, errors) = with_request(seen_as(address), asked).await.unwrap();
-            let list = Value::list(said.iter().map(|w| graphql_value!(*w)).collect());
+            let own = ceiling.iter().filter(|_| save == "updatePolicy");
+            let words = own.map(String::as_str).chain(said.iter().copied());
+            let list = Value::list(words.map(|w| graphql_value!(w)).collect());
             let expected = match save {
                 "updatePolicy" => graphql_value!({"updatePolicy": {"ok": true, "warnings": list}}),
                 "setOuPolicy" => graphql_value!({"setOuPolicy": {"ok": true, "warnings": list}}),
@@ -222,4 +228,34 @@ async fn test_a_policy_save_warns_when_the_authors_own_list_refuses_them() {
         ),
         "a write that is no policy save reads nothing and warns of nothing"
     );
+}
+
+#[tokio::test]
+#[serial]
+async fn test_a_created_policy_carries_its_own_items_warnings() {
+    let items = BTreeMap::from([("lockout-ceiling".to_owned(), "101".to_owned())]);
+    let warned = lockout_warnings(&items);
+    let mut mock = MockTestBackendHandler::new();
+    mock.expect_list_policies().returning(|| Ok(Vec::new()));
+    mock.expect_create_policy().returning(|_| Ok(PolicyId(9)));
+    mock.expect_get_policy().returning(move |id| {
+        let (name, description, linked_ous) = ("p".to_owned(), String::new(), Vec::new());
+        let items = items.clone();
+        Ok(Policy {
+            id,
+            name,
+            description,
+            items,
+            linked_ous,
+        })
+    });
+    let query = r#"mutation { createPolicy(name: "p", items: [{key: "lockout-ceiling", value: "101"}]) { warnings } }"#;
+    let context = signed_in(mock, "admin", Permission::Admin);
+    let schema = schema();
+    let variables = Variables::new();
+    let asked = execute(query, None, &schema, &variables, &context);
+    let (value, errors) = asked.await.unwrap();
+    let w = warned[0].as_str();
+    let expected = graphql_value!({"createPolicy": {"warnings": [w]}});
+    assert_eq!((errors.len(), value), (0, expected));
 }

@@ -19,7 +19,9 @@ use lldap_domain_handlers::kdc_proof::{
     ProofVerdict, kdc_verdict, proof_at_as, proof_at_tgs, proofs_live,
 };
 use lldap_domain_handlers::kerberos::user_id_for_principal_name;
-use lldap_domain_handlers::lockout::{Lockout, THRESHOLD, lock_clock, lock_detail, lockout};
+use lldap_domain_handlers::lockout::{
+    Lockout, THRESHOLD, lock_clock, lock_detail, lockout, source_detail,
+};
 use lldap_domain_handlers::logging::LogKind;
 use lldap_domain_handlers::mfa::ENABLE_MFA;
 use std::cell::RefCell;
@@ -237,7 +239,7 @@ impl KdcVerdict {
         if moved == Moves::Nothing || !live {
             return;
         }
-        let Some(lock) = self.lockout.kdc_state(self.cache, user) else {
+        let Some(lock) = self.lockout.kdc_state_from(self.cache, user, peer) else {
             return;
         };
         let at = lock_clock();
@@ -250,6 +252,11 @@ impl KdcVerdict {
         if step.lock_logged {
             let detail = lock_detail(Door::KerberosAs);
             let kind = LogKind::AccountLock;
+            record_kdc_row(None, user.as_str(), kind, true, peer, &detail, false);
+        }
+        if step.source_logged {
+            let detail = source_detail(Door::KerberosAs);
+            let kind = LogKind::SourceRefused;
             record_kdc_row(None, user.as_str(), kind, true, peer, &detail, false);
         }
         self.lockout.carry_from_kdc(user, step);
@@ -709,6 +716,7 @@ pub(crate) mod tests {
     use lldap_domain_handlers::instant::{SignedDuration, Timestamp, to_naive};
     use lldap_domain_handlers::kdc_proof::ProofSettings;
     use lldap_domain_handlers::kerberos::KerberosSync;
+    use lldap_domain_handlers::lockout::{ACTION, SLOW_SOURCE, SOURCE_REFUSED};
     use lldap_domain_handlers::logging::{Protocol, RequestMeta, with_request};
     use lldap_domain_handlers::login_hours::LoginHoursCheck;
     use lldap_domain_handlers::mfa::{ENABLE_MFA, MfaPolicy};
@@ -3627,6 +3635,47 @@ pub(crate) mod tests {
             kdc_rows(&log),
             vec![failed, issued],
             "one row per sign-in, no S4U2Self row once allowed"
+        );
+        let slow =
+            [(THRESHOLD, "2"), (ACTION, SLOW_SOURCE)].map(|(k, v)| (k.to_owned(), v.to_owned()));
+        let request = UpdatePolicyRequest {
+            id,
+            name: None,
+            description: None,
+            items: Some(slow.into()),
+        };
+        handler.update_policy(request).await.unwrap();
+        fill_policy_cache(&handler, cache).await.unwrap();
+        for _ in 0..2 {
+            verdict.as_notice(AsNotice {
+                client: format!("{b}@{REALM}"),
+                requested: format!("{b}@{REALM}"),
+                peer: Some(peer()),
+                time: 1_700_000_000,
+                code: err::PREAUTH_FAILED,
+                reason: AsReason::PreauthFailed,
+                mechanism: None,
+            });
+        }
+        let source = peered(row(
+            LogKind::SourceRefused,
+            true,
+            b,
+            &source_detail(Door::KerberosAs),
+        ));
+        let from_peer = as_asks_of(&verdict, &store, b, false);
+        let said = AS_REFUSAL.with(|held| held.borrow().clone().map(|(_, detail)| detail));
+        let got = (
+            kdc_rows(&log).contains(&source),
+            from_peer,
+            said,
+            kinit(&store, b, Some(PASSWORD)).0,
+        );
+        let words = Some(SOURCE_REFUSED.to_owned());
+        assert_eq!(
+            got,
+            (true, Err(err::CLIENT_REVOKED), words, 0),
+            "the notice's peer is the source; its refusal says so"
         );
     }
 

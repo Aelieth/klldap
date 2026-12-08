@@ -60,6 +60,7 @@ pub enum GraphQLLogKind {
     MfaReset,
     PolicyChange,
     AccountLock,
+    SourceRefused,
     AccountUnlock,
     AccountReenable,
     SignInFlood,

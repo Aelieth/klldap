@@ -30,7 +30,7 @@ use jiff::tz::TimeZone;
 use lldap_domain::requests::{CreateGroupRequest, UpdateUserRequest};
 use lldap_domain::types::{Attribute, GroupName, MFA_TYPE_TOTP, User, UserId, Uuid, user_ou};
 use lldap_domain_model::error::{DomainError, Result};
-use lldap_opaque_handler::StretchGate;
+use lldap_opaque_handler::{AddressKey, Admission, StretchGate};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
@@ -196,7 +196,7 @@ pub struct Refusal {
 impl Refusal {
     pub fn detail(&self) -> String {
         if self.item == lockout::THRESHOLD {
-            return lockout::LOCKED_OUT.to_owned();
+            return self.reason.unwrap_or(lockout::LOCKED_OUT).to_owned();
         }
         match self.reason {
             Some(reason) => format!("policy: {} ({reason})", self.item),
@@ -208,6 +208,7 @@ impl Refusal {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct UserState {
     pub lock: Option<LockRow>,
+    pub sources: Vec<(AddressKey, LockRow)>,
     /// The latest of inactivity's starting points; `None` while one is not read.
     pub active_since: Option<Timestamp>,
 }
@@ -255,6 +256,16 @@ pub trait ItemCheck: Send + Sync {
     ) -> bool {
         self.allows(attempt, value, state)
     }
+    /// The reason of this attempt's refusal.
+    fn reason_among(
+        &self,
+        _attempt: &Attempt<'_>,
+        _value: &str,
+        _items: &[EffectiveItem],
+        _state: &UserState,
+    ) -> Option<&'static str> {
+        self.reason()
+    }
 }
 
 pub type ItemChecks = Arc<[Arc<dyn ItemCheck>]>;
@@ -280,7 +291,7 @@ pub fn decide(
             return Err(Refusal {
                 item: check.key(),
                 door: attempt.door,
-                reason: check.reason(),
+                reason: check.reason_among(attempt, &item.value, items, state),
             });
         }
     }
@@ -1050,6 +1061,10 @@ static STRETCH_GATE: LazyLock<StretchGate> = LazyLock::new(|| {
 
 pub fn stretch_gate() -> &'static StretchGate {
     &STRETCH_GATE
+}
+
+pub fn admission() -> Admission<'static> {
+    Admission::new(stretch_gate(), logging::current_request().client_address)
 }
 
 type UserEntry = (String, Arc<[EffectiveItem]>, User);
@@ -2036,6 +2051,8 @@ mod tests {
             HashSet::from([
                 "lockout-threshold",
                 "lockout-duration-seconds",
+                "lockout-action",
+                "lockout-ceiling",
                 "enable-mfa",
                 "mfa-proof-window-seconds",
                 "mfa-proof-address",
@@ -4393,6 +4410,7 @@ mod tests {
         let both = UserState {
             lock: Some(locked),
             active_since: Some(at(0)),
+            ..UserState::default()
         };
         let idle = UserState {
             lock: None,

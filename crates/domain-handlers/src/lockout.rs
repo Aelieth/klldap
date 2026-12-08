@@ -11,12 +11,13 @@ use crate::inactivity::follow_recording;
 use crate::instant::{self, SignedDuration, Timestamp};
 use crate::kdc_code::{KdcCodeStore, kdc_codes};
 use crate::logging::{self, LogKind};
-use crate::networks::warn_unreadable;
+use crate::networks::{judged_address, warn_unreadable};
 use crate::policies::{EffectiveItem, POLICY_READ_WAIT, Policy, catalog_item};
 use crate::warn_limited;
 use async_trait::async_trait;
 use lldap_domain::types::{UserId, Uuid};
 use lldap_domain_model::error::{DomainError, Result};
+use lldap_opaque_handler::AddressKey;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -28,6 +29,14 @@ use tracing::{info, warn};
 
 pub const THRESHOLD: &str = "lockout-threshold";
 pub const DURATION: &str = "lockout-duration-seconds";
+pub const ACTION: &str = "lockout-action";
+pub const CEILING: &str = "lockout-ceiling";
+pub const SLOW_SOURCE: &str = "slow-source";
+/// The most sources one account keeps: the oldest that is not refused gives way to a new one.
+pub const SOURCE_CAP: usize = 64;
+/// A failed answer to a source that already failed for the account waits this long, with no slot.
+pub const SOURCE_DELAY: Duration = Duration::from_secs(1);
+pub const SOURCE_REFUSED: &str = "source refused";
 pub const LOCKED_OUT: &str = "locked out";
 pub const UNLOCKED_BY_ADMIN: &str = "unlockUser";
 pub const UNLOCKED_BY_TOOL: &str = "lldap unlock";
@@ -79,6 +88,8 @@ fn after(a: Option<Timestamp>, b: Option<Timestamp>) -> bool {
 pub struct LockoutPolicy {
     pub threshold: u32,
     pub duration_seconds: u32,
+    pub slow_source: bool,
+    pub ceiling: u32,
 }
 
 fn number(items: &[EffectiveItem], key: &str) -> u32 {
@@ -95,7 +106,32 @@ impl LockoutPolicy {
     pub fn of(items: &[EffectiveItem]) -> Self {
         Self {
             threshold: number(items, THRESHOLD),
+            ..Self::besides(items)
+        }
+    }
+
+    fn besides(items: &[EffectiveItem]) -> Self {
+        let action = items.iter().find(|item| item.key == ACTION);
+        Self {
+            threshold: 0,
             duration_seconds: number(items, DURATION),
+            slow_source: action.is_some_and(|item| item.value == SLOW_SOURCE),
+            ceiling: number(items, CEILING),
+        }
+    }
+
+    /// Failures in a row that lock the account: the ceiling under slow-source; none at threshold 0.
+    fn limit(self) -> u32 {
+        match self.slow_source && self.threshold > 0 {
+            true => self.ceiling,
+            false => self.threshold,
+        }
+    }
+
+    fn of_source(self) -> Self {
+        Self {
+            slow_source: false,
+            ..self
         }
     }
 }
@@ -114,7 +150,7 @@ impl LockRow {
         if !after(self.last_failed, self.last_admin_unlock) {
             return false;
         }
-        if policy.threshold == 0 || self.fail_count < policy.threshold {
+        if policy.limit() == 0 || self.fail_count < policy.limit() {
             return false;
         }
         if policy.duration_seconds == 0 {
@@ -181,6 +217,14 @@ impl LockRow {
         after(self.lock_logged, self.last_admin_unlock)
             && after(self.lock_logged, self.last_success)
     }
+
+    fn failed_within(&self, policy: LockoutPolicy, at: Timestamp) -> bool {
+        let once = LockoutPolicy {
+            threshold: 1,
+            ..policy.of_source()
+        };
+        self.locked(once, at)
+    }
 }
 
 /// A stored start id; its lowest bit says whether that finish completed the sign-in.
@@ -227,7 +271,11 @@ pub struct LockWrite {
     pub uuid: Option<Uuid>,
     pub row: Option<LockRow>,
     pub split: Option<SplitMark>,
+    /// Stored only with the row as written; `None` deletes the source.
+    pub sources: Vec<(AddressKey, Option<LockRow>)>,
 }
+
+pub type StoredSource = (UserId, AddressKey, LockRow);
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Written {
@@ -271,6 +319,9 @@ pub trait LockStore: Send + Sync {
         Ok(users.into_iter().filter(later).take(limit).collect())
     }
     async fn read_split(&self, user: &UserId) -> Result<Option<SplitMark>>;
+    async fn read_sources(&self, _users: &[UserId]) -> Result<Vec<StoredSource>> {
+        Ok(Vec::new())
+    }
     async fn read_period(&self) -> Result<String>;
     /// One transaction: nothing is stored unless the period, read under a lock, is `period`.
     async fn write_locks(&self, period: &str, writes: &[LockWrite]) -> Result<Written>;
@@ -325,6 +376,21 @@ pub fn record_account_lock(user: &UserId, door: Door) {
     );
 }
 
+pub fn source_detail(door: Door) -> String {
+    format!("refused: {}", door.name())
+}
+
+pub fn record_step(user: &UserId, step: Step, door: Door) {
+    if step.lock_logged {
+        record_account_lock(user, door);
+    }
+    if step.source_logged {
+        let detail = source_detail(door);
+        let (kind, target) = (LogKind::SourceRefused, Some(user.as_str()));
+        logging::record_as(None, kind, target, true, Some(&detail));
+    }
+}
+
 pub struct LockoutCheck;
 
 impl ItemCheck for LockoutCheck {
@@ -333,7 +399,7 @@ impl ItemCheck for LockoutCheck {
     }
 
     fn also_enforces(&self) -> &'static [&'static str] {
-        &[DURATION]
+        &[DURATION, ACTION, CEILING]
     }
 
     fn live(&self, cache: &PolicyCache) -> bool {
@@ -341,7 +407,7 @@ impl ItemCheck for LockoutCheck {
     }
 
     fn may_refuse(&self, state: &UserState) -> bool {
-        state.lock.is_some_and(|row| row.fail_count > 0)
+        state.lock.is_some_and(|row| row.fail_count > 0) || !state.sources.is_empty()
     }
 
     fn allows(&self, attempt: &Attempt<'_>, value: &str, state: &UserState) -> bool {
@@ -355,14 +421,43 @@ impl ItemCheck for LockoutCheck {
         items: &[EffectiveItem],
         state: &UserState,
     ) -> bool {
+        Self::refusing(attempt, value, items, state) == (false, false)
+    }
+
+    fn reason_among(
+        &self,
+        attempt: &Attempt<'_>,
+        value: &str,
+        items: &[EffectiveItem],
+        state: &UserState,
+    ) -> Option<&'static str> {
+        let only_source = Self::refusing(attempt, value, items, state) == (false, true);
+        only_source.then_some(SOURCE_REFUSED)
+    }
+}
+
+impl LockoutCheck {
+    /// Whether the account is locked, and whether the attempt's source is refused.
+    fn refusing(
+        attempt: &Attempt<'_>,
+        value: &str,
+        items: &[EffectiveItem],
+        state: &UserState,
+    ) -> (bool, bool) {
         let Some(row) = state.lock else {
-            return true;
+            return (false, false);
         };
         let policy = LockoutPolicy {
             threshold: value.parse().unwrap_or(0),
-            duration_seconds: number(items, DURATION),
+            ..LockoutPolicy::besides(items)
         };
-        !row.locked(policy, attempt.now)
+        let key = AddressKey::of(judged_address(attempt));
+        let source = state.sources.iter().find(|(own, _)| *own == key);
+        let refused = source.is_some_and(|(_, row)| row.locked(policy.of_source(), attempt.now));
+        (
+            row.locked(policy, attempt.now),
+            policy.slow_source && refused,
+        )
     }
 }
 
@@ -373,11 +468,29 @@ pub struct LockState {
     pub policy: LockoutPolicy,
     pub row: LockRow,
     pub uuid: Option<Uuid>,
+    pub address: Option<IpAddr>,
+    pub source: LockRow,
 }
 
 impl LockState {
     pub fn locked(&self, now: Timestamp) -> bool {
+        self.account_locked(now) || self.source_refused(now)
+    }
+
+    pub fn account_locked(&self, now: Timestamp) -> bool {
         self.row.locked(self.policy, now)
+    }
+
+    pub fn source_refused(&self, now: Timestamp) -> bool {
+        self.policy.slow_source && self.source.locked(self.policy.of_source(), now)
+    }
+
+    pub fn source_waits(&self, now: Timestamp) -> bool {
+        self.policy.slow_source && self.source.failed_within(self.policy, now)
+    }
+
+    fn key(&self) -> AddressKey {
+        AddressKey::of(self.address)
     }
 }
 
@@ -394,6 +507,66 @@ pub enum Write {
 pub struct Step {
     pub write: Write,
     pub lock_logged: bool,
+    pub source_logged: bool,
+}
+
+type Reached = Vec<(LogKind, Option<IpAddr>)>;
+
+impl Step {
+    fn reached(self, peer: Option<IpAddr>) -> impl Iterator<Item = (LogKind, Option<IpAddr>)> {
+        let kinds = [
+            (self.lock_logged, LogKind::AccountLock),
+            (self.source_logged, LogKind::SourceRefused),
+        ];
+        let logged = kinds.into_iter().filter(|(logged, _)| *logged);
+        logged.map(move |(_, kind)| (kind, peer))
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+struct Sources {
+    rows: HashMap<AddressKey, LockRow>,
+    owed: HashMap<AddressKey, Option<LockRow>>,
+}
+
+impl Sources {
+    /// True when this failure makes the source refused; with 64 refused sources it is not kept.
+    fn count(&mut self, policy: LockoutPolicy, peer: Option<IpAddr>, at: Timestamp) -> bool {
+        let (key, policy) = (AddressKey::of(peer), policy.of_source());
+        if !self.rows.contains_key(&key) && !self.make_room(policy, at) {
+            return false;
+        }
+        let mut step = Step::default();
+        let before = self.rows.get(&key).copied().unwrap_or_default();
+        let row = Lockout::log_once(policy, before.failed(at), at, &mut step);
+        self.rows.insert(key, row);
+        self.owed.insert(key, Some(row));
+        step.lock_logged
+    }
+
+    fn make_room(&mut self, policy: LockoutPolicy, at: Timestamp) -> bool {
+        if self.rows.len() < SOURCE_CAP {
+            return true;
+        }
+        let open = self.rows.iter().filter(|(_, row)| !row.locked(policy, at));
+        let oldest = open
+            .min_by_key(|(_, row)| row.last_failed)
+            .map(|(key, _)| *key);
+        oldest.is_some_and(|key| self.drop(key))
+    }
+
+    fn drop(&mut self, key: AddressKey) -> bool {
+        let found = self.rows.remove(&key).is_some();
+        if found {
+            self.owed.insert(key, None);
+        }
+        found
+    }
+
+    fn clear(&mut self) {
+        self.rows.clear();
+        self.owed.clear();
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -409,11 +582,29 @@ struct Entry {
     confirmed: Option<Instant>,
     confirming: bool,
     unwritten: VecDeque<(u64, i64)>,
+    sources: Sources,
 }
 
 impl Entry {
     fn effective(&self) -> LockRow {
         self.row.with_overlays(&self.overlays)
+    }
+
+    /// The source's row with its starts, as the account's row is judged with all of them.
+    fn source(&self, key: AddressKey) -> LockRow {
+        let unlock = self.row.last_admin_unlock;
+        let own = |o: &&Overlay| AddressKey::of(o.peer) == key && after(Some(o.at), unlock);
+        let row = self.sources.rows.get(&key).copied().unwrap_or_default();
+        self.overlays
+            .iter()
+            .filter(own)
+            .fold(row, |row, overlay| row.failed(overlay.at))
+    }
+
+    fn refuses(&self, state: &LockState, at: Timestamp) -> bool {
+        let (policy, key) = (state.policy, state.key());
+        let source = || self.source(key).locked(policy.of_source(), at);
+        self.effective().locked(policy, at) || (policy.slow_source && source())
     }
 
     fn change(&mut self, row: LockRow) {
@@ -426,6 +617,11 @@ impl Entry {
         self.stored = self.version;
         self.seeded = true;
         self.unwritten.clear();
+        self.sources.clear();
+    }
+
+    fn take_sources(&mut self, stored: impl Iterator<Item = (AddressKey, LockRow)>) {
+        self.sources.rows.extend(stored);
     }
 
     fn count(&mut self, row: LockRow, times: &[Timestamp]) {
@@ -459,6 +655,7 @@ impl Entry {
         };
         let failures = later.into_iter().filter_map(time_of_micros);
         self.change(failures.fold(start, LockRow::failed));
+        self.sources.clear();
         if self.row == table {
             self.stored = self.version;
         }
@@ -470,27 +667,27 @@ impl Entry {
     }
 
     fn owes_write(&self) -> bool {
-        self.owes_row() || self.split.is_some()
+        self.owes_row() || self.split.is_some() || !self.sources.owed.is_empty()
     }
 
     fn next_expiry(&self) -> Option<Instant> {
         self.overlays.iter().map(|overlay| overlay.expires).min()
     }
 
-    fn fold_all(&mut self, at: Timestamp) -> Option<Option<IpAddr>> {
-        let (mut row, mut logged, mut times) = (self.row, None, Vec::new());
+    fn fold_all(&mut self, at: Timestamp) -> Reached {
+        let (mut row, mut reached, mut times) = (self.row, Vec::new(), Vec::new());
         for overlay in self.overlays.drain(..) {
+            let (policy, peer) = (overlay.policy, overlay.peer);
             let mut step = Step::default();
-            row = Lockout::log_once(overlay.policy, row.failed(overlay.at), at, &mut step);
-            if step.lock_logged {
-                logged = Some(overlay.peer);
-            }
+            row = Lockout::log_once(policy, row.failed(overlay.at), at, &mut step);
+            step.source_logged = policy.slow_source && self.sources.count(policy, peer, overlay.at);
+            reached.extend(step.reached(peer));
             times.push(overlay.at);
         }
         if !times.is_empty() {
             self.count(row, &times);
         }
-        logged
+        reached
     }
 }
 
@@ -502,7 +699,7 @@ struct Owed {
 
 /// What a full queue let go: the owed writes dropped so far, and a user whose folded starts
 /// reached the threshold.
-type Evicted = Option<(u64, Option<(UserId, Option<IpAddr>)>)>;
+type Evicted = Option<(u64, Option<(UserId, Reached)>)>;
 
 /// The rows every door judges with, and the users the table still owes, in insertion order.
 #[derive(Default)]
@@ -598,14 +795,14 @@ impl Book {
             }
             self.owed.remove(&user);
             let tick = self.tick();
-            let logged = self.entries.get_mut(&user).and_then(|entry| {
+            let reached = self.entries.get_mut(&user).map(|entry| {
                 entry.touched = tick;
-                let logged = entry.fold_all(lock_clock());
+                let reached = entry.fold_all(lock_clock());
                 entry.unwritten.clear();
-                logged
+                reached
             });
             self.dropped += 1;
-            return Some((self.dropped, logged.map(|peer| (user, peer))));
+            return Some((self.dropped, reached.map(|reached| (user, reached))));
         }
         None
     }
@@ -673,14 +870,21 @@ fn note_evicted(evicted: Evicted) {
     if n.is_power_of_two() {
         warn!("The lockout queue is full: {n} users' rows left to memory");
     }
-    if let Some((user, peer)) = locked {
-        record_start_lock(&user, peer);
+    if let Some((user, reached)) = locked {
+        record_start_rows(&user, &reached);
     }
 }
 
-/// A lock that a web start's fold reached is logged as that start's: over HTTP, from its peer.
-fn record_start_lock(user: &UserId, peer: Option<IpAddr>) {
-    logging::as_start(peer, || record_account_lock(user, Door::WebLogin));
+/// What a web start's fold reached is logged as that start's: over HTTP, from its peer.
+fn record_start_rows(user: &UserId, reached: &[(LogKind, Option<IpAddr>)]) {
+    for (kind, peer) in reached {
+        let step = Step {
+            lock_logged: *kind == LogKind::AccountLock,
+            source_logged: *kind == LogKind::SourceRefused,
+            ..Step::default()
+        };
+        logging::as_start(*peer, || record_step(user, step, Door::WebLogin));
+    }
 }
 
 struct Confirming<'a> {
@@ -815,8 +1019,21 @@ impl Lockout {
     }
 
     pub fn user_state(&self, user: &UserId) -> UserState {
+        let book = self.book();
+        let Some(entry) = book.entries.get(user) else {
+            return UserState::default();
+        };
+        let starts = entry
+            .overlays
+            .iter()
+            .map(|overlay| AddressKey::of(overlay.peer));
+        let keys: HashSet<AddressKey> = entry.sources.rows.keys().copied().chain(starts).collect();
         UserState {
-            lock: self.effective(user),
+            lock: Some(entry.effective()),
+            sources: keys
+                .into_iter()
+                .map(|key| (key, entry.source(key)))
+                .collect(),
             ..UserState::default()
         }
     }
@@ -826,15 +1043,33 @@ impl Lockout {
         outage.as_ref().map(|(since, users)| (*since, users.len()))
     }
 
-    fn lock_state(&self, user: &UserId, policy: LockoutPolicy) -> LockState {
+    fn lock_state(
+        &self,
+        user: &UserId,
+        policy: LockoutPolicy,
+        address: Option<IpAddr>,
+    ) -> LockState {
         let book = self.book();
         let entry = book.entries.get(user);
+        let source = |entry: &Entry| entry.source(AddressKey::of(address));
         LockState {
             user: user.clone(),
             policy,
             row: entry.map(Entry::effective).unwrap_or_default(),
             uuid: entry.and_then(|entry| entry.uuid.clone()),
+            address,
+            source: entry.map(source).unwrap_or_default(),
         }
+    }
+
+    pub fn refused_sources(&self, state: &LockState, now: Timestamp) -> usize {
+        let book = self.book();
+        let slow = |_: &&Entry| state.policy.slow_source;
+        let Some(entry) = book.entries.get(&state.user).filter(slow) else {
+            return 0;
+        };
+        let refused = |key: &&AddressKey| entry.source(**key).locked(state.policy.of_source(), now);
+        entry.sources.rows.keys().filter(refused).count()
     }
 
     /// One atomic read while no OU sets a threshold; the table is read only for a row this
@@ -863,25 +1098,41 @@ impl Lockout {
         };
         if policy.threshold > 0 && self.book().needs_read(user) {
             let stored = door_read(handler.read_lock(user)).await?;
+            let sources = if policy.slow_source {
+                door_read(handler.read_sources(std::slice::from_ref(user))).await?
+            } else {
+                Vec::new()
+            };
             let mut book = self.book();
             let fresh = book.needs_read(user) && book.unchanged_since(user, since);
             let tick = book.tick();
             if let Some(entry) = book.entries.get_mut(user).filter(|_| fresh) {
                 entry.take_stored(stored.unwrap_or_default());
+                entry.take_sources(sources.into_iter().map(|(_, key, row)| (key, row)));
                 entry.touched = tick;
             }
         }
-        let state = self.lock_state(user, policy);
+        let address = logging::current_request().client_address;
+        let state = self.lock_state(user, policy, address);
         if policy.threshold == 0 || !state.locked(lock_clock()) || !self.confirm_due(user) {
             return Ok(Some(state));
         }
         if let Err(e) = self.confirm_with(handler, user).await {
             warn_limited!("The lock of {user} was not confirmed against the table: {e}");
         }
-        Ok(Some(self.lock_state(user, policy)))
+        Ok(Some(self.lock_state(user, policy, address)))
     }
 
     pub fn kdc_state(&self, cache: &PolicyCache, user: &UserId) -> Option<LockState> {
+        self.kdc_state_from(cache, user, None)
+    }
+
+    pub fn kdc_state_from(
+        &self,
+        cache: &PolicyCache,
+        user: &UserId,
+        peer: Option<IpAddr>,
+    ) -> Option<LockState> {
         if !cache.lockout_live() || !lockout_judges(user) {
             return None;
         }
@@ -889,7 +1140,7 @@ impl Lockout {
         let policy = entries.items_of(user).map(LockoutPolicy::of);
         let uuid = entries.facts_of(user).map(|facts| &facts.uuid);
         self.book().ensure(user, uuid);
-        Some(self.lock_state(user, policy.unwrap_or_default()))
+        Some(self.lock_state(user, policy.unwrap_or_default(), peer))
     }
 
     fn confirm_due(&self, user: &UserId) -> bool {
@@ -998,14 +1249,16 @@ impl Lockout {
         else {
             return Step::default();
         };
-        if entry.effective().locked(state.policy, at) {
+        if entry.refuses(state, at) {
             return Step::default();
         }
         let mut step = Step {
             write: Self::timing(state),
             ..Step::default()
         };
-        let row = Self::log_once(state.policy, entry.row.failed(at), at, &mut step);
+        let (policy, address) = (state.policy, state.address);
+        let row = Self::log_once(policy, entry.row.failed(at), at, &mut step);
+        step.source_logged = policy.slow_source && entry.sources.count(policy, address, at);
         entry.count(row, &[at]);
         entry.touched = tick;
         self.owe(book, &state.user, Instant::now());
@@ -1023,7 +1276,7 @@ impl Lockout {
         else {
             return Step::default();
         };
-        if entry.effective().locked(state.policy, at) || Self::timing(state) != Write::Now {
+        if entry.refuses(state, at) || Self::timing(state) != Write::Now {
             return Step::default();
         }
         entry.change(entry.row);
@@ -1048,26 +1301,26 @@ impl Lockout {
         else {
             return false;
         };
-        if entry.effective().locked(state.policy, at) {
+        if entry.refuses(state, at) {
             return false;
         }
         entry.touched = tick;
+        let (policy, address) = (state.policy, state.address);
         if entry.overlays.len() >= OVERLAY_CAP {
             let mut step = Step::default();
-            let row = Self::log_once(state.policy, entry.row.failed(at), at, &mut step);
+            let row = Self::log_once(policy, entry.row.failed(at), at, &mut step);
+            step.source_logged = policy.slow_source && entry.sources.count(policy, address, at);
             entry.count(row, &[at]);
             self.owe(book, &state.user, Instant::now());
-            if step.lock_logged {
-                record_account_lock(&state.user, Door::WebLogin);
-            }
+            record_step(&state.user, step, Door::WebLogin);
             return true;
         }
         entry.overlays.push(Overlay {
             id,
             at,
-            policy: state.policy,
+            policy,
             expires,
-            peer: logging::current_request().peer,
+            peer: address,
         });
         self.owe(book, &state.user, expires);
         true
@@ -1119,7 +1372,8 @@ impl Lockout {
         entry.overlays.retain(|overlay| overlay.at >= at);
         entry.unwritten.clear();
         entry.touched = tick;
-        if entry.row.fail_count == 0 {
+        let own = entry.sources.drop(state.key());
+        if entry.row.fail_count == 0 && !own {
             return Step::default();
         }
         entry.change(entry.row.cleared(at));
@@ -1151,6 +1405,7 @@ impl Lockout {
         if let Some(entry) = book.entries.get_mut(user) {
             entry.change(entry.row.unlocked(at));
             entry.unwritten.clear();
+            entry.sources.clear();
             if !owed {
                 entry.stored = entry.version;
             }
@@ -1218,11 +1473,13 @@ impl Lockout {
             let book = self.book();
             let owing = again.users.iter().filter_map(|user| {
                 let entry = book.entries.get(user).filter(|entry| entry.owes_write())?;
+                let owed = entry.sources.owed.iter().map(|(key, row)| (*key, *row));
                 let write = LockWrite {
                     user: user.clone(),
                     uuid: entry.uuid.clone(),
                     row: entry.owes_row().then_some(entry.row),
                     split: entry.split,
+                    sources: owed.collect(),
                 };
                 Some((write, entry.version))
             });
@@ -1275,11 +1532,19 @@ impl Lockout {
                 (Some(_), Some(Some(table))) => {
                     let unlocked = entry.take_unlock(*table);
                     if !unlocked && entry.version == *version {
+                        // A lost write keeps the sources held and drops only those owed.
+                        let held = std::mem::take(&mut entry.sources.rows);
                         entry.take_stored(*table);
+                        entry.sources.rows = held;
                     }
                 }
                 (Some(_), _) => {
                     entry.carried(*version);
+                    for (key, row) in &write.sources {
+                        if entry.sources.owed.get(key) == Some(row) {
+                            entry.sources.owed.remove(key);
+                        }
+                    }
                     if entry.version == *version {
                         entry.stored = *version;
                         entry.seeded = true;
@@ -1328,7 +1593,7 @@ impl Lockout {
                 }
             };
             let at = lock_clock();
-            let mut logged = None;
+            let mut reached = Vec::new();
             {
                 let mut book = self.book();
                 let tick = book.tick();
@@ -1344,6 +1609,7 @@ impl Lockout {
                         .position(|overlay| mark.names(overlay))
                 });
                 let mut index = 0;
+                let sources = &mut entry.sources;
                 entry.overlays.retain(|overlay| {
                     let here = index;
                     index += 1;
@@ -1353,11 +1619,12 @@ impl Lockout {
                     let own = split.is_some_and(|mark| mark.names(overlay));
                     let before = later.is_some_and(|later| here < later);
                     if !own && !before {
+                        let (policy, peer) = (overlay.policy, overlay.peer);
                         let mut step = Step::default();
-                        row = Self::log_once(overlay.policy, row.failed(overlay.at), at, &mut step);
-                        if step.lock_logged {
-                            logged = Some(overlay.peer);
-                        }
+                        row = Self::log_once(policy, row.failed(overlay.at), at, &mut step);
+                        step.source_logged =
+                            policy.slow_source && sources.count(policy, peer, overlay.at);
+                        reached.extend(step.reached(peer));
                         times.push(overlay.at);
                     }
                     false
@@ -1367,9 +1634,7 @@ impl Lockout {
                 }
                 entry.touched = tick;
             }
-            if let Some(peer) = logged {
-                record_start_lock(&user, peer);
-            }
+            record_start_rows(&user, &reached);
         }
         unread
     }
@@ -1462,6 +1727,8 @@ impl Lockout {
             (book.changes, since_at)
         };
         let rows = lock_rows(store, since_at).await?;
+        let users: Vec<UserId> = rows.iter().map(|(user, _, _)| user.clone()).collect();
+        let mut sources = source_rows(store, &users).await?;
         let present: HashSet<UserId> = match all {
             true => rows.iter().map(|(user, _, _)| user.clone()).collect(),
             false => lock_users(store).await?.into_iter().collect(),
@@ -1477,6 +1744,7 @@ impl Lockout {
             let tick = book.tick();
             if let Some(entry) = book.entries.get_mut(&user) {
                 entry.take_stored(row);
+                entry.take_sources(sources.remove(&user).into_iter().flatten());
                 entry.touched = tick;
                 taken += 1;
             }
@@ -1712,6 +1980,19 @@ async fn lock_rows<S: LockStore + ?Sized>(
     }
 }
 
+async fn source_rows<S: LockStore + ?Sized>(
+    store: &S,
+    users: &[UserId],
+) -> Result<HashMap<UserId, Vec<(AddressKey, LockRow)>>> {
+    let mut found: HashMap<UserId, Vec<(AddressKey, LockRow)>> = HashMap::new();
+    for page in users.chunks(FILL_CHUNK) {
+        for (user, key, row) in bounded(POLICY_READ_WAIT, store.read_sources(page)).await? {
+            found.entry(user).or_default().push((key, row));
+        }
+    }
+    Ok(found)
+}
+
 /// Every user with a row, a page at a time in user-id order, each page under its own bound.
 async fn lock_users<S: LockStore + ?Sized>(store: &S) -> Result<Vec<UserId>> {
     let mut users: Vec<UserId> = Vec::new();
@@ -1809,6 +2090,17 @@ mod tests {
         LockoutPolicy {
             threshold,
             duration_seconds,
+            ceiling: 100,
+            slow_source: false,
+        }
+    }
+
+    fn slow(threshold: u32, ceiling: u32, duration_seconds: u32) -> LockoutPolicy {
+        let policy = policy(threshold, duration_seconds);
+        LockoutPolicy {
+            slow_source: true,
+            ceiling,
+            ..policy
         }
     }
 
@@ -1822,6 +2114,8 @@ mod tests {
             policy,
             row,
             uuid: None,
+            address: None,
+            source: LockRow::default(),
         }
     }
 
@@ -2019,8 +2313,18 @@ mod tests {
 
     #[test]
     fn test_the_lock_rules_table() {
+        let low = LockoutPolicy {
+            ceiling: 1,
+            ..policy(3, 60)
+        };
         let rows = [
             ("threshold 0", policy(0, 0), row(9, Some(0), None), 1, false),
+            ("no ceiling", low, row(2, Some(0), None), 1, false),
+            ("s off", slow(0, 1, 60), row(9, Some(0), None), 1, false),
+            ("s below", slow(3, 5, 60), row(4, Some(0), None), 1, false),
+            ("s at", slow(3, 5, 60), row(5, Some(0), None), 1, true),
+            ("s past", slow(3, 5, 60), row(7, Some(0), None), 1, true),
+            ("s under", slow(5, 3, 60), row(3, Some(0), None), 1, true),
             ("below", policy(3, 60), row(2, Some(0), None), 1, false),
             ("at", policy(3, 60), row(3, Some(0), None), 1, true),
             ("past", policy(3, 60), row(7, Some(0), None), 1, true),
@@ -2084,6 +2388,45 @@ mod tests {
         ];
         for (label, policy, row, now, locked) in rows {
             assert_eq!(row.locked(policy, at(now)), locked, "{label}");
+        }
+    }
+
+    #[test]
+    fn test_the_source_rules_table() {
+        let (lockout, user) = (Lockout::default(), bob());
+        lockout.seed(&user, LockRow::default());
+        let from = |n: u8| Some(IpAddr::from([192, 0, 2, n]));
+        let state = |n| lockout.lock_state(&user, slow(2, 9, 60), from(n));
+        let fail = |n, s| lockout.failure(&state(n), at(s)).source_logged;
+        let first = fail(1, 0);
+        let waits = state(1).source_waits(at(1));
+        let refused = (fail(1, 1), fail(1, 2));
+        assert_eq!((first, waits, refused), (false, true, (true, false)));
+        assert!(state(1).locked(at(2)) && !state(2).locked(at(2)));
+        let starts = [2, 4, 6].map(|id| lockout.start(&state(2), id, at(2)));
+        assert_eq!(starts, [true, true, false]);
+        let _ = (fail(3, 3), lockout.success(&state(3), at(4)));
+        let left = (lockout.row(&user).unwrap().fail_count, state(3).source);
+        let got = (left, state(1).locked(at(5)));
+        assert_eq!(got, ((0, LockRow::default()), true));
+        (10..19).for_each(|n| _ = fail(n, 5));
+        assert!(state(20).locked(at(6)), "the ceiling locks the account");
+        lockout.unlocked(&user, at(7));
+        assert!(!state(1).locked(at(8)) && lockout.user_state(&user).sources.is_empty());
+        for (threshold, kept) in [(2, true), (1, false)] {
+            let lockout = Lockout::default();
+            lockout.seed(&user, LockRow::default());
+            for n in 0..=64 {
+                let state = lockout.lock_state(&user, slow(threshold, 100, 0), from(n));
+                let _ = lockout.failure(&state, at(n.into()));
+            }
+            let sources = lockout.user_state(&user).sources;
+            let has = |n| {
+                sources
+                    .iter()
+                    .any(|(key, _)| *key == AddressKey::of(from(n)))
+            };
+            assert_eq!((sources.len(), has(64), has(0)), (64, kept, !kept));
         }
     }
 
@@ -2176,6 +2519,12 @@ mod tests {
         );
         let items = [item(THRESHOLD, "3"), item(DURATION, "0")];
         assert_eq!(LockoutPolicy::of(&items), policy(3, 0));
+        let slow_items = [
+            item(ACTION, SLOW_SOURCE),
+            item(CEILING, "7"),
+            item(THRESHOLD, "3"),
+        ];
+        assert_eq!(LockoutPolicy::of(&slow_items), slow(3, 7, 900));
         let user = bob();
         let attempt = |seconds| Attempt {
             user: &user,
@@ -2250,7 +2599,11 @@ mod tests {
     fn test_each_step_writes_what_the_rules_say() {
         let lockout = Lockout::default();
         let user = bob();
-        let step = |write, lock_logged| Step { write, lock_logged };
+        let step = |write, lock_logged| Step {
+            write,
+            lock_logged,
+            ..Step::default()
+        };
         let three = policy(3, 0);
         let rows = [
             (
@@ -2424,6 +2777,7 @@ mod tests {
     #[derive(Default)]
     struct Memory {
         rows: Mutex<HashMap<UserId, LockRow>>,
+        sources: Mutex<Vec<StoredSource>>,
         splits: Mutex<HashMap<UserId, SplitMark>>,
         users: Mutex<Option<HashSet<UserId>>>,
         unreadable: Mutex<HashSet<UserId>>,
@@ -2466,6 +2820,12 @@ mod tests {
 
     #[async_trait]
     impl LockStore for Memory {
+        async fn read_sources(&self, users: &[UserId]) -> Result<Vec<StoredSource>> {
+            let mut sources = self.sources.lock().unwrap().clone();
+            sources.retain(|(user, ..)| users.contains(user));
+            Ok(sources)
+        }
+
         async fn read_lock(&self, user: &UserId) -> Result<Option<LockRow>> {
             self.calls.lock().unwrap().push(format!("read {user}"));
             let delay = *self.read_delay.lock().unwrap();
@@ -2565,7 +2925,8 @@ mod tests {
 
     #[tokio::test]
     async fn test_an_expired_start_joins_the_row_unless_the_table_holds_its_id() {
-        let three = policy(3, 0);
+        let three = slow(3, 3, 0);
+        let peer = Some(IpAddr::from([192, 0, 2, 7]));
         for (label, stored, folded) in [
             ("no finish anywhere", None, true),
             ("another start's id", Some(SplitMark::of(8, true)), true),
@@ -2584,17 +2945,32 @@ mod tests {
                 store.splits.lock().unwrap().insert(user.clone(), mark);
             }
             lockout.seed(&user, before);
-            assert!(lockout.start(&state(three, before), 7, at(10)));
+            let start = LockState {
+                address: peer,
+                ..state(three, before)
+            };
+            assert!(lockout.start(&start, 7, at(10)));
             expire(&lockout, &user);
             assert_eq!(lockout.drain(&store).await, 1, "{label}");
             let after = lockout.row(&user).unwrap();
+            let sources = lockout.user_state(&user).sources;
+            let credited: Vec<_> = sources
+                .iter()
+                .map(|(key, row)| (key.address(), row.fail_count))
+                .collect();
             assert_eq!(
                 (
                     after.fail_count,
                     lockout.overlays(&user),
-                    lockout.pending(&user)
+                    lockout.pending(&user),
+                    credited
                 ),
-                (if folded { 3 } else { 2 }, 0, false),
+                (
+                    if folded { 3 } else { 2 },
+                    0,
+                    false,
+                    if folded { vec![(peer, 1)] } else { vec![] }
+                ),
                 "{label}"
             );
             if folded {
@@ -2731,7 +3107,7 @@ mod tests {
             .unwrap()
             .insert(user.clone(), old.clone());
         lockout.reread(&store, true).await.unwrap();
-        let read = lockout.lock_state(&user, five);
+        let read = lockout.lock_state(&user, five, None);
         assert_eq!(
             (read.uuid.clone(), read.row.fail_count),
             (Some(old.clone()), 4),
@@ -2752,7 +3128,7 @@ mod tests {
         let ann = UserId::new("ann");
         lockout.seed(&ann, row(2, Some(1), None));
         lockout.book().ensure(&ann, Some(&old));
-        let made = lockout.lock_state(&ann, five);
+        let made = lockout.lock_state(&ann, five, None);
         assert_eq!(
             (made.uuid.clone(), made.row.fail_count),
             (Some(old.clone()), 0),
@@ -2772,7 +3148,7 @@ mod tests {
         let lockout = Lockout::default();
         let user = bob();
         lockout.seed(&user, LockRow::default());
-        let read = lockout.lock_state(&user, policy(3, 0));
+        let read = lockout.lock_state(&user, policy(3, 0), None);
         lockout.forget(&user);
         assert_eq!(
             (lockout.start(&read, 7, at(1)), lockout.overlays(&user)),
@@ -3030,7 +3406,7 @@ mod tests {
         let (now, none) = (
             Step {
                 write: Write::Now,
-                lock_logged: false,
+                ..Step::default()
             },
             Step::default(),
         );
@@ -3162,6 +3538,8 @@ mod tests {
             UserId::new("kept"),
         );
         store.put(&bob, row(2, Some(0), None));
+        let source = (bob.clone(), AddressKey::of(None), row(2, Some(0), None));
+        store.sources.lock().unwrap().push(source);
         store.put(&ann, row(1, Some(0), None));
         lockout.seed(&gone, row(4, Some(0), None));
         lockout.seed(&kept, row(4, Some(0), None));
@@ -3175,11 +3553,12 @@ mod tests {
                 lockout.row(&bob),
                 lockout.row(&ann).map(|row| row.fail_count),
                 lockout.row(&gone).map(|row| row.fail_count),
-                lockout.row(&kept).map(|row| row.fail_count)
+                lockout.row(&kept).map(|row| row.fail_count),
+                lockout.user_state(&bob).sources.len()
             ),
-            (Some(row(2, Some(0), None)), Some(1), Some(4), Some(5)),
-            "another writer's row is taken; an owed one is not read over; a row touched within \
-             the last refresh stays"
+            (Some(row(2, Some(0), None)), Some(1), Some(4), Some(5), 1),
+            "another writer's row is taken with its source; an owed one is not read over; a row \
+             touched within the last refresh stays"
         );
         lockout.refresh(&store).await.unwrap();
         assert_eq!(
@@ -3194,6 +3573,19 @@ mod tests {
         assert!(
             calls[0] == "read since None" && calls[1].starts_with("read since Some"),
             "{calls:?}"
+        );
+        *store.period.lock().unwrap() = "1".to_owned();
+        let elsewhere = LockState {
+            address: Some(IpAddr::from([192, 0, 2, 9])),
+            ..state_of(&bob, slow(2, 100, 0), row(2, Some(0), None))
+        };
+        let step = lockout.failure(&elsewhere, at(2));
+        lockout.carry(&store, &bob, step).await;
+        let sources = lockout.user_state(&bob).sources;
+        assert_eq!(
+            sources.iter().find(|(key, _)| *key == AddressKey::of(None)),
+            Some(&(AddressKey::of(None), row(2, Some(0), None))),
+            "a lost write keeps the refused source the table holds"
         );
     }
 

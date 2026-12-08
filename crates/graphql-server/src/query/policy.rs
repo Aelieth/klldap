@@ -8,7 +8,7 @@ use lldap_domain_handlers::kdc_proof::{PROOF_ADDRESS, PROOF_WINDOW, ProofSetting
 use lldap_domain_handlers::mfa::{ENABLE_MFA, MfaPolicy};
 use lldap_domain_handlers::policies::{
     EffectiveItem, OuPolicyState, POLICY_ITEM_CATALOG, Policy, PolicyId, PolicyItemSpec,
-    PolicyScope, canonical_ou_key, resolve_effective_items,
+    PolicyScope, canonical_ou_key, lockout_warnings, resolve_effective_items,
 };
 use lldap_opaque_handler::OpaqueHandler;
 use std::str::FromStr;
@@ -88,6 +88,8 @@ pub struct GraphQLPolicy {
     pub items: Vec<GraphQLPolicyItem>,
     /// Lowercase OU keys; the empty string is the domain root.
     pub linked_ous: Vec<String>,
+    /// Guidance on the policy's own items, as a save of them gets it.
+    pub warnings: Vec<String>,
 }
 
 #[derive(GraphQLObject)]
@@ -128,6 +130,7 @@ pub struct GraphQLOuPolicyState {
 
 impl From<Policy> for GraphQLPolicy {
     fn from(policy: Policy) -> Self {
+        let warnings = lockout_warnings(&policy.items);
         Self {
             id: policy.id.0,
             name: policy.name,
@@ -138,6 +141,7 @@ impl From<Policy> for GraphQLPolicy {
                 .map(|(key, value)| GraphQLPolicyItem { key, value })
                 .collect(),
             linked_ous: policy.linked_ous,
+            warnings,
         }
     }
 }

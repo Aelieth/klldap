@@ -1021,6 +1021,7 @@ fn password_change_error(e: PasswordChangeError) -> TcpError {
         | PasswordChangeError::SyncChanged
         | PasswordChangeError::KerberosDisabled(_) => TcpError::BadRequest(e.to_string()),
         PasswordChangeError::InProgress => TcpError::Conflict(e.to_string()),
+        PasswordChangeError::Busy(cause) => DomainError::Busy(cause).into(),
         PasswordChangeError::Unavailable(cause) => DomainError::KdcUnavailable(cause).into(),
         PasswordChangeError::NoSuchUser => TcpError::NotFoundError(e.to_string()),
         PasswordChangeError::Failed(_) | PasswordChangeError::Unknown => {
@@ -2190,6 +2191,7 @@ pub(crate) mod tests {
             (PasswordChangeError::SyncChanged, 400),
             (PasswordChangeError::KerberosDisabled("off".to_owned()), 400),
             (PasswordChangeError::InProgress, 409),
+            (PasswordChangeError::Busy("full".to_owned()), 503),
             (PasswordChangeError::Unavailable("down".to_owned()), 503),
             (PasswordChangeError::NoSuchUser, 404),
             (PasswordChangeError::Failed("the batch".to_owned()), 500),
@@ -2770,9 +2772,10 @@ pub(crate) mod tests {
 
         let own = session_token(key, ANN);
         let ann = UserId::new(ANN);
-        let (_, request) = lldap_opaque_handler::prepare_registration(&handler, ann.clone(), b"x")
-            .await
-            .unwrap();
+        let (_, request) =
+            lldap_domain_handlers::password::prepare_registration(&handler, ann.clone(), b"x")
+                .await
+                .unwrap();
         let in_process = registration::ClientRegistrationFinish {
             request,
             kerberos_password_envelope: None,

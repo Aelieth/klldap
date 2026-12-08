@@ -49,6 +49,7 @@ pub fn reenabled_line(user: &str) -> String {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SignInView {
     pub locked: Option<String>,
+    pub refused: Option<String>,
     pub inactive: Option<String>,
     pub unlock: bool,
     pub reenable: bool,
@@ -69,14 +70,19 @@ pub fn sign_in_view(read: Option<Option<&SignInState>>) -> SignInView {
         Some(until) => format!("Locked until {}", until.format("%Y-%m-%d %H:%M:%S UTC")),
         None => "Locked until an admin unlocks".to_owned(),
     });
+    let sources = state.refused_sources;
+    let noun = if sources == 1 { "address" } else { "addresses" };
+    let refused = (sources > 0)
+        .then(|| format!("Sign-ins refused from {sources} {noun}; Unlock clears them"));
     let inactive = state.inactive.then(|| match state.inactive_since {
         Some(since) => format!("Inactive since {}", since.format("%Y-%m-%d")),
         None => "Inactive".to_owned(),
     });
     SignInView {
         locked,
+        unlock: state.locked || refused.is_some(),
+        refused,
         inactive,
-        unlock: state.locked,
         reenable: state.inactive,
     }
 }
@@ -210,6 +216,7 @@ impl Component for SignInActions {
             </button>
           } } else { html! {} } }
           {badge("sign-in-locked", view.locked)}
+          {badge("sign-in-refused", view.refused)}
           { if view.reenable { html! {
             <button
               class="btn btn-outline-secondary me-2"
@@ -314,9 +321,14 @@ mod tests {
 
     #[test]
     fn test_the_buttons_come_only_with_their_state() {
-        let state = |locked: bool, until: Option<&str>, inactive: bool, since: Option<&str>| {
+        let state = |locked: bool,
+                     until: Option<&str>,
+                     inactive: bool,
+                     since: Option<&str>,
+                     refused| {
             serde_json::json!({"user": {"signInState": {
-                "locked": locked, "lockedUntil": until, "inactive": inactive, "inactiveSince": since
+                "locked": locked, "lockedUntil": until, "inactive": inactive, "inactiveSince": since,
+                "refusedSources": refused
             }}})
         };
         let locked_line = "Locked until 2027-01-15 08:10:00 UTC";
@@ -327,21 +339,22 @@ mod tests {
             inactive: inactive.map(str::to_owned),
             unlock: locked.is_some(),
             reenable: inactive.is_some(),
+            refused: None,
         };
         let rows = [
             (
                 "locked with an end",
-                state(true, Some("2027-01-15T08:10:00Z"), false, None),
+                state(true, Some("2027-01-15T08:10:00Z"), false, None, 0),
                 view(Some(locked_line), None),
             ),
             (
                 "locked until an unlock",
-                state(true, None, false, None),
+                state(true, None, false, None, 0),
                 view(Some(held_line), None),
             ),
             (
                 "inactive",
-                state(false, None, true, Some("2027-01-14T08:00:00Z")),
+                state(false, None, true, Some("2027-01-14T08:00:00Z"), 0),
                 view(None, Some(inactive_line)),
             ),
             (
@@ -351,10 +364,24 @@ mod tests {
                     Some("2027-01-15T08:10:00Z"),
                     true,
                     Some("2027-01-14T08:00:00Z"),
+                    0,
                 ),
                 view(Some(locked_line), Some(inactive_line)),
             ),
-            ("neither", state(false, None, false, None), view(None, None)),
+            (
+                "neither",
+                state(false, None, false, None, 0),
+                view(None, None),
+            ),
+            (
+                "one refused source, which the unlock clears",
+                state(false, None, false, None, 1),
+                SignInView {
+                    refused: Some("Sign-ins refused from 1 address; Unlock clears them".into()),
+                    unlock: true,
+                    ..SignInView::default()
+                },
+            ),
         ];
         for (label, answer, expected) in rows {
             let data = read(answer);
@@ -366,10 +393,9 @@ mod tests {
     #[test]
     fn test_a_failed_read_shows_both_buttons_and_an_unanswered_one_shows_nothing() {
         let fallback = SignInView {
-            locked: None,
-            inactive: None,
             unlock: true,
             reenable: true,
+            ..SignInView::default()
         };
         let null = read(serde_json::json!({"user": {"signInState": null}}));
         assert_eq!(

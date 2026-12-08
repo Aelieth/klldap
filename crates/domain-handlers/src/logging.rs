@@ -80,6 +80,7 @@ pub enum LogKind {
     MfaReset,
     PolicyChange,
     AccountLock,
+    SourceRefused,
     AccountUnlock,
     AccountReenable,
     SignInFlood,

@@ -98,8 +98,12 @@ impl Records {
     fn derive(&self, user: &UserId, password: &[u8]) -> Result<Vec<u8>, KerberosStoreError> {
         let (handler, user) = (Arc::clone(&self.handler), user.clone());
         let password = Zeroizing::new(password.to_vec());
-        let derived =
-            async move { prepare_registration(&*handler, user, password.as_slice()).await };
+        let gate = lldap_domain_handlers::enforcement::stretch_gate();
+        // The realm's own password writes come outside any request: they share the unaddressed key.
+        let derived = async move {
+            let admission = lldap_opaque_handler::Admission::new(gate, None);
+            prepare_registration(&*handler, user, password.as_slice(), admission).await
+        };
         let failed = |why: String| {
             KerberosStoreError::Failed(format!("the password record was not derived: {why}"))
         };
@@ -4020,9 +4024,9 @@ mod tests {
             state(&store, "dave"),
         );
 
+        use lldap_domain_handlers::password::prepare_registration;
         let erin = UserId::new("erin");
-        let upload =
-            lldap_opaque_handler::prepare_registration(&handler, erin.clone(), b"Erin-Web-1");
+        let upload = prepare_registration(&handler, erin.clone(), b"Erin-Web-1");
         let (_, upload) = runtime.block_on(upload).unwrap();
         let pause::Paused { reached, resume } = pause::arm(&erin);
         let (web, ()) = runtime.block_on(async {
@@ -6337,6 +6341,7 @@ mod tests {
                 uuid: None,
                 row: Some(row),
                 split: None,
+                sources: Vec::new(),
             }];
             runtime.block_on(handler.write_locks("0", &rows)).unwrap();
         };

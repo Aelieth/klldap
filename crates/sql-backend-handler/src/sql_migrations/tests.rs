@@ -2463,6 +2463,7 @@ fn period_key_sql(backend: DbBackend, statement: &str) -> String {
 async fn drop_lockout_tables(pool: &DbConnection) {
     let backend = pool.get_database_backend();
     for table in [
+        "login_lockout_sources",
         "login_lockouts",
         "user_activity",
         "totp_steps",
@@ -2506,6 +2507,14 @@ async fn expect_lockout_tables(pool: &DbConnection) {
     ))
     .await
     .expect("login_lockouts restored");
+    let sources =
+        "SELECT user_id, source, fail_count, last_failed, lock_logged FROM login_lockout_sources";
+    pool.execute(sea_orm::Statement::from_string(
+        backend,
+        format!("{sources} LIMIT 1"),
+    ))
+    .await
+    .expect("login_lockout_sources restored");
     pool.execute(sea_orm::Statement::from_string(
         backend,
         "SELECT user_id, last_success, reenabled_at FROM user_activity LIMIT 1".to_owned(),
@@ -3870,9 +3879,14 @@ async fn test_init_repairs_the_login_lockouts_table_and_keeps_its_rows() {
     ))
     .await
     .unwrap();
+    let source =
+        "INSERT INTO login_lockout_sources (user_id, source, fail_count) VALUES ('kept', '', 2)";
+    pool.execute(raw_statement(source)).await.unwrap();
     init_table(&pool).await.unwrap();
     let kept = r#"SELECT COUNT(*) as c FROM login_lockouts WHERE fail_count = 2"#;
     assert_eq!(count(&pool, kept).await, 1, "re-init keeps the rows");
+    let source = r#"SELECT COUNT(*) as c FROM login_lockout_sources WHERE fail_count = 2"#;
+    assert_eq!(count(&pool, source).await, 1, "re-init keeps the sources");
     #[derive(FromQueryResult)]
     struct FkRow {
         dest: String,

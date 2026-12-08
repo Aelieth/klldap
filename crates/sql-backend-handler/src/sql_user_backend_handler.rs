@@ -3103,7 +3103,8 @@ pub(crate) mod tests {
     #[tokio::test]
     #[serial]
     async fn test_a_plain_write_in_directory_only_is_rolled_back_where_sync_is_on() {
-        use lldap_opaque_handler::{OpaqueHandler, prepare_registration};
+        use lldap_domain_handlers::password::prepare_registration;
+        use lldap_opaque_handler::OpaqueHandler;
         use lldap_test_utils::recording_kerberos::DegradedGuard;
         use lldap_test_utils::recording_log::LogGuard;
         let fixture = TestFixture::new().await;
@@ -3159,7 +3160,8 @@ pub(crate) mod tests {
     #[tokio::test]
     #[serial]
     async fn test_with_kerberos_disabled_a_plain_write_is_rolled_back_where_sync_was_turned_on() {
-        use lldap_opaque_handler::{OpaqueHandler, prepare_registration};
+        use lldap_domain_handlers::password::prepare_registration;
+        use lldap_opaque_handler::OpaqueHandler;
         let fixture = TestFixture::new().await;
         let accepting = RecordingGuard::install();
         let on = sync_request("bob", 1);

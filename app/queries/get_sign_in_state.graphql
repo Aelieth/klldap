@@ -5,6 +5,7 @@ query GetSignInState($id: String!) {
       lockedUntil
       inactive
       inactiveSince
+      refusedSources
     }
   }
 }

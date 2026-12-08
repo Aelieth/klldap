@@ -19,8 +19,8 @@ use lldap_domain::{
 use lldap_domain_handlers::kerberos::plain_password_refused;
 use lldap_domain_handlers::logging::LogKind;
 use lldap_domain_handlers::password::{
-    PASSWORD_MIN_LENGTH, PasswordSync, change_password_everywhere, create_synced_user,
-    min_length_in_ou, password_rules, realm_not_ready, record_failed,
+    PASSWORD_MIN_LENGTH, create_synced_user, finish_plain, min_length_in_ou, password_rules,
+    prepare_plain, realm_not_ready, record_failed,
 };
 use lldap_schema::{AttributeList, KERBEROS_SYNC, PublicSchema};
 use std::collections::HashMap;
@@ -322,6 +322,14 @@ async fn create_user(
         record_failed(LogKind::UserCreate, &user_id, &e);
         return Err(password_change_error(e));
     }
+    let prepared = match plain_password {
+        Some(plain) => Some(
+            prepare_plain(backend_handler, &user_id, plain, min, LogKind::UserCreate)
+                .await
+                .map_err(password_change_error)?,
+        ),
+        None => None,
+    };
     backend_handler.create_user(request).await.map_err(|e| {
         unavailable_in_directory_only(&e).unwrap_or_else(|| LdapError {
             code: LdapResultCode::OperationsError,
@@ -329,8 +337,8 @@ async fn create_user(
         })
     })?;
 
-    if let Some(plain) = plain_password {
-        change_password_everywhere(backend_handler, &user_id, plain, PasswordSync::Off, min)
+    if let Some(registration) = prepared {
+        finish_plain(backend_handler, &user_id, registration)
             .await
             .map_err(|e| LdapError {
                 code: LdapResultCode::Other,
@@ -1208,6 +1216,23 @@ mod tests {
                 vec![(LogKind::UserCreate, false, Some(refused))]
             )
         );
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn test_a_plain_add_at_a_full_stretch_gate_is_51_and_makes_nothing() {
+        let mut mock = MockTestBackendHandler::new();
+        mock.expect_bounded_policy_levels()
+            .returning(|_| Ok(vec![]));
+        let busy = Err(DomainError::Busy("full".to_owned()));
+        mock.expect_registration_start()
+            .times(1)
+            .return_once(|_| busy);
+        mock.expect_create_user().times(0);
+        let ldap_handler = setup_bound_admin_handler(mock).await;
+        let mut plain = add_user_request(synced_with_password().split_off(1));
+        let got = ldap_handler.create_user_or_group(&mut plain).await;
+        assert_eq!(got.map_err(|e| e.code), Err(LdapResultCode::Busy));
     }
 
     #[tokio::test]

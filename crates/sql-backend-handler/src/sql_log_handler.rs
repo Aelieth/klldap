@@ -6,7 +6,7 @@ use lldap_domain_handlers::handler::LogBackendHandler;
 use lldap_domain_handlers::instant::{
     SignedDuration, Timestamp, days, earlier, from_naive, to_naive,
 };
-use lldap_domain_handlers::lockout::LOCKED_OUT;
+use lldap_domain_handlers::lockout::{LOCKED_OUT, SOURCE_REFUSED};
 use lldap_domain_handlers::logging::{
     self, LogActivity, LogBucket, LogCursor, LogDimension, LogEvent, LogFilter, LogKind, LogRecord,
     LogSink, NO_PASSWORD, NoopLogSink, Protocol, flush_suppressed_warnings, set_log_sink,
@@ -60,13 +60,14 @@ pub(crate) const UNKNOWN_USER_DETAIL: &str = "unknown user";
 pub(crate) const BUSY_DETAIL: &str = "server busy";
 const UNREADABLE_DETAIL: &str = "policy: unreadable";
 const DISABLED_DETAIL: &str = "account disabled";
-const USER_AT_BIND: [&str; 4] = [
+const USER_AT_BIND: [&str; 5] = [
     "invalid credentials",
     LOCKED_OUT,
+    SOURCE_REFUSED,
     DISABLED_DETAIL,
     "ou mismatch",
 ];
-const USER_AT_START: [&str; 3] = [LOCKED_OUT, DISABLED_DETAIL, "policy: "];
+const USER_AT_START: [&str; 4] = [LOCKED_OUT, SOURCE_REFUSED, DISABLED_DETAIL, "policy: "];
 const USER_AT_RESET: [&str; 2] = [DISABLED_DETAIL, "could not send email"];
 
 /// Both limits are off at 0.
@@ -1800,12 +1801,14 @@ mod tests {
         let rows = [
             (LogKind::Bind, Protocol::Ldap, "invalid credentials", true),
             (LogKind::Bind, Protocol::Http, "locked out", true),
+            (LogKind::Bind, Protocol::Ldap, "source refused", true),
             (LogKind::Bind, Protocol::Ldap, "account disabled", true),
             (LogKind::Bind, Protocol::Ldap, "ou mismatch", true),
             (LogKind::Bind, Protocol::Ldap, "policy: unreadable", false),
             (LogKind::Bind, Protocol::Ldap, BUSY_DETAIL, false),
             (LogKind::Bind, Protocol::Ldap, "SASL not supported", false),
             (LogKind::Login, Protocol::Http, "locked out", true),
+            (LogKind::Login, Protocol::Http, "source refused", true),
             (LogKind::Login, Protocol::Http, "account disabled", true),
             (
                 LogKind::Login,

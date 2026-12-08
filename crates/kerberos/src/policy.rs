@@ -1,3 +1,4 @@
+#[cfg(any(test, not(feature = "test-admission")))]
 use crate::admission::disabled_row;
 #[cfg(any(test, feature = "test-admission"))]
 use krb5_kdc::admission::{AsNotice, AsQuestion, HostAdmission, KdcRefusal, TgsQuestion};
@@ -6,6 +7,10 @@ use krb5_kdc::{
 };
 use krb5_types::{EncTicketPart, HostAddress, KdcReqBody, PrincipalName, err};
 use lldap_domain_handlers::info_limited;
+
+/// The disabled row is the admission module's; the admission test build has none.
+#[cfg(all(not(test), feature = "test-admission"))]
+fn disabled_row(_: &Principal, _: &str, _: Option<&HostAddress>) {}
 
 const LOCKED_OUT: &str = "CLIENT LOCKED OUT";
 pub(crate) const NOT_FOUND: &str = "CLIENT_NOT_FOUND";

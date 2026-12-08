@@ -806,7 +806,9 @@ pub mod tests {
         let mut mock = MockTestBackendHandler::new();
         mock.expect_session_facts()
             .returning(move |_, _| reads.next().unwrap());
-        mock.expect_delete_user().times(1).returning(|_| Ok(()));
+        mock.expect_delete_user_outcome()
+            .times(1)
+            .returning(|_, _, _| Ok(Default::default()));
         setup_default_ldap_mock(&mut mock);
         let mut handler = LdapHandler::new_for_tests(mock, "dc=example,dc=com");
         handler.bound = Some(UserId::new("test"));

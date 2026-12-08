@@ -11,4 +11,8 @@ pub trait PosixBackendHandler: Send + Sync {
     async fn reassign_user_gid_numbers(&self) -> Result<()>;
     async fn reassign_user_homedirectories(&self) -> Result<()>;
     async fn reassign_user_loginshells(&self) -> Result<()>;
+    /// What `settings` leave odd but allowed, for the save to show.
+    async fn posix_settings_warnings(&self, _settings: &PosixSettings) -> Result<Vec<String>> {
+        Ok(Vec::new())
+    }
 }

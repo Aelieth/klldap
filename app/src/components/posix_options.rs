@@ -95,6 +95,8 @@ pub struct PosixOptions {
     status_class: String,
 }
 
+const ON_DISK: &str = "Files on disk keep the old numbers, so they no longer match their owners.";
+
 #[derive(Clone, PartialEq)]
 enum ReassignAction {
     UserUidNumbers,
@@ -320,7 +322,7 @@ impl CommonComponent<PosixOptions> for PosixOptions {
                 self.status_class = "bg-info".to_string();
                 Ok(false)
             }
-            Msg::SaveResponse(Ok(_)) => {
+            Msg::SaveResponse(Ok(data)) => {
                 // sync saved states to current after successful save
                 self.saved_user_uidnumber_assign = self.user_uidnumber_assign;
                 self.saved_user_gidnumber_assign = self.user_gidnumber_assign;
@@ -329,8 +331,14 @@ impl CommonComponent<PosixOptions> for PosixOptions {
                 self.saved_group_gidnumber_assign = self.group_gidnumber_assign;
 
                 self.config_changed = false;
-                self.status = "POSIX config saved".to_string();
-                self.status_class = "bg-success".to_string();
+                let warnings = data.set_posix_settings.warnings;
+                (self.status, self.status_class) = match warnings.is_empty() {
+                    true => ("POSIX config saved".to_string(), "bg-success".to_string()),
+                    false => (
+                        format!("POSIX config saved. {}", warnings.join(". ")),
+                        "bg-warning".to_string(),
+                    ),
+                };
                 ctx.props().on_status_update.emit(self.status.clone());
                 Ok(true)
             }
@@ -646,11 +654,11 @@ impl Component for PosixOptions {
                         // Confirmation modal
                         { if let Some(action) = &self.pending_reassign {
                             let message = match action {
-                                ReassignAction::UserUidNumbers => "This will reassign all user uidNumbers using the configured range.".to_string(),
-                                ReassignAction::UserGidNumbers => "This will reassign all user gidNumbers using the configured value.".to_string(),
+                                ReassignAction::UserUidNumbers => format!("This will reassign all user uidNumbers using the configured range. {ON_DISK}"),
+                                ReassignAction::UserGidNumbers => format!("This will reassign all user gidNumbers using the configured value. {ON_DISK}"),
                                 ReassignAction::UserLoginShells => "This will reassign the loginShell to every user.".to_string(),
                                 ReassignAction::UserHomeDirectories => "This will reassign the homeDirectory to every user.".to_string(),
-                                ReassignAction::GroupGidNumbers => "This will reassign all group gidNumbers using the configured range.".to_string(),
+                                ReassignAction::GroupGidNumbers => format!("This will reassign the gidNumber of every group, KLLDAP's own included, using the configured range. {ON_DISK}"),
                             };
                             html! {
                                 <div class="modal fade show" style="display: block; background: rgba(0,0,0,0.5);" tabindex="-1">

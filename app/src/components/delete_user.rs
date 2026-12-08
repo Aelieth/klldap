@@ -1,5 +1,9 @@
 use crate::{
-    components::create_user::{GetKerberosInfo, get_kerberos_info},
+    components::{
+        create_user::{GetKerberosInfo, get_kerberos_info},
+        delete_ou::outcome_lines,
+        status_modal::StatusModal,
+    },
     infra::{
         common_component::{CommonComponent, CommonComponentParts},
         modal::ModalHandle,
@@ -49,6 +53,7 @@ pub struct DeleteUser {
     directory_only: bool,
     asking: Vec<String>,
     typed: String,
+    done: Vec<String>,
 }
 
 #[derive(yew::Properties, Clone, PartialEq, Debug)]
@@ -68,6 +73,7 @@ pub enum Msg {
     DismissModal,
     KerberosInfoResponse(Result<get_kerberos_info::ResponseData>),
     DeleteUserResponse(Result<delete_user_query::ResponseData>, String),
+    DismissOutcome,
 }
 
 impl CommonComponent<DeleteUser> for DeleteUser {
@@ -135,13 +141,24 @@ impl CommonComponent<DeleteUser> for DeleteUser {
             }
             Msg::DeleteUserResponse(response, user_id) => {
                 match response {
-                    Ok(_) => {
+                    Ok(data) => {
+                        let o = data.delete_user;
+                        let lines = outcome_lines([
+                            ("Removed", &o.removed),
+                            ("Retired", &o.retired),
+                            ("Warnings", &o.warnings),
+                        ]);
+                        self.done.push(format!("{user_id}: {}", lines.join(". ")));
                         ctx.props().on_user_deleted.emit(user_id.clone());
                     }
                     Err(e) => {
                         ctx.props().on_error.emit(e);
                     }
                 }
+                Ok(true)
+            }
+            Msg::DismissOutcome => {
+                self.done.clear();
                 Ok(true)
             }
         }
@@ -163,6 +180,7 @@ impl Component for DeleteUser {
             directory_only: false,
             asking: Vec::new(),
             typed: String::new(),
+            done: Vec::new(),
         }
     }
 
@@ -207,6 +225,12 @@ impl Component for DeleteUser {
             {button_text}
           </button>
           {self.show_modal(ctx)}
+          { if self.done.is_empty() { html! {} } else { html! {
+            <StatusModal
+              message={self.done.join("; ")}
+              is_success={true}
+              on_dismiss={link.callback(|_| Msg::DismissOutcome)} />
+          } } }
           </>
         }
     }

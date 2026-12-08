@@ -15,7 +15,7 @@ use lldap_domain::{
 };
 use lldap_domain_handlers::admin_rights::RightsVersion;
 use lldap_domain_handlers::handler::{
-    BackendHandler, BindRequest, GroupBackendHandler, GroupListerBackendHandler,
+    BackendHandler, BindRequest, DeleteOutcome, GroupBackendHandler, GroupListerBackendHandler,
     GroupRequestFilter, KerberosBackendHandler, LockoutBackendHandler, LogBackendHandler,
     LoginHandler, MfaBackendHandler, PolicyBackendHandler, PosixBackendHandler, PosixSettings,
     ReadSchemaBackendHandler, SchemaBackendHandler, SignInState, SystemConfigBackendHandler,
@@ -57,6 +57,7 @@ mockall::mock! {
         async fn update_group(&self, request: UpdateGroupRequest) -> Result<()>;
         async fn create_group(&self, request: CreateGroupRequest) -> Result<GroupId>;
         async fn delete_group(&self, group_id: GroupId) -> Result<()>;
+        async fn delete_group_outcome(&self, group_id: GroupId, act: bool) -> Result<DeleteOutcome>;
     }
     #[async_trait]
     impl UserListerBackendHandler for TestBackendHandler {
@@ -69,6 +70,7 @@ mockall::mock! {
         async fn update_user(&self, request: UpdateUserRequest) -> Result<()>;
         async fn delete_user(&self, user_id: &UserId) -> Result<()>;
         async fn delete_user_confirmed(&self, user_id: &UserId) -> Result<Option<String>>;
+        async fn delete_user_outcome(&self, user_id: &UserId, confirmed: bool, act: bool) -> Result<DeleteOutcome>;
         async fn get_user_groups(&self, user_id: &UserId) -> Result<HashSet<GroupDetails>>;
         async fn add_user_to_group(&self, user_id: &UserId, group_id: GroupId) -> Result<()>;
         async fn remove_user_from_group(&self, user_id: &UserId, group_id: GroupId) -> Result<()>;
@@ -115,6 +117,7 @@ mockall::mock! {
         async fn list_ou_policy_states(&self) -> Result<Vec<OuPolicyState>>;
         async fn get_policy_levels(&self, ou: &str) -> Result<Vec<PolicyLevel>>;
         async fn delete_ou_policy_state(&self, ou: &str) -> Result<()>;
+        async fn delete_ou_outcome(&self, ou: &str, move_members: bool, act: bool) -> Result<DeleteOutcome>;
         async fn bounded_policy_entry(&self, user: &UserId) -> Result<(User, Vec<PolicyLevel>)>;
         async fn bounded_policy_levels(&self, ou: &str) -> Result<Vec<PolicyLevel>>;
     }
@@ -162,6 +165,7 @@ mockall::mock! {
         async fn reassign_user_gid_numbers(&self) -> Result<()>;
         async fn reassign_user_homedirectories(&self) -> Result<()>;
         async fn reassign_user_loginshells(&self) -> Result<()>;
+        async fn posix_settings_warnings(&self, settings: &PosixSettings) -> Result<Vec<String>>;
     }
 
     #[async_trait]

@@ -6,7 +6,7 @@ use crate::dn::{UserOrGroupName, get_user_or_group_id_from_distinguished_name};
 use ldap3_proto::proto::{LdapOp, LdapResult as LdapResultOp, LdapResultCode};
 use lldap_access_control::AdminBackendHandler;
 use lldap_domain::types::{GroupName, UserId};
-use lldap_domain_handlers::handler::GroupRequestFilter;
+use lldap_domain_handlers::handler::{DeleteOutcome, GroupRequestFilter};
 use lldap_domain_model::error::DomainError;
 use tracing::instrument;
 
@@ -54,7 +54,8 @@ async fn delete_user(
                 message: format!("Error while finding user: {e:?}"),
             },
         })?;
-    backend_handler.delete_user(&user_id).await.map_err(|e| {
+    let deleted = backend_handler.delete_user_outcome(&user_id, false, true);
+    let outcome = deleted.await.map_err(|e| {
         unavailable_in_directory_only(&e).unwrap_or_else(|| LdapError {
             code: LdapResultCode::OperationsError,
             message: format!("Error while deleting user: {e:?}"),
@@ -62,7 +63,7 @@ async fn delete_user(
     })?;
     Ok(vec![make_del_response(
         LdapResultCode::Success,
-        String::new(),
+        summary(&outcome),
     )])
 }
 
@@ -86,8 +87,8 @@ async fn delete_group(
             code: LdapResultCode::NoSuchObject,
             message: "Could not find group".to_string(),
         })?;
-    backend_handler
-        .delete_group(group_id)
+    let outcome = backend_handler
+        .delete_group_outcome(group_id, true)
         .await
         .map_err(|e| LdapError {
             code: LdapResultCode::OperationsError,
@@ -95,8 +96,21 @@ async fn delete_group(
         })?;
     Ok(vec![make_del_response(
         LdapResultCode::Success,
-        String::new(),
+        summary(&outcome),
     )])
+}
+
+fn summary(outcome: &DeleteOutcome) -> String {
+    let parts = [
+        ("removed", &outcome.removed),
+        ("retired", &outcome.retired),
+        ("warning", &outcome.warnings),
+    ];
+    let said = parts.into_iter().filter(|(_, lines)| !lines.is_empty());
+    let said: Vec<_> = said
+        .map(|(what, lines)| format!("{what} {}", lines.join(", ")))
+        .collect();
+    said.join("; ")
 }
 
 #[cfg(test)]
@@ -125,17 +139,23 @@ mod tests {
                     ..Default::default()
                 })
             });
-        mock.expect_delete_user()
-            .with(eq(UserId::new("bob")))
+        mock.expect_delete_user_outcome()
+            .with(eq(UserId::new("bob")), eq(false), eq(true))
             .times(1)
-            .return_once(|_| Ok(()));
+            .return_once(|_, _, _| {
+                Ok(DeleteOutcome {
+                    removed: vec!["user bob".into(), "bob from devs".into()],
+                    retired: vec!["uidNumber 3005".into()],
+                    ..DeleteOutcome::default()
+                })
+            });
         let mut ldap_handler = setup_bound_admin_handler(mock).await;
         let request = LdapOp::DelRequest("uid=bob,ou=people,dc=example,dc=com".to_owned());
         assert_eq!(
             ldap_handler.handle_ldap_message(request).await,
             Some(vec![make_del_response(
                 LdapResultCode::Success,
-                String::new()
+                "removed user bob, bob from devs; retired uidNumber 3005".to_owned()
             )])
         );
         assert_eq!(
@@ -166,10 +186,10 @@ mod tests {
                     modified_date: chrono::Utc.timestamp_opt(42, 42).unwrap().naive_utc(),
                 }])
             });
-        mock.expect_delete_group()
-            .with(eq(GroupId(34)))
+        mock.expect_delete_group_outcome()
+            .with(eq(GroupId(34)), eq(true))
             .times(1)
-            .return_once(|_| Ok(()));
+            .return_once(|_, _| Ok(DeleteOutcome::default()));
         let mut ldap_handler = setup_bound_admin_handler(mock).await;
         let request = LdapOp::DelRequest("cn=bob,ou=groups,dc=example,dc=com".to_owned());
         assert_eq!(
@@ -226,10 +246,10 @@ mod tests {
                     ..Default::default()
                 })
             });
-        mock.expect_delete_user()
-            .with(eq(UserId::new("bob")))
+        mock.expect_delete_user_outcome()
+            .with(eq(UserId::new("bob")), eq(false), eq(true))
             .times(1)
-            .return_once(|_| Err(DomainError::InternalError("WTF?".to_string())));
+            .return_once(|_, _, _| Err(DomainError::InternalError("WTF?".to_string())));
         let mut ldap_handler = setup_bound_admin_handler(mock).await;
         let request = LdapOp::DelRequest("uid=bob,ou=people,dc=example,dc=com".to_owned());
         assert_eq!(
@@ -270,10 +290,10 @@ mod tests {
                         ..Default::default()
                     })
                 });
-            mock.expect_delete_user()
-                .with(eq(UserId::new("bob")))
+            mock.expect_delete_user_outcome()
+                .with(eq(UserId::new("bob")), eq(false), eq(true))
                 .times(1)
-                .return_once(move |_| Err(refused(directory_only)));
+                .return_once(move |_, _, _| Err(refused(directory_only)));
             let mut ldap_handler = setup_bound_admin_handler(mock).await;
             let _kdc = match directory_only {
                 true => DegradedGuard::install_directory_only(),
@@ -347,10 +367,10 @@ mod tests {
                     modified_date: chrono::Utc.timestamp_opt(42, 42).unwrap().naive_utc(),
                 }])
             });
-        mock.expect_delete_group()
-            .with(eq(GroupId(34)))
+        mock.expect_delete_group_outcome()
+            .with(eq(GroupId(34)), eq(true))
             .times(1)
-            .return_once(|_| Err(DomainError::InternalError("WTF?".to_string())));
+            .return_once(|_, _| Err(DomainError::InternalError("WTF?".to_string())));
         let mut ldap_handler = setup_bound_admin_handler(mock).await;
         let request = LdapOp::DelRequest("cn=bob,ou=groups,dc=example,dc=com".to_owned());
         assert_eq!(

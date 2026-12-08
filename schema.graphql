@@ -73,6 +73,12 @@ enum LogProtocol {
   KERBEROS
 }
 
+"What an OU's delete does with the users and groups in it."
+enum OuMembers {
+  "Move the users to people and the groups to groups." MOVE
+  "Refuse the delete while the OU holds any." REFUSE
+}
+
 enum PolicyScope {
   USER
   GROUP
@@ -313,6 +319,17 @@ type AttributeValue {
   schema: AttributeSchema!
 }
 
+"What a delete moved, removed and retired, and the policies that stopped applying."
+type DeleteOutcome {
+  ok: Boolean!
+  warnings: [String!]!
+  moved: [String!]!
+  removed: [String!]!
+  "uidNumbers and gidNumbers that are not given again."
+  retired: [String!]!
+  policies: [String!]!
+}
+
 type EffectivePolicyItem {
   key: String!
   scope: PolicyScope!
@@ -499,10 +516,11 @@ type Mutation {
   updateGroup(group: UpdateGroupInput!): Success!
   addUserToGroup(userId: String!, groupId: Int!): Success!
   removeUserFromGroup(userId: String!, groupId: Int!): Success!
-  deleteUser(userId: String!, confirmUserId: String): Success!
-  deleteGroup(groupId: Int!): Success!
+  deleteUser(userId: String!, confirmUserId: String): DeleteOutcome!
+  deleteGroup(groupId: Int!): DeleteOutcome!
   createOu(name: String!): Success!
-  deleteOu(name: String!): Success!
+  "With members in the OU, `members` must be MOVE; without it, the delete is refused."
+  deleteOu(name: String!, members: OuMembers): DeleteOutcome!
   changeUserOu(userIds: [String!]!, newOu: String!): Success!
   changeGroupOu(groupIds: [Int!]!, newOu: String!): Success!
   createPolicy(name: String!, description: String, items: [PolicyItemInput!]): Policy!
@@ -604,6 +622,8 @@ type PosixSettings {
 type PosixSettingsResponse {
   success: Boolean!
   message: String!
+  "What the saved settings leave odd but allowed; empty for the reassign actions."
+  warnings: [String!]!
 }
 
 type PushRealmResponse {
@@ -613,6 +633,8 @@ type PushRealmResponse {
 
 type Query {
   apiVersion: String!
+  "What a delete would move, remove and retire, without writing; admins only."
+  deleteOutcome(userId: String, groupId: Int, ou: String, members: OuMembers): DeleteOutcome!
   "The address allowed-networks judges for this request; null when it has none."
   clientAddress: String
   user(userId: String!): User!

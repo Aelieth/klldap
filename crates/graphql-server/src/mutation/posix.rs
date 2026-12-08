@@ -25,12 +25,15 @@ pub(super) struct PosixSettingsInput {
 pub(super) struct PosixSettingsResponse {
     success: bool,
     message: String,
+    /// What the saved settings leave odd but allowed; empty for the reassign actions.
+    warnings: Vec<String>,
 }
 
 fn response(message: &str) -> FieldResult<PosixSettingsResponse> {
     Ok(PosixSettingsResponse {
         success: true,
         message: message.to_owned(),
+        warnings: Vec::new(),
     })
 }
 
@@ -79,10 +82,19 @@ pub(super) async fn set_posix_settings<Handler: FullHandler + OpaqueHandler>(
         group_gidnumber_max: input.group_gidnumber_max as i64,
     };
     handler
-        .set_posix_settings(settings)
+        .set_posix_settings(settings.clone())
         .await
         .map_err(|e| anyhow!("Failed to save POSIX settings: {e}"))?;
-    response("✅ POSIX settings saved (toggles and ranges updated)")
+    let warnings = handler.posix_settings_warnings(&settings).await;
+    let warnings = warnings.unwrap_or_else(|e| {
+        vec![format!(
+            "The settings are saved; their checks could not run: {e}"
+        )]
+    });
+    Ok(PosixSettingsResponse {
+        warnings,
+        ..response("✅ POSIX settings saved (toggles and ranges updated)")?
+    })
 }
 
 pub(super) async fn reassign_user_uid_numbers<Handler: FullHandler + OpaqueHandler>(

@@ -14,10 +14,10 @@ use lldap_domain::{
 };
 use lldap_domain_handlers::enforcement::door_read;
 use lldap_domain_handlers::handler::{
-    BackendHandler, GroupBackendHandler, GroupListerBackendHandler, GroupRequestFilter,
-    KerberosBackendHandler, LockoutBackendHandler, LogBackendHandler, MfaBackendHandler,
-    PolicyBackendHandler, PosixBackendHandler, ReadSchemaBackendHandler, SchemaBackendHandler,
-    SessionFacts, SessionFactsBackendHandler, SessionRefusal, SessionUse,
+    BackendHandler, DeleteOutcome, GroupBackendHandler, GroupListerBackendHandler,
+    GroupRequestFilter, KerberosBackendHandler, LockoutBackendHandler, LogBackendHandler,
+    MfaBackendHandler, PolicyBackendHandler, PosixBackendHandler, ReadSchemaBackendHandler,
+    SchemaBackendHandler, SessionFacts, SessionFactsBackendHandler, SessionRefusal, SessionUse,
     SystemConfigBackendHandler, UserBackendHandler, UserListerBackendHandler, UserRequestFilter,
     session_rule,
 };
@@ -81,11 +81,18 @@ pub trait AdminBackendHandler:
     async fn create_user(&self, request: CreateUserRequest) -> Result<()>;
     async fn delete_user(&self, user_id: &UserId) -> Result<()>;
     async fn delete_user_confirmed(&self, user_id: &UserId) -> Result<Option<String>>;
+    async fn delete_user_outcome(
+        &self,
+        user_id: &UserId,
+        confirmed: bool,
+        act: bool,
+    ) -> Result<DeleteOutcome>;
     async fn add_user_to_group(&self, user_id: &UserId, group_id: GroupId) -> Result<()>;
     async fn remove_user_from_group(&self, user_id: &UserId, group_id: GroupId) -> Result<()>;
     async fn update_group(&self, request: UpdateGroupRequest) -> Result<()>;
     async fn create_group(&self, request: CreateGroupRequest) -> Result<GroupId>;
     async fn delete_group(&self, group_id: GroupId) -> Result<()>;
+    async fn delete_group_outcome(&self, group_id: GroupId, act: bool) -> Result<DeleteOutcome>;
     async fn add_user_attribute(&self, request: CreateAttributeRequest) -> Result<()>;
     async fn add_group_attribute(&self, request: CreateAttributeRequest) -> Result<()>;
     async fn delete_user_attribute(&self, name: &AttributeName) -> Result<()>;
@@ -170,6 +177,14 @@ impl<Handler: BackendHandler + OpaqueHandler> AdminBackendHandler for Handler {
     async fn delete_user_confirmed(&self, user_id: &UserId) -> Result<Option<String>> {
         <Handler as UserBackendHandler>::delete_user_confirmed(self, user_id).await
     }
+    async fn delete_user_outcome(
+        &self,
+        user_id: &UserId,
+        confirmed: bool,
+        act: bool,
+    ) -> Result<DeleteOutcome> {
+        <Handler as UserBackendHandler>::delete_user_outcome(self, user_id, confirmed, act).await
+    }
     async fn add_user_to_group(&self, user_id: &UserId, group_id: GroupId) -> Result<()> {
         <Handler as UserBackendHandler>::add_user_to_group(self, user_id, group_id).await
     }
@@ -184,6 +199,9 @@ impl<Handler: BackendHandler + OpaqueHandler> AdminBackendHandler for Handler {
     }
     async fn delete_group(&self, group_id: GroupId) -> Result<()> {
         <Handler as GroupBackendHandler>::delete_group(self, group_id).await
+    }
+    async fn delete_group_outcome(&self, group_id: GroupId, act: bool) -> Result<DeleteOutcome> {
+        <Handler as GroupBackendHandler>::delete_group_outcome(self, group_id, act).await
     }
     async fn add_user_attribute(&self, request: CreateAttributeRequest) -> Result<()> {
         <Handler as SchemaBackendHandler>::add_user_attribute(self, request).await

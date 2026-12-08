@@ -1,5 +1,6 @@
 pub mod admin_rights;
 pub mod attribute;
+pub mod delete_outcome;
 pub mod filters;
 pub mod group;
 pub mod kerberos;
@@ -112,6 +113,17 @@ impl<Handler: BackendHandler + OpaqueHandler> Query<Handler> {
 impl<Handler: FullHandler + OpaqueHandler> Query<Handler> {
     fn api_version() -> &'static str {
         "1.0"
+    }
+
+    /// What a delete would move, remove and retire, without writing; admins only.
+    async fn delete_outcome(
+        context: &Context<Handler>,
+        user_id: Option<String>,
+        group_id: Option<i32>,
+        ou: Option<String>,
+        members: Option<crate::mutation::OuMembers>,
+    ) -> FieldResult<crate::mutation::DeleteOutcome> {
+        delete_outcome::delete_outcome(context, user_id, group_id, ou, members).await
     }
 
     /// The address allowed-networks judges for this request; null when it has none.

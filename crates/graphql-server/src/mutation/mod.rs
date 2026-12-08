@@ -8,8 +8,8 @@ pub(crate) mod policy;
 mod posix;
 
 pub use inputs::{
-    AttributeValue, CreateGroupInput, CreateUserInput, MfaEnrollmentStart, Success,
-    UpdateGroupInput, UpdateUserInput,
+    AttributeValue, CreateGroupInput, CreateUserInput, DeleteOutcome, MfaEnrollmentStart,
+    OuMembers, Success, UpdateGroupInput, UpdateUserInput,
 };
 
 use crate::api::{Context, FullHandler, field_error_callback};
@@ -378,7 +378,7 @@ impl<Handler: FullHandler + OpaqueHandler> Mutation<Handler> {
         context: &Context<Handler>,
         user_id: String,
         confirm_user_id: Option<String>,
-    ) -> FieldResult<Success> {
+    ) -> FieldResult<DeleteOutcome> {
         let span = debug_span!("[GraphQL mutation] delete_user");
         span.in_scope(|| {
             debug!(?user_id, ?confirm_user_id);
@@ -392,25 +392,20 @@ impl<Handler: FullHandler + OpaqueHandler> Mutation<Handler> {
             return Err("Cannot delete current user".into());
         }
         let confirmed = confirm_user_id.map(|named| UserId::new(&named));
-        let warnings: Vec<String> = match confirmed {
-            None => {
-                handler.delete_user(&user_id_typed).instrument(span).await?;
-                Vec::new()
-            }
-            Some(named) if named != user_id_typed => {
-                span.in_scope(|| debug!("{CONFIRMS_ANOTHER_USER}"));
-                return Err(CONFIRMS_ANOTHER_USER.into());
-            }
-            Some(_) => {
-                let deleted = handler.delete_user_confirmed(&user_id_typed);
-                deleted.instrument(span).await?.into_iter().collect()
-            }
-        };
+        if confirmed
+            .as_ref()
+            .is_some_and(|named| *named != user_id_typed)
+        {
+            span.in_scope(|| debug!("{CONFIRMS_ANOTHER_USER}"));
+            return Err(CONFIRMS_ANOTHER_USER.into());
+        }
+        let deleted = handler.delete_user_outcome(&user_id_typed, confirmed.is_some(), true);
+        let outcome = deleted.instrument(span).await?;
         info!("Deleted user {user_id}");
-        Ok(Success::with_warnings(warnings))
+        Ok(outcome.into())
     }
 
-    async fn delete_group(context: &Context<Handler>, group_id: i32) -> FieldResult<Success> {
+    async fn delete_group(context: &Context<Handler>, group_id: i32) -> FieldResult<DeleteOutcome> {
         let span = debug_span!("[GraphQL mutation] delete_group");
         span.in_scope(|| {
             debug!(?group_id);
@@ -424,19 +419,21 @@ impl<Handler: FullHandler + OpaqueHandler> Mutation<Handler> {
             span.in_scope(|| debug!("Cannot delete built-in group '{}'", details.display_name));
             return Err(format!("Cannot delete built-in group '{}'", details.display_name).into());
         }
-        handler
-            .delete_group(GroupId(group_id))
-            .instrument(span)
-            .await?;
-        Ok(Success::new())
+        let deleted = handler.delete_group_outcome(GroupId(group_id), true);
+        Ok(deleted.instrument(span).await?.into())
     }
 
     async fn create_ou(context: &Context<Handler>, name: String) -> FieldResult<Success> {
         ou::create_ou(context, name).await
     }
 
-    async fn delete_ou(context: &Context<Handler>, name: String) -> FieldResult<Success> {
-        ou::delete_ou(context, name).await
+    /// With members in the OU, `members` must be MOVE; without it, the delete is refused.
+    async fn delete_ou(
+        context: &Context<Handler>,
+        name: String,
+        members: Option<OuMembers>,
+    ) -> FieldResult<DeleteOutcome> {
+        ou::delete_ou(context, name, members).await
     }
 
     async fn change_user_ou(
@@ -912,8 +909,8 @@ mod tests {
     use lldap_auth::access_control::{Permission, ValidationResults};
     use lldap_domain::types::{
         Attribute as DomainAttr, AttributeName, AttributeType,
-        AttributeValue as DomainAttributeValue, Cardinality, Group, GroupDetails, GroupId,
-        GroupName, User, UserAndGroups, Uuid,
+        AttributeValue as DomainAttributeValue, Cardinality, GroupDetails, GroupId, GroupName,
+        User, UserAndGroups, Uuid,
     };
     use lldap_domain_handlers::mfa::MfaPolicy;
     use lldap_schema::{AttributeList, PublicSchema, Schema, schema::PosixSettings};
@@ -1310,13 +1307,6 @@ mod tests {
         )
     }
 
-    fn ou_attr(ou: &str) -> DomainAttr {
-        DomainAttr {
-            name: AttributeName::from("ou"),
-            value: DomainAttributeValue::String(Cardinality::Singleton(ou.to_string())),
-        }
-    }
-
     fn has_ou(attributes: &[DomainAttr], ou: &str) -> bool {
         attributes.iter().any(|a| {
             a.name.as_str() == "ou"
@@ -1360,7 +1350,7 @@ mod tests {
                     groupGidnumberAssign: false,
                     groupGidnumberStart: 3000,
                     groupGidnumberMax: 3000
-                }}) {{ success }}
+                }}) {{ success warnings }}
             }}"#
         )
     }
@@ -1458,37 +1448,10 @@ mod tests {
             .withf(|req| req.group_id == GroupId(7) && has_ou(&req.insert_attributes, "labs"))
             .times(1)
             .returning(|_| Ok(()));
-        mock.expect_list_users().returning(|_, _| {
-            Ok(vec![UserAndGroups {
-                user: sample_user("bob", vec![ou_attr("labs")]),
-                groups: None,
-            }])
-        });
-        mock.expect_update_user()
-            .withf(|req| {
-                req.user_id == UserId::new("bob") && has_ou(&req.insert_attributes, "people")
-            })
+        mock.expect_delete_ou_outcome()
+            .withf(|ou, move_members, act| ou == "labs" && *move_members && *act)
             .times(1)
-            .returning(|_| Ok(()));
-        mock.expect_list_groups().returning(|_| {
-            Ok(vec![Group {
-                id: GroupId(7),
-                display_name: GroupName::from("builders"),
-                creation_date: epoch(),
-                uuid: Uuid::from_name_and_date("builders", &epoch()),
-                users: vec![],
-                attributes: vec![ou_attr("labs")],
-                modified_date: epoch(),
-            }])
-        });
-        mock.expect_update_group()
-            .withf(|req| req.group_id == GroupId(7) && has_ou(&req.insert_attributes, "groups"))
-            .times(1)
-            .returning(|_| Ok(()));
-        mock.expect_set_system_config()
-            .withf(|k, v| k == "allowedous" && !v.contains("labs"))
-            .times(1)
-            .returning(|_, _| Ok(()));
+            .returning(|_, _, _| Ok(Default::default()));
         let context = admin_context(mock);
         for (query, expected) in [
             (
@@ -1504,7 +1467,7 @@ mod tests {
                 graphql_value!({"changeGroupOu": {"ok": true}}),
             ),
             (
-                r#"mutation { deleteOu(name: "labs") { ok } }"#,
+                r#"mutation { deleteOu(name: "labs", members: MOVE) { ok } }"#,
                 graphql_value!({"deleteOu": {"ok": true}}),
             ),
         ] {
@@ -1566,6 +1529,9 @@ mod tests {
         mock.expect_set_posix_settings()
             .times(1)
             .returning(|_| Ok(()));
+        mock.expect_posix_settings_warnings()
+            .times(1)
+            .returning(|_| Ok(vec!["held".to_owned()]));
         let context = admin_context(mock);
         let (value, errors) = execute(
             &posix_settings_mutation(3000, 4000),
@@ -1579,7 +1545,7 @@ mod tests {
         assert_eq!(errors.len(), 0, "{errors:?}");
         assert_eq!(
             value,
-            graphql_value!({"setPosixSettings": {"success": true}})
+            graphql_value!({"setPosixSettings": {"success": true, "warnings": ["held"]}})
         );
     }
 
@@ -1605,6 +1571,7 @@ mod tests {
             r#"mutation { setOuPolicyInheritance(ou: "people", blocked: true) { ok } }"#,
             r#"mutation { unlockUser(userId: "bob") { ok } }"#,
             r#"mutation { reenableUser(userId: "bob") { ok } }"#,
+            r#"{ deleteOutcome(ou: "labs") { ok } }"#,
         ] {
             let context = regular_context(MockTestBackendHandler::new());
             let (_, errors) = execute(query, None, &root_schema(), &Variables::new(), &context)
@@ -1745,33 +1712,6 @@ mod tests {
             mock.expect_remove_user_from_group().times(0);
             let context = admin_context(mock);
             let query = r#"mutation { removeUserFromGroup(userId: "bob", groupId: 1) { ok } }"#;
-            let (_, errors) = execute(query, None, &root_schema(), &Variables::new(), &context)
-                .await
-                .unwrap();
-            assert_eq!(errors.len(), 1, "{label}: {errors:?}");
-        }
-    }
-
-    #[tokio::test]
-    async fn test_a_failed_list_refuses_an_ou_delete_before_any_change() {
-        use lldap_domain_model::error::DomainError;
-        let down = || DomainError::InternalError("down".to_owned());
-        for (label, users_read) in [("users", false), ("groups", true)] {
-            let mut mock = MockTestBackendHandler::new();
-            mock.expect_get_allowed_ous()
-                .returning(|| Ok(vec!["people".into(), "groups".into(), "labs".into()]));
-            mock.expect_list_users()
-                .returning(move |_, _| match users_read {
-                    false => Err(down()),
-                    true => Ok(vec![]),
-                });
-            mock.expect_list_groups().returning(move |_| Err(down()));
-            mock.expect_update_user().times(0);
-            mock.expect_update_group().times(0);
-            mock.expect_set_system_config().times(0);
-            mock.expect_delete_ou_policy_state().times(0);
-            let context = admin_context(mock);
-            let query = r#"mutation { deleteOu(name: "labs") { ok } }"#;
             let (_, errors) = execute(query, None, &root_schema(), &Variables::new(), &context)
                 .await
                 .unwrap();
@@ -1989,17 +1929,14 @@ mod tests {
         ];
         for query in queries {
             let told = closed_to_writes(DEGRADED_CLASS);
-            let refused = || {
-                Err(DomainError::KdcUnavailable(closed_to_writes(
-                    DEGRADED_CLASS,
-                )))
-            };
+            let refused = || DomainError::KdcUnavailable(closed_to_writes(DEGRADED_CLASS));
             let mut mock = MockTestBackendHandler::new();
             mock.expect_get_schema()
                 .returning(|| Ok(make_test_schema()));
-            mock.expect_create_user().returning(move |_| refused());
-            mock.expect_update_user().returning(move |_| refused());
-            mock.expect_delete_user().returning(move |_| refused());
+            mock.expect_create_user().returning(move |_| Err(refused()));
+            mock.expect_update_user().returning(move |_| Err(refused()));
+            mock.expect_delete_user_outcome()
+                .returning(move |_, _, _| Err(refused()));
             let context = admin_context(mock);
             let (_, errors) = execute(query, None, &root_schema(), &Variables::new(), &context)
                 .await
@@ -2034,14 +1971,19 @@ mod tests {
             let mut mock = MockTestBackendHandler::new();
             mock.expect_get_schema()
                 .returning(|| Ok(make_test_schema()));
-            mock.expect_delete_user()
-                .with(eq(UserId::new("bob")))
+            mock.expect_delete_user_outcome()
+                .with(eq(UserId::new("bob")), eq(false), eq(true))
                 .times(plain)
-                .returning(|_| Ok(()));
-            mock.expect_delete_user_confirmed()
-                .with(eq(UserId::new("bob")))
+                .returning(|_, _, _| Ok(Default::default()));
+            mock.expect_delete_user_outcome()
+                .with(eq(UserId::new("bob")), eq(true), eq(true))
                 .times(confirmed)
-                .returning(|_| Ok(Some("stays".to_owned())));
+                .returning(|_, _, _| {
+                    Ok(lldap_domain_handlers::handler::DeleteOutcome {
+                        warnings: vec!["stays".to_owned()],
+                        ..Default::default()
+                    })
+                });
             let context = admin_context(mock);
             let (value, errors) = execute(query, None, &root_schema(), &Variables::new(), &context)
                 .await
@@ -2051,6 +1993,64 @@ mod tests {
                 None => Ok(value),
             };
             assert_eq!(got, expected, "{query}");
+        }
+    }
+
+    #[tokio::test]
+    async fn test_the_look_before_a_delete_answers_what_the_delete_then_does() {
+        use lldap_domain_model::error::DomainError;
+        let outcome = || lldap_domain_handlers::handler::DeleteOutcome {
+            moved: vec!["m".into()],
+            removed: vec!["r".into()],
+            retired: vec!["t".into()],
+            policies: vec!["p".into()],
+            warnings: vec!["w".into()],
+        };
+        let mut mock = MockTestBackendHandler::new();
+        mock.expect_get_group_details()
+            .returning(|_| Err(DomainError::EntityNotFound("read by the delete".to_owned())));
+        for act in [false, true] {
+            mock.expect_delete_user_outcome()
+                .withf(move |u, c, a| u.as_str() == "bob" && !c && *a == act)
+                .times(1)
+                .returning(move |_, _, _| Ok(outcome()));
+            mock.expect_delete_group_outcome()
+                .withf(move |g, a| *g == GroupId(7) && *a == act)
+                .times(1)
+                .returning(move |_, _| Ok(outcome()));
+            mock.expect_delete_ou_outcome()
+                .withf(move |o, m, a| o == "labs" && *m && *a == act)
+                .times(1)
+                .returning(move |_, _, _| Ok(outcome()));
+        }
+        let context = admin_context(mock);
+        let look = r#"{
+            u: deleteOutcome(userId: "bob") { ok warnings moved removed retired policies }
+            g: deleteOutcome(groupId: 7) { ok warnings moved removed retired policies }
+            o: deleteOutcome(ou: "labs", members: MOVE) { ok warnings moved removed retired policies }
+        }"#;
+        let act = r#"mutation {
+            u: deleteUser(userId: "bob") { ok warnings moved removed retired policies }
+            g: deleteGroup(groupId: 7) { ok warnings moved removed retired policies }
+            o: deleteOu(name: "labs", members: MOVE) { ok warnings moved removed retired policies }
+        }"#;
+        let r = || graphql_value!({"ok": true, "warnings": ["w"], "moved": ["m"], "removed": ["r"], "retired": ["t"], "policies": ["p"]});
+        let expected = graphql_value!({"u": r(), "g": r(), "o": r()});
+        for query in [look, act] {
+            let (value, errors) = execute(query, None, &root_schema(), &Variables::new(), &context)
+                .await
+                .unwrap();
+            assert_eq!((value, errors.len()), (expected.clone(), 0), "{query}");
+        }
+        let context = admin_context(MockTestBackendHandler::new());
+        for query in [
+            r#"{ deleteOutcome { ok } }"#,
+            r#"{ deleteOutcome(userId: "bob", groupId: 7) { ok } }"#,
+        ] {
+            let (_, errors) = execute(query, None, &root_schema(), &Variables::new(), &context)
+                .await
+                .unwrap();
+            assert_eq!(errors.len(), 1, "{query}");
         }
     }
 

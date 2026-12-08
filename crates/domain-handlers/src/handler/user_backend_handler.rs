@@ -1,4 +1,5 @@
 use super::ReadSchemaBackendHandler;
+use super::policy_backend_handler::{DeleteOutcome, no_outcome};
 use async_trait::async_trait;
 use lldap_domain::{
     requests::{CreateUserRequest, UpdateUserRequest},
@@ -17,6 +18,15 @@ pub trait UserBackendHandler: ReadSchemaBackendHandler {
     /// Some: the warning to answer with.
     async fn delete_user_confirmed(&self, user_id: &UserId) -> Result<Option<String>> {
         self.delete_user(user_id).await.map(|()| None)
+    }
+    /// The delete and what it removes and retires; with `act` false, nothing is written.
+    async fn delete_user_outcome(
+        &self,
+        _user_id: &UserId,
+        _confirmed: bool,
+        _act: bool,
+    ) -> Result<DeleteOutcome> {
+        Err(no_outcome())
     }
     async fn add_user_to_group(&self, user_id: &UserId, group_id: GroupId) -> Result<()>;
     async fn remove_user_from_group(&self, user_id: &UserId, group_id: GroupId) -> Result<()>;

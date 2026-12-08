@@ -1,14 +1,17 @@
 use crate::sql_activity_handler::{read_activity_after_on, read_activity_on};
-use crate::sql_backend_handler::SqlBackendHandler;
+use crate::sql_backend_handler::{SqlBackendHandler, describe_changes};
 use crate::sql_lockout_handler::CountingStart;
 use crate::sql_log_handler::to_active_model;
 use crate::sql_mfa_windows::{read_windows, read_windows_after};
 use crate::sql_tables::DbConnection;
+use crate::sql_user_backend_handler::allowed_ous_in;
 use async_trait::async_trait;
-use lldap_domain::types::{User, UserId};
-use lldap_domain_handlers::handler::PolicyBackendHandler;
+use lldap_domain::requests::{UpdateGroupRequest, UpdateUserRequest};
+use lldap_domain::types::{Attribute, Serialized, User, UserId};
+use lldap_domain_handlers::handler::{DeleteOutcome, PolicyBackendHandler};
 use lldap_domain_handlers::inactivity::Recorded;
 use lldap_domain_handlers::kdc_proof::ProofWindow;
+use lldap_domain_handlers::kerberos::require_kdc_ready;
 use lldap_domain_handlers::logging::{self, LogEvent, LogKind};
 use lldap_domain_handlers::policies::{
     AttachedPolicy, CreatePolicyRequest, OuPolicyState, Policy, PolicyId, PolicyLevel, ROOT_OU_KEY,
@@ -16,11 +19,11 @@ use lldap_domain_handlers::policies::{
 };
 use lldap_domain_model::{
     error::{DomainError, Result},
-    model::{self, OuPoliciesColumn, PoliciesColumn},
+    model::{self, OuPoliciesColumn, PoliciesColumn, system_config},
 };
 use sea_orm::{
-    ActiveModelTrait, ActiveValue, ColumnTrait, ConnectionTrait, EntityTrait, QueryFilter,
-    QueryOrder, Set, TransactionTrait,
+    ActiveModelTrait, ActiveValue, ColumnTrait, ConnectionTrait, DatabaseTransaction, EntityTrait,
+    QueryFilter, QueryOrder, Set, TransactionTrait,
     sea_query::{Expr, OnConflict},
 };
 use std::collections::{BTreeMap, HashMap};
@@ -429,6 +432,48 @@ impl PolicyBackendHandler for SqlBackendHandler {
         Ok(())
     }
 
+    async fn delete_ou_outcome(
+        &self,
+        ou: &str,
+        move_members: bool,
+        act: bool,
+    ) -> Result<DeleteOutcome> {
+        if act {
+            require_kdc_ready()?;
+        }
+        let ou = ou.trim();
+        let transaction = self.sql_pool.begin().await?;
+        let done = delete_ou_in(&transaction, ou, move_members, act).await?;
+        if !act {
+            return Ok(done.outcome);
+        }
+        transaction.commit().await?;
+        let changes = describe_changes(&[ou_attribute("people")], &[], &[]);
+        for user in &done.users {
+            self.user_written(user).await;
+            logging::record(LogKind::UserUpdate, Some(user.as_str()), Some(&changes));
+        }
+        let changes = describe_changes(&[ou_attribute("groups")], &[], &[]);
+        for group in &done.groups {
+            logging::record(LogKind::GroupUpdate, Some(group), Some(&changes));
+        }
+        logging::record(
+            LogKind::SystemConfigChange,
+            Some("allowedous"),
+            Some(&done.list),
+        );
+        if done.had_policy_row {
+            self.policy_changed().await;
+            let key = canonical_ou_key(ou);
+            logging::record(
+                LogKind::PolicyChange,
+                Some(ou_display(&key)),
+                Some("ou removed"),
+            );
+        }
+        Ok(done.outcome)
+    }
+
     #[instrument(skip_all, level = "debug", err(level = "debug"))]
     async fn bounded_policy_entry(&self, user: &UserId) -> Result<(User, Vec<PolicyLevel>)> {
         self.bounded_entry(user).await
@@ -473,6 +518,151 @@ impl PolicyBackendHandler for SqlBackendHandler {
     ) -> Result<(User, Vec<PolicyLevel>, Recorded)> {
         self.bounded_active_entry(user).await
     }
+}
+
+fn ou_attribute(ou: &str) -> Attribute {
+    Attribute {
+        name: "ou".into(),
+        value: ou.to_owned().into(),
+    }
+}
+
+struct OuDelete {
+    outcome: DeleteOutcome,
+    users: Vec<UserId>,
+    groups: Vec<String>,
+    list: String,
+    had_policy_row: bool,
+}
+
+/// The OU's delete on one transaction: the checks on the list read here, the members' moves,
+/// the shortened list and the policy row. With `act` false, the reads and checks only.
+async fn delete_ou_in(
+    transaction: &DatabaseTransaction,
+    ou: &str,
+    move_members: bool,
+    act: bool,
+) -> Result<OuDelete> {
+    let lower = ou.to_lowercase();
+    if ["people", "groups", "all"].contains(&lower.as_str()) {
+        return Err(DomainError::InternalError(
+            "Cannot delete built-in OU 'people', 'groups', or 'All'".to_owned(),
+        ));
+    }
+    let mut ous = allowed_ous_in(transaction).await?;
+    if ous.iter().any(|o| {
+        o.split_once('\\')
+            .is_some_and(|(primary, _)| primary.to_lowercase() == lower)
+    }) {
+        return Err(DomainError::InternalError(format!(
+            "Cannot delete primary OU '{ou}' because it still contains secondary OUs. Delete the secondary OUs first."
+        )));
+    }
+    let in_ou = |v: &Serialized| std::str::from_utf8(&v.0).is_ok_and(|v| v.to_lowercase() == lower);
+    let users: Vec<UserId> = model::UserAttributes::find()
+        .filter(model::UserAttributesColumn::AttributeName.eq("ou"))
+        .order_by_asc(model::UserAttributesColumn::UserId)
+        .all(transaction)
+        .await?
+        .into_iter()
+        .filter(|a| in_ou(&a.value))
+        .map(|a| a.user_id)
+        .collect();
+    let group_ids: Vec<_> = model::GroupAttributes::find()
+        .filter(model::GroupAttributesColumn::AttributeName.eq("ou"))
+        .all(transaction)
+        .await?
+        .into_iter()
+        .filter(|a| in_ou(&a.value))
+        .map(|a| a.group_id)
+        .collect();
+    let groups = model::Group::find()
+        .filter(model::GroupColumn::GroupId.is_in(group_ids))
+        .order_by_asc(model::GroupColumn::DisplayName)
+        .all(transaction)
+        .await?;
+    let key = canonical_ou_key(&lower);
+    let row = model::OuPolicies::find_by_id(key.clone())
+        .one(transaction)
+        .await?;
+    let mut outcome = DeleteOutcome {
+        moved: users
+            .iter()
+            .map(|u| format!("user {u} to people"))
+            .collect(),
+        removed: vec![format!("OU {ou}")],
+        ..DeleteOutcome::default()
+    };
+    let names: Vec<String> = groups.iter().map(|g| g.display_name.to_string()).collect();
+    outcome
+        .moved
+        .extend(names.iter().map(|g| format!("group {g} to groups")));
+    if let Some(policy) = row.as_ref().and_then(|r| r.policy_id) {
+        let name = model::Policies::find_by_id(policy)
+            .one(transaction)
+            .await?
+            .map_or_else(|| policy.to_string(), |p| p.name);
+        let n = users.len();
+        let line = format!("policy {name} no longer applies to the {n} users moved");
+        outcome.policies.push(line);
+    }
+    if row.as_ref().is_some_and(|r| r.block_inheritance) {
+        let line = format!("OU {ou} no longer blocks inherited policies");
+        outcome.policies.push(line);
+    }
+    if !move_members && !outcome.moved.is_empty() {
+        return Err(DomainError::InternalError(format!(
+            "OU '{ou}' is not empty (users: {}, groups: {}): send members: MOVE to move them to people and groups, or move them out first; members: REFUSE, or no members, refuses",
+            users.len(),
+            groups.len()
+        )));
+    }
+    ous.retain(|o| o.to_lowercase() != lower);
+    let list = serde_json::to_string(&ous)
+        .map_err(|e| DomainError::InternalError(format!("Failed to save the OU list: {e}")))?;
+    let done = OuDelete {
+        outcome,
+        users,
+        groups: names,
+        list,
+        had_policy_row: row.is_some(),
+    };
+    if !act {
+        return Ok(done);
+    }
+    for user_id in &done.users {
+        let request = UpdateUserRequest {
+            user_id: user_id.clone(),
+            insert_attributes: vec![ou_attribute("people")],
+            ..Default::default()
+        };
+        SqlBackendHandler::update_user_with_transaction(transaction, request).await?;
+    }
+    for group in &groups {
+        let request = UpdateGroupRequest {
+            group_id: group.group_id,
+            display_name: None,
+            delete_attributes: Vec::new(),
+            insert_attributes: vec![ou_attribute("groups")],
+        };
+        SqlBackendHandler::update_group_with_transaction(request, transaction).await?;
+    }
+    let config = system_config::ActiveModel {
+        key: Set("allowedous".to_owned()),
+        value: Set(done.list.clone()),
+    };
+    system_config::Entity::insert(config)
+        .on_conflict(
+            OnConflict::column(system_config::Column::Key)
+                .update_column(system_config::Column::Value)
+                .to_owned(),
+        )
+        .exec(transaction)
+        .await?;
+    model::OuPolicies::delete_by_id(key)
+        .exec(transaction)
+        .await?;
+    Ok(done)
 }
 
 #[cfg(test)]
@@ -1374,5 +1564,69 @@ mod tests {
             Some("people\\labs"),
             "the delete's hook, run last, re-reads and keeps the user that exists again"
         );
+    }
+
+    #[tokio::test]
+    async fn test_an_ou_delete_moves_its_members_or_changes_nothing() {
+        use lldap_domain_handlers::handler::{GroupBackendHandler, SystemConfigBackendHandler};
+        // (move the members, patrick's move fails, the delete goes through)
+        for (move_members, fail, done) in [
+            (true, false, true),
+            (false, false, false),
+            (true, true, false),
+        ] {
+            let fixture = crate::sql_backend_handler::tests::TestFixture::new().await;
+            let h = &fixture.handler;
+            let ous = r#"["people","groups","sales"]"#.to_owned();
+            h.set_system_config("allowedous", ous).await.unwrap();
+            for user in ["bob", "patrick"] {
+                let request = UpdateUserRequest {
+                    user_id: UserId::new(user),
+                    insert_attributes: vec![ou_attribute("sales")],
+                    ..Default::default()
+                };
+                h.update_user(request).await.unwrap();
+            }
+            let request = UpdateGroupRequest {
+                group_id: fixture.groups[0],
+                display_name: None,
+                delete_attributes: Vec::new(),
+                insert_attributes: vec![ou_attribute("sales")],
+            };
+            h.update_group(request).await.unwrap();
+            h.set_ou_policy_inheritance("sales", true).await.unwrap();
+            if fail {
+                let trigger = "CREATE TRIGGER fail_move BEFORE UPDATE ON users \
+                    WHEN OLD.user_id = 'patrick' BEGIN SELECT RAISE(ABORT, 'move failed'); END";
+                h.sql_pool.execute_unprepared(trigger).await.unwrap();
+            }
+            let look = h.delete_ou_outcome("sales", move_members, false).await;
+            let act = h.delete_ou_outcome("sales", move_members, true).await;
+            let bob = h.get_user_details(&UserId::new("bob")).await.unwrap();
+            let ou = bob.attributes.iter().find(|a| a.name.as_str() == "ou");
+            let ou = ou.and_then(|a| a.value.as_str().map(str::to_owned));
+            let after = h.get_allowed_ous().await.unwrap();
+            let listed = after.contains(&"sales".to_owned());
+            let states = h.list_ou_policy_states().await.unwrap();
+            let row = states.iter().any(|s| s.ou_key == canonical_ou_key("sales"));
+            assert_eq!(look.is_ok(), move_members, "{look:?}");
+            let kept = if done { "people" } else { "sales" };
+            assert_eq!(
+                (act.is_ok(), ou.as_deref(), listed, row),
+                (done, Some(kept), !done, !done),
+                "{act:?}"
+            );
+            if done {
+                let outcome = act.unwrap();
+                assert_eq!(look.unwrap(), outcome);
+                let moved =
+                    "user bob to people, user patrick to people, group Best Group to groups";
+                assert_eq!(outcome.moved.join(", "), moved);
+                assert_eq!(
+                    outcome.policies,
+                    ["OU sales no longer blocks inherited policies"]
+                );
+            }
+        }
     }
 }

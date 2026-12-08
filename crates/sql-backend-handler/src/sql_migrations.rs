@@ -256,6 +256,13 @@ pub(crate) enum KerberosDeleteMarks {
 }
 
 #[derive(DeriveIden, Clone, Copy)]
+pub(crate) enum PosixNumberMarks {
+    Table,
+    Name,
+    High,
+}
+
+#[derive(DeriveIden, Clone, Copy)]
 pub(crate) enum KerberosAdminRights {
     Table,
     Version,
@@ -2149,7 +2156,37 @@ pub(crate) async fn ensure_v13_additions(pool: &DbConnection) -> Result<(), DbEr
     ensure_kerberos_devices(&transaction, backend).await?;
     ensure_device_first_names(&transaction, backend).await?;
     ensure_kerberos_admin_rights(&transaction, backend).await?;
+    ensure_posix_number_marks(&transaction, backend).await?;
     transaction.commit().await
+}
+
+/// The highest automatic uidNumber and gidNumber given; a removal never lowers them.
+async fn ensure_posix_number_marks(
+    transaction: &DatabaseTransaction,
+    backend: sea_orm::DbBackend,
+) -> Result<(), DbErr> {
+    let table = PosixNumberMarks::Table;
+    if relation_missing(transaction, backend, table.into_iden()).await? {
+        let create = Table::create()
+            .table(table)
+            .if_not_exists()
+            .col(
+                ColumnDef::new(PosixNumberMarks::Name)
+                    .string_len(32)
+                    .not_null()
+                    .primary_key(),
+            )
+            .col(
+                ColumnDef::new(PosixNumberMarks::High)
+                    .big_integer()
+                    .not_null(),
+            )
+            .to_owned();
+        transaction.execute(backend.build(&create)).await?;
+    }
+    crate::sql_posix_backend_handler::seed_number_marks(transaction)
+        .await
+        .map_err(|e| DbErr::Custom(e.to_string()))
 }
 
 /// The user's own choice of a code at kinit; off until the user turns it on.

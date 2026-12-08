@@ -1,5 +1,6 @@
-use juniper::{GraphQLInputObject, GraphQLObject};
+use juniper::{GraphQLEnum, GraphQLInputObject, GraphQLObject};
 use lldap_domain::types::TotpEnrollmentStart;
+use lldap_domain_handlers::handler;
 
 #[derive(Clone, PartialEq, Eq, Debug, GraphQLInputObject)]
 // This conflicts with the attribute values returned by the user/group queries.
@@ -106,6 +107,40 @@ impl Default for Success {
     fn default() -> Self {
         Self::new()
     }
+}
+
+/// What a delete moved, removed and retired, and the policies that stopped applying.
+#[derive(PartialEq, Eq, Debug, GraphQLObject)]
+pub struct DeleteOutcome {
+    ok: bool,
+    warnings: Vec<String>,
+    moved: Vec<String>,
+    removed: Vec<String>,
+    /// uidNumbers and gidNumbers that are not given again.
+    retired: Vec<String>,
+    policies: Vec<String>,
+}
+
+impl From<handler::DeleteOutcome> for DeleteOutcome {
+    fn from(outcome: handler::DeleteOutcome) -> Self {
+        Self {
+            ok: true,
+            warnings: outcome.warnings,
+            moved: outcome.moved,
+            removed: outcome.removed,
+            retired: outcome.retired,
+            policies: outcome.policies,
+        }
+    }
+}
+
+/// What an OU's delete does with the users and groups in it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, GraphQLEnum)]
+pub enum OuMembers {
+    /// Move the users to people and the groups to groups.
+    Move,
+    /// Refuse the delete while the OU holds any.
+    Refuse,
 }
 
 #[derive(GraphQLObject)]

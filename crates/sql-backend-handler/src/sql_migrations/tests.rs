@@ -2053,6 +2053,11 @@ async fn stepwise_lane(pool: &DbConnection) {
         lane_user_attribute(pool, "pguser", "pgcustom").await,
         b"PG Bob"
     );
+    use crate::sql_posix_backend_handler::take_above_mark;
+    let tx = sea_orm::TransactionTrait::begin(pool).await.unwrap();
+    let take = || take_above_mark(&tx, "uidnumber", 9998, 9999);
+    let taken = [take().await.ok(), take().await.ok(), take().await.ok()];
+    assert_eq!(taken, [Some(9998), Some(9999), None]);
 }
 
 #[tokio::test]

@@ -1,3 +1,4 @@
+use crate::components::{delete_ou::outcome_lines, status_modal::StatusModal};
 use crate::infra::{
     common_component::{CommonComponent, CommonComponentParts},
     modal::ModalHandle,
@@ -18,6 +19,7 @@ pub struct DeleteGroupQuery;
 pub struct DeleteGroup {
     common: CommonComponentParts<Self>,
     modal: ModalHandle,
+    done: Vec<String>,
 }
 
 #[derive(yew::Properties, Clone, PartialEq, Debug)]
@@ -32,6 +34,7 @@ pub enum Msg {
     ConfirmDeleteGroup,
     DismissModal,
     DeleteGroupResponse(Result<delete_group_query::ResponseData>, i64),
+    DismissOutcome,
 }
 
 impl CommonComponent<DeleteGroup> for DeleteGroup {
@@ -66,13 +69,24 @@ impl CommonComponent<DeleteGroup> for DeleteGroup {
             }
             Msg::DeleteGroupResponse(response, group_id) => {
                 match response {
-                    Ok(_) => {
+                    Ok(data) => {
+                        let o = data.delete_group;
+                        let lines = outcome_lines([
+                            ("Removed", &o.removed),
+                            ("Retired", &o.retired),
+                            ("Warnings", &o.warnings),
+                        ]);
+                        self.done.push(lines.join(". "));
                         ctx.props().on_group_deleted.emit(group_id);
                     }
                     Err(e) => {
                         ctx.props().on_error.emit(e);
                     }
                 }
+                Ok(true)
+            }
+            Msg::DismissOutcome => {
+                self.done.clear();
                 Ok(true)
             }
         }
@@ -91,6 +105,7 @@ impl Component for DeleteGroup {
         Self {
             common: CommonComponentParts::<Self>::create(),
             modal: ModalHandle::new(),
+            done: Vec::new(),
         }
     }
 
@@ -127,6 +142,12 @@ impl Component for DeleteGroup {
             {button_text}
           </button>
           {self.show_modal(ctx)}
+          { if self.done.is_empty() { html! {} } else { html! {
+            <StatusModal
+              message={self.done.join("; ")}
+              is_success={true}
+              on_dismiss={link.callback(|_| Msg::DismissOutcome)} />
+          } } }
           </>
         }
     }

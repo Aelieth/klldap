@@ -7,13 +7,13 @@ use lldap_domain::{
     requests::{CreateGroupRequest, UpdateGroupRequest},
     types::{
         Attribute, AttributeName, AttributeValue, Cardinality, Group, GroupDetails, GroupId,
-        Serialized, UserId, Uuid,
+        Serialized, UserId, Uuid, is_builtin_group,
     },
 };
 use lldap_domain_handlers::enforcement::{self, mfa_can_be_on};
 use lldap_domain_handlers::handler::{
-    GroupBackendHandler, GroupListerBackendHandler, GroupRequestFilter, ReadSchemaBackendHandler,
-    SubStringFilter, SystemConfigBackendHandler,
+    DeleteOutcome, GroupBackendHandler, GroupListerBackendHandler, GroupRequestFilter,
+    ReadSchemaBackendHandler, SubStringFilter, SystemConfigBackendHandler,
 };
 use lldap_domain_handlers::kerberos::require_kdc_ready;
 use lldap_domain_handlers::logging::{self, LogKind};
@@ -352,6 +352,7 @@ impl GroupBackendHandler for SqlBackendHandler {
         let uuid = Uuid::from_name_and_date(request.display_name.as_str(), &now);
         let display_name = request.display_name.as_str().to_owned();
         let lower_display_name = display_name.to_lowercase();
+        let numbered = !is_builtin_group(&display_name);
 
         let new_group = model::groups::ActiveModel {
             display_name: Set(request.display_name),
@@ -398,17 +399,13 @@ impl GroupBackendHandler for SqlBackendHandler {
                         });
                     }
 
-                    if settings.group_gidnumber_assign {
+                    if settings.group_gidnumber_assign && numbered {
                         let already_has_gid = final_attributes
                             .iter()
                             .any(|a| a.name.as_str() == "gidnumber");
                         if !already_has_gid {
-                            let next_gid = Self::next_available_gid_number(
-                                transaction,
-                                settings.group_gidnumber_start,
-                                settings.group_gidnumber_max,
-                            )
-                            .await?;
+                            let next_gid =
+                                Self::next_available_gid_number(transaction, &settings).await?;
                             final_attributes.push(Attribute {
                                 name: "gidnumber".into(),
                                 value: AttributeValue::Integer(Cardinality::Singleton(next_gid)),
@@ -462,7 +459,13 @@ impl GroupBackendHandler for SqlBackendHandler {
 
     #[instrument(skip(self), level = "debug", err)]
     async fn delete_group(&self, group_id: GroupId) -> Result<()> {
-        require_kdc_ready()?;
+        self.delete_group_outcome(group_id, true).await.map(drop)
+    }
+
+    async fn delete_group_outcome(&self, group_id: GroupId, act: bool) -> Result<DeleteOutcome> {
+        if act {
+            require_kdc_ready()?;
+        }
         let group_details = self.get_group_details(group_id).await?;
 
         let mfa = mfa_can_be_on(self.mfa_policy, self.policy_cache);
@@ -473,6 +476,25 @@ impl GroupBackendHandler for SqlBackendHandler {
             )));
         }
 
+        let members = model::Membership::find()
+            .filter(MembershipColumn::GroupId.eq(group_id))
+            .order_by_asc(MembershipColumn::UserId)
+            .all(&self.sql_pool)
+            .await?;
+        let name = group_details.display_name.as_str();
+        let mut removed = vec![format!("group {name}")];
+        removed.extend(members.iter().map(|m| format!("{} from {name}", m.user_id)));
+        let outcome = DeleteOutcome {
+            removed,
+            retired: crate::sql_posix_backend_handler::retired(
+                &group_details.attributes,
+                "gidNumber",
+            ),
+            ..DeleteOutcome::default()
+        };
+        if !act {
+            return Ok(outcome);
+        }
         let res = model::Group::delete_by_id(group_id)
             .exec(&self.sql_pool)
             .await?;
@@ -486,7 +508,7 @@ impl GroupBackendHandler for SqlBackendHandler {
             Some(group_details.display_name.as_str()),
             None,
         );
-        Ok(())
+        Ok(outcome)
     }
 }
 
@@ -502,7 +524,7 @@ impl SqlBackendHandler {
         }
     }
 
-    async fn update_group_with_transaction(
+    pub(crate) async fn update_group_with_transaction(
         request: UpdateGroupRequest,
         transaction: &DatabaseTransaction,
     ) -> Result<()> {

@@ -5,7 +5,20 @@ use crate::policies::{
 };
 use async_trait::async_trait;
 use lldap_domain::types::{User, UserId};
-use lldap_domain_model::error::Result;
+use lldap_domain_model::error::{DomainError, Result};
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DeleteOutcome {
+    pub moved: Vec<String>,
+    pub removed: Vec<String>,
+    pub retired: Vec<String>,
+    pub policies: Vec<String>,
+    pub warnings: Vec<String>,
+}
+
+pub(crate) fn no_outcome() -> DomainError {
+    DomainError::InternalError("This backend cannot report a delete's outcome".to_owned())
+}
 
 #[async_trait]
 pub trait PolicyBackendHandler: Send + Sync {
@@ -21,6 +34,16 @@ pub trait PolicyBackendHandler: Send + Sync {
     /// Root-first levels for `ou`, including keys with no row. Enforcement consumes this.
     async fn get_policy_levels(&self, ou: &str) -> Result<Vec<PolicyLevel>>;
     async fn delete_ou_policy_state(&self, ou: &str) -> Result<()>;
+    /// The OU's delete in one transaction, its members moved only when `move_members`;
+    /// with `act` false, the same reads and no write.
+    async fn delete_ou_outcome(
+        &self,
+        _ou: &str,
+        _move_members: bool,
+        _act: bool,
+    ) -> Result<DeleteOutcome> {
+        Err(no_outcome())
+    }
     /// The user and the levels of the user's OU, in one read the database bounds.
     async fn bounded_policy_entry(&self, user: &UserId) -> Result<(User, Vec<PolicyLevel>)>;
     /// The levels of `ou`, in one read the database bounds.

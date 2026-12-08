@@ -1,10 +1,8 @@
 use crate::api::{Context, FullHandler, field_error_callback};
-use crate::mutation::Success;
+use crate::mutation::{DeleteOutcome, OuMembers, Success};
 use anyhow::anyhow;
 use juniper::FieldResult;
-use lldap_access_control::{
-    AdminBackendHandler, ReadonlyBackendHandler, UserWriteableBackendHandler,
-};
+use lldap_access_control::{AdminBackendHandler, UserWriteableBackendHandler};
 use lldap_domain::{
     requests::{UpdateGroupRequest, UpdateUserRequest},
     types::{Attribute, GroupId, UserId},
@@ -30,16 +28,6 @@ fn ou_attribute(ou: &str) -> Attribute {
         name: "ou".into(),
         value: ou.to_owned().into(),
     }
-}
-
-fn is_in_ou(attributes: &[Attribute], ou_lower: &str) -> bool {
-    attributes.iter().any(|attribute| {
-        attribute.name.as_str() == "ou"
-            && attribute
-                .value
-                .as_str()
-                .is_some_and(|ou| ou.to_lowercase() == ou_lower)
-    })
 }
 
 async fn set_allowed_ous(
@@ -105,86 +93,17 @@ pub(super) async fn create_ou<Handler: FullHandler + OpaqueHandler>(
 pub(super) async fn delete_ou<Handler: FullHandler + OpaqueHandler>(
     context: &Context<Handler>,
     name: String,
-) -> FieldResult<Success> {
+    members: Option<OuMembers>,
+) -> FieldResult<DeleteOutcome> {
     let span = debug_span!("[GraphQL mutation] delete_ou");
-    span.in_scope(|| debug!(?name));
+    span.in_scope(|| debug!(?name, ?members));
     let handler = context
         .get_admin_handler()
         .ok_or_else(field_error_callback(&span, "Unauthorized OU deletion"))?;
-    let name_lower = name.trim().to_lowercase();
-    if ["people", "groups", "all"].contains(&name_lower.as_str()) {
-        return Err("Cannot delete built-in OU 'people', 'groups', or 'All'".into());
-    }
-    let mut ous = handler
-        .get_allowed_ous()
-        .await
-        .map_err(|e| anyhow!("Failed to load allowedous: {e}"))?;
-    if ous.iter().any(|ou| {
-        ou.split_once('\\')
-            .is_some_and(|(primary, _)| primary.to_lowercase() == name_lower)
-    }) {
-        return Err(anyhow!(
-            "Cannot delete primary OU '{name}' because it still contains secondary OUs. Delete the secondary OUs first."
-        )
-        .into());
-    }
-    // Members fall back to the default OUs; nothing changes unless both lists are read.
-    let users = handler
-        .list_users(None, false)
-        .await
-        .map_err(|e| anyhow!("Failed to list the users of OU '{name}': {e}"))?;
-    let groups = handler
-        .list_groups(None)
-        .await
-        .map_err(|e| anyhow!("Failed to list the groups of OU '{name}': {e}"))?;
-    for user in users.into_iter().map(|u| u.user) {
-        if !is_in_ou(&user.attributes, &name_lower) {
-            continue;
-        }
-        let request = UpdateUserRequest {
-            user_id: user.user_id.clone(),
-            insert_attributes: vec![ou_attribute("people")],
-            ..Default::default()
-        };
-        match handler.update_user(request).await {
-            Ok(()) => info!(
-                "Reassigned user {} from deleted OU '{name}' to 'people'",
-                user.user_id
-            ),
-            Err(e) => warn!(
-                "Failed to reassign user {} from deleted OU '{name}': {e}",
-                user.user_id
-            ),
-        }
-    }
-    for group in groups {
-        if !is_in_ou(&group.attributes, &name_lower) {
-            continue;
-        }
-        let request = UpdateGroupRequest {
-            group_id: group.id,
-            display_name: None,
-            delete_attributes: vec![],
-            insert_attributes: vec![ou_attribute("groups")],
-        };
-        match handler.update_group(request).await {
-            Ok(()) => info!(
-                "Reassigned group {} from deleted OU '{name}' to 'groups'",
-                group.id.0
-            ),
-            Err(e) => warn!(
-                "Failed to reassign group {} from deleted OU '{name}': {e}",
-                group.id.0
-            ),
-        }
-    }
-    ous.retain(|ou| ou.to_lowercase() != name_lower);
-    set_allowed_ous(handler, &ous).await?;
-    if let Err(e) = handler.delete_ou_policy_state(&name_lower).await {
-        warn!("Failed to drop policy state for deleted OU '{name}': {e}");
-    }
+    let move_members = members == Some(OuMembers::Move);
+    let outcome = handler.delete_ou_outcome(&name, move_members, true).await?;
     info!("Organizational Unit '{name}' deleted.");
-    Ok(Success::new())
+    Ok(outcome.into())
 }
 
 pub(super) async fn change_user_ou<Handler: FullHandler + OpaqueHandler>(

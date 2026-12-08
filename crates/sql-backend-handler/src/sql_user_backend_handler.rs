@@ -16,8 +16,8 @@ use lldap_domain::{
 };
 use lldap_domain_handlers::enforcement::moves_ou;
 use lldap_domain_handlers::handler::{
-    GroupBackendHandler, ReadSchemaBackendHandler, SubStringFilter, SystemConfigBackendHandler,
-    UserBackendHandler, UserListerBackendHandler, UserRequestFilter,
+    DeleteOutcome, GroupBackendHandler, ReadSchemaBackendHandler, SubStringFilter,
+    SystemConfigBackendHandler, UserBackendHandler, UserListerBackendHandler, UserRequestFilter,
 };
 use lldap_domain_handlers::instant::{Timestamp, to_naive};
 use lldap_domain_handlers::kerberos::{
@@ -691,7 +691,7 @@ fn user_change_error(
     })
 }
 
-async fn allowed_ous_in(db: &impl ConnectionTrait) -> Result<Vec<String>> {
+pub(crate) async fn allowed_ous_in(db: &impl ConnectionTrait) -> Result<Vec<String>> {
     let config = system_config::Entity::find()
         .filter(system_config::Column::Key.eq("allowedous"))
         .one(db)
@@ -854,7 +854,12 @@ impl SqlBackendHandler {
         })
     }
 
-    async fn delete_user_with(&self, user_id: &UserId, confirmed: bool) -> Result<Option<String>> {
+    async fn delete_user_with(
+        &self,
+        user_id: &UserId,
+        confirmed: bool,
+        act: bool,
+    ) -> Result<DeleteOutcome> {
         let disabled = disabled_now()?;
         let groups = self.get_user_groups(user_id).await?;
         if groups
@@ -873,7 +878,21 @@ impl SqlBackendHandler {
                 ));
             }
         }
-        let synced = kerberos_sync_enabled(&self.get_user_details(user_id).await?.attributes);
+        let details = self.get_user_details(user_id).await?;
+        let synced = kerberos_sync_enabled(&details.attributes);
+        let left = groups
+            .iter()
+            .map(|g| format!("{user_id} from {}", g.display_name));
+        let mut outcome = DeleteOutcome {
+            removed: std::iter::once(format!("user {user_id}"))
+                .chain(left.sorted())
+                .collect(),
+            retired: crate::sql_posix_backend_handler::retired(&details.attributes, "uidNumber"),
+            ..DeleteOutcome::default()
+        };
+        if !act {
+            return Ok(outcome);
+        }
         if synced
             && !confirmed
             && let Some(unconfirmed) = delete_unconfirmed(user_id)
@@ -907,7 +926,7 @@ impl SqlBackendHandler {
                     if done.is_ok() {
                         self.lockout.forget(user_id);
                     }
-                    return done.map(|()| None);
+                    return done.map(|()| outcome);
                 }
                 let deleted = match closed || (disabled && !synced) {
                     true => self.delete_with_sync_off(user_id).await?,
@@ -934,7 +953,8 @@ impl SqlBackendHandler {
             (false, true) => left_for_the_start_pass(user_id, LEFT_FOR_THE_START_PASS),
             (false, false) => {}
         }
-        Ok(warning)
+        outcome.warnings.extend(warning);
+        Ok(outcome)
     }
 }
 
@@ -1214,12 +1234,23 @@ impl UserBackendHandler for SqlBackendHandler {
 
     #[instrument(skip_all, level = "debug", err, fields(user_id = ?user_id.as_str()))]
     async fn delete_user(&self, user_id: &UserId) -> Result<()> {
-        self.delete_user_with(user_id, false).await.map(drop)
+        self.delete_user_with(user_id, false, true).await.map(drop)
     }
 
     #[instrument(skip_all, level = "debug", err, fields(user_id = ?user_id.as_str()))]
     async fn delete_user_confirmed(&self, user_id: &UserId) -> Result<Option<String>> {
-        self.delete_user_with(user_id, true).await
+        let outcome = self.delete_user_with(user_id, true, true).await?;
+        Ok(outcome.warnings.into_iter().next())
+    }
+
+    #[instrument(skip_all, level = "debug", err, fields(user_id = ?user_id.as_str()))]
+    async fn delete_user_outcome(
+        &self,
+        user_id: &UserId,
+        confirmed: bool,
+        act: bool,
+    ) -> Result<DeleteOutcome> {
+        self.delete_user_with(user_id, confirmed, act).await
     }
 
     #[instrument(skip_all, level = "debug", err, fields(user_id = ?user_id.as_str(), group_id))]

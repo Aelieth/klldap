@@ -28,7 +28,7 @@ else
     p_bad "moved user not found under ou=$OU_NAME"
 fi
 
-graphql 'mutation($n: String!) { deleteOu(name: $n) { ok } }' '{"n": "'"$OU_NAME"'"}' \
+graphql 'mutation($n: String!) { deleteOu(name: $n, members: MOVE) { ok } }' '{"n": "'"$OU_NAME"'"}' \
     >"$D/delete-ou.json" 2>&1 || p_bad "deleteOu failed"
 if graphql '{ listOus }' '{}' >"$D/list-ous.json" && grep -q "\"$OU_NAME\"" "$D/list-ous.json"; then
     p_bad "$OU_NAME still listed after deleteOu"

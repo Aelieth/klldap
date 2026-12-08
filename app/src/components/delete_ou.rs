@@ -16,10 +16,43 @@ use yew::prelude::*;
 )]
 pub struct DeleteOuQuery;
 
+#[derive(GraphQLQuery)]
+#[graphql(
+    schema_path = "../schema.graphql",
+    query_path = "queries/delete_outcome.graphql",
+    response_derives = "Debug",
+    custom_scalars_module = "crate::infra::graphql"
+)]
+pub struct DeleteOutcomeQuery;
+
+/// A delete's outcome as lines to show, one for each kind that is not empty.
+pub fn outcome_lines<const N: usize>(parts: [(&str, &[String]); N]) -> Vec<String> {
+    let said = parts.into_iter().filter(|(_, lines)| !lines.is_empty());
+    said.map(|(what, lines)| format!("{what}: {}", lines.join(", ")))
+        .collect()
+}
+
+fn look_lines(data: delete_outcome_query::ResponseData) -> Vec<String> {
+    let o = data.delete_outcome;
+    outcome_lines([
+        ("Moved", &o.moved),
+        ("Removed", &o.removed),
+        ("Retired", &o.retired),
+        ("Policies", &o.policies),
+        ("Warnings", &o.warnings),
+    ])
+}
+
+pub fn lines_html(lines: &[String]) -> Html {
+    html! { <ul class="mt-2 mb-0">{ for lines.iter().map(|line| html! { <li>{line}</li> }) }</ul> }
+}
+
 pub struct DeleteOu {
     common: CommonComponentParts<Self>,
     modal: ModalHandle,
     status_message: Option<(String, bool)>,
+    looked: Vec<String>,
+    has_members: bool,
 }
 
 #[derive(yew::Properties, Clone, PartialEq, Debug)]
@@ -35,6 +68,7 @@ pub enum Msg {
     ConfirmDeleteOu,
     DismissModal,
     DeleteOuResponse(Result<delete_ou_query::ResponseData>),
+    OutcomeResponse(Result<delete_outcome_query::ResponseData>),
     ShowStatus(String, bool),
     DismissStatus,
 }
@@ -60,7 +94,26 @@ impl CommonComponent<DeleteOu> for DeleteOu {
                 }
                 self.common.error = None;
                 self.status_message = None;
+                self.looked.clear();
+                self.has_members = false;
+                self.common.call_graphql::<DeleteOutcomeQuery, _>(
+                    ctx,
+                    delete_outcome_query::Variables {
+                        user_id: None,
+                        group_id: None,
+                        ou: Some(ctx.props().ou.clone()),
+                        members: Some(delete_outcome_query::OuMembers::MOVE),
+                    },
+                    Msg::OutcomeResponse,
+                    "Error trying to read what the delete would do",
+                );
                 self.modal.show();
+                Ok(true)
+            }
+            Msg::OutcomeResponse(response) => {
+                let data = response?;
+                self.has_members = !data.delete_outcome.moved.is_empty();
+                self.looked = look_lines(data);
                 Ok(true)
             }
             Msg::ConfirmDeleteOu => {
@@ -68,6 +121,10 @@ impl CommonComponent<DeleteOu> for DeleteOu {
                     ctx,
                     delete_ou_query::Variables {
                         name: ctx.props().ou.clone(),
+                        members: Some(match self.has_members {
+                            true => delete_ou_query::OuMembers::MOVE,
+                            false => delete_ou_query::OuMembers::REFUSE,
+                        }),
                     },
                     Msg::DeleteOuResponse,
                     "Error trying to delete OU",
@@ -80,8 +137,16 @@ impl CommonComponent<DeleteOu> for DeleteOu {
             }
             Msg::DeleteOuResponse(response) => {
                 match response {
-                    Ok(_) => {
-                        let msg = format!("Successfully deleted OU: {}", ctx.props().ou);
+                    Ok(data) => {
+                        let o = data.delete_ou;
+                        let lines = outcome_lines([
+                            ("Moved", &o.moved),
+                            ("Removed", &o.removed),
+                            ("Retired", &o.retired),
+                            ("Policies", &o.policies),
+                            ("Warnings", &o.warnings),
+                        ]);
+                        let msg = format!("Deleted OU {}. {}", ctx.props().ou, lines.join(". "));
                         ctx.props().on_ou_deleted.emit(ctx.props().ou.clone());
                         ctx.link().send_message(Msg::ShowStatus(msg, true));
                     }
@@ -119,6 +184,8 @@ impl Component for DeleteOu {
             common: CommonComponentParts::<Self>::create(),
             modal: ModalHandle::new(),
             status_message: None,
+            looked: Vec::new(),
+            has_members: false,
         }
     }
 
@@ -195,8 +262,12 @@ impl DeleteOu {
                   <span>
                     {"Are you sure you want to delete Organizational Unit "}
                     <b>{&ctx.props().ou}</b>{"?"}<br />
-                    {format!("All items in this OU will be reassigned to '{}'. This cannot be undone.", reassign_text)}
+                    { match self.has_members {
+                        true => format!("Its members will be moved to '{reassign_text}' first. This cannot be undone."),
+                        false => "It holds no users or groups. This cannot be undone.".to_owned(),
+                    } }
                   </span>
+                  {lines_html(&self.looked)}
                 </div>
                 <div class="modal-footer">
                   <button
@@ -212,7 +283,7 @@ impl DeleteOu {
                     class="btn btn-danger"
                     disabled={self.common.is_task_running()}>
                     <i class="bi-check-circle me-2"></i>
-                    {"Yes, I'm sure"}
+                    {if self.has_members { "Move them and delete" } else { "Yes, I'm sure" }}
                   </button>
                 </div>
               </div>

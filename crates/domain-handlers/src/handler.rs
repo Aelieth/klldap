@@ -21,7 +21,7 @@ pub use lockout_backend_handler::{LockoutBackendHandler, SignInState};
 pub use log_backend_handler::LogBackendHandler;
 pub use login_handler::LoginHandler;
 pub use mfa_backend_handler::MfaBackendHandler;
-pub use policy_backend_handler::PolicyBackendHandler;
+pub use policy_backend_handler::{DeleteOutcome, PolicyBackendHandler};
 pub use posix_backend_handler::PosixBackendHandler;
 pub use read_schema_backend_handler::ReadSchemaBackendHandler;
 pub use schema_backend_handler::SchemaBackendHandler;

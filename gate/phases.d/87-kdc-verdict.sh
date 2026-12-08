@@ -242,7 +242,7 @@ else
     p_bad "boot order failed: $(tr '\n' ' ' <"$D/boot.err")"
 fi
 
-for user in "$AS" "$HOLD" "$OLD" "$GONE" "$S4U_OK" "$S4U_LIST" "$S4U_OFF"; do
+for user in "$AS" "$HOLD" "$GONE" "$S4U_OK" "$S4U_LIST" "$S4U_OFF"; do
     # shellcheck disable=SC2016
     graphql 'mutation($u: CreateUserInput!) { createUser(user: $u) { id } }' \
         '{"u": {"id": "'"$user"'", "email": "'"$user"'@gate.test",
@@ -430,62 +430,6 @@ else
     p_bad "$HOLD service ticket did not say revoked (see kvno-hold.log)"
 fi
 
-# A ticket older than the password: its renewal and a new service ticket are refused with 20, each with one
-# access_denied row naming the cause and the client's address; a new kinit with the new password is served.
-if kdc_kinit_renew "$OLD@$REALM" "$PASS" /tmp/k1old >"$D/kinit-old.log" 2>&1; then
-    p_ok "$OLD has a renewable ticket"
-else
-    p_bad "$OLD kinit failed (see kinit-old.log)"
-fi
-sleep 2
-graphql '{ logs(limit: 1) { id } }' >"$D/mark-old.json" 2>&1 || p_bad "could not read the newest log row before $OLD's change"
-old_mark="$(json_get logs.0.id <"$D/mark-old.json" 2>/dev/null)"
-# shellcheck disable=SC2016
-graphql 'mutation($id: String!, $pw: String!) { setUserPassword(userId: $id, password: $pw) { ok } }' \
-    '{"id": "'"$OLD"'", "pw": "'"$PASS2"'"}' >"$D/setpw-old-change.json" 2>&1 \
-    || p_bad "setUserPassword $OLD (the change) failed"
-sleep 1
-if gexec_in "$KDC_C" sh -c 'KRB5CCNAME=/tmp/k1old kinit -R' >"$D/renew-old.log" 2>&1; then
-    p_bad "$OLD renewed a ticket older than the password"
-elif grep -q 'TGT has been revoked' "$D/renew-old.log"; then
-    p_ok "$OLD renewal of a ticket older than the password: TGT has been revoked (20)"
-else
-    p_bad "$OLD renewal did not say 'TGT has been revoked' (see renew-old.log)"
-fi
-# shellcheck disable=SC2016
-if gexec_in "$KDC_C" sh -c 'KRB5CCNAME=/tmp/k1old kvno --no-store "$0"' "$SVC@$REALM" \
-    >"$D/kvno-old.log" 2>&1; then
-    p_bad "$OLD got a service ticket with a ticket older than the password"
-elif grep -q 'TGT has been revoked' "$D/kvno-old.log"; then
-    p_ok "$OLD service ticket with a ticket older than the password: TGT has been revoked (20)"
-else
-    p_bad "$OLD service ticket did not say 'TGT has been revoked' (see kvno-old.log)"
-fi
-sleep 2
-# shellcheck disable=SC2016
-graphql 'query($id: ID!) { logs(filter: {kinds: [ACCESS_DENIED]}, afterId: $id, limit: 100) { actor target protocol peer detail } }' \
-    '{"id": "'"${old_mark:-0}"'"}' >"$D/rows-old.json" 2>&1 || p_bad "could not read the access_denied rows after $OLD's change"
-# One row per refusal while fewer than 8 from this address and protocol fill the flood window (docs/logging.md:22).
-if NAME="$OLD" python3 - "$D/rows-old.json" <<'PY'
-import json, os, sys
-rows = json.load(open(sys.argv[1], encoding="utf-8")).get("logs") or []
-name = os.environ["NAME"]
-mine = [r for r in rows if name in (r.get("actor"), r.get("target"))]
-hits = [r for r in mine if r.get("detail") == "the ticket was issued before the password last changed"
-        and r.get("peer") in ("127.0.0.1", "::ffff:127.0.0.1") and r.get("protocol") == "KERBEROS"]
-sys.exit(0 if len(hits) == 2 and len(mine) == 2 else 1)
-PY
-then
-    p_ok "$OLD: two access_denied rows, 'the ticket was issued before the password last changed', from 127.0.0.1"
-else
-    p_bad "$OLD: not exactly two such access_denied rows (see rows-old.json)"
-fi
-if kdc_kinit "$OLD@$REALM" "$PASS2" /tmp/k1old-new >"$D/kinit-old-new.log" 2>&1; then
-    p_ok "$OLD: a new kinit with the new password is served"
-else
-    p_bad "$OLD: a new kinit with the new password failed (see kinit-old-new.log)"
-fi
-
 if kdc_kinit_renew "$GONE@$REALM" "$PASS" /tmp/k1gone >"$D/kinit-gone.log" 2>&1; then
     p_ok "$GONE has a renewable ticket"
 else
@@ -634,9 +578,71 @@ REL_KVOL="klldap-gate-kdcrel-kdc-$RUNID"
 EXTRA_CONTAINERS+=("$REL_C")
 EXTRA_VOLUMES+=("$REL_VOL" "$REL_KVOL")
 rel_stop() {
+    docker logs -t "$REL_C" >"$D/rel-docker.log" 2>&1 || true
     docker rm -fv "$REL_C" >/dev/null 2>&1 || true
     docker volume rm "$REL_VOL" "$REL_KVOL" >/dev/null 2>&1 || true
     restore_gate
+}
+rel_kinit_pw() {
+    # shellcheck disable=SC2016
+    gexec_in "$REL_C" sh -c 'printf "%s\n" "$1" | KRB5CCNAME="$2" kinit "$0"' \
+        "$1" "$2" "$3"
+}
+rel_kinit_renew() {
+    # shellcheck disable=SC2016
+    gexec_in "$REL_C" sh -c 'printf "%s\n" "$1" | KRB5CCNAME="$2" kinit -r 1h "$0"' \
+        "$1" "$2" "$3"
+}
+# tgs_refused <docker log -t> <since, UTC> <client>: the refused TGS_REQ after <since>, one INFO
+# kdc.issue line each (the DEBUG line repeats it).
+tgs_refused() {
+    python3 - "$1" "$2" "$3" <<'PY'
+import re, sys
+path, since, client = sys.argv[1], sys.argv[2], sys.argv[3]
+stamp = re.compile(r"^(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)(?:\.(\d{1,9}))?Z\s")
+def key(m):
+    return (m.group(1), (m.group(2) or "").ljust(9, "0"))
+start = stamp.match(since + " ")
+if start is None:
+    sys.exit("bad since: " + since)
+count = 0
+for line in open(path, encoding="utf-8", errors="replace"):
+    m = stamp.match(line)
+    if not m or key(m) < key(start) or not re.search(r"\sINFO\s", line):
+        continue
+    if all(s in line for s in ('event: "kdc.issue"', 'kind: "TGS_REQ"', 'outcome: "krb-error"',
+                               f'client: "{client}"')):
+        count += 1
+print(count)
+PY
+}
+# old_mark <out>: the newest log row before a step.
+old_mark() {
+    graphql '{ logs(limit: 1) { id } }' >"$1" 2>&1 || p_bad "could not read the newest log row ($1)"
+}
+# old_rows <mark> <out> <count> <what>: exactly <count> access_denied rows of $OLD after the mark, each
+# naming the cause and 127.0.0.1. One row per refusal while fewer than 8 from this address and protocol
+# fill the flood window (docs/logging.md:22).
+old_rows() {
+    local mark
+    mark="$(json_get logs.0.id <"$1" 2>/dev/null)"
+    # shellcheck disable=SC2016
+    graphql 'query($id: ID!) { logs(filter: {kinds: [ACCESS_DENIED]}, afterId: $id, limit: 100) { actor target protocol peer detail } }' \
+        '{"id": "'"${mark:-0}"'"}' >"$2" 2>&1 || p_bad "could not read the access_denied rows after $4"
+    if NAME="$OLD" WANT="$3" python3 - "$2" <<'PY'
+import json, os, sys
+rows = json.load(open(sys.argv[1], encoding="utf-8")).get("logs") or []
+name, want = os.environ["NAME"], int(os.environ["WANT"])
+mine = [r for r in rows if name in (r.get("actor"), r.get("target"))]
+hits = [r for r in mine if r.get("detail") == "the ticket was issued before the password last changed"
+        and r.get("peer") in ("127.0.0.1", "::ffff:127.0.0.1") and r.get("protocol") == "KERBEROS"]
+sys.exit(0 if len(hits) == want and len(mine) == want else 1)
+PY
+    then
+        p_ok "$OLD, $4: exactly $3 access_denied row(s), 'the ticket was issued before the password last changed', from 127.0.0.1"
+    else
+        p_bad "$OLD, $4: not exactly $3 such access_denied row(s) (see $(basename "$2"))"
+    fi
 }
 if ! docker volume create "$REL_VOL" >/dev/null || ! docker volume create "$REL_KVOL" >/dev/null; then
     p_bad "could not create the release-image volumes"
@@ -689,5 +695,90 @@ elif ! gexec_in "$REL_C" sh -c 'test ! -e /data/k1-notices'; then
     p_bad "release image: the admin keytab kinit works, but /data/k1-notices was written"
 else
     p_ok "release image: the admin keytab kinit works and no notice file is written"
+fi
+# A ticket older than the password, asked of the release image: the test build's admission has no
+# password check. Its renewal and a new service ticket are refused with 20, one access_denied row per
+# refused TGS_REQ in the server's log (MIT's kvno asks again, get_creds.c try_fallback); a new kinit is served.
+TOKEN="$(gate_login)" || TOKEN=""
+if [ -z "$TOKEN" ]; then
+    p_bad "release image: admin login failed"
+    rel_stop
+    return 0
+fi
+# shellcheck disable=SC2016
+graphql 'mutation($u: CreateUserInput!) { createUser(user: $u) { id } }' \
+    '{"u": {"id": "'"$OLD"'", "email": "'"$OLD"'@gate.test",
+            "attributes": [{"name": "kerberossync", "value": ["1"]}]}}' \
+    >"$D/rel-create-$OLD.json" 2>&1 || p_bad "release image: createUser $OLD failed"
+# shellcheck disable=SC2016
+graphql 'mutation($id: String!, $pw: String!) { setUserPassword(userId: $id, password: $pw) { ok } }' \
+    '{"id": "'"$OLD"'", "pw": "'"$PASS"'"}' >"$D/rel-setpw-$OLD.json" 2>&1 \
+    || p_bad "release image: setUserPassword $OLD failed"
+rel_ready=""
+for _ in $(seq 1 15); do
+    if gexec_in "$REL_C" kadmin -k -t /data/kadm5.keytab -p "$ADMIN" -q "getprinc $OLD" \
+        >"$D/rel-get-old.txt" 2>/dev/null \
+        && grep -q "^Principal: $OLD@$REALM" "$D/rel-get-old.txt"; then
+        rel_ready=1
+        break
+    fi
+    sleep 1
+done
+if [ -n "$rel_ready" ]; then
+    p_ok "release image: $OLD has a principal"
+else
+    p_bad "release image: $OLD has no principal (see rel-get-old.txt)"
+fi
+if gexec_in "$REL_C" kadmin -k -t /data/kadm5.keytab -p "$ADMIN" -q "addprinc -randkey $SVC" \
+    >"$D/rel-add-svc.txt" 2>&1 && ! grep -q " while " "$D/rel-add-svc.txt"; then
+    p_ok "release image: service principal $SVC exists"
+else
+    p_bad "release image: could not create $SVC (see rel-add-svc.txt)"
+fi
+if rel_kinit_renew "$OLD@$REALM" "$PASS" /tmp/k1old >"$D/kinit-old.log" 2>&1; then
+    p_ok "$OLD has a renewable ticket"
+else
+    p_bad "$OLD kinit failed (see kinit-old.log)"
+fi
+sleep 2
+# shellcheck disable=SC2016
+graphql 'mutation($id: String!, $pw: String!) { setUserPassword(userId: $id, password: $pw) { ok } }' \
+    '{"id": "'"$OLD"'", "pw": "'"$PASS2"'"}' >"$D/setpw-old-change.json" 2>&1 \
+    || p_bad "setUserPassword $OLD (the change) failed"
+sleep 1
+old_mark "$D/mark-old-renew.json"
+if gexec_in "$REL_C" sh -c 'KRB5CCNAME=/tmp/k1old kinit -R' >"$D/renew-old.log" 2>&1; then
+    p_bad "$OLD renewed a ticket older than the password"
+elif grep -q 'TGT has been revoked' "$D/renew-old.log"; then
+    p_ok "$OLD renewal of a ticket older than the password: TGT has been revoked (20)"
+else
+    p_bad "$OLD renewal did not say 'TGT has been revoked' (see renew-old.log)"
+fi
+sleep 2
+old_rows "$D/mark-old-renew.json" "$D/rows-old-renew.json" 1 "the renewal"
+old_mark "$D/mark-old-kvno.json"
+kvno_since="$(date -u +%Y-%m-%dT%H:%M:%S.%NZ)"
+# shellcheck disable=SC2016
+if gexec_in "$REL_C" sh -c 'KRB5CCNAME=/tmp/k1old kvno --no-store "$0"' "$SVC@$REALM" \
+    >"$D/kvno-old.log" 2>&1; then
+    p_bad "$OLD got a service ticket with a ticket older than the password"
+elif grep -q 'TGT has been revoked' "$D/kvno-old.log"; then
+    p_ok "$OLD service ticket with a ticket older than the password: TGT has been revoked (20)"
+else
+    p_bad "$OLD service ticket did not say 'TGT has been revoked' (see kvno-old.log)"
+fi
+sleep 2
+docker logs -t "$REL_C" >"$D/rel-kvno.log" 2>&1 || true
+kvno_asks="$(tgs_refused "$D/rel-kvno.log" "$kvno_since" "$OLD@$REALM" 2>"$D/rel-kvno-count.err")" || kvno_asks=0
+if [ "${kvno_asks:-0}" -gt 0 ]; then
+    old_rows "$D/mark-old-kvno.json" "$D/rows-old-kvno.json" "$kvno_asks" \
+        "the service ticket ($kvno_asks refused TGS_REQ in the server log)"
+else
+    p_bad "$OLD: the release server's log shows no refused TGS_REQ for the service ticket (see rel-kvno.log)"
+fi
+if rel_kinit_pw "$OLD@$REALM" "$PASS2" /tmp/k1old-new >"$D/kinit-old-new.log" 2>&1; then
+    p_ok "$OLD: a new kinit with the new password is served"
+else
+    p_bad "$OLD: a new kinit with the new password failed (see kinit-old-new.log)"
 fi
 rel_stop

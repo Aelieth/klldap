@@ -245,7 +245,7 @@ s54_c_check() {
 }
 
 s54_c_start() {
-    if t docker exec "$S54_CLIENT" sssd -D -d 6 >"$S54_F.start" 2>&1; then
+    if t docker exec "$S54_CLIENT" sssd -D -d 6 --logger=files >"$S54_F.start" 2>&1; then
         for _ in $(seq 1 30); do
             if t docker exec "$S54_CLIENT" getent passwd s54bob >"$S54_F.first" 2>&1; then
                 t docker exec "$S54_CLIENT" sssctl domain-status klldap -o >"$S54_F.online" 2>&1
@@ -301,7 +301,7 @@ s54_c_auth() {
         # sssctl goes on to PAM when its InfoPipe lookup fails; the PAM answer's cause is in SSSD's own logs.
         t docker exec "$S54_CLIENT" sh -c 'rpm -q sssd-common; for p in /proc/[0-9]*; do
                 c="$(cat "$p/comm" 2>/dev/null)"; case "$c" in sssd*|*_child) echo "$(stat -c %U "$p") $c" ;; esac
-            done; ls -l /var/log/sssd; tail -n 80 /var/log/sssd/sssd_pam.log; tail -n 150 /var/log/sssd/sssd_klldap.log' \
+            done; ls -l /var/log/sssd; for f in /var/log/sssd/*.log; do echo "== $f"; tail -n 120 "$f"; done' \
             >"$S54_F.sssd" 2>&1
     fi
 }

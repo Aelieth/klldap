@@ -44,7 +44,8 @@ s54_gql() {
 
 s54_user() {
     s54_gql 'mutation($u: CreateUserInput!) { createUser(user: $u) { id } }' \
-        '{"u": {"id": "'"$1"'", "email": "'"$1"'@gate.test"}}' >/dev/null || return 1
+        '{"u": {"id": "'"$1"'", "email": "'"$1"'@gate.test",
+            "attributes": [{"name": "kerberossync", "value": ["1"]}]}}' >/dev/null || return 1
     S54_USERS_MADE+=("$1")
     if [ -n "${2:-}" ]; then
         s54_gql 'mutation($u: UpdateUserInput!) { updateUser(user: $u) { ok } }' \

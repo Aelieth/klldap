@@ -12,7 +12,7 @@ use crate::search::{
 use ldap3_proto::proto::{LdapOp, LdapSearchRequest, LdapSearchScope};
 use ldap3_proto::{LdapFilter, LdapPartialAttribute, LdapResultCode, LdapSearchResultEntry};
 use lldap_access_control::UserAndGroupListerBackendHandler;
-use lldap_domain::types::{Group, UserAndGroups};
+use lldap_domain::types::{Group, GroupRef, UserAndGroups};
 use lldap_domain_handlers::handler::{
     GroupListerBackendHandler, GroupRequestFilter, ReadSchemaBackendHandler,
     UserListerBackendHandler, UserRequestFilter,
@@ -375,6 +375,76 @@ where
             Ok(vec![make_search_success()])
         }
     }
+}
+
+pub async fn do_asq_search<Backend>(
+    backend: &Backend,
+    ldap_info: &LdapInfo,
+    request: &LdapSearchRequest,
+    allowed_ous: &[String],
+) -> LdapResult<Vec<LdapOp>>
+where
+    Backend: UserAndGroupListerBackendHandler + ReadSchemaBackendHandler,
+{
+    let dn_parts = parse_distinguished_name(&request.base).map_err(|_| no_such_object())?;
+    let scope = get_search_scope(&ldap_info.base_dn, &dn_parts, &request.scope, allowed_ous);
+    if scope != crate::search::scope::SearchScope::LeafGroup {
+        return Err(no_such_object());
+    }
+    let group_name = crate::dn::get_group_id_from_distinguished_name(
+        &request.base,
+        &ldap_info.base_dn,
+        &ldap_info.base_dn_str,
+    )
+    .map_err(|_| no_such_object())?;
+    let schema = read_schema(backend).await?;
+    let probe = LdapFilter::Equality("cn".to_string(), group_name.to_string());
+    let groups = get_groups_list(ldap_info, &probe, &request.base, backend, &schema).await?;
+    let group = groups
+        .into_iter()
+        .find(|g| {
+            crate::attributes::group_dn(&GroupRef::from(g), &ldap_info.base_dn_str)
+                .eq_ignore_ascii_case(&request.base)
+        })
+        .ok_or_else(no_such_object)?;
+
+    let user_filter = convert_user_filter(ldap_info, &request.filter, &schema)?;
+    if user_filter == UserRequestFilter::False {
+        return Ok(vec![make_search_success()]);
+    }
+    let member_filter = UserRequestFilter::MemberOfId(group.id);
+    let combined = if user_filter == UserRequestFilter::True {
+        member_filter
+    } else {
+        UserRequestFilter::And(vec![member_filter, user_filter])
+    };
+    let users = backend
+        .list_users(Some(combined), true)
+        .await
+        .map_err(|e| {
+            warn_limited!("A search was answered with an error of the server's own: {e}");
+            LdapError {
+                code: LdapResultCode::Other,
+                message: format!(r#"Error while searching user "{}": {e:#}"#, request.base),
+            }
+        })?;
+
+    let attrs: std::borrow::Cow<'_, [String]> = if !request.attrs.is_empty()
+        && !request
+            .attrs
+            .iter()
+            .any(|a| a == "*" || a.eq_ignore_ascii_case("objectClass"))
+    {
+        let mut owned = request.attrs.clone();
+        owned.push("objectClass".to_owned());
+        std::borrow::Cow::Owned(owned)
+    } else {
+        std::borrow::Cow::Borrowed(&request.attrs)
+    };
+    let mut results: Vec<LdapOp> =
+        convert_users_to_ldap_op(users, &attrs, ldap_info, &schema).collect();
+    results.push(make_search_success());
+    Ok(results)
 }
 
 #[cfg(test)]
@@ -1139,6 +1209,54 @@ mod tests {
                 .filter(|l| l.level == tracing::Level::WARN)
                 .count();
             assert_eq!(warns, want);
+        }
+    }
+
+    #[tokio::test]
+    async fn test_asq_search_and_paging() {
+        use LdapResultCode::*;
+        use LdapSearchScope::{Base as B, Subtree as S};
+        use ldap3_proto::{control::LdapControl as C, proto::LdapMsg};
+        let mut m = MockTestBackendHandler::new();
+        setup_default_ldap_mock(&mut m);
+        m.expect_list_groups()
+            .returning(|_| Ok(vec![group_in("t", "groups")]));
+        m.expect_list_users()
+            .returning(|_, _| Ok(["test", "u1", "u2"].map(|u| user_in(u, "people")).into()));
+        let mut h = setup_bound_admin_handler(m).await;
+        let t = "cn=t,ou=groups,dc=example,dc=com";
+        let mb: &[u8] = b"\x30\x08\x04\x06member";
+        let (sx, un) = (&Success, &UnavailableCriticalExtension);
+        let mut ck = vec![];
+        for (p, sc, v, c, pg, wn, wc) in [
+            (t, B, mb, true, true, 2, sx),
+            (t, B, b"", false, true, 1, sx),
+            (t, B, b"\x30\x0e\x04\x0cuniqueMember", true, false, 3, sx),
+            (t, S, mb, true, false, 0, un),
+            (t, B, b"\x30\x0b\x04\x09memberUid", true, false, 0, un),
+            (t, B, b"\x30\x0a\x04\x08memberOf", false, false, 1, sx),
+            (t, B, b"\x30\x01", true, false, 0, &ProtocolError),
+            ("", B, mb, true, false, 0, &NoSuchObject),
+        ] {
+            let mut s = request(p, sc, present_filter());
+            s.attrs = vec!["uid".into()];
+            let asq = C::Unknown {
+                oid: crate::registry::OID_ASQ.into(),
+                criticality: c,
+                value: Some(v.to_vec()),
+            };
+            let mut ctrl: Vec<C> = (!v.is_empty()).then_some(asq).into_iter().collect();
+            let cookie = std::mem::take(&mut ck);
+            ctrl.extend(pg.then_some(C::SimplePagedResults { size: 2, cookie }));
+            let op = LdapOp::SearchRequest(s);
+            let msg = LdapMsg { msgid: 1, op, ctrl };
+            let mut r = h.handle_message(msg, &[]).await.0;
+            let dn = r.pop().unwrap();
+            if let Some(C::SimplePagedResults { cookie, .. }) = dn.ctrl.first() {
+                ck = cookie.clone();
+            }
+            let ok = matches!(&dn.op, LdapOp::SearchResultDone(d) if (r.len(), &d.code, dn.ctrl.contains(&crate::search::asq::asq_response_control())) == (wn, wc, wc == sx && (c || pg)) && (!(wc == sx && (c || pg)) || matches!(r.first().map(|m| &m.op), Some(LdapOp::SearchResultEntry(e)) if e.attributes.iter().any(|a| a.atype == "objectClass"))));
+            assert!(ok, "{p}");
         }
     }
 }

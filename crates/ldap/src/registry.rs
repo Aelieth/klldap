@@ -6,6 +6,7 @@ pub const OID_START_TLS: &str = "1.3.6.1.4.1.1466.20037";
 pub const OID_NOTICE_OF_DISCONNECTION: &str = "1.3.6.1.4.1.1466.20036";
 pub const OID_PAGED_RESULTS: &str = "1.2.840.113556.1.4.319";
 pub const OID_MANAGE_DSA_IT: &str = "2.16.840.1.113730.3.4.2";
+pub const OID_ASQ: &str = "1.2.840.113556.1.4.1504";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Extension {
@@ -18,6 +19,7 @@ pub enum Extension {
 pub enum Control {
     PagedResults,
     ManageDsaIt,
+    Asq,
 }
 
 const EXTENSIONS: &[(&str, Extension)] = &[
@@ -29,6 +31,7 @@ const EXTENSIONS: &[(&str, Extension)] = &[
 const CONTROLS: &[(&str, Control)] = &[
     (OID_PAGED_RESULTS, Control::PagedResults),
     (OID_MANAGE_DSA_IT, Control::ManageDsaIt),
+    (OID_ASQ, Control::Asq),
 ];
 
 pub const SASL_MECHANISMS: &[&str] = &[];
@@ -65,6 +68,13 @@ pub fn controls() -> impl Iterator<Item = &'static str> {
     CONTROLS.iter().map(|(oid, _)| *oid)
 }
 
+fn served_on(control: Control, op: &LdapOp) -> bool {
+    match control {
+        Control::Asq => matches!(op, LdapOp::SearchRequest(_)),
+        Control::PagedResults | Control::ManageDsaIt => true,
+    }
+}
+
 /// The first control marked critical that the server does not serve. An Unbind's criticality is
 /// ignored (RFC 4511 4.1.11).
 pub fn refused_control<'c>(op: &LdapOp, critical: &'c [String]) -> Option<&'c str> {
@@ -74,7 +84,7 @@ pub fn refused_control<'c>(op: &LdapOp, critical: &'c [String]) -> Option<&'c st
     critical
         .iter()
         .map(String::as_str)
-        .find(|oid| control(oid).is_none())
+        .find(|oid| !control(oid).is_some_and(|c| served_on(c, op)))
 }
 
 pub enum Refusal<'a> {

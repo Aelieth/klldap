@@ -10,6 +10,7 @@ use crate::{
     password::{self, do_password_modification},
     registry::{self, Extension, Refusal},
     search::{
+        asq::{AsqDecision, asq_response_control, parse_asq},
         is_root_dse_request, is_subschema_entry_request, make_ldap_subschema_entry,
         make_search_error, make_search_request, make_search_success, root_dse_response,
     },
@@ -46,6 +47,7 @@ struct PagedSearch {
     final_code: LdapResultCode,
     final_message: String,
     owner: Option<(UserId, bool)>,
+    asq: bool,
 }
 
 pub(crate) fn make_add_response(code: LdapResultCode, message: String) -> LdapOp {
@@ -198,15 +200,16 @@ impl<Backend: BackendHandler + LoginHandler + OpaqueHandler> LdapHandler<Backend
     }
 
     pub async fn do_search_or_dse(&self, request: &LdapSearchRequest) -> LdapResult<Vec<LdapOp>> {
-        let (ops, _) = self.do_search_or_dse_with_owner(request).await?;
+        let (ops, _) = self.do_search_or_dse_with_owner(request, false).await?;
         Ok(ops)
     }
 
     async fn do_search_or_dse_with_owner(
         &self,
         request: &LdapSearchRequest,
+        asq: bool,
     ) -> LdapResult<(Vec<LdapOp>, Option<(UserId, bool)>)> {
-        if is_root_dse_request(request) {
+        if !asq && is_root_dse_request(request) {
             debug!("rootDSE request");
             return Ok((
                 vec![
@@ -215,7 +218,7 @@ impl<Backend: BackendHandler + LoginHandler + OpaqueHandler> LdapHandler<Backend
                 ],
                 None,
             ));
-        } else if is_subschema_entry_request(request) {
+        } else if !asq && is_subschema_entry_request(request) {
             debug!("Schema request");
             let rights = self.bound_rights().await?;
             let read_all = rights.can_read_all();
@@ -232,20 +235,21 @@ impl<Backend: BackendHandler + LoginHandler + OpaqueHandler> LdapHandler<Backend
         }
         let rights = self.bound_rights().await?;
         let owner = (rights.user.clone(), rights.can_read_all());
-        let ops = self.do_search_with_rights(&rights, request).await?;
+        let ops = self.do_search_with_rights(&rights, request, asq).await?;
         Ok((ops, Some(owner)))
     }
 
     #[instrument(skip_all, level = "debug")]
     async fn do_search(&self, request: &LdapSearchRequest) -> LdapResult<Vec<LdapOp>> {
         let user_info = self.bound_rights().await?;
-        self.do_search_with_rights(&user_info, request).await
+        self.do_search_with_rights(&user_info, request, false).await
     }
 
     async fn do_search_with_rights(
         &self,
         user_info: &ValidationResults,
         request: &LdapSearchRequest,
+        asq: bool,
     ) -> LdapResult<Vec<LdapOp>> {
         let backend_handler = self
             .backend_handler
@@ -258,8 +262,13 @@ impl<Backend: BackendHandler + LoginHandler + OpaqueHandler> LdapHandler<Backend
             .await
             .unwrap_or_else(|_| vec!["people".to_string(), "groups".to_string()]);
 
-        debug!(?request.base, ?request.scope, "Handler calling do_search");
-        crate::search::do_search(&backend_handler, self.ldap_info, request, &allowed_ous).await
+        debug!(?request.base, ?request.scope, asq, "Handler calling search");
+        if asq {
+            crate::search::do_asq_search(&backend_handler, self.ldap_info, request, &allowed_ous)
+                .await
+        } else {
+            crate::search::do_search(&backend_handler, self.ldap_info, request, &allowed_ous).await
+        }
     }
 
     #[instrument(skip_all, level = "debug", fields(dn = %request.dn))]
@@ -581,7 +590,7 @@ impl<Backend: BackendHandler + LoginHandler + OpaqueHandler> LdapHandler<Backend
     async fn handle_search(
         &mut self,
         request: &LdapSearchRequest,
-        paged: Option<(i64, &[u8])>,
+        controls: &[LdapControl],
     ) -> (Vec<LdapOp>, Vec<LdapControl>) {
         if request.sizelimit < 0 {
             return (
@@ -592,12 +601,25 @@ impl<Backend: BackendHandler + LoginHandler + OpaqueHandler> LdapHandler<Backend
                 vec![],
             );
         }
-        let Some((size, cookie)) = paged else {
-            return match self.do_search_or_dse(request).await {
-                Ok(raw_ops) => {
+        let asq = match parse_asq(controls, &request.scope) {
+            Ok(AsqDecision::Serve) => true,
+            Ok(AsqDecision::None) => false,
+            Err(e) => return (vec![make_search_error(e.code, e.message)], vec![]),
+        };
+        let Some((size, cookie)) = paged_control(controls) else {
+            return match self.do_search_or_dse_with_owner(request, asq).await {
+                Ok((raw_ops, _)) => {
                     let (mut ops, code, message) = apply_size_limit(raw_ops, request.sizelimit);
+                    let ctrl = if matches!(
+                        code,
+                        LdapResultCode::Success | LdapResultCode::SizeLimitExceeded
+                    ) {
+                        done_controls(None, asq)
+                    } else {
+                        vec![]
+                    };
                     ops.push(make_search_error(code, message));
-                    (ops, vec![])
+                    (ops, ctrl)
                 }
                 Err(e) => (vec![make_search_error(e.code, e.message)], vec![]),
             };
@@ -624,7 +646,7 @@ impl<Backend: BackendHandler + LoginHandler + OpaqueHandler> LdapHandler<Backend
             if size == 0 {
                 return (
                     vec![make_search_success()],
-                    vec![paged_done_control(0, vec![])],
+                    done_controls(Some(paged_done_control(0, vec![])), state.asq),
                 );
             }
             if let Some((ref user, can_read_all)) = state.owner {
@@ -647,28 +669,35 @@ impl<Backend: BackendHandler + LoginHandler + OpaqueHandler> LdapHandler<Backend
                 .unwrap_or(usize::MAX)
                 .min(state.remaining.len());
             let mut ops: Vec<LdapOp> = state.remaining.drain(..take).collect();
+            let state_asq = state.asq;
             if state.remaining.is_empty() {
                 ops.push(make_search_error(state.final_code, state.final_message));
-                return (ops, vec![paged_done_control(0, vec![])]);
+                return (
+                    ops,
+                    done_controls(Some(paged_done_control(0, vec![])), state_asq),
+                );
             }
             let total = state.total;
             let next = self.next_cookie();
             self.paged.insert(next.clone(), state);
             ops.push(make_search_success());
-            return (ops, vec![paged_done_control(total, next)]);
+            return (
+                ops,
+                done_controls(Some(paged_done_control(total, next)), state_asq),
+            );
         }
         if size == 0 {
-            if !is_root_dse_request(request)
+            if (!is_root_dse_request(request) || asq)
                 && let Err(e) = self.bound_rights().await
             {
                 return (vec![make_search_error(e.code, e.message)], vec![]);
             }
             return (
                 vec![make_search_success()],
-                vec![paged_done_control(0, vec![])],
+                done_controls(Some(paged_done_control(0, vec![])), asq),
             );
         }
-        let (raw_ops, owner) = match self.do_search_or_dse_with_owner(request).await {
+        let (raw_ops, owner) = match self.do_search_or_dse_with_owner(request, asq).await {
             Ok(res) => res,
             Err(e) => return (vec![make_search_error(e.code, e.message)], vec![]),
         };
@@ -684,7 +713,10 @@ impl<Backend: BackendHandler + LoginHandler + OpaqueHandler> LdapHandler<Backend
         if entries.len() <= page_size {
             let mut ops = entries;
             ops.push(make_search_error(final_code, final_message));
-            return (ops, vec![paged_done_control(total, vec![])]);
+            return (
+                ops,
+                done_controls(Some(paged_done_control(total, vec![])), asq),
+            );
         }
         if self.paged.len() >= MAX_PAGED_SEARCHES {
             return (
@@ -716,10 +748,14 @@ impl<Backend: BackendHandler + LoginHandler + OpaqueHandler> LdapHandler<Backend
                 final_code,
                 final_message,
                 owner,
+                asq,
             },
         );
         ops.push(make_search_success());
-        (ops, vec![paged_done_control(total, next)])
+        (
+            ops,
+            done_controls(Some(paged_done_control(total, next)), asq),
+        )
     }
 
     /// `otherwise`: the answer when no check refuses the request; with none, it is served.
@@ -803,9 +839,7 @@ impl<Backend: BackendHandler + LoginHandler + OpaqueHandler> LdapHandler<Backend
                 (self.answer_and_wipe(&mut ldap_op).await, vec![])
             }
             LdapOp::BindRequest(_) => (self.bind_and_wipe(&mut ldap_op).await, vec![]),
-            LdapOp::SearchRequest(request) => {
-                self.handle_search(&request, paged_control(controls)).await
-            }
+            LdapOp::SearchRequest(request) => self.handle_search(&request, controls).await,
             LdapOp::UnbindRequest => {
                 debug!(
                     "Unbind request for {}",
@@ -848,6 +882,17 @@ fn paged_control(controls: &[LdapControl]) -> Option<(i64, &[u8])> {
 
 fn paged_done_control(size: i64, cookie: Vec<u8>) -> LdapControl {
     LdapControl::SimplePagedResults { size, cookie }
+}
+
+fn done_controls(paged: Option<LdapControl>, asq: bool) -> Vec<LdapControl> {
+    let mut ctrl = Vec::new();
+    if let Some(p) = paged {
+        ctrl.push(p);
+    }
+    if asq {
+        ctrl.push(asq_response_control());
+    }
+    ctrl
 }
 
 fn apply_size_limit(ops: Vec<LdapOp>, sizelimit: i32) -> (Vec<LdapOp>, LdapResultCode, String) {
@@ -1480,7 +1525,10 @@ pub mod tests {
             ("whoami", whoami(), refused("extended")),
             ("abandon", LdapOp::AbandonRequest(1), vec![]),
         ];
+        let a = [registry::OID_ASQ.to_owned()];
         for (label, op, want) in rows {
+            let w = (label != "search").then_some(registry::OID_ASQ);
+            assert_eq!(registry::refused_control(&op, &a), w);
             let mut handler = setup_bound_admin_handler(MockTestBackendHandler::new()).await;
             let got = handler.handle_request(op, &critical()).await.expect(label);
             assert_eq!(
@@ -1489,6 +1537,14 @@ pub mod tests {
                 "{label}"
             );
         }
+        assert!(registry::refused_control(&LdapOp::UnbindRequest, &a).is_none());
+        let mdn = LdapOp::ModifyDNRequest(ldap3_proto::proto::LdapModifyDNRequest {
+            dn: dn(),
+            newrdn: "".into(),
+            deleteoldrdn: true,
+            new_superior: None,
+        });
+        assert_eq!(registry::refused_control(&mdn, &a), Some(registry::OID_ASQ));
     }
 
     // A control marked critical is served only when the registry holds it.
@@ -1539,6 +1595,7 @@ pub mod tests {
             dn: "uid=test,ou=people,dc=example,dc=com".to_owned(),
             cred: LdapBindCred::Simple("pass".to_owned()),
         });
+        assert!(registry::refused_control(&bind, &[registry::OID_ASQ.into()]).is_some());
         let answered = handler.handle_request(bind, &critical()).await.unwrap();
         let after = handler.handle_ldap_message(whoami()).await.unwrap();
         let message = "Unsupported critical control: 1.2.3.4".to_owned();

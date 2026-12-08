@@ -158,10 +158,11 @@ mod tests {
             "1.3.6.1.4.1.1466.20037",
         );
         let (paged, manage) = ("1.2.840.113556.1.4.319", "2.16.840.1.113730.3.4.2");
+        let asq = "1.2.840.113556.1.4.1504";
         let rows = [
             (false, "supportedExtension", Some(vec![modify, whoami])),
             (true, "supportedExtension", Some(vec![modify, whoami, tls])),
-            (false, "supportedControl", Some(vec![paged, manage])),
+            (false, "supportedControl", Some(vec![paged, manage, asq])),
             (false, "supportedLDAPVersion", Some(vec!["3"])),
             (false, "supportedSASLMechanisms", None),
         ];

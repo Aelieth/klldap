@@ -283,6 +283,13 @@ SSSD then asks for TLS before it binds and does not go on without it. The server
 `ldap_id_use_start_tls` on by default (sssd-ldap(5): "Default: true"), so set it explicitly
 either way. Keep `ldap_tls_reqcert = demand`, and set `ldap_tls_cacert` as described above.
 
+**Group member dereferencing (ASQ).** KLLDAP advertises the Attribute Scoped Query control
+(`1.2.840.113556.1.4.1504`). Under `ldap_schema = rfc2307bis` with group nesting enabled (SSSD's
+default), SSSD automatically resolves large group memberships in one paged ASQ search once a group
+has more uncached members than `ldap_deref_threshold` (default `10`). Set
+`ldap_deref_threshold = 0` in `[domain/klldap]` to disable dereferencing and fall back to
+per-member lookups, or adjust the number to change when SSSD switches to ASQ.
+
 **Notes for Production:**
 
 - Never use plain LDAP in production. Choose LDAPS or StartTLS as above, and turn on

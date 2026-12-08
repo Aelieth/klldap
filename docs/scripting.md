@@ -66,16 +66,22 @@ What the root DSE lists is what the server serves, and nothing else:
 - **No SASL.** A SASL bind, whatever its mechanism, is answered with error 7
   (*authMethodNotSupported*), and the root DSE lists no SASL mechanism. Bind with a name and a
   password.
-- **Two request controls:** paged results (`1.2.840.113556.1.4.319`, RFC 2696) and ManageDsaIT
-  (`2.16.840.1.113730.3.4.2`), which changes nothing here, as the directory holds no referrals.
-  Any other control marked critical is refused with error 12 (*unavailableCriticalExtension*);
-  one that is not marked critical is ignored. Paged searches serve pages from a snapshot captured
-  on the first page (later pages reflect entries as of that first page), re-check the bound
-  user's access rights on each continuation, and clear any active pages on Bind, StartTLS, Unbind
-  or disconnect. Each connection may hold at most 4 active paged searches (error 53,
-  *unwillingToPerform*, beyond 4) and at most 10,000 buffered entries across them (error 11,
-  *adminLimitExceeded*, beyond 10,000). Search requests also enforce `sizelimit`, returning error
-  4 (*sizeLimitExceeded*) when truncated (`Compare` is unaffected).
+- **Three request controls:** paged results (`1.2.840.113556.1.4.319`, RFC 2696), ManageDsaIT
+  (`2.16.840.1.113730.3.4.2`), which changes nothing here, as the directory holds no referrals,
+  and Attribute Scoped Query (ASQ, `1.2.840.113556.1.4.1504`). Any other control marked critical
+  is refused with error 12 (*unavailableCriticalExtension*); one that is not marked critical is
+  ignored. ASQ is served on base searches targeting a group's DN with source attribute `member` or
+  `uniqueMember`, returning the matching member entries (always including `objectClass`) under the
+  caller's normal access control and composing with paged results; an unsupported critical ASQ
+  shape or non-search op returns error 12 (non-critical unsupported shapes are ignored), malformed
+  ASQ values return error 2 (*protocolError*), and missing, non-group or invisible bases return
+  error 32 (*noSuchObject*). Paged searches serve pages from a snapshot captured on the first page
+  (later pages reflect entries as of that first page), re-check the bound user's access rights on
+  each continuation, and clear any active pages on Bind, StartTLS, Unbind or disconnect. Each
+  connection may hold at most 4 active paged searches (error 53, *unwillingToPerform*, beyond 4)
+  and at most 10,000 buffered entries across them (error 11, *adminLimitExceeded*, beyond 10,000).
+  Search requests also enforce `sizelimit`, returning error 4 (*sizeLimitExceeded*) when truncated
+  (`Compare` is unaffected).
 - **Three extended operations:** password modify, "Who am I" and, where it is on, StartTLS. Any
   other is answered with error 2.
 - **No rename.** A ModifyDN request is answered with error 53 (*unwillingToPerform*).

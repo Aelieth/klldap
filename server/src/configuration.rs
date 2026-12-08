@@ -386,6 +386,8 @@ pub struct Configuration {
     pub workers: usize,
     #[builder(default)]
     pub database_max_connections: Option<u32>,
+    #[builder(default = "5")]
+    pub shutdown_grace_seconds: u64,
     #[builder(default)]
     pub ignored_user_attributes: Vec<AttributeName>,
     #[builder(default)]
@@ -1184,6 +1186,9 @@ where
     config.database_connections()?;
     if config.workers == 0 {
         bail!("workers = 0 is refused: set 1 or more");
+    }
+    if config.shutdown_grace_seconds == 0 {
+        bail!("shutdown_grace_seconds = 0 is refused: set 1 or more");
     }
     if config.verbose {
         println!("Configuration: {:#?}", config);
@@ -2457,6 +2462,7 @@ mod tests {
         fn assert_defaults(config: &Configuration) {
             assert_eq!(config.ldap_port, 3890);
             assert_eq!(config.ldap_base_dn, "dc=example,dc=com");
+            assert_eq!(config.shutdown_grace_seconds, 5);
             assert_eq!(
                 config.keycloak_options.config_file,
                 std::path::PathBuf::from("keycloak_config.toml")
@@ -2470,6 +2476,11 @@ mod tests {
             jail.set_env("LLDAP_CONFIG_FILE", missing);
             let config = init(RunOpts::parse_from::<_, std::ffi::OsString>([])).unwrap();
             assert_defaults(&config);
+            jail.set_env("LLDAP_SHUTDOWN_GRACE_SECONDS", "12");
+            let c12 = init(RunOpts::parse_from::<_, std::ffi::OsString>([])).unwrap();
+            assert_eq!(c12.shutdown_grace_seconds, 12);
+            jail.set_env("LLDAP_SHUTDOWN_GRACE_SECONDS", "0");
+            assert!(init(RunOpts::parse_from::<_, std::ffi::OsString>([])).is_err());
             Ok(())
         });
         Jail::expect_with(|jail| {

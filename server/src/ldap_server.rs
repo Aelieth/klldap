@@ -13,6 +13,8 @@ use lldap_kerberos::boot::with_port_hint;
 use lldap_ldap::{LdapHandler, LdapInfo, OID_START_TLS, notice_of_disconnection, refused_control};
 use lldap_opaque_handler::OpaqueHandler;
 use std::net::IpAddr;
+use std::time::Duration;
+use tokio::sync::watch;
 use tokio_rustls::TlsAcceptor as RustlsTlsAcceptor;
 use tokio_util::bytes::BytesMut;
 use tokio_util::codec::{Decoder, FramedRead, FramedWrite};
@@ -39,8 +41,6 @@ where
     }
     debug!(?msg);
 
-    // Modify, add, delete and extended still matter to an admin at info; binds have their
-    // own log events, and searches (the 30-second keepalive pings) stay debug.
     let is_real_operation = matches!(
         msg.op,
         LdapOp::ModifyRequest(_)
@@ -49,62 +49,89 @@ where
             | LdapOp::ExtendedRequest(_)
     );
 
-    // #1513: the paged-results control answers only a request that carried one.
-    let paged = msg
-        .ctrl
-        .iter()
-        .any(|c| matches!(c, LdapControl::SimplePagedResults { .. }));
-    match session.handle_request(msg.op, critical).await {
-        None => return Ok(false),
-        Some(result) => {
-            if result.is_empty() {
-                debug!("No response");
-            }
-
-            if is_real_operation {
-                info_limited!("LDAP request session_id: {}", session.session_uuid());
-            } else {
-                debug!("LDAP request session_id: {}", session.session_uuid());
-            }
-
-            let results: i64 = result.len().try_into().unwrap();
-            for response in result.into_iter() {
-                debug!(?response);
-                let controls = if paged && matches!(response, LdapOp::SearchResultDone(_)) {
-                    vec![LdapControl::SimplePagedResults {
-                        size: results - 1,
-                        cookie: vec![],
-                    }]
-                } else {
-                    vec![]
-                };
-                resp.send(LdapMsg {
-                    msgid: msg.msgid,
-                    op: response,
-                    ctrl: controls,
-                })
-                .await
-                .context("while sending a response: {:#}")?
-            }
-
-            resp.flush()
-                .await
-                .context("while flushing responses: {:#}")?
-        }
+    let (messages, unbind) = session.handle_message(msg, critical).await;
+    if unbind {
+        return Ok(false);
     }
+    if messages.is_empty() {
+        debug!("No response");
+    }
+
+    if is_real_operation {
+        info_limited!("LDAP request session_id: {}", session.session_uuid());
+    } else {
+        debug!("LDAP request session_id: {}", session.session_uuid());
+    }
+
+    for response in messages {
+        debug!(?response);
+        resp.feed(response)
+            .await
+            .context("while queuing a response: {:#}")?;
+    }
+
+    resp.flush()
+        .await
+        .context("while flushing responses: {:#}")?;
     Ok(true)
 }
 
-/// The TLS facts every session of one listener shares (plan-084 F).
-#[derive(Clone)]
+#[derive(Clone, Default)]
 struct Transport {
     acceptor: Option<RustlsTlsAcceptor>,
     starttls: bool,
     tls_required: bool,
 }
 
-/// A client that asks for TLS and then sends nothing is dropped (LDAPS as well).
-const HANDSHAKE_LIMIT: std::time::Duration = std::time::Duration::from_secs(10);
+const HANDSHAKE_LIMIT: Duration = Duration::from_secs(10);
+const STOP_FLUSH_LIMIT: Duration = Duration::from_secs(1);
+
+async fn wait_stop(stop: &mut watch::Receiver<bool>) {
+    if *stop.borrow() {
+        return;
+    }
+    while stop.changed().await.is_ok() {
+        if *stop.borrow() {
+            return;
+        }
+    }
+    std::future::pending::<()>().await
+}
+
+async fn accept_tls(
+    acceptor: &RustlsTlsAcceptor,
+    stream: TcpStream,
+    stop: &mut watch::Receiver<bool>,
+) -> Result<Option<tokio_rustls::server::TlsStream<TcpStream>>> {
+    let handshake = tokio::time::timeout(HANDSHAKE_LIMIT, acceptor.accept(stream));
+    tokio::select! {
+        biased;
+        _ = wait_stop(stop) => Ok(None),
+        res = handshake => Ok(Some(res.context("the TLS handshake took too long")??)),
+    }
+}
+
+fn is_client_disconnect(err: &anyhow::Error) -> bool {
+    err.chain().any(|cause| {
+        cause.downcast_ref::<std::io::Error>().is_some_and(|io| {
+            matches!(
+                io.kind(),
+                std::io::ErrorKind::UnexpectedEof
+                    | std::io::ErrorKind::ConnectionReset
+                    | std::io::ErrorKind::ConnectionAborted
+                    | std::io::ErrorKind::BrokenPipe
+            )
+        })
+    })
+}
+
+fn log_session_error(tag: &str, err: anyhow::Error) {
+    if is_client_disconnect(&err) {
+        debug!("[{tag}] Client disconnected: {err:#}");
+    } else {
+        warn_limited!("[{tag}] Service Error: {err:#}");
+    }
+}
 
 fn is_start_tls(msg: &LdapMsg, critical: &[String]) -> bool {
     let named = matches!(&msg.op, LdapOp::ExtendedRequest(r) if r.name == OID_START_TLS);
@@ -348,12 +375,11 @@ fn facts(frame: &[u8]) -> Result<Facts, &'static str> {
     })
 }
 
-/// One stream's requests. An accepted StartTLS ends it with the stream, rejoined, for the
-/// handshake; a second one, or one on a TLS stream, answers operationsError (RFC 4513 3.1.1).
 async fn serve<Stream, Backend>(
     stream: Stream,
     session: &mut LdapHandler<Backend>,
     starttls: bool,
+    stop: &mut watch::Receiver<bool>,
 ) -> Result<Option<Stream>>
 where
     Backend: BackendHandler + LoginHandler + OpaqueHandler + 'static,
@@ -364,7 +390,26 @@ where
     let (r, w) = tokio::io::split(stream);
     let mut requests = FramedRead::new(r, FrameReader);
     let mut resp = FramedWrite::new(w, LdapCodec::default());
-    while let Some(frame) = requests.next().await {
+    loop {
+        let frame = tokio::select! {
+            biased;
+            _ = wait_stop(stop) => {
+                let notice = notice_of_disconnection(
+                    LdapResultCode::Unavailable,
+                    "Server is shutting down".to_owned(),
+                );
+                let _ = tokio::time::timeout(STOP_FLUSH_LIMIT, async {
+                    let _ = resp.send(notice).await;
+                    let _ = resp.close().await;
+                })
+                .await;
+                return Ok(None);
+            }
+            next = requests.next() => match next {
+                Some(frame) => frame,
+                None => return Ok(None),
+            }
+        };
         let frame = (frame.context("while receiving LDAP op"))
             .context("while handling incoming messages")?;
         let (msg, critical) = match frame {
@@ -411,7 +456,6 @@ where
             resp.send(answer).await.context("while refusing StartTLS")?;
             continue;
         }
-        // Anything after the request would be read as if it came over TLS: closed, unanswered.
         if !requests.read_buffer().is_empty() {
             debug!("Data after a StartTLS request; closing the connection");
             return Ok(None);
@@ -436,30 +480,29 @@ where
     LdapHandler::new(backend, ldap_info, Uuid::new_v4(), peer)
 }
 
-/// The plain port: the session, then once at most the same session over TLS, anonymous again.
 async fn plain_session<Backend>(
     stream: TcpStream,
     backend_handler: Backend,
     ldap_info: &'static LdapInfo,
     peer: Option<IpAddr>,
     transport: Transport,
+    mut stop: watch::Receiver<bool>,
 ) -> Result<()>
 where
     Backend: BackendHandler + LoginHandler + OpaqueHandler + 'static,
 {
+    let _ = stream.set_nodelay(true);
     let mut session = new_session(backend_handler, ldap_info, peer);
     session.set_transport(false, transport.tls_required);
     debug!("LDAP session start: {}", session.session_uuid());
-    if let Some(stream) = serve(stream, &mut session, transport.starttls).await? {
+    if let Some(stream) = serve(stream, &mut session, transport.starttls, &mut stop).await? {
         let acceptor = transport
             .acceptor
             .context("StartTLS without a certificate")?;
-        let handshake = tokio::time::timeout(HANDSHAKE_LIMIT, acceptor.accept(stream));
-        let tls = handshake
-            .await
-            .context("the TLS handshake took too long")??;
-        session.upgraded();
-        serve(tls, &mut session, transport.starttls).await?;
+        if let Some(tls) = accept_tls(&acceptor, stream, &mut stop).await? {
+            session.upgraded();
+            serve(tls, &mut session, transport.starttls, &mut stop).await?;
+        }
     }
     debug!("LDAP session end: {}", session.session_uuid());
     Ok(())
@@ -471,19 +514,20 @@ async fn tls_session<Backend>(
     ldap_info: &'static LdapInfo,
     peer: Option<IpAddr>,
     transport: Transport,
+    mut stop: watch::Receiver<bool>,
 ) -> Result<()>
 where
     Backend: BackendHandler + LoginHandler + OpaqueHandler + 'static,
 {
+    let _ = stream.set_nodelay(true);
     let acceptor = transport.acceptor.context("LDAPS without a certificate")?;
-    let handshake = tokio::time::timeout(HANDSHAKE_LIMIT, acceptor.accept(stream));
-    let tls = handshake
-        .await
-        .context("the TLS handshake took too long")??;
+    let Some(tls) = accept_tls(&acceptor, stream, &mut stop).await? else {
+        return Ok(());
+    };
     let mut session = new_session(backend_handler, ldap_info, peer);
     session.set_transport(true, transport.tls_required);
     debug!("LDAPS session start: {}", session.session_uuid());
-    serve(tls, &mut session, transport.starttls).await?;
+    serve(tls, &mut session, transport.starttls, &mut stop).await?;
     debug!("LDAPS session end: {}", session.session_uuid());
     Ok(())
 }
@@ -508,6 +552,7 @@ pub fn build_ldap_server<Backend>(
     config: &Configuration,
     backend_handler: Backend,
     server_builder: ServerBuilder,
+    stop: watch::Receiver<bool>,
 ) -> Result<ServerBuilder>
 where
     Backend: BackendHandler + LoginHandler + OpaqueHandler + Clone + 'static,
@@ -542,18 +587,18 @@ where
         tls_required: ldaps.require_tls_for_bind && acceptor.is_some(),
         acceptor,
     };
-    let context_for_tls = (context.clone(), transport.clone());
+    let context_for_tls = (context.clone(), transport.clone(), stop.clone());
 
     let binder = move || {
-        let context = (context.clone(), transport.clone());
+        let context = (context.clone(), transport.clone(), stop.clone());
         fn_service(move |stream: TcpStream| {
-            let ((handler, ldap_info), transport) = context.clone();
+            let ((handler, ldap_info), transport, stop) = context.clone();
             async move {
                 let peer = stream.peer_addr().ok().map(|addr| addr.ip().to_canonical());
-                plain_session(stream, handler, ldap_info, peer, transport).await
+                plain_session(stream, handler, ldap_info, peer, transport, stop).await
             }
         })
-        .map_err(|err: anyhow::Error| warn_limited!("[LDAP] Service Error: {:#}", err))
+        .map_err(|err: anyhow::Error| log_session_error("LDAP", err))
     };
 
     info!("Starting the LDAP server on port {}", config.ldap_port);
@@ -565,13 +610,13 @@ where
         let tls_binder = move || {
             let tls_context = context_for_tls.clone();
             fn_service(move |stream: TcpStream| {
-                let ((handler, ldap_info), transport) = tls_context.clone();
+                let ((handler, ldap_info), transport, stop) = tls_context.clone();
                 async move {
                     let peer = stream.peer_addr().ok().map(|addr| addr.ip().to_canonical());
-                    tls_session(stream, handler, ldap_info, peer, transport).await
+                    tls_session(stream, handler, ldap_info, peer, transport, stop).await
                 }
             })
-            .map_err(|err: anyhow::Error| warn_limited!("[LDAPS] Service Error: {:#}", err))
+            .map_err(|err: anyhow::Error| log_session_error("LDAPS", err))
         };
 
         info!(
@@ -933,65 +978,6 @@ mod tests {
         );
     }
 
-    // #1513: the paged-results control goes back only to a search that carried one; #1551: an
-    // Abandon is sent nothing.
-    #[tokio::test]
-    async fn test_the_paged_control_answers_only_a_request_that_asked_and_an_abandon_gets_nothing()
-    {
-        use ldap3_proto::proto::{
-            LdapDerefAliases, LdapFilter, LdapSearchRequest, LdapSearchScope,
-        };
-        use lldap_test_utils::MockTestBackendHandler;
-        let info = LdapInfo::new("dc=example,dc=com", Vec::new(), Vec::new()).unwrap();
-        let info: &'static LdapInfo = Box::leak(Box::new(info));
-        let backend = AccessControlledBackendHandler::new(MockTestBackendHandler::new());
-        let mut session = LdapHandler::new(backend, info, Uuid::new_v4(), None);
-        let root_dse = LdapOp::SearchRequest(LdapSearchRequest {
-            base: String::new(),
-            scope: LdapSearchScope::Base,
-            aliases: LdapDerefAliases::Never,
-            sizelimit: 0,
-            timelimit: 0,
-            typesonly: false,
-            filter: LdapFilter::Present("objectClass".to_owned()),
-            attrs: vec![],
-        });
-        let asked = LdapControl::SimplePagedResults {
-            size: 10,
-            cookie: vec![],
-        };
-        let one_page = LdapControl::SimplePagedResults {
-            size: 1,
-            cookie: vec![],
-        };
-        let rows = [
-            (
-                "a search without the control",
-                root_dse.clone(),
-                vec![],
-                vec![vec![]],
-            ),
-            (
-                "a search with it",
-                root_dse,
-                vec![asked],
-                vec![vec![one_page]],
-            ),
-            ("an abandon", LdapOp::AbandonRequest(1), vec![], vec![]),
-        ];
-        for (label, op, ctrl, want) in rows {
-            let mut answers: Vec<LdapMsg> = Vec::new();
-            let msg = LdapMsg { msgid: 2, op, ctrl };
-            let served = handle_ldap_message(msg, &[], &mut answers, &mut session).await;
-            let done: Vec<Vec<LdapControl>> = answers
-                .into_iter()
-                .filter(|m| !matches!(m.op, LdapOp::SearchResultEntry(_)))
-                .map(|m| m.ctrl)
-                .collect();
-            assert_eq!((served.unwrap(), done), (true, want), "{label}");
-        }
-    }
-
     // F: StartTLS over an in-memory stream: refused on a TLS session, refused with nothing
     // answered when data follows it in the same read, and accepted alone with the stream back.
     #[tokio::test]
@@ -1056,7 +1042,8 @@ mod tests {
             let backend = MockTestBackendHandler::new();
             let mut session = new_session(backend, info, None);
             session.set_transport(secure, false);
-            let back = serve(server, &mut session, true).await.unwrap();
+            let (_tx, mut stop) = watch::channel(false);
+            let back = serve(server, &mut session, true, &mut stop).await.unwrap();
             let got_back = back.is_some();
             drop(back);
             let answers: Vec<LdapResultCode> = FramedRead::new(r, LdapCodec::default())
@@ -1207,7 +1194,8 @@ mod tests {
             w.shutdown().await.unwrap();
             let mut session = new_session(MockTestBackendHandler::new(), info, None);
             session.set_transport(false, tls_required);
-            let _ = serve(server, &mut session, false).await;
+            let (_tx, mut stop) = watch::channel(false);
+            let _ = serve(server, &mut session, false, &mut stop).await;
             let answers: Vec<_> = FramedRead::new(r, LdapCodec::default())
                 .map(|m| match m.unwrap() {
                     LdapMsg {
@@ -1228,5 +1216,75 @@ mod tests {
                 .await;
             assert_eq!(answers, want, "{label}");
         }
+    }
+
+    #[tokio::test]
+    async fn test_stop_notice_and_disconnect() {
+        use lldap_test_utils::MockTestBackendHandler as Mock;
+        use std::io::{Error, ErrorKind as K};
+        use tokio_stream::StreamExt;
+        let info: &'static LdapInfo = Box::leak(Box::new(
+            LdapInfo::new("dc=x,dc=y", vec![], vec![]).unwrap(),
+        ));
+        let lst = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = lst.local_addr().unwrap();
+        let (tx, rx) = watch::channel(false);
+        let srv = actix_server::Server::build()
+            .workers(2)
+            .disable_signals()
+            .shutdown_timeout(1);
+        let srv = srv
+            .listen("ldap", lst, move || {
+                let stop = rx.clone();
+                let tr = Transport::default();
+                fn_service(move |s: TcpStream| {
+                    plain_session(s, Mock::new(), info, None, tr.clone(), stop.clone())
+                })
+                .map_err(|e| log_session_error("LDAP", e))
+            })
+            .unwrap()
+            .run();
+        let (handle, task) = (srv.handle(), tokio::spawn(srv));
+        let c1 = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let c2 = tokio::net::TcpStream::connect(addr).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let _ = tx.send(true);
+        drop(handle.stop(true));
+        let want = notice_of_disconnection(
+            LdapResultCode::Unavailable,
+            "Server is shutting down".into(),
+        );
+        for s in [c1, c2] {
+            let mut r = FramedRead::new(s, LdapCodec::default());
+            assert_eq!(r.next().await.unwrap().unwrap(), want);
+            assert!(r.next().await.is_none());
+        }
+        tokio::time::timeout(Duration::from_secs(2), task)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let f = |k| is_client_disconnect(&anyhow::Error::new(Error::new(k, "x")).context("c"));
+        let yes = [
+            K::UnexpectedEof,
+            K::ConnectionReset,
+            K::ConnectionAborted,
+            K::BrokenPipe,
+        ];
+        assert!(yes.into_iter().all(f) && [K::InvalidData, K::TimedOut].into_iter().all(|k| !f(k)));
+        assert!(!is_client_disconnect(&anyhow::anyhow!("Refused")));
+        let mut s = new_session(Mock::new(), info, None);
+        let mut out = vec![];
+        let ab = LdapMsg {
+            msgid: 2,
+            op: LdapOp::AbandonRequest(1),
+            ctrl: vec![],
+        };
+        assert!(
+            handle_ldap_message(ab, &[], &mut out, &mut s)
+                .await
+                .unwrap()
+                && out.is_empty()
+        );
     }
 }

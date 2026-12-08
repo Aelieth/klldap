@@ -33,6 +33,7 @@ a thirty-five-second watch.**
 - [From source](#from-source)
   - [Backend](#backend)
   - [Frontend](#frontend)
+- [Shutdown and backups](#shutdown-and-backups)
 - [Cross-compilation](#cross-compilation)
 - [Migrating from LLDAP](#migrating-from-lldap)
 - [Upgrading from KLLDAP 0.7.2](#upgrading-from-klldap-072)
@@ -219,6 +220,29 @@ as shipped:
     Wants=postgresql.service
     After=postgresql.service
     Restart=on-failure
+
+### Shutdown and backups
+
+**Graceful shutdown (`shutdown_grace_seconds`).** On `SIGTERM` or `SIGINT`, the server stops
+accepting new connections, finishes in-flight LDAP and HTTP operations, sends an RFC 4511
+Notice of Disconnection (`unavailable`) to open LDAP sessions, stops the scheduler and
+embedded Kerberos realm, flushes background writers (lockout, policy, Kerberos committer and
+audit log), closes the database pool and exits 0. All of these steps share one deadline set by
+`shutdown_grace_seconds` (`LLDAP_SHUTDOWN_GRACE_SECONDS`, default `5`; `0` is refused).
+
+The shipped units leave room above the default: [lldap.service](../example_configs/lldap.service)
+sets `TimeoutStopSec=15`, and
+[lldap.container](../example_configs/podman-quadlets/lldap.container) sets `TimeoutStopSec=30`
+with `PodmanArgs=--stop-timeout=15` (`StopTimeout=15` is equivalent on Podman 5.4+). If you
+raise `shutdown_grace_seconds`, raise your container stop timeout (`stop_grace_period` in
+Docker Compose, `--stop-timeout` in Podman) and systemd `TimeoutStopSec` above it so the
+supervisor does not send `SIGKILL` before the server finishes closing.
+
+**SQLite backups.** KLLDAP uses SQLite's default `DELETE` journal mode (`users.db` plus a
+transient `users.db-journal` during writes). Stop the server cleanly or use SQLite's online
+backup API (`sqlite3 users.db ".backup …"`) before copying the database file. If you switch
+`users.db` to `WAL` mode by hand, also include `users.db-wal` and `users.db-shm` (or checkpoint
+after a clean stop).
 
 ### Migrating from LLDAP
 

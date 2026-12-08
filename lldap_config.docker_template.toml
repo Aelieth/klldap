@@ -158,6 +158,12 @@ database_url = "sqlite:////data/users.db?mode=rwc"
 ## This can be overridden with the LLDAP_DATABASE_MAX_CONNECTIONS env variable.
 #database_max_connections = 5
 
+## Seconds allowed for an orderly stop (draining clients, stopping the Kerberos
+## realm, flushing logs and closing the database pool). Set container or systemd
+## stop timeouts above this value.
+## This can be overridden with the LLDAP_SHUTDOWN_GRACE_SECONDS env variable.
+#shutdown_grace_seconds = 5
+
 ## Private key file.
 ## Not recommended, use key_seed instead.
 ## Contains the secret private key used to store the passwords safely.

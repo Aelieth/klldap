@@ -14,6 +14,7 @@ use crate::{
         make_search_error, make_search_request, make_search_success, root_dse_response,
     },
 };
+use ldap3_proto::control::LdapControl;
 use ldap3_proto::proto::{
     LdapAddRequest, LdapBindCred, LdapBindRequest, LdapBindResponse, LdapCompareRequest,
     LdapExtendedRequest, LdapExtendedResponse, LdapFilter, LdapModifyRequest, LdapMsg, LdapOp,
@@ -29,11 +30,23 @@ use lldap_domain_handlers::logging::{self, LogKind, NO_PASSWORD, RequestMeta, wi
 use lldap_mfa::without_password;
 use lldap_opaque_handler::OpaqueHandler;
 use lldap_schema::PublicSchema;
+use std::collections::{HashMap, VecDeque};
 use std::net::IpAddr;
 use tracing::{debug, instrument};
 use zeroize::Zeroize;
 
 use super::delete::make_del_response;
+
+const MAX_PAGED_SEARCHES: usize = 4;
+const MAX_PAGED_ENTRIES: usize = 10_000;
+
+struct PagedSearch {
+    remaining: VecDeque<LdapOp>,
+    total: i64,
+    final_code: LdapResultCode,
+    final_message: String,
+    owner: Option<(UserId, bool)>,
+}
 
 pub(crate) fn make_add_response(code: LdapResultCode, message: String) -> LdapOp {
     LdapOp::AddResponse(LdapResultOp {
@@ -74,6 +87,8 @@ pub struct LdapHandler<Backend> {
     peer: Option<IpAddr>,
     secure: bool,
     tls_required: bool,
+    paged: HashMap<Vec<u8>, PagedSearch>,
+    next_cookie: u64,
 }
 
 impl<Backend> LdapHandler<Backend> {
@@ -94,6 +109,7 @@ impl<Backend> LdapHandler<Backend> {
     /// After StartTLS the session is secure and anonymous (RFC 4513 4).
     pub fn upgraded(&mut self) {
         self.bound = None;
+        self.paged.clear();
         self.secure = true;
     }
 }
@@ -130,6 +146,8 @@ impl<Backend: BackendHandler + LoginHandler + OpaqueHandler> LdapHandler<Backend
             peer,
             secure: false,
             tls_required: false,
+            paged: HashMap::new(),
+            next_cookie: 0,
         }
     }
 
@@ -180,32 +198,58 @@ impl<Backend: BackendHandler + LoginHandler + OpaqueHandler> LdapHandler<Backend
     }
 
     pub async fn do_search_or_dse(&self, request: &LdapSearchRequest) -> LdapResult<Vec<LdapOp>> {
+        let (ops, _) = self.do_search_or_dse_with_owner(request).await?;
+        Ok(ops)
+    }
+
+    async fn do_search_or_dse_with_owner(
+        &self,
+        request: &LdapSearchRequest,
+    ) -> LdapResult<(Vec<LdapOp>, Option<(UserId, bool)>)> {
         if is_root_dse_request(request) {
             debug!("rootDSE request");
-            return Ok(vec![
-                root_dse_response(&self.ldap_info.base_dn_str, self.ldap_info.starttls),
-                make_search_success(),
-            ]);
+            return Ok((
+                vec![
+                    root_dse_response(&self.ldap_info.base_dn_str, self.ldap_info.starttls),
+                    make_search_success(),
+                ],
+                None,
+            ));
         } else if is_subschema_entry_request(request) {
             debug!("Schema request");
-            self.bound_rights().await?;
-            return Ok(vec![
-                make_ldap_subschema_entry(
-                    crate::schema::get_schema_manager(),
-                    &self.ldap_info.base_dn_str,
-                ),
-                make_search_success(),
-            ]);
+            let rights = self.bound_rights().await?;
+            let read_all = rights.can_read_all();
+            return Ok((
+                vec![
+                    make_ldap_subschema_entry(
+                        crate::schema::get_schema_manager(),
+                        &self.ldap_info.base_dn_str,
+                    ),
+                    make_search_success(),
+                ],
+                Some((rights.user, read_all)),
+            ));
         }
-        self.do_search(request).await
+        let rights = self.bound_rights().await?;
+        let owner = (rights.user.clone(), rights.can_read_all());
+        let ops = self.do_search_with_rights(&rights, request).await?;
+        Ok((ops, Some(owner)))
     }
 
     #[instrument(skip_all, level = "debug")]
     async fn do_search(&self, request: &LdapSearchRequest) -> LdapResult<Vec<LdapOp>> {
         let user_info = self.bound_rights().await?;
+        self.do_search_with_rights(&user_info, request).await
+    }
+
+    async fn do_search_with_rights(
+        &self,
+        user_info: &ValidationResults,
+        request: &LdapSearchRequest,
+    ) -> LdapResult<Vec<LdapOp>> {
         let backend_handler = self
             .backend_handler
-            .get_user_restricted_lister_handler(&user_info);
+            .get_user_restricted_lister_handler(user_info);
 
         let allowed_ous = self
             .backend_handler
@@ -222,6 +266,7 @@ impl<Backend: BackendHandler + LoginHandler + OpaqueHandler> LdapHandler<Backend
     pub async fn do_bind(&mut self, request: &LdapBindRequest) -> Vec<LdapOp> {
         // RFC 4513 4: a Bind moves the session to anonymous; only a successful one leaves it.
         self.bound = None;
+        self.paged.clear();
         let (code, message) = match self.authenticate(request).await {
             Ok(user_id) => {
                 self.bound = Some(user_id);
@@ -475,7 +520,38 @@ impl<Backend: BackendHandler + LoginHandler + OpaqueHandler> LdapHandler<Backend
         ldap_op: LdapOp,
         critical: &[String],
     ) -> Option<Vec<LdapOp>> {
-        self.answer(ldap_op, critical, None).await
+        self.answer_with_controls(ldap_op, &[], critical, None)
+            .await
+            .map(|(ops, _)| ops)
+    }
+
+    pub async fn handle_message(
+        &mut self,
+        msg: LdapMsg,
+        critical: &[String],
+    ) -> (Vec<LdapMsg>, bool) {
+        let Some((ops, mut done_ctrl)) = self
+            .answer_with_controls(msg.op, &msg.ctrl, critical, None)
+            .await
+        else {
+            return (vec![], true);
+        };
+        let messages = ops
+            .into_iter()
+            .map(|op| {
+                let ctrl = if matches!(op, LdapOp::SearchResultDone(_)) {
+                    std::mem::take(&mut done_ctrl)
+                } else {
+                    vec![]
+                };
+                LdapMsg {
+                    msgid: msg.msgid,
+                    op,
+                    ctrl,
+                }
+            })
+            .collect();
+        (messages, false)
     }
 
     /// A bind whose version is not 3, read by the server's frame reader: refused with protocolError
@@ -491,18 +567,169 @@ impl<Backend: BackendHandler + LoginHandler + OpaqueHandler> LdapHandler<Backend
             cred: LdapBindCred::Simple(String::new()),
         });
         let refusal = Some(Refusal::Version(version).answer());
-        self.answer(bind, critical, refusal)
+        self.answer_with_controls(bind, &[], critical, refusal)
             .await
+            .map(|(ops, _)| ops)
             .unwrap_or_default()
     }
 
+    fn next_cookie(&mut self) -> Vec<u8> {
+        self.next_cookie = self.next_cookie.wrapping_add(1).max(1);
+        self.next_cookie.to_be_bytes().to_vec()
+    }
+
+    async fn handle_search(
+        &mut self,
+        request: &LdapSearchRequest,
+        paged: Option<(i64, &[u8])>,
+    ) -> (Vec<LdapOp>, Vec<LdapControl>) {
+        if request.sizelimit < 0 {
+            return (
+                vec![make_search_error(
+                    LdapResultCode::ProtocolError,
+                    "Negative size limit".to_owned(),
+                )],
+                vec![],
+            );
+        }
+        let Some((size, cookie)) = paged else {
+            return match self.do_search_or_dse(request).await {
+                Ok(raw_ops) => {
+                    let (mut ops, code, message) = apply_size_limit(raw_ops, request.sizelimit);
+                    ops.push(make_search_error(code, message));
+                    (ops, vec![])
+                }
+                Err(e) => (vec![make_search_error(e.code, e.message)], vec![]),
+            };
+        };
+        if size < 0 {
+            return (
+                vec![make_search_error(
+                    LdapResultCode::ProtocolError,
+                    "Negative page size".to_owned(),
+                )],
+                vec![],
+            );
+        }
+        if !cookie.is_empty() {
+            let Some(mut state) = self.paged.remove(cookie) else {
+                return (
+                    vec![make_search_error(
+                        LdapResultCode::UnwillingToPerform,
+                        "Unknown or expired paged search cookie".to_owned(),
+                    )],
+                    vec![],
+                );
+            };
+            if size == 0 {
+                return (
+                    vec![make_search_success()],
+                    vec![paged_done_control(0, vec![])],
+                );
+            }
+            if let Some((ref user, can_read_all)) = state.owner {
+                match self.bound_rights().await {
+                    Ok(rights)
+                        if &rights.user == user && (!can_read_all || rights.can_read_all()) => {}
+                    Ok(_) => {
+                        return (
+                            vec![make_search_error(
+                                LdapResultCode::InsufficentAccessRights,
+                                "Access rights changed; restart paged search".to_owned(),
+                            )],
+                            vec![],
+                        );
+                    }
+                    Err(e) => return (vec![make_search_error(e.code, e.message)], vec![]),
+                }
+            }
+            let take = usize::try_from(size)
+                .unwrap_or(usize::MAX)
+                .min(state.remaining.len());
+            let mut ops: Vec<LdapOp> = state.remaining.drain(..take).collect();
+            if state.remaining.is_empty() {
+                ops.push(make_search_error(state.final_code, state.final_message));
+                return (ops, vec![paged_done_control(0, vec![])]);
+            }
+            let total = state.total;
+            let next = self.next_cookie();
+            self.paged.insert(next.clone(), state);
+            ops.push(make_search_success());
+            return (ops, vec![paged_done_control(total, next)]);
+        }
+        if size == 0 {
+            if !is_root_dse_request(request)
+                && let Err(e) = self.bound_rights().await
+            {
+                return (vec![make_search_error(e.code, e.message)], vec![]);
+            }
+            return (
+                vec![make_search_success()],
+                vec![paged_done_control(0, vec![])],
+            );
+        }
+        let (raw_ops, owner) = match self.do_search_or_dse_with_owner(request).await {
+            Ok(res) => res,
+            Err(e) => return (vec![make_search_error(e.code, e.message)], vec![]),
+        };
+        let (entries, final_code, final_message) = apply_size_limit(raw_ops, request.sizelimit);
+        if !matches!(
+            final_code,
+            LdapResultCode::Success | LdapResultCode::SizeLimitExceeded
+        ) {
+            return (vec![make_search_error(final_code, final_message)], vec![]);
+        }
+        let total = i64::try_from(entries.len()).unwrap_or(i64::MAX);
+        let page_size = usize::try_from(size).unwrap_or(usize::MAX);
+        if entries.len() <= page_size {
+            let mut ops = entries;
+            ops.push(make_search_error(final_code, final_message));
+            return (ops, vec![paged_done_control(total, vec![])]);
+        }
+        if self.paged.len() >= MAX_PAGED_SEARCHES {
+            return (
+                vec![make_search_error(
+                    LdapResultCode::UnwillingToPerform,
+                    format!("Too many active paged searches (limit: {MAX_PAGED_SEARCHES})"),
+                )],
+                vec![],
+            );
+        }
+        let held: usize = self.paged.values().map(|s| s.remaining.len()).sum();
+        if held.saturating_add(entries.len() - page_size) > MAX_PAGED_ENTRIES {
+            return (
+                vec![make_search_error(
+                    LdapResultCode::AdminLimitExceeded,
+                    format!("Paged search entry limit exceeded (limit: {MAX_PAGED_ENTRIES})"),
+                )],
+                vec![],
+            );
+        }
+        let mut remaining = VecDeque::from(entries);
+        let mut ops: Vec<LdapOp> = remaining.drain(..page_size).collect();
+        let next = self.next_cookie();
+        self.paged.insert(
+            next.clone(),
+            PagedSearch {
+                remaining,
+                total,
+                final_code,
+                final_message,
+                owner,
+            },
+        );
+        ops.push(make_search_success());
+        (ops, vec![paged_done_control(total, next)])
+    }
+
     /// `otherwise`: the answer when no check refuses the request; with none, it is served.
-    async fn answer(
+    async fn answer_with_controls(
         &mut self,
         ldap_op: LdapOp,
+        controls: &[LdapControl],
         critical: &[String],
         otherwise: Option<(LdapResultCode, String)>,
-    ) -> Option<Vec<LdapOp>> {
+    ) -> Option<(Vec<LdapOp>, Vec<LdapControl>)> {
         let meta = RequestMeta::ldap(self.bound.clone(), self.peer);
         let refused = match registry::refused_control(&ldap_op, critical) {
             Some(oid) => Some(Refusal::Control(oid).answer()),
@@ -514,10 +741,10 @@ impl<Backend: BackendHandler + LoginHandler + OpaqueHandler> LdapHandler<Backend
         };
         with_request(meta, async {
             let response = match refused {
-                Some((code, message)) => Some(self.refuse(ldap_op, code, message)),
-                None => self.dispatch(ldap_op).await,
+                Some((code, message)) => Some((self.refuse(ldap_op, code, message), vec![])),
+                None => self.dispatch(ldap_op, controls).await,
             };
-            record_denial(response.as_deref());
+            record_denial(response.as_ref().map(|(ops, _)| ops.as_slice()));
             response
         })
         .await
@@ -545,6 +772,7 @@ impl<Backend: BackendHandler + LoginHandler + OpaqueHandler> LdapHandler<Backend
                     logging::record_as(None, LogKind::Bind, name, false, Some(TLS_REQUIRED));
                 }
                 self.bound = None;
+                self.paged.clear();
                 vec![LdapOp::BindResponse(LdapBindResponse {
                     res: res(),
                     saslcreds: None,
@@ -565,16 +793,19 @@ impl<Backend: BackendHandler + LoginHandler + OpaqueHandler> LdapHandler<Backend
         }
     }
 
-    async fn dispatch(&mut self, mut ldap_op: LdapOp) -> Option<Vec<LdapOp>> {
+    async fn dispatch(
+        &mut self,
+        mut ldap_op: LdapOp,
+        controls: &[LdapControl],
+    ) -> Option<(Vec<LdapOp>, Vec<LdapControl>)> {
         Some(match ldap_op {
             LdapOp::AddRequest(_) | LdapOp::ModifyRequest(_) | LdapOp::ExtendedRequest(_) => {
-                self.answer_and_wipe(&mut ldap_op).await
+                (self.answer_and_wipe(&mut ldap_op).await, vec![])
             }
-            LdapOp::BindRequest(_) => self.bind_and_wipe(&mut ldap_op).await,
-            LdapOp::SearchRequest(request) => self
-                .do_search_or_dse(&request)
-                .await
-                .unwrap_or_else(|e: LdapError| vec![make_search_error(e.code, e.message)]),
+            LdapOp::BindRequest(_) => (self.bind_and_wipe(&mut ldap_op).await, vec![]),
+            LdapOp::SearchRequest(request) => {
+                self.handle_search(&request, paged_control(controls)).await
+            }
             LdapOp::UnbindRequest => {
                 debug!(
                     "Unbind request for {}",
@@ -584,23 +815,63 @@ impl<Backend: BackendHandler + LoginHandler + OpaqueHandler> LdapHandler<Backend
                         .unwrap_or("<not bound>"),
                 );
                 self.bound = None;
+                self.paged.clear();
                 return None;
             }
-            LdapOp::DelRequest(request) => self
-                .delete_user_or_group(request)
-                .await
-                .unwrap_or_else(|e: LdapError| vec![make_del_response(e.code, e.message)]),
-            LdapOp::CompareRequest(request) => self
-                .do_compare(request)
-                .await
-                .unwrap_or_else(|e: LdapError| vec![make_search_error(e.code, e.message)]),
-            LdapOp::AbandonRequest(_) => vec![],
+            LdapOp::DelRequest(request) => (
+                self.delete_user_or_group(request)
+                    .await
+                    .unwrap_or_else(|e: LdapError| vec![make_del_response(e.code, e.message)]),
+                vec![],
+            ),
+            LdapOp::CompareRequest(request) => (
+                self.do_compare(request)
+                    .await
+                    .unwrap_or_else(|e: LdapError| vec![make_search_error(e.code, e.message)]),
+                vec![],
+            ),
+            LdapOp::AbandonRequest(_) => (vec![], vec![]),
             op => {
                 let (code, message) = Refusal::Operation(operation_name(&op)).answer();
-                self.refuse(op, code, message)
+                (self.refuse(op, code, message), vec![])
             }
         })
     }
+}
+
+fn paged_control(controls: &[LdapControl]) -> Option<(i64, &[u8])> {
+    controls.iter().find_map(|c| match c {
+        LdapControl::SimplePagedResults { size, cookie } => Some((*size, cookie.as_slice())),
+        _ => None,
+    })
+}
+
+fn paged_done_control(size: i64, cookie: Vec<u8>) -> LdapControl {
+    LdapControl::SimplePagedResults { size, cookie }
+}
+
+fn apply_size_limit(ops: Vec<LdapOp>, sizelimit: i32) -> (Vec<LdapOp>, LdapResultCode, String) {
+    let mut entries = Vec::with_capacity(ops.len());
+    let mut done = None;
+    for op in ops {
+        match op {
+            LdapOp::SearchResultDone(res) => done = Some(res),
+            other => entries.push(other),
+        }
+    }
+    let done_message = match done {
+        Some(res) if res.code != LdapResultCode::Success => return (vec![], res.code, res.message),
+        Some(res) => res.message,
+        None => String::new(),
+    };
+    if let Ok(limit) = usize::try_from(sizelimit)
+        && limit > 0
+        && entries.len() > limit
+    {
+        entries.truncate(limit);
+        return (entries, LdapResultCode::SizeLimitExceeded, String::new());
+    }
+    (entries, LdapResultCode::Success, done_message)
 }
 
 /// The unsolicited notice that the server ends the session (RFC 4511 4.4.1).
@@ -1398,5 +1669,120 @@ pub mod tests {
                 "{label}: refused for want of TLS, its rows, and anonymous after"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn test_search_sizelimit_and_paged_results() {
+        use LdapResultCode::*;
+        use lldap_domain::types::{User, UserAndGroups};
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
+        let (count, admin) = (
+            Arc::new(AtomicUsize::new(5)),
+            Arc::new(AtomicBool::new(true)),
+        );
+        let (c, a) = (count.clone(), admin.clone());
+        let mut m = MockTestBackendHandler::new();
+        m.expect_get_schema().returning(|| Ok(PublicSchema::get()));
+        m.expect_get_allowed_ous()
+            .returning(|| Ok(vec!["people".into()]));
+        m.expect_list_groups().returning(|_| Ok(vec![]));
+        m.expect_list_users().returning(move |_, _| {
+            Ok((0..c.load(Relaxed))
+                .map(|i| UserAndGroups {
+                    user: User {
+                        user_id: UserId::new(&format!("u{i}")),
+                        ..Default::default()
+                    },
+                    groups: None,
+                })
+                .collect())
+        });
+        m.expect_session_facts().returning(move |_, _| {
+            Ok(facts_in(if a.load(Relaxed) {
+                "lldap_admin"
+            } else {
+                "regular"
+            }))
+        });
+        let mut h = LdapHandler::new_for_tests(m, "dc=example,dc=com");
+        h.bound = Some(UserId::new("test"));
+        async fn step(
+            h: &mut LdapHandler<MockTestBackendHandler>,
+            lim: i32,
+            pg: Option<(i64, Vec<u8>)>,
+        ) -> (usize, LdapResultCode, Vec<u8>) {
+            let mut s = make_search_request(
+                "ou=people,dc=example,dc=com",
+                LdapFilter::Present("objectClass".into()),
+                vec!["uid"],
+            );
+            s.sizelimit = lim;
+            let ctrl = pg.map(|(size, cookie)| LdapControl::SimplePagedResults { size, cookie });
+            let msg = LdapMsg {
+                msgid: 1,
+                op: LdapOp::SearchRequest(s),
+                ctrl: ctrl.into_iter().collect(),
+            };
+            let mut v = h.handle_message(msg, &[]).await.0;
+            let d = v.pop().unwrap();
+            let LdapOp::SearchResultDone(r) = d.op else {
+                panic!()
+            };
+            let ck = d.ctrl.into_iter().find_map(|c| match c {
+                LdapControl::SimplePagedResults { cookie, .. } => Some(cookie),
+                _ => None,
+            });
+            (v.len(), r.code, ck.unwrap_or_default())
+        }
+        for (l, pg, wn, wc) in [
+            (0, None, 5, Success),
+            (2, None, 2, SizeLimitExceeded),
+            (-1, None, 0, ProtocolError),
+            (0, Some((-1, vec![])), 0, ProtocolError),
+            (0, Some((1, vec![9])), 0, UnwillingToPerform),
+        ] {
+            let (n, c, _) = step(&mut h, l, pg).await;
+            assert_eq!((n, c), (wn, wc));
+        }
+        for (l, wp, wc) in [
+            (0, vec![2, 2, 1], Success),
+            (3, vec![2, 1], SizeLimitExceeded),
+        ] {
+            let (mut ck, mut ps) = (vec![], vec![]);
+            let lc = loop {
+                let (n, c, nxt) = step(&mut h, l, Some((2, ck))).await;
+                ps.push(n);
+                if nxt.is_empty() {
+                    break c;
+                }
+                ck = nxt;
+            };
+            assert_eq!((ps, lc), (wp, wc));
+        }
+        let ab = step(&mut h, 0, Some((1, vec![]))).await.2;
+        assert_eq!(step(&mut h, 0, Some((0, ab))).await, (0, Success, vec![]));
+        for i in 0..=MAX_PAGED_SEARCHES {
+            let w = if i < MAX_PAGED_SEARCHES {
+                Success
+            } else {
+                UnwillingToPerform
+            };
+            assert_eq!(step(&mut h, 0, Some((1, vec![]))).await.1, w);
+        }
+        h.upgraded();
+        h.bound = Some(UserId::new("test"));
+        count.store(MAX_PAGED_ENTRIES + 2, Relaxed);
+        assert_eq!(
+            step(&mut h, 0, Some((1, vec![]))).await.1,
+            AdminLimitExceeded
+        );
+        count.store(5, Relaxed);
+        let ck = step(&mut h, 0, Some((2, vec![]))).await.2;
+        admin.store(false, Relaxed);
+        assert_eq!(
+            step(&mut h, 0, Some((2, ck))).await.1,
+            InsufficentAccessRights
+        );
     }
 }

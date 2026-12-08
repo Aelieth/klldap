@@ -25,9 +25,8 @@ use crate::{
     },
     configuration::{Configuration, OnRealmFailure, compare_private_key_hashes},
     database_string::DatabaseUrl,
-    db_cleaner::Scheduler,
+    db_cleaner::{Scheduler, SchedulerHandle},
 };
-use actix::Actor;
 use actix_server::ServerBuilder;
 use anyhow::{Context, Result, anyhow, bail};
 use futures_util::TryFutureExt;
@@ -42,8 +41,9 @@ use sea_orm::{Database, DatabaseConnection};
 use std::{
     net::{IpAddr, Ipv6Addr},
     sync::Arc,
-    time::Duration,
+    time::{Duration, Instant},
 };
+use tokio::sync::watch;
 use tracing::{Instrument, Level, debug, error, info, instrument, span, warn};
 
 use lldap_auth::PASSWORD_LENGTH_UNIT;
@@ -512,7 +512,8 @@ fn log_retention(config: &Configuration) -> LogRetention {
 async fn set_up_server(
     mut config: Configuration,
     sql_pool: DatabaseConnection,
-) -> Result<(ServerBuilder, Option<RealmThreads>)> {
+    stop: watch::Receiver<bool>,
+) -> Result<(ServerBuilder, Option<RealmThreads>, SchedulerHandle)> {
     let zone = config.login_hours_zone()?;
     info!(
         "login-hours are judged in {} ({})",
@@ -740,19 +741,23 @@ async fn set_up_server(
         warn!("Only admins may sign in, over LDAP on {ldap} and HTTP on {http}");
     }
     warn_of_a_sudoers_ou(&backend_handler).await;
+    let grace = Duration::from_secs(config.shutdown_grace_seconds);
     let server_builder = ldap_server::build_ldap_server(
         &config,
         backend_handler.clone(),
-        actix_server::Server::build().workers(config.workers),
+        actix_server::Server::build()
+            .workers(config.workers)
+            .disable_signals()
+            .shutdown_timeout(listener_drain_seconds(grace)),
+        stop.clone(),
     )
     .context("while binding the LDAP server")?;
     let server_builder = tcp_server::build_tcp_server(&config, backend_handler, server_builder)
         .await
         .context("while binding the TCP server")?;
-    // Run every hour.
     let scheduler = Scheduler::new("0 0 * * * * *", sql_pool, log_retention(&config), embedded);
-    scheduler.start();
-    Ok((server_builder, realm_threads))
+    let scheduler = scheduler.start(stop);
+    Ok((server_builder, realm_threads, scheduler))
 }
 
 /// Whether this server holds the realm's row, answered once the committer's look for another
@@ -828,13 +833,75 @@ async fn serve_realm(opened: Opened) -> Result<RealmThreads> {
         .context("while starting the KDC and kadmind")?
 }
 
-async fn stop_realm(realm: RealmThreads) -> Result<()> {
-    tokio::task::spawn_blocking(move || realm.stop())
-        .await
-        .context("while stopping the Kerberos realm")
+struct StopBudget {
+    deadline: Instant,
+}
+
+impl StopBudget {
+    fn new(grace: Duration) -> Self {
+        Self {
+            deadline: Instant::now() + grace,
+        }
+    }
+
+    fn remaining(&self) -> Duration {
+        self.deadline.saturating_duration_since(Instant::now())
+    }
+
+    async fn run<F>(&self, name: &str, fut: F)
+    where
+        F: Future<Output = ()>,
+    {
+        if tokio::time::timeout(self.remaining(), fut).await.is_err() {
+            warn!("Shutdown timed out waiting for {name}");
+        }
+    }
+}
+
+fn listener_drain_seconds(grace: Duration) -> u64 {
+    (grace.as_secs() / 2).max(1)
+}
+
+async fn wait_for_os_shutdown() -> &'static str {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        match (
+            signal(SignalKind::terminate()),
+            signal(SignalKind::interrupt()),
+        ) {
+            (Ok(mut term), Ok(mut int)) => tokio::select! {
+                _ = term.recv() => "SIGTERM",
+                _ = int.recv() => "SIGINT",
+            },
+            (Ok(mut term), Err(_)) => tokio::select! {
+                _ = term.recv() => "SIGTERM",
+                _ = tokio::signal::ctrl_c() => "SIGINT",
+            },
+            _ => {
+                let _ = tokio::signal::ctrl_c().await;
+                "SIGINT"
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+        "SIGINT"
+    }
+}
+
+async fn stop_realm_within(realm: RealmThreads, budget: &StopBudget) {
+    let join = tokio::task::spawn_blocking(move || realm.stop());
+    match tokio::time::timeout(budget.remaining(), join).await {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => warn!("Stopping the Kerberos realm failed: {e}"),
+        Err(_) => warn!("Shutdown timed out waiting for the Kerberos realm"),
+    }
 }
 
 enum Ended {
+    Signal(&'static str),
     Served(Result<()>),
     Died(String),
     Lost,
@@ -923,64 +990,96 @@ async fn start_pass(handler: &SqlBackendHandler, embedded: &EmbeddedKerberos) ->
 
 async fn serve(
     server: ServerBuilder,
-    realm: Option<RealmThreads>,
-    lost: Option<tokio::sync::watch::Receiver<Option<KerberosLost>>>,
-) -> Result<()> {
+    mut realm: Option<RealmThreads>,
+    mut lost: Option<watch::Receiver<Option<KerberosLost>>>,
+    scheduler: SchedulerHandle,
+    stop_tx: watch::Sender<bool>,
+    grace: Duration,
+) -> (Result<()>, StopBudget) {
     if let Some(lost) = lost.as_ref().filter(|lost| lost.borrow().is_some()) {
+        let budget = StopBudget::new(grace);
+        let _ = stop_tx.send(true);
+        budget.run("scheduler", scheduler.stop()).await;
         if let Some(realm) = realm {
-            stop_realm(realm).await?;
+            stop_realm_within(realm, &budget).await;
         }
-        return realm_lost(lost);
+        return (realm_lost(lost), budget);
     }
     let server = server.run();
-    match (realm, lost) {
-        (None, None) => server.await.context("while starting the server"),
-        (None, Some(mut lost)) => tokio::select! {
-            served = server => served.context("while starting the server"),
-            _ = lost.changed() => realm_lost(&lost),
-        },
-        (Some(mut realm), None) => {
-            let handle = server.handle();
-            let served = tokio::select! {
-                served = server => served.context("while starting the server"),
-                cause = realm.died() => {
-                    handle.stop(true).await;
-                    Err(anyhow!("the Kerberos realm stopped: {cause}"))
+    let handle = server.handle();
+    let mut server = std::pin::pin!(server);
+    let ended = tokio::select! {
+        sig = wait_for_os_shutdown() => Ended::Signal(sig),
+        served = &mut server => Ended::Served(served.context("while starting the server")),
+        cause = async {
+            match realm.as_mut() {
+                Some(r) => r.died().await,
+                None => std::future::pending().await,
+            }
+        } => Ended::Died(cause),
+        _ = async {
+            match lost.as_mut() {
+                Some(l) => {
+                    let _ = l.changed().await;
                 }
-            };
-            tokio::task::spawn_blocking(move || realm.stop())
+                None => std::future::pending::<()>().await,
+            }
+        } => Ended::Lost,
+    };
+    let budget = StopBudget::new(grace);
+    let _ = stop_tx.send(true);
+    let result = {
+        let drain = async {
+            drop(handle.stop(true));
+            if tokio::time::timeout(budget.remaining(), &mut server)
                 .await
-                .context("while stopping the Kerberos realm")?;
-            served
-        }
-        (Some(mut realm), Some(mut lost)) => {
-            let handle = server.handle();
-            let ended = tokio::select! {
-                served = server => Ended::Served(served.context("while starting the server")),
-                cause = realm.died() => Ended::Died(cause),
-                _ = lost.changed() => Ended::Lost,
-            };
-            match ended {
-                Ended::Lost => {
-                    stop_realm(realm).await?;
-                    handle.stop(true).await;
-                    realm_lost(&lost)
+                .is_err()
+            {
+                warn!("Shutdown timed out waiting for listeners");
+            }
+        };
+        match ended {
+            Ended::Signal(sig) => {
+                info!("{sig} received; starting graceful shutdown");
+                drain.await;
+                budget.run("scheduler", scheduler.stop()).await;
+                if let Some(realm) = realm {
+                    stop_realm_within(realm, &budget).await;
                 }
-                Ended::Died(cause) => {
-                    handle.stop(true).await;
-                    stop_realm(realm).await?;
-                    Err(anyhow!("the Kerberos realm stopped: {cause}"))
+                Ok(())
+            }
+            Ended::Lost => {
+                budget.run("scheduler", scheduler.stop()).await;
+                if let Some(realm) = realm {
+                    stop_realm_within(realm, &budget).await;
                 }
-                Ended::Served(served) => {
-                    stop_realm(realm).await?;
-                    served
+                drain.await;
+                match lost.as_ref() {
+                    Some(lost) => realm_lost(lost),
+                    None => Err(anyhow!("the Kerberos realm was lost")),
                 }
             }
+            Ended::Died(cause) => {
+                drain.await;
+                budget.run("scheduler", scheduler.stop()).await;
+                if let Some(realm) = realm {
+                    stop_realm_within(realm, &budget).await;
+                }
+                Err(anyhow!("the Kerberos realm stopped: {cause}"))
+            }
+            Ended::Served(served) => {
+                budget.run("scheduler", scheduler.stop()).await;
+                if let Some(realm) = realm {
+                    stop_realm_within(realm, &budget).await;
+                }
+                served
+            }
         }
-    }
+    };
+    (result, budget)
 }
 
-fn realm_lost(lost: &tokio::sync::watch::Receiver<Option<KerberosLost>>) -> Result<()> {
+fn realm_lost(lost: &watch::Receiver<Option<KerberosLost>>) -> Result<()> {
     match lost.borrow().clone() {
         Some(cause @ KerberosLost::Occupied) => Err(anyhow!("{cause}")),
         Some(cause) => Err(anyhow!("the Kerberos realm was lost: {cause}")),
@@ -988,14 +1087,23 @@ fn realm_lost(lost: &tokio::sync::watch::Receiver<Option<KerberosLost>>) -> Resu
     }
 }
 
-async fn run_server_command(opts: RunOpts) -> Result<()> {
+async fn run_server_command(opts: RunOpts) -> (Result<()>, Duration) {
     debug!("CLI: {:#?}", &opts);
 
-    let config = configuration::init_with_private_key(opts)?;
-    logging::init(&config)?;
+    let config = match configuration::init_with_private_key(opts) {
+        Ok(config) => config,
+        Err(e) => return (Err(e), Duration::from_secs(1)),
+    };
+    let grace = Duration::from_secs(config.shutdown_grace_seconds);
+    if let Err(e) = logging::init(&config) {
+        return (Err(e), Duration::from_secs(1));
+    }
     info!("Starting LLDAP version {}", env!("CARGO_PKG_VERSION"));
 
-    let sql_pool = setup_sql_tables(&config).await?;
+    let sql_pool = match setup_sql_tables(&config).await {
+        Ok(pool) => pool,
+        Err(e) => return (Err(e), Duration::from_secs(1)),
+    };
     let enabled = config.kerberos_options.enabled;
     let marked_open = !enabled && realm_marked_open(&sql_pool).await;
     if let Some(text) = open_realm_warning(enabled, marked_open) {
@@ -1014,26 +1122,32 @@ async fn run_server_command(opts: RunOpts) -> Result<()> {
         )
     });
 
-    // One exit path, so the one-shot force flags and errors flush the log too.
-    let result = match set_up_server(config, sql_pool.clone()).await {
-        Ok((server, realm)) => {
+    let (stop_tx, stop_rx) = watch::channel(false);
+    let (result, budget) = match set_up_server(config, sql_pool.clone(), stop_rx).await {
+        Ok((server, realm, scheduler)) => {
             record(LogKind::ServerStart, None, Some(env!("CARGO_PKG_VERSION")));
-            serve(server, realm, lost).await
+            serve(server, realm, lost, scheduler, stop_tx, grace).await
         }
-        Err(e) => Err(e),
+        Err(e) => (Err(e), StopBudget::new(grace)),
     };
-    lockout().stop().await;
-    policy_cache().stop_successes().await;
+    budget.run("lockout", lockout().stop()).await;
+    budget
+        .run("policy cache", policy_cache().stop_successes())
+        .await;
     if let Some(committer) = committer {
-        committer.shutdown().await;
+        budget.run("Kerberos committer", committer.shutdown()).await;
     }
     if let Some(writer) = log_writer {
-        writer.shutdown().await;
+        budget.run("log writer", writer.shutdown()).await;
     }
-    if let Err(e) = sql_pool.close().await {
-        error!("Error closing database connection pool: {}", e);
-    }
-    result
+    budget
+        .run("database pool", async {
+            if let Err(e) = sql_pool.close().await {
+                error!("Error closing database connection pool: {}", e);
+            }
+        })
+        .await;
+    (result, budget.remaining())
 }
 
 async fn send_test_email_command(opts: TestEmailOpts) -> Result<()> {
@@ -1168,21 +1282,35 @@ async fn policy_unlink_command(opts: PolicyUnlinkOpts) -> Result<()> {
     Ok(())
 }
 
-#[actix::main]
-async fn main() -> Result<()> {
+fn main() -> Result<()> {
     let cli_opts = cli::init();
-    match cli_opts.command {
-        Command::ExportGraphQLSchema(opts) => {
-            lldap_graphql_server::api::export_schema(opts.output_file)
-        }
-        Command::Run(opts) => run_server_command(opts).await,
-        Command::HealthCheck(opts) => run_healthcheck(opts).await,
-        Command::SendTestEmail(opts) => send_test_email_command(opts).await,
-        Command::CreateSchema(opts) => create_schema_command(opts).await,
-        Command::Unlock(opts) => unlock_command(opts).await,
-        Command::PolicyUnlink(opts) => policy_unlink_command(opts).await,
-        Command::Reenable(opts) => reenable_command(opts).await,
+    if let Command::ExportGraphQLSchema(opts) = cli_opts.command {
+        return lldap_graphql_server::api::export_schema(opts.output_file);
     }
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .context("while building the async runtime")?;
+    let (result, tail) = runtime.block_on(async move {
+        match cli_opts.command {
+            Command::ExportGraphQLSchema(_) => unreachable!(),
+            Command::Run(opts) => run_server_command(opts).await,
+            Command::HealthCheck(opts) => (run_healthcheck(opts).await, Duration::from_secs(1)),
+            Command::SendTestEmail(opts) => {
+                (send_test_email_command(opts).await, Duration::from_secs(1))
+            }
+            Command::CreateSchema(opts) => {
+                (create_schema_command(opts).await, Duration::from_secs(1))
+            }
+            Command::Unlock(opts) => (unlock_command(opts).await, Duration::from_secs(1)),
+            Command::PolicyUnlink(opts) => {
+                (policy_unlink_command(opts).await, Duration::from_secs(1))
+            }
+            Command::Reenable(opts) => (reenable_command(opts).await, Duration::from_secs(1)),
+        }
+    });
+    runtime.shutdown_timeout(tail);
+    result
 }
 
 #[cfg(test)]
@@ -1850,5 +1978,16 @@ mod tests {
                 "{url}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn test_stop_budget_and_listener_drain_bounds() {
+        for (g, w) in [(1, 1), (2, 1), (5, 2), (10, 5)] {
+            assert_eq!(listener_drain_seconds(Duration::from_secs(g)), w);
+        }
+        let budget = StopBudget::new(Duration::from_millis(80));
+        let start = Instant::now();
+        budget.run("stuck", std::future::pending::<()>()).await;
+        assert!(start.elapsed() < Duration::from_millis(250) && budget.remaining().is_zero());
     }
 }

@@ -354,6 +354,8 @@ answers). Two things stop that more often than anything else:
   `lldap_disabled` and `lldap_sudohost`) have none by themselves, so they are not
   POSIX groups and SSSD does not return them until an admin gives one a number:
   set a free `gidNumber` from 3000 to 60000 on that group's page.
+- `%lldap_sudohost` in sudoers matches only once `lldap_sudohost` has a `gidNumber`;
+  see POSIX groups above.
 
 On the client:
 

@@ -96,9 +96,85 @@ do), and use the [GraphQL Schema](../schema.graphql) to guide your queries.
 Beyond LLDAP's users, groups, attributes and object classes, the schema exposes:
 
 - OUs: `listOus`, `createOu`, `deleteOu`, `changeUserOu`, `changeGroupOu`.
+  Deleting an OU that holds users or groups needs `members`. `MOVE` moves the users
+  to `people` and the groups to `groups`. `REFUSE` refuses the delete while the OU
+  holds any. There is no third value. A call that gives neither, while the OU is not
+  empty, is refused. The error names both choices:
+
+      Internal error: `OU '{ou}' is not empty (users: {}, groups: {}): send members: MOVE to move them to people and groups, or move them out first; members: REFUSE, or no members, refuses`
+
+  A built-in OU is refused:
+
+      Internal error: `Cannot delete built-in OU 'people', 'groups', or 'All'`
+
+  A primary OU that still has secondary OUs is refused:
+
+      Internal error: `Cannot delete primary OU '{ou}' because it still contains secondary OUs. Delete the secondary OUs first.`
+
+  The moves, the drop of the OU's policy and the delete happen together or not at all.
+  `deleteUser`, `deleteGroup` and `deleteOu` answer with `ok`, `warnings`, `moved`,
+  `removed`, `retired` and `policies`. `retired` is the uidNumbers and gidNumbers that
+  are not given again. The pages show those lines. An LDAP delete of a user or a group
+  builds its result text from the parts labelled `removed`, `retired` and
+  `warning`. Each part is its label, a space, and its items joined by `, `.
+  Empty parts are left out, and the parts are joined by `; `. A user's `removed`
+  items are `user {id}` and `{id} from {group}` for each group; `retired` is
+  `uidNumber {n}`. One example: `removed user t2tmp-a, t2tmp-a from t2tmp-group; retired uidNumber 10012`.
+  That text does not carry `moved` or `policies`.
+  `deleteOutcome` asks for the same outcome without deleting. The pages show it before
+  they act. Name exactly one of `userId`, `groupId` and `ou`. None, or two, answers
+  `Name exactly one of userId, groupId and ou`. Anyone but an admin gets
+  `Unauthorized delete outcome`.
 - POSIX: `posixSettings`, `setPosixSettings`, and the bulk re-assignment mutations
   (`reassignUserUidNumbers`, `reassignUserGidNumbers`, `reassignUserHomedirectories`,
   `reassignUserLoginshells`, `reassignGidNumbers`).
+  A high-water mark is kept for uidNumbers and one for gidNumbers. A new automatic
+  number is the next one above its mark. Only a number inside the configured range
+  raises the mark. Saving the settings warns, and does not refuse, when the next
+  number would be above the maximum:
+
+      The next automatic {uidNumber|gidNumber} would be {next}, above the maximum {max}: numbers once given are not given again
+
+  When the users' default gidNumber belongs to a group, the save warns:
+
+      The users' default gidNumber {gid} belongs to group {name}
+
+  When the checks cannot run, the save still stands and warns:
+
+      The settings are saved; their checks could not run: {e}
+
+  Widening the range later over a retired number that sat outside the old range can
+  give that number again. A create when the range is full is refused:
+
+      Internal error: `No available {uidNumber|gidNumber} in range {start}-{max}: numbers once given are not given again`
+
+  A new group never gets the users' default gidNumber, nor a number a user holds as
+  its own gidNumber. KLLDAP's built-in groups get no automatic gidNumber; to number
+  one, see the SSSD guide's [POSIX groups](SSSD_LDAP_Kerberos_Setup_Guide.md#42-sudo-rules) bullet.
+  `reassignUserUidNumbers` and `reassignGidNumbers` are the admin's explicit mass
+  renumber. Each raises its mark to the highest number it gives.
+  `reassignGidNumbers` skips the users' default gidNumber, and it numbers KLLDAP's
+  own groups too. `reassignUserGidNumbers` sets every user to the one configured
+  gidNumber and does not raise a mark. `reassignUserHomedirectories` and
+  `reassignUserLoginshells` do not hand out numbers.
+  The page warns before a number reassign. For user uidNumbers:
+
+      This will reassign all user uidNumbers using the configured range. Files on disk keep the old numbers, so they no longer match their owners.
+
+  For user gidNumbers:
+
+      This will reassign all user gidNumbers using the configured value. Files on disk keep the old numbers, so they no longer match their owners.
+
+  For groups:
+
+      This will reassign the gidNumber of every group, KLLDAP's own included, using the configured range. Files on disk keep the old numbers, so they no longer match their owners.
+
+  The mutation's own `warnings` stay empty for those reassign actions. The two that
+  do not hand out numbers warn only:
+
+      This will reassign the homeDirectory to every user.
+
+      This will reassign the loginShell to every user.
 - Kerberos: `kerberosInfo` (whether Kerberos is enabled and the realm's state; the key a
   synced user's password is sealed to comes only from a start, see below and
   [kerberos.md](kerberos.md)), `exportKeytabForKeycloak` (no argument: the saved target's

@@ -45,11 +45,13 @@ whole database dump. This repo contains [a script](../scripts/sqlite_dump_comman
 ```
 
 The script covers KLLDAP's tables too: `user_object_classes`, `group_object_classes`,
-`system_config` (your OUs and POSIX settings) and `logs` (the event history; omit that
+`system_config` (your OUs and POSIX settings), `posix_number_marks` (the highest
+automatic uidNumber and gidNumber given) and `logs` (the event history; omit that
 table from the dump if you do not want to carry it over). `create_schema` seeds
-`system_config` with the defaults, so delete those rows on the target before inserting
-the dump (`DELETE FROM system_config;`), or the insert stops on the duplicate
-`allowedous` key.
+`system_config` with the defaults and writes the two `posix_number_marks` rows, so
+delete those rows on the target before inserting the dump (`DELETE FROM system_config;`
+and `DELETE FROM posix_number_marks;`), or the insert stops on the duplicate key
+(`allowedous` for `system_config`, the mark's name for `posix_number_marks`).
 
 The script also dumps `policies`, `ou_policies`, `kerberos_policies`,
 `kerberos_realm`, `kerberos_principals`, `kerberos_delete_marks` (the principals of synced

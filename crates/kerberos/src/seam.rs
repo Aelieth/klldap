@@ -1,4 +1,5 @@
 use crate::embedded::Follow;
+use crate::policy::ip_of;
 use krb5_crypto::{EncryptionType, KeySalt};
 use krb5_kdc::host::{
     Caller, Denial, HostChange, HostPrepared, KerberosStore, KerberosStoreError, LoadedPrincipal,
@@ -24,6 +25,7 @@ use lldap_domain_handlers::password::{
 };
 use lldap_domain_handlers::policies::POLICY_READ_WAIT;
 use lldap_opaque_handler::{OpaqueHandler, prepare_registration};
+use std::net::IpAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Mutex};
@@ -499,6 +501,10 @@ fn door(caller: &Caller) -> &'static str {
     }
 }
 
+fn peer_of(intent: &WriteIntent) -> Option<IpAddr> {
+    intent.peer.as_ref().and_then(ip_of)
+}
+
 fn client(caller: &Caller) -> &str {
     match caller {
         Caller::Kadmind { client, .. } | Caller::Kpasswd { client, .. } => client.as_str(),
@@ -528,7 +534,7 @@ fn kadmin_device_rows(change: &HostChange, realm: &str) -> Vec<HostRow> {
         Operation::Randkey | Operation::SetKey | Operation::ChangePassword => LogKind::KeytabRotate,
         _ => return Vec::new(),
     };
-    let by = client(&change.intent.caller);
+    let (by, peer) = (client(&change.intent.caller), peer_of(&change.intent));
     let detail = format!("kadmin {} by {by}", operation_name(change.intent.operation));
     let shaped = |row: &&RowChange| match kind {
         LogKind::ComputerCreate => row.before.is_none() && row.after.is_some(),
@@ -541,7 +547,7 @@ fn kadmin_device_rows(change: &HostChange, realm: &str) -> Vec<HostRow> {
         if device_parts(&name, realm).is_err() {
             continue;
         }
-        let event = logging::kadmin_event(by, kind, Some(&name), true, Some(&detail));
+        let event = logging::kadmin_event(by, peer, kind, Some(&name), true, Some(&detail));
         rows.push(HostRow::Log(event));
         if kind == LogKind::ComputerDelete {
             let change = DeviceChange::Gone;
@@ -687,6 +693,7 @@ fn logged_denial(
     );
     logging::record_kadmin(
         client(&intent.caller),
+        peer_of(intent),
         LogKind::AccessDenied,
         Some(&named.principal),
         false,
@@ -696,6 +703,32 @@ fn logged_denial(
         kadm5_code: code,
         text,
     })
+}
+
+/// The row of a kadmind or kpasswd client's "refused" answer; a denial has its own.
+fn refused_row(intent: &WriteIntent) -> impl FnOnce(&KerberosStoreError) + use<> {
+    let asked_by_a_client = matches!(
+        intent.caller,
+        Caller::Kadmind { .. } | Caller::Kpasswd { .. }
+    );
+    let (by, peer) = (client(&intent.caller).to_owned(), peer_of(intent));
+    let on = intent.requested.first().cloned();
+    let asked = format!(
+        "{} {}",
+        door(&intent.caller),
+        operation_name(intent.operation)
+    );
+    move |e| {
+        let (KerberosStoreError::Refused(why), true) = (e, asked_by_a_client) else {
+            return;
+        };
+        let at = on
+            .as_deref()
+            .map_or_else(String::new, |name| format!(" on {name}"));
+        let detail = format!("{asked}{at} by {by}: refused: {why}");
+        let (kind, target) = (LogKind::KerberosSync, on.as_deref());
+        logging::record_kadmin(&by, peer, kind, target, false, Some(&detail));
+    }
 }
 
 /// A `cpw` held to the user's minimum, at `prepare` and again at the commit.
@@ -750,6 +783,22 @@ impl KerberosStore for SqlRealm {
     }
 
     fn commit_change(&self, change: HostChange) -> Result<(), KerberosStoreError> {
+        let row = refused_row(&change.intent);
+        self.commit_another(change).inspect_err(row)
+    }
+
+    fn prepare(
+        &self,
+        intent: &WriteIntent,
+        target: Option<&TargetPeek>,
+    ) -> Result<Option<HostPrepared>, KerberosStoreError> {
+        self.prepare_another(intent, target)
+            .inspect_err(refused_row(intent))
+    }
+}
+
+impl SqlRealm {
+    fn commit_another(&self, change: HostChange) -> Result<(), KerberosStoreError> {
         if change.intent.operation != Operation::Bootstrap && !self.started.load(Ordering::Acquire)
         {
             return Err(KerberosStoreError::Refused("starting".to_owned()));
@@ -766,7 +815,7 @@ impl KerberosStore for SqlRealm {
             }
             Verdict::Unlock(named) => {
                 let at = lock_clock();
-                let by = client(&change.intent.caller);
+                let (by, peer) = (client(&change.intent.caller), peer_of(&change.intent));
                 let rows = named.user.iter().flat_map(|user| {
                     let target = Some(user.as_str());
                     let detail = Some(UNLOCKED_BY_KADMIN);
@@ -777,6 +826,7 @@ impl KerberosStore for SqlRealm {
                         },
                         HostRow::Log(logging::kadmin_event(
                             by,
+                            peer,
                             LogKind::AccountUnlock,
                             target,
                             true,
@@ -791,6 +841,7 @@ impl KerberosStore for SqlRealm {
                 let detail = format!("kadmin unlock by {by}{}", named.requested_as());
                 logging::record_kadmin(
                     client(&change.intent.caller),
+                    peer,
                     LogKind::KerberosSync,
                     Some(&named.principal),
                     true,
@@ -803,7 +854,7 @@ impl KerberosStore for SqlRealm {
         }
     }
 
-    fn prepare(
+    fn prepare_another(
         &self,
         intent: &WriteIntent,
         target: Option<&TargetPeek>,
@@ -896,6 +947,7 @@ impl SqlRealm {
             }
             _ => logging::record_kadmin(
                 client,
+                None,
                 LogKind::KerberosSync,
                 Some(user.as_str()),
                 false,
@@ -1072,6 +1124,7 @@ impl SqlRealm {
         detail.push_str(&named.requested_as());
         let row = logging::kadmin_event(
             client(&intent.caller),
+            peer_of(&intent),
             LogKind::PasswordChange,
             Some(&named.principal),
             true,
@@ -1264,13 +1317,14 @@ mod tests {
     use krb5_kdc::Error as StoreError;
     use krb5_kdc::ModifyPrincipal;
     use krb5_kdc::host::{Caller, RowChange, WriteIntent, conformance};
-    use krb5_types::PrincipalName;
+    use krb5_types::{HostAddress, PrincipalName};
     use lldap_domain::types::UserId;
     use lldap_domain_handlers::kerberos::KerberosSync;
     use lldap_domain_handlers::lockout::LockWrite;
     use lldap_sql_backend_handler::{
         KerberosCommitterHandle, sql_tables::init_table, start_unregistered_committer,
     };
+    use lldap_test_utils::recording_log::LogGuard;
     use pretty_assertions::assert_eq;
     use sea_orm::{
         ConnectOptions, ConnectionTrait, Database, DatabaseConnection, TransactionTrait,
@@ -1334,6 +1388,73 @@ mod tests {
                 "{label}"
             );
         }
+    }
+
+    #[test]
+    fn test_a_refused_answer_writes_one_failed_row_and_a_denial_no_second_one() {
+        let log = LogGuard::install_on_this_thread();
+        let change = |operation, caller| {
+            let mut intent = WriteIntent::new(operation, caller);
+            intent.requested = vec!["bob@EXAMPLE.COM".to_owned()];
+            intent.peer = Some(HostAddress::from_socket("192.0.2.7:749".parse().unwrap()));
+            let (rows, prepared, batch) = (vec![], None, RealmBatch::default());
+            HostChange {
+                intent,
+                rows,
+                prepared,
+                batch,
+            }
+        };
+        let another = Caller::Kpasswd {
+            client: "carol@EXAMPLE.COM".to_owned(),
+            initial: true,
+            self_service: false,
+        };
+        let realm = SqlRealm::new(Arc::new(Nothing)).serving("EXAMPLE.COM", &[], None);
+        let _ = realm.commit_change(change(Operation::Modify, kadmin(false)));
+        let _ = realm.commit_change(change(Operation::Embedded, Caller::Embedder));
+        realm.start_pass_committed();
+        let _ = realm.commit_change(change(Operation::Embedded, kadmin(false)));
+        let mut asked = change(Operation::ChangePassword, kadmin(false)).intent;
+        asked.password = Some(Zeroizing::new(b"Dora-Pass-12".to_vec()));
+        let id = "bob@EXAMPLE.COM".to_owned();
+        let _ = realm.prepare(
+            &asked,
+            Some(&TargetPeek {
+                id,
+                host_owned: true,
+            }),
+        );
+        let _ = realm.commit_change(change(Operation::ChangePassword, another));
+        let events = log.recorder().take_events().into_iter();
+        let rows: Vec<_> = events
+            .map(|e| (e.kind, e.success, e.peer, e.detail))
+            .collect();
+        let peer = || Some("192.0.2.7".to_owned());
+        let refused = |op: &str, why: &str| {
+            let detail = format!("kadmin {op} on bob@EXAMPLE.COM by {ADMIN}: refused: {why}");
+            (LogKind::KerberosSync, false, peer(), Some(detail))
+        };
+        let own = refused("embedded", "an own write arrived as another's");
+        let unwired = refused(
+            "change_password",
+            "no password records are wired to this realm",
+        );
+        let denied = (LogKind::AccessDenied, false, peer());
+        let denial = rows[3..]
+            .iter()
+            .map(|(kind, ok, peer, _)| (*kind, *ok, peer.clone()));
+        let starting = refused("modify", "starting");
+        assert_eq!(
+            rows[..3].to_vec(),
+            vec![starting, own, unwired],
+            "none for the server's own"
+        );
+        assert_eq!(
+            denial.collect::<Vec<_>>(),
+            vec![denied],
+            "a denial has only its own row"
+        );
     }
 
     fn conformance_on(connect: Connect) {

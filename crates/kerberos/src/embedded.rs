@@ -1,19 +1,21 @@
 use crate::boot::{self, OpenRealm, RealmSettings, RightsServing};
 use crate::live_rights::LiveRights;
+use crate::policy::ip_of;
 use crate::rotate;
 pub use crate::seam::Records;
 use crate::seam::{Host, SqlRealm, committing, committing_with, row_name};
 use anyhow::{Context, Result, anyhow};
 use async_trait::async_trait;
 use krb5_admin::{
-    Kadmind, KadmindConfig, Listeners, Programs, ServeLimits, Services, TracingAdmin,
+    AdminEvent, AdminEvents, AdminOutcome, AdminService, Kadmind, KadmindConfig, Listeners,
+    Programs, ServeLimits, Services, TracingAdmin,
 };
 use krb5_config::KadmindListen;
 use krb5_crypto::KeySalt;
 use krb5_kdc::host::{HostChange, KerberosStoreError};
 use krb5_kdc::{
     AdminEnt, AdminFields, Error as StoreError, KDB_DISALLOW_ALL_TIX, KDB_REQUIRES_PRE_AUTH,
-    KdcLog, ListenLimits, PrincipalRead, PrincipalStore, SharedDump, SharedStore, Shutdown,
+    KdcLog, KdcServeOptions, PrincipalRead, PrincipalStore, SharedDump, SharedStore, Shutdown,
     kadm5_mask, lookup_principal_id,
 };
 use krb5_log::klog::{LogSink, Severity};
@@ -49,6 +51,7 @@ use zeroize::Zeroizing;
 mod devices;
 
 const KADMIND_START: Duration = Duration::from_secs(10);
+const IDLE: Duration = Duration::from_secs(35);
 const WRITE_WAIT: Duration = Duration::from_secs(10);
 const USER_GONE: &str = "user gone";
 const NO_SYNC: &str = "no sync";
@@ -140,7 +143,7 @@ pub struct EmbeddedKerberos {
 /// The KDC and kadmind threads. A thread that stops on its own stops the other one and
 /// reports through `died`; the server then shuts down.
 pub struct RealmThreads {
-    shutdown: Shutdown,
+    stops: Stops,
     stopping: Arc<AtomicBool>,
     handles: Vec<JoinHandle<()>>,
     died: mpsc::UnboundedReceiver<String>,
@@ -875,25 +878,27 @@ impl Opened {
             serving,
             rights,
         } = self;
-        let shutdown = Shutdown::new();
+        let stops = Stops::new();
         let stopping = Arc::new(AtomicBool::new(false));
         let (died_tx, died) = mpsc::unbounded_channel();
         let watch = Watch {
-            shutdown: shutdown.clone(),
+            stops: stops.clone(),
             stopping: stopping.clone(),
             ready,
             died: died_tx,
         };
 
         let kdc_store: SharedStore = store.clone();
-        let flag = shutdown.stop_flag();
+        let kdc_stop = stops.kdc.clone();
         let kdc = spawn("krb5-kdc", watch.clone(), move || {
-            krb5_kdc::serve_all_until(
+            let mut opts = KdcServeOptions::default();
+            opts.idle_timeout = Some(IDLE);
+            krb5_kdc::serve_all_with(
                 kdc_store,
                 kdc_udp,
                 kdc_tcp,
-                flag,
-                ListenLimits::default(),
+                &kdc_stop,
+                opts,
                 &KdcLog::with_sink(Arc::new(KdcLines)),
             )
             .context("the KDC stopped serving")
@@ -901,7 +906,7 @@ impl Opened {
 
         let (built_tx, built) = std::sync::mpsc::channel();
         let kadmind_store = store.clone();
-        let kadmind_stop = shutdown.clone();
+        let kadmind_stop = stops.kadmind.clone();
         let kadmind = spawn("krb5-kadmind", watch, move || {
             let listen = KadmindListen::for_realm(Some(&profile.kdc_context), &realm, None);
             let config = KadmindConfig {
@@ -931,7 +936,9 @@ impl Opened {
                 },
             );
             let mut server = match Kadmind::new(kadmind_store, config) {
-                Ok(server) => server,
+                Ok(server) => server
+                    .with_events(Arc::new(AdminRows))
+                    .with_unauth_idle_timeout(IDLE),
                 Err(e) => {
                     let e = anyhow!("kadmind could not start: {e}");
                     let _ = built_tx.send(Err(format!("{e:#}")));
@@ -944,9 +951,9 @@ impl Opened {
                 .map(drop)
                 .context("kadmind stopped serving")
         })?;
-        let rights_stop = shutdown.stop_flag();
+        let rights_stop = stops.rights_flag();
         let mut threads = RealmThreads {
-            shutdown,
+            stops,
             stopping,
             handles: vec![kdc, kadmind],
             died,
@@ -997,7 +1004,7 @@ impl RealmThreads {
             turns.abort();
         }
         self.stopping.store(true, Ordering::Relaxed);
-        self.shutdown.trigger();
+        self.stops.trigger();
         for handle in self.handles {
             if handle.join().is_err() {
                 error!("💥 A Kerberos thread could not be joined");
@@ -1006,9 +1013,34 @@ impl RealmThreads {
     }
 }
 
+/// One `Shutdown` per polling loop: a loop that drains a trigger's byte leaves none for another.
+#[derive(Clone)]
+struct Stops {
+    kdc: Shutdown,
+    kadmind: Shutdown,
+}
+
+impl Stops {
+    fn new() -> Self {
+        Self {
+            kdc: Shutdown::new(),
+            kadmind: Shutdown::new(),
+        }
+    }
+
+    fn trigger(&self) {
+        self.kdc.trigger();
+        self.kadmind.trigger();
+    }
+
+    fn rights_flag(&self) -> Arc<AtomicBool> {
+        self.kadmind.stop_flag()
+    }
+}
+
 #[derive(Clone)]
 struct Watch {
-    shutdown: Shutdown,
+    stops: Stops,
     stopping: Arc<AtomicBool>,
     ready: Arc<AtomicBool>,
     died: mpsc::UnboundedSender<String>,
@@ -1025,7 +1057,7 @@ impl Watch {
         );
         self.ready.store(false, Ordering::Relaxed);
         error!("💥 Kerberos thread {cause}");
-        self.shutdown.trigger();
+        self.stops.trigger();
         if self.died.send(cause).is_err() {
             error!("💥 The server was already stopping");
         }
@@ -1044,6 +1076,39 @@ impl LogSink for KdcLines {
             _ => warn_limited!(target: "krb5_klog", "{msg}"),
         }
     }
+}
+
+/// kadmind's and kpasswd's own refusals; the seam writes its own, and a change writes its row.
+struct AdminRows;
+
+impl AdminEvents for AdminRows {
+    fn event(&self, event: &AdminEvent) {
+        let target = event.target.as_deref();
+        let said = (event.service, event.op, event.outcome, event.code);
+        let Some(detail) = admin_refusal(said, &event.client, target) else {
+            return;
+        };
+        let (kind, peer) = (LogKind::AccessDenied, event.peer.as_ref().and_then(ip_of));
+        logging::record_kadmin(&event.client, peer, kind, target, false, Some(&detail));
+    }
+}
+
+fn admin_refusal(
+    (service, op, outcome, code): (AdminService, &str, AdminOutcome, i64),
+    client: &str,
+    target: Option<&str>,
+) -> Option<String> {
+    if outcome != AdminOutcome::Denied {
+        return None;
+    }
+    let door = match service {
+        AdminService::Kpasswd => "kpasswd",
+        _ => "kadmin",
+    };
+    let on = target.map_or_else(String::new, |name| format!(" on {name}"));
+    Some(format!(
+        "{door} {op}{on} by {client}: refused by kadmind, code {code}"
+    ))
 }
 
 fn spawn(
@@ -1135,6 +1200,7 @@ impl Follow {
         let target = Some(user.as_str());
         logging::record_kadmin(
             &client,
+            None,
             LogKind::KerberosSync,
             target,
             success,
@@ -6074,5 +6140,73 @@ pub(crate) mod tests {
             ),
             "three lines below a warning, then a hundred from it up"
         );
+    }
+
+    #[test]
+    fn test_only_a_refusal_kadmind_makes_by_itself_gets_a_row_here() {
+        let (admin, bob) = ("admin/admin@EXAMPLE.COM", Some("bob@EXAMPLE.COM"));
+        for (service, door) in [
+            (AdminService::Kadm5, "kadmin"),
+            (AdminService::Kpasswd, "kpasswd"),
+        ] {
+            let refused = |on: &str| {
+                Some(format!(
+                    "{door} cpw{on} by {admin}: refused by kadmind, code 5"
+                ))
+            };
+            for (outcome, target, wanted) in [
+                (AdminOutcome::Denied, bob, refused(" on bob@EXAMPLE.COM")),
+                (AdminOutcome::Denied, None, refused("")),
+                (AdminOutcome::HostRefused, bob, None),
+                (AdminOutcome::Done, bob, None),
+                (AdminOutcome::Failed, bob, None),
+            ] {
+                let said = (service, "cpw", outcome, 5);
+                assert_eq!(
+                    admin_refusal(said, admin, target),
+                    wanted,
+                    "{door} {outcome:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_each_loop_has_its_own_stop_and_every_stop_path_sets_them_all() {
+        type StopPath = (&'static str, fn(Stops));
+        let paths: [StopPath; 2] = [
+            ("RealmThreads::stop", |stops: Stops| {
+                let (_, died) = mpsc::unbounded_channel();
+                let (stopping, handles, turns) = (Arc::default(), Vec::new(), None);
+                RealmThreads {
+                    stops,
+                    stopping,
+                    handles,
+                    died,
+                    turns,
+                }
+                .stop()
+            }),
+            ("Watch::finished", |stops: Stops| {
+                let (died, _held) = mpsc::unbounded_channel();
+                let (stopping, ready) = (Arc::default(), Arc::default());
+                Watch {
+                    stops,
+                    stopping,
+                    ready,
+                    died,
+                }
+                .finished("krb5-kdc", None)
+            }),
+        ];
+        for (path, stop) in paths {
+            let stops = Stops::new();
+            let [kdc, kadmind] = [&stops.kdc, &stops.kadmind].map(Shutdown::stop_flag);
+            let rights = stops.rights_flag();
+            assert!(!Arc::ptr_eq(&kdc, &kadmind), "one Shutdown for both loops");
+            stop(stops);
+            let set = [kdc, kadmind, rights].map(|f| f.load(Ordering::Relaxed));
+            assert_eq!(set, [true; 3], "{path}");
+        }
     }
 }

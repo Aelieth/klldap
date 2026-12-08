@@ -1,11 +1,13 @@
 use crate::embedded::{LeftByDeletes, left_by_deletes};
 use crate::otp::{Outcome, notes};
-use crate::policy::NOT_FOUND;
+use crate::policy::{NOT_FOUND, ip_of};
 use krb5_kdc::admission::{
     AsNotice, AsQuestion, AsReason, HostAdmission, KdcRefusal, Mechanism, TgsClient, TgsKind,
     TgsQuestion,
 };
-use krb5_kdc::{KdcPolicy, PolicyAdjustment, Principal, PrincipalRead, TL_LAST_PWD_CHANGE};
+use krb5_kdc::{
+    AuditState, KdcAudit, KdcPolicy, PolicyAdjustment, Principal, PrincipalRead, TL_LAST_PWD_CHANGE,
+};
 use krb5_types::{EncTicketPart, HostAddress, KdcReqBody, PrincipalName, err};
 use lldap_domain::types::UserId;
 use lldap_domain_handlers::enforcement::{
@@ -113,6 +115,61 @@ fn tgs_door(kind: TgsKind) -> Door {
 thread_local! {
     static AS_REFUSAL: RefCell<Option<(String, String)>> = const { RefCell::new(None) };
     static AS_FACTOR: RefCell<Option<(String, Judged)>> = const { RefCell::new(None) };
+    static TGS_ROW: RefCell<Option<String>> = const { RefCell::new(None) };
+}
+
+/// A row at the ticket-granting door, marked so the request's failure gets no second one.
+fn tgs_row(user: Option<&UserId>, target: &str, kind: LogKind, peer: Option<IpAddr>, detail: &str) {
+    record_kdc_row(user, target, kind, false, peer, detail, false);
+    TGS_ROW.set(Some(krb5_log::current_correlation_id()));
+}
+
+pub(crate) struct TgsRefusals {
+    realm: String,
+}
+
+impl TgsRefusals {
+    pub(crate) const NAME: &str = "lldap_tgs_refusals";
+
+    pub(crate) fn new(realm: &str) -> Self {
+        Self {
+            realm: realm.to_owned(),
+        }
+    }
+}
+
+impl KdcAudit for TgsRefusals {
+    fn name(&self) -> &'static str {
+        Self::NAME
+    }
+
+    fn tgs_req(&self, success: bool, state: &AuditState) {
+        if success {
+            return;
+        }
+        let marked = TGS_ROW.take();
+        if marked.is_some_and(|id| id == krb5_log::current_correlation_id()) {
+            return;
+        }
+        let Some(client) = &state.ticket_client else {
+            return;
+        };
+        let of = state.ticket_client_realm.as_deref().unwrap_or(&self.realm);
+        let user = user_named(client, of, &self.realm);
+        let name = client.unparse_with_realm_lossy(of);
+        let target = user.as_ref().map_or(name.as_str(), UserId::as_str);
+        let status = state.status.as_deref().unwrap_or("UNKNOWN_REASON");
+        let mut detail = format!("{status}, code {}", state.error_code.unwrap_or_default());
+        if let Some(server) = &state.req_server {
+            let realm = state.req_server_realm.as_deref().unwrap_or(&self.realm);
+            detail = format!("{detail}, for {}", server.unparse_with_realm_lossy(realm));
+        }
+        let (kind, peer) = (
+            LogKind::AccessDenied,
+            state.cl_addr.as_ref().and_then(ip_of),
+        );
+        record_kdc_row(user.as_ref(), target, kind, false, peer, &detail, false);
+    }
 }
 
 /// The second factor's answer after the password, kept for the same request's notice.
@@ -274,17 +331,7 @@ impl KdcVerdict {
         let user = user_named(q.subject, &self.realm, &self.realm);
         let name = q.subject.unparse_with_realm_lossy(&self.realm);
         let target = user.as_ref().map_or(name.as_str(), UserId::as_str);
-        let kind = LogKind::AccessDenied;
-        record_kdc_row(user.as_ref(), target, kind, false, peer, detail, false);
-    }
-}
-
-pub(crate) fn ip_of(peer: &HostAddress) -> Option<IpAddr> {
-    let bytes: &[u8] = &peer.address;
-    match peer.addr_type {
-        HostAddress::ADDRTYPE_INET => <[u8; 4]>::try_from(bytes).ok().map(IpAddr::from),
-        HostAddress::ADDRTYPE_INET6 => <[u8; 16]>::try_from(bytes).ok().map(IpAddr::from),
-        _ => None,
+        tgs_row(user.as_ref(), target, LogKind::AccessDenied, peer, detail);
     }
 }
 
@@ -381,15 +428,7 @@ impl HostAdmission for KdcVerdict {
             let service = q.request.sname.as_ref();
             let service = service.map(|service| service.unparse_with_realm_lossy(&self.realm));
             let detail = on_behalf(detail, "S4U2Self", service);
-            record_kdc_row(
-                Some(&user),
-                user.as_str(),
-                door.log_kind(),
-                false,
-                peer,
-                &detail,
-                false,
-            );
+            tgs_row(Some(&user), user.as_str(), door.log_kind(), peer, &detail);
         } else {
             AS_REFUSAL.with(|held| *held.borrow_mut() = Some((q.client.id(), detail)));
         }
@@ -468,15 +507,7 @@ impl HostAdmission for KdcVerdict {
             TgsKind::S4u2Proxy => on_behalf(detail, "S4U2Proxy", by()),
             _ => detail,
         };
-        record_kdc_row(
-            Some(&user),
-            user.as_str(),
-            door.log_kind(),
-            false,
-            peer,
-            &detail,
-            false,
-        );
+        tgs_row(Some(&user), user.as_str(), door.log_kind(), peer, &detail);
         Err(refusal)
     }
 }
@@ -495,15 +526,7 @@ pub(crate) fn disabled_row(client: &Principal, realm: &str, peer: Option<&HostAd
         return;
     };
     let (kind, peer) = (LogKind::AccessDenied, peer.and_then(ip_of));
-    record_kdc_row(
-        Some(&user),
-        user.as_str(),
-        kind,
-        false,
-        peer,
-        DISABLED,
-        false,
-    );
+    tgs_row(Some(&user), user.as_str(), kind, peer, DISABLED);
 }
 
 /// The second factor after the password: the code's mark, an armor ticket, or a window.
@@ -674,15 +697,7 @@ impl KdcPolicy for SecondFactor {
         };
         let (door, peer) = (Door::KerberosTgs, peer.and_then(ip_of));
         let detail = mfa_detail(door, why);
-        record_kdc_row(
-            Some(&user),
-            user.as_str(),
-            door.log_kind(),
-            false,
-            peer,
-            &detail,
-            false,
-        );
+        tgs_row(Some(&user), user.as_str(), door.log_kind(), peer, &detail);
         Err(policy_error(PROOF_TEXT))
     }
 }
@@ -698,7 +713,7 @@ pub(crate) mod tests {
     use krb5_asn1::{decode, encode};
     use krb5_crypto::{EncryptionType, ProtocolKey, string_to_key};
     use krb5_kdc::admission::{TgsClient, TgsKind};
-    use krb5_kdc::{IssuedAs, PrincipalRead, SharedDump};
+    use krb5_kdc::{IssuedAs, PrincipalBuilder, PrincipalRead, SharedDump};
     use krb5_protocol::{
         TgsReqParams, armor_key, attach_fast, build_fast_armor, fx_fast_padata_over, tgs_req_ex,
         unwrap_fast_rep,
@@ -4075,5 +4090,51 @@ pub(crate) mod tests {
                 "{label}"
             );
         }
+    }
+
+    #[test]
+    fn test_kerber_rusts_own_ticket_granting_refusals_get_one_row_from_the_sink() {
+        let log = LogGuard::install_on_this_thread();
+        let sink = TgsRefusals::new(REALM);
+        assert_eq!(KdcAudit::name(&sink), TgsRefusals::NAME);
+        let mut ours = AuditState::default();
+        (ours.ticket_client, ours.cl_addr) = (Some(name(ALLOWED_USER)), Some(peer()));
+        (ours.status, ours.error_code) = (Some("LOOKING_UP_SERVER".into()), Some(7));
+        let service = PrincipalName::new(PrincipalName::NT_SRV_HST, ["HTTP", "none.example.com"]);
+        ours.req_server = Some(service);
+        let detail = "LOOKING_UP_SERVER, code 7, for HTTP/none.example.com@EXAMPLE.COM";
+        let s = peered(row(LogKind::AccessDenied, false, ALLOWED_USER, detail));
+        let h = peered(row(LogKind::AccessDenied, false, ALLOWED_USER, DISABLED));
+        let rows = [
+            ("same id", Some(true), false, vec![h.clone()]),
+            ("older id", Some(false), false, vec![h.clone(), s.clone()]),
+            ("no mark", None, false, vec![s.clone()]),
+            ("seed call", Some(true), true, vec![h]),
+        ];
+        let user = UserId::new(ALLOWED_USER);
+        for (label, marked, success, wanted) in rows {
+            if let Some(same) = marked {
+                let _id = krb5_log::enter_correlation(if same { label } else { "older" });
+                let kind = LogKind::AccessDenied;
+                tgs_row(Some(&user), ALLOWED_USER, kind, ip_of(&peer()), DISABLED);
+            }
+            let _id = krb5_log::enter_correlation(label);
+            sink.tgs_req(success, &ours);
+            let held = TGS_ROW.with_borrow(Option::is_some);
+            assert_eq!((kdc_rows(&log), held), (wanted, success), "{label}");
+        }
+        let mut unopened = ours.clone();
+        unopened.ticket_client = None;
+        sink.tgs_req(false, &unopened);
+        let held = TGS_ROW.with_borrow(Option::is_some);
+        assert_eq!(
+            (kdc_rows(&log), held),
+            (vec![], false),
+            "a ticket that does not open"
+        );
+        let stray = PrincipalBuilder::new(name(ALLOWED_USER), REALM).build();
+        disabled_row(&stray, REALM, Some(&peer()));
+        sink.tgs_req(false, &ours);
+        assert_eq!(kdc_rows(&log), vec![s], "not a directory user's principal");
     }
 }

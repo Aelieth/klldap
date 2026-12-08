@@ -108,8 +108,12 @@ pub(crate) fn install_plugins(store: &mut PrincipalStore) {
         let verdict = crate::admission::KdcVerdict::new(store.realm());
         let factor = crate::admission::SecondFactor::new(store.realm(), cache);
         let codes = crate::otp::KlldapTotp::new(store.realm());
+        let refusals = crate::admission::TgsRefusals::new(store.realm());
         install_judges(store, Arc::new(verdict), Arc::new(factor));
         install_codes(store, Arc::new(codes));
+        let plugins = &mut store.policy.plugins;
+        plugins.unregister_audit(crate::admission::TgsRefusals::NAME);
+        plugins.register_audit(Arc::new(refusals));
     }
     #[cfg(feature = "test-admission")]
     {

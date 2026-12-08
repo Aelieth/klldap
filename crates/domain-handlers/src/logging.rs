@@ -392,15 +392,19 @@ pub fn event(kind: LogKind, target: Option<&str>, success: bool, detail: Option<
     build(&meta, meta.actor.as_ref(), kind, target, success, detail)
 }
 
-/// A kadmin request's row: the client principal is the actor.
+/// A kadmin request's row: the client principal is the actor, `peer` its address when known.
 pub fn kadmin_event(
     client: &str,
+    peer: Option<IpAddr>,
     kind: LogKind,
     target: Option<&str>,
     success: bool,
     detail: Option<&str>,
 ) -> LogEvent {
-    let meta = current_request().with_protocol(Protocol::Kadmin);
+    let mut meta = current_request().with_protocol(Protocol::Kadmin);
+    if peer.is_some() {
+        (meta.peer, meta.client_address) = (peer, peer);
+    }
     LogEvent {
         actor: Some(truncate(client, MAX_NAME_LEN)),
         ..build(&meta, None, kind, target, success, detail)
@@ -409,12 +413,13 @@ pub fn kadmin_event(
 
 pub fn record_kadmin(
     client: &str,
+    peer: Option<IpAddr>,
     kind: LogKind,
     target: Option<&str>,
     success: bool,
     detail: Option<&str>,
 ) {
-    record_event(kadmin_event(client, kind, target, success, detail));
+    record_event(kadmin_event(client, peer, kind, target, success, detail));
 }
 
 /// The terminal line of a row stored without the sink.
@@ -878,10 +883,12 @@ mod tests {
     #[serial]
     async fn test_a_kadmin_row_names_its_client_and_protocol() {
         let (recorder, _guard) = install_recorder();
-        let meta = RequestMeta::ldap(Some(UserId::new("admin")), None);
+        let (asked, client) = (IpAddr::from([10, 0, 0, 1]), IpAddr::from([10, 0, 0, 7]));
+        let meta = RequestMeta::ldap(Some(UserId::new("admin")), Some(asked));
         with_request(meta, async {
             record_kadmin(
                 "admin/admin@EXAMPLE.COM",
+                None,
                 LogKind::AccessDenied,
                 Some("bob@EXAMPLE.COM"),
                 false,
@@ -889,7 +896,8 @@ mod tests {
             );
         })
         .await;
-        let row = kadmin_event("bob@EXAMPLE.COM", LogKind::PasswordChange, None, true, None);
+        let bob = "bob@EXAMPLE.COM";
+        let row = kadmin_event(bob, Some(client), LogKind::PasswordChange, None, true, None);
         let mut events = recorder.0.lock().unwrap().clone();
         events.push(row.clone());
         let shown = |e: &LogEvent| {
@@ -920,10 +928,20 @@ mod tests {
                 ),
             ]
         );
+        let peers: Vec<_> = events.iter().map(|e| (e.peer.clone(), e.source)).collect();
+        let (kept, sent) = (
+            (Some(asked.to_string()), Some(asked)),
+            (Some(client.to_string()), Some(client)),
+        );
+        assert_eq!(
+            peers,
+            vec![kept, sent],
+            "the request's address unless one is given"
+        );
         assert_eq!(Protocol::Kadmin.to_string(), "kadmin");
         assert_eq!(
             row.to_string(),
-            "✅ password_change by bob@EXAMPLE.COM (kadmin)"
+            "✅ password_change by bob@EXAMPLE.COM (kadmin 10.0.0.7)"
         );
     }
 

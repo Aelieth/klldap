@@ -7,6 +7,7 @@ use krb5_kdc::{
 };
 use krb5_types::{EncTicketPart, HostAddress, KdcReqBody, PrincipalName, err};
 use lldap_domain_handlers::info_limited;
+use std::net::IpAddr;
 
 /// The disabled row is the admission module's; the admission test build has none.
 #[cfg(all(not(test), feature = "test-admission"))]
@@ -14,6 +15,15 @@ fn disabled_row(_: &Principal, _: &str, _: Option<&HostAddress>) {}
 
 const LOCKED_OUT: &str = "CLIENT LOCKED OUT";
 pub(crate) const NOT_FOUND: &str = "CLIENT_NOT_FOUND";
+
+pub(crate) fn ip_of(peer: &HostAddress) -> Option<IpAddr> {
+    let bytes: &[u8] = &peer.address;
+    match peer.addr_type {
+        HostAddress::ADDRTYPE_INET => <[u8; 4]>::try_from(bytes).ok().map(IpAddr::from),
+        HostAddress::ADDRTYPE_INET6 => <[u8; 16]>::try_from(bytes).ok().map(IpAddr::from),
+        _ => None,
+    }
+}
 
 // Neither MIT nor kerber-rust looks at the client again once it holds a TGT, so a disabled or
 // deleted user would keep getting service tickets and renewals until the TGT expired.

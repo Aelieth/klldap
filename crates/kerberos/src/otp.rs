@@ -1,4 +1,5 @@
-use crate::admission::{ip_of, user_named, user_of};
+use crate::admission::{user_named, user_of};
+use crate::policy::ip_of;
 use krb5_kdc::{OtpVerdict, OtpVerifier, OtpVerifyRequest};
 use lldap_domain::types::UserId;
 use lldap_domain_handlers::enforcement::{PolicyCache, policy_cache};

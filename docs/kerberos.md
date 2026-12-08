@@ -311,6 +311,13 @@ there, and until then from the file `kadmin_acl` names, if any. See
   issued it, so keep the servers' clocks synchronised, as Kerberos asks: if
   the changing server's clock is ahead, a ticket issued within that difference
   after the change is refused, and a new `kinit` once it has passed is served.
+- A renewal or service ticket the KDC refuses by itself, such as one for a
+  service the realm does not hold, writes an `access_denied` row for the
+  ticket's client with the client's address, and the detail
+  `<status>, code <code>, for <service>`. A request refused by one of the
+  checks above gets only that check's row. A request whose ticket does not
+  open (forged or damaged) writes no row; kerber-rust's own line for it is at
+  debug.
 - Users in `lldap_disabled` have their principal disabled (`DISALLOW_ALL_TIX`).
   Leaving the group re-enables it. With the realm ready, the membership of a
   user with `kerberosSync`, its log row and the principal's status are written
@@ -570,7 +577,7 @@ KLLDAP answers each write to it:
 | `cpw -e <types>` | Refused, with nothing derived or written, whatever the password: a directory user's key types are the realm's `supported_enctypes` and nothing else. MIT would store the types the client names. The `access_denied` row names `BAD_KEYSALTS`. | `Invalid key/salt tuples` |
 | a change that would leave a key of a type outside `supported_enctypes`, or a Kerberos policy name, on the principal | Refused when it is written. The row adds the cause: `BAD_KEYSALTS: a key type outside supported_enctypes`, or `PROTECT_PRINCIPAL: a Kerberos policy is named on the principal` (a policy name on a directory user's principal is cleared at the server's start). | `Invalid key/salt tuples`, or `Cannot change protected principal` |
 | `cpw -keepold`, `cpw -randkey`, `ktadd` | Refused | `Cannot change protected principal` |
-| `ktadd -norandkey` | Refused by kerber-rust itself: the keys are never read out. No log row is written. | ```Operation requires ``extract-keys'' privilege``` |
+| `ktadd -norandkey` | Refused by kerber-rust itself: the keys are never read out. The `access_denied` row says `refused by kadmind` with kadmind's code. | ```Operation requires ``extract-keys'' privilege``` |
 | `modprinc -unlock` alone | Carried out by KLLDAP as the directory's unlock, in the change's own transaction: the user's lock is cleared, stamped with the server's clock (the unlock time kadmin sends is not read). Only the failure count, the unlock time and the modification stamp change on the principal. The keys and the password stay. | success |
 | `modprinc` with any other option | Refused | `Cannot change protected principal` |
 | `setstr`, `delstr`, `purgekeys` | Refused. The one string KLLDAP writes there itself is `otp`, for a user who turned on the code at kinit ([A second factor and kinit](#a-second-factor-and-kinit)); `getstrs` shows it | `Cannot change protected principal` |
@@ -605,8 +612,14 @@ carried out writes a `password_change` row,
 `kadmin change_password by <client>`, with `(self-service)` when users change
 their own; a change through kpasswd is worded `kpasswd …` and has the protocol `kadmin`
 too. An unlock writes a `kerberos_sync` row, `kadmin unlock by <client>`,
-and an `account_unlock` row. These rows have the
-protocol `kadmin`, and the kadmin client is their actor. An admin's refusals
+and an `account_unlock` row. A request kadmind refuses by itself, before
+KLLDAP is asked (a right the client does not hold, `ktadd -norandkey`), writes
+an `access_denied` row, `kadmin <operation> on <principal> by <client>:
+refused by kadmind, code <code>`. A write KLLDAP answers as refused, while the
+realm is starting or for a principal it cannot store, writes a failed
+`kerberos_sync` row, `kadmin <operation> on <principal> by <client>: refused:
+<reason>`. These rows have the
+protocol `kadmin`, the client's address, and the kadmin client as their actor. An admin's refusals
 are each stored. A user's refusals on its own principal coalesce like other
 refusals: past the first 8, into `access_denied_flood` rows (see
 [logging.md](logging.md)). A principal that KLLDAP has not marked, such as `HTTP/<host>`, takes kadmin commands as usual,
@@ -1008,23 +1021,30 @@ directory's password and the keys changed in one transaction, and a
 the rights, and it never changes a device's or a service's: an administrator
 sets a user's password through LDAP, the web page or the API. A caller with no
 right to change that password is refused by kerber-rust itself
-(`Unauthorized request`, with no row); any other such request reaches KLLDAP,
+(`Unauthorized request`, with an `access_denied` row); any other such request reaches KLLDAP,
 which refuses it whatever the rights, says `kpasswd changes only your own
 password`, and writes an `access_denied` row. A target that is an alias of the
 caller counts as another principal.
 When every key-stretching slot is taken for 2 seconds, kpasswd answers with its hard error
 (result code 2); kpasswd's and kadmin's password changes share one slot turn, as requests with
 no address do ([policies.md](policies.md#lockout)).
-`enable_kpasswd = false` binds nothing. As for kadmin, kpasswd's rows carry no
-client address yet, and a request kerber-rust refuses before KLLDAP is asked
-(a ticket that is not initial, a password changed too soon) writes no row.
+`enable_kpasswd = false` binds nothing. As kadmin's rows do, kpasswd's rows
+carry the client's address, and a request kerber-rust refuses before KLLDAP
+is asked, such as one with a ticket that is not initial, writes an
+`access_denied` row that says `refused by kadmind` with kpasswd's result code.
 
 kpasswd is outside `ldaps_options.require_tls_for_bind`: the new password
 travels in a Kerberos KRB-PRIV message whose user data "is encrypted using the
 subkey from the authenticator in the AP-REQ data" (RFC 3244). Over UDP,
-kpasswd answers a malformed request with an error some twelve times its size,
-to the address the datagram names, with no limit for each source. A site may
+kpasswd does not answer a datagram whose request does not decode; a request
+that decodes and then fails gets its error, about 1.6 times its size, at the
+address the datagram names, with no limit for each source. A site may
 publish it on TCP alone (`464:1464/tcp`).
+
+A TCP connection to the KDC or to kpasswd is closed when its request has not
+arrived whole 35 seconds after it was accepted, or when its reply makes no
+progress for 35 seconds. A kadmin connection that sends nothing for 35 seconds
+before it signs in is closed too; a signed-in kadmin session is not.
 
 The `krb5.conf` the server writes (`client_config`, default `/data/krb5.conf`)
 is for tools inside the container, and it carries the inner port. With the

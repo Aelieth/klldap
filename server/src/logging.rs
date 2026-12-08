@@ -35,15 +35,19 @@ impl RootSpanBuilder for CustomRootSpanBuilder {
     }
 }
 
+/// The library's warning for an unknown LDAP control is left out in both modes (Phil 12-02).
+fn default_filter(verbose: bool) -> &'static str {
+    match verbose {
+        true => "sqlx=warn,reqwest=warn,ldap3_proto::control=error,debug",
+        false => {
+            "sqlx=warn,reqwest=warn,krb5_kdc=warn,ldap3_proto=off,ldap3_proto::control=error,info"
+        }
+    }
+}
+
 pub fn init(config: &Configuration) -> anyhow::Result<()> {
-    // The library's warning for an unknown LDAP control is left out in both modes (Phil 12-02).
-    let env_filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| {
-        EnvFilter::new(if config.verbose {
-            "sqlx=warn,reqwest=warn,ldap3_proto::control=error,debug"
-        } else {
-            "sqlx=warn,reqwest=warn,krb5_kdc=warn,ldap3_proto::control=error,info"
-        })
-    });
+    let env_filter = EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| EnvFilter::new(default_filter(config.verbose)));
     let registry = tracing_subscriber::registry()
         .with(env_filter)
         .with(tracing_forest::ForestLayer::default());
@@ -100,5 +104,21 @@ mod tests {
             let _span = CustomRootSpanBuilder::on_request_start(&request);
         });
         assert_eq!(*uris.0.lock().unwrap(), vec!["/api/graphql".to_owned()]);
+    }
+
+    #[test]
+    fn test_the_ldap_librarys_decode_errors_show_only_when_verbose() {
+        use tracing::{Level, enabled};
+        for verbose in [false, true] {
+            let filter = EnvFilter::new(default_filter(verbose));
+            let shown = tracing::subscriber::with_default(
+                tracing_subscriber::registry().with(filter),
+                || {
+                    let library = enabled!(target: "ldap3_proto::proto", Level::ERROR);
+                    (library, enabled!(target: "lldap", Level::ERROR))
+                },
+            );
+            assert_eq!(shown, (verbose, true), "verbose: {verbose}");
+        }
     }
 }

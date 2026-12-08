@@ -522,7 +522,24 @@ mod tests {
                 }
             }
         }"#;
+        let schema = schema(Query::<MockTestBackendHandler>::new());
+        let rows = [
+            (Permission::Admin, "admin", true),
+            (Permission::Regular, "bob", false),
+        ];
+        for (permission, asker, full) in rows {
+            let user = UserId::new(asker);
+            let context =
+                Context::new_for_tests(bob_in(full), ValidationResults { user, permission });
+            let (value, errors) = execute(QUERY, None, &schema, &Variables::new(), &context)
+                .await
+                .unwrap();
+            let custom = format!("{value:?}").contains("Gang of Four");
+            assert_eq!((errors.len(), custom), (0, full), "{asker}: {errors:?}");
+        }
+    }
 
+    fn bob_in(full: bool) -> MockTestBackendHandler {
         let mut mock = MockTestBackendHandler::new();
         mock.expect_get_schema().returning(|| {
             Ok(PublicSchema(Schema {
@@ -627,21 +644,19 @@ mod tests {
             attributes: Vec::new(),
             modified_date: chrono::Utc.timestamp_nanos(12).naive_utc(),
         });
-        mock.expect_get_user_groups()
-            .with(eq(UserId::new("bob")))
-            .return_once(|_| Ok(groups));
-
-        let context = Context::<MockTestBackendHandler>::new_for_tests(
-            mock,
-            ValidationResults {
-                user: UserId::new("admin"),
-                permission: Permission::Admin,
-            },
-        );
-
-        let schema = schema(Query::<MockTestBackendHandler>::new());
-        let result = execute(QUERY, None, &schema, &Variables::new(), &context).await;
-        assert!(result.is_ok(), "Query failed: {:?}", result);
+        if full {
+            mock.expect_get_user_groups_in_full()
+                .with(eq(UserId::new("bob")))
+                .return_once(|_| Ok(groups.into_iter().collect()));
+        } else {
+            let bare = groups.into_iter().map(|g| GroupDetails {
+                attributes: vec![],
+                ..g
+            });
+            let bare: HashSet<_> = bare.collect();
+            mock.expect_get_user_groups().return_once(|_| Ok(bare));
+        }
+        mock
     }
 
     fn bob_with(answer: Option<Result<DomainSignInState, DomainError>>) -> MockTestBackendHandler {
@@ -978,16 +993,12 @@ mod tests {
             let mut mock = MockTestBackendHandler::new();
             setup_default_schema(&mut mock);
             mock.expect_list_users().returning(move |_, _| {
-                let at = chrono::Utc.timestamp_nanos(42).naive_utc();
                 Ok(vec![lldap_domain::types::UserAndGroups {
                     user: user_named(&UserId::new("bob")),
-                    groups: Some(vec![GroupDetails {
+                    groups: Some(vec![lldap_domain::types::GroupRef {
                         group_id: GroupId(7),
                         display_name: name.into(),
-                        creation_date: at,
-                        uuid: lldap_domain::types::Uuid::from_name_and_date(name, &at),
-                        attributes: Vec::new(),
-                        modified_date: at,
+                        ou: "groups".into(),
                     }]),
                 }])
             });

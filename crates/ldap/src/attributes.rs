@@ -1,14 +1,13 @@
 use crate::{
     core::utils::is_ignored_attribute,
-    dn::{DEFAULT_PRIMARY_GROUP_OU, build_group_dn, build_user_dn},
+    dn::{build_group_dn, build_user_dn},
     schema::{ExpandedAttributes, GroupFieldType, UserFieldType},
 };
 use chrono::{NaiveDateTime, TimeZone};
 use ldap3_proto::{LdapPartialAttribute, LdapSearchResultEntry};
-pub use lldap_domain::types::get_ou_from_attributes;
 use lldap_domain::types::{
-    ACCOUNT_ENABLED, Attribute, AttributeName, AttributeValue, Cardinality, Group, GroupDetails,
-    GroupMember, LdapObjectClass, User, UserId, is_disabled_group, user_ou,
+    ACCOUNT_ENABLED, Attribute, AttributeName, AttributeValue, Cardinality, Group, GroupMember,
+    GroupRef, LdapObjectClass, User, UserId, is_disabled_group, user_ou,
 };
 use lldap_schema::public_schema::{BUILTIN_GROUP_OBJECT_CLASSES, BUILTIN_USER_OBJECT_CLASSES};
 use lldap_schema::{AttributeList, PublicSchema};
@@ -206,15 +205,16 @@ pub fn get_user_ou(user: &User) -> String {
     user_ou(&user.attributes)
 }
 
-pub fn get_group_ou(group: &Group) -> String {
-    get_ou_from_attributes(&group.attributes, DEFAULT_PRIMARY_GROUP_OU)
+/// The one way a group's DN is built: its own entry and every `memberOf` value.
+pub fn group_dn(group: &GroupRef, base_dn_str: &str) -> String {
+    build_group_dn(&group.display_name, &group.ou, base_dn_str)
 }
 
 pub fn get_user_attribute(
     user: &User,
     attribute: &AttributeName,
     base_dn_str: &str,
-    groups: Option<&[GroupDetails]>,
+    groups: Option<&[GroupRef]>,
     ignored_user_attributes: &[AttributeName],
     schema: &PublicSchema,
 ) -> Option<Vec<Vec<u8>>> {
@@ -234,21 +234,7 @@ pub fn get_user_attribute(
         UserFieldType::MemberOf => groups
             .into_iter()
             .flatten()
-            .map(|group| {
-                let group_ou = group
-                    .attributes
-                    .iter()
-                    .find(|a| a.name.as_str().eq_ignore_ascii_case("ou"))
-                    .and_then(|a| {
-                        if let AttributeValue::String(Cardinality::Singleton(s)) = &a.value {
-                            Some(s.clone())
-                        } else {
-                            None
-                        }
-                    })
-                    .unwrap_or_else(|| DEFAULT_PRIMARY_GROUP_OU.to_string());
-                build_group_dn(&group.display_name, &group_ou, base_dn_str).into_bytes()
-            })
+            .map(|group| group_dn(group, base_dn_str).into_bytes())
             .collect(),
         UserFieldType::PrimaryField(lldap_domain_model::model::UserColumn::UserId) => {
             vec![user.user_id.to_string().into_bytes()]
@@ -351,10 +337,7 @@ pub fn get_group_attribute(
     {
         GroupFieldType::ObjectClass => group_object_classes_bytes(group, schema),
         GroupFieldType::Dn => return None,
-        GroupFieldType::EntryDn => {
-            let internal_ou = get_group_ou(group);
-            vec![build_group_dn(&group.display_name, &internal_ou, base_dn_str).into_bytes()]
-        }
+        GroupFieldType::EntryDn => vec![group_dn(&GroupRef::from(group), base_dn_str).into_bytes()],
         GroupFieldType::EntryUuid => {
             vec![group.uuid.to_string().into_bytes()]
         }
@@ -416,7 +399,7 @@ pub fn make_ldap_search_user_result_entry(
     user: User,
     base_dn_str: &str,
     expanded_attributes: ExpandedAttributes,
-    groups: Option<&[GroupDetails]>,
+    groups: Option<&[GroupRef]>,
     ignored_user_attributes: &[AttributeName],
     schema: &PublicSchema,
 ) -> LdapSearchResultEntry {
@@ -453,7 +436,7 @@ pub fn make_ldap_search_group_result_entry(
     ignored_group_attributes: &[AttributeName],
     schema: &PublicSchema,
 ) -> LdapSearchResultEntry {
-    let dn = build_group_dn(&group.display_name, &get_group_ou(&group), base_dn_str);
+    let dn = group_dn(&GroupRef::from(&group), base_dn_str);
     // posixGroup / groupOf(Unique)Names membership, group entries only.
     build_entry(
         dn,
@@ -798,14 +781,10 @@ mod tests {
 
     #[test]
     fn test_the_built_in_group_attributes_follow_their_group_in_any_case() {
-        let epoch = chrono::Utc.timestamp_opt(0, 0).unwrap().naive_utc();
-        let member_of = |name: &str| GroupDetails {
+        let member_of = |name: &str| GroupRef {
             group_id: lldap_domain::types::GroupId(7),
             display_name: name.into(),
-            creation_date: epoch,
-            uuid: lldap_domain::types::Uuid::from_name_and_date(name, &epoch),
-            attributes: vec![],
-            modified_date: epoch,
+            ou: "staff\\it".into(),
         };
         let (disabled, sudo) = (Some(vec![b"TRUE".to_vec()]), Some(vec![b"ALL".to_vec()]));
         let (on, off) = (Some(vec![b"TRUE".to_vec()]), Some(vec![b"FALSE".to_vec()]));
@@ -820,6 +799,11 @@ mod tests {
             ("sudoHost", "LLDAP_SudoHost", sudo.clone()),
             ("sudoHost", "LLDAP_SUDOHOST", sudo),
             ("sudoHost", "lldap_sudohost_x", None),
+            (
+                "memberOf",
+                "admins",
+                Some(vec![b"cn=admins,ou=it,ou=staff,dc=example,dc=com".to_vec()]),
+            ),
         ];
         for (attribute, name, expected) in rows {
             let groups = [member_of(name)];

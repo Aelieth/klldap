@@ -147,6 +147,7 @@ pub(super) async fn change_group_ou<Handler: FullHandler + OpaqueHandler>(
     if new_ou.trim().eq_ignore_ascii_case("all") {
         return Err("Cannot move groups to built-in OU 'All'".into());
     }
+    super::helpers::refuse_user_ou_for_group(&new_ou)?;
     for group_id in group_ids {
         let request = UpdateGroupRequest {
             group_id: GroupId(group_id),

@@ -43,6 +43,7 @@ pub trait ReadonlyBackendHandler: UserReadableBackendHandler {
     ) -> Result<Vec<UserAndGroups>>;
     async fn list_groups(&self, filters: Option<GroupRequestFilter>) -> Result<Vec<Group>>;
     async fn get_group_details(&self, group_id: GroupId) -> Result<GroupDetails>;
+    async fn get_user_groups_in_full(&self, user_id: &UserId) -> Result<Vec<GroupDetails>>;
 }
 
 /// Policy reads, open to a read-only admin (Q10); every policy write stays admin-only.
@@ -127,6 +128,9 @@ impl<Handler: BackendHandler> ReadonlyBackendHandler for Handler {
     }
     async fn get_group_details(&self, group_id: GroupId) -> Result<GroupDetails> {
         <Handler as GroupBackendHandler>::get_group_details(self, group_id).await
+    }
+    async fn get_user_groups_in_full(&self, user_id: &UserId) -> Result<Vec<GroupDetails>> {
+        <Handler as UserBackendHandler>::get_user_groups_in_full(self, user_id).await
     }
 }
 

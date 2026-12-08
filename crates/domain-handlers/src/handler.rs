@@ -38,7 +38,7 @@ use async_trait::async_trait;
 use ldap3_proto::proto::LdapSubstringFilter;
 use lldap_auth::zeroize::Zeroizing;
 use lldap_domain::types::{
-    AttributeName, AttributeValue, GroupDetails, GroupId, GroupName, User, UserId, Uuid, user_ou,
+    AttributeName, AttributeValue, GroupId, GroupName, User, UserId, Uuid, user_ou,
 };
 use lldap_domain_model::model::UserColumn;
 use serde::{Deserialize, Serialize};
@@ -171,7 +171,7 @@ pub struct ListedUser {
 }
 
 impl ListedUser {
-    pub fn of<'a>(user: &User, groups: impl Iterator<Item = &'a GroupDetails>) -> Self {
+    pub fn of<'a>(user: &User, groups: impl Iterator<Item = &'a GroupName>) -> Self {
         Self {
             user_id: user.user_id.clone(),
             ou_key: canonical_ou_key(&user_ou(&user.attributes)),

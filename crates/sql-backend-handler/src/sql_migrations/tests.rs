@@ -4486,3 +4486,23 @@ async fn test_the_added_columns_come_back_with_the_additions() {
     );
     expect_kept_user(&pool).await;
 }
+
+#[tokio::test]
+#[ignore = "needs a scratch Postgres via KLLDAP_TEST_DATABASE_URL (gate postgres lane)"]
+async fn test_postgres_a_users_groups_carry_their_own_ou() {
+    let _lane = PG_LANE_LOCK.lock().await;
+    let Some(pool) = connect_scratch_postgres().await else {
+        return;
+    };
+    crate::sql_user_backend_handler::tests::scenario_a_users_groups_carry_their_own_ou(pool).await;
+}
+
+#[tokio::test]
+#[ignore = "needs a scratch MySQL via KLLDAP_TEST_DATABASE_URL (mysql lane)"]
+async fn test_mysql_a_users_groups_carry_their_own_ou() {
+    let _lane = MYSQL_LANE_LOCK.lock().await;
+    let Some(pool) = connect_scratch_mysql().await else {
+        return;
+    };
+    crate::sql_user_backend_handler::tests::scenario_a_users_groups_carry_their_own_ou(pool).await;
+}

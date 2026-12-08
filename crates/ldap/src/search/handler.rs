@@ -487,6 +487,17 @@ mod tests {
                 Ok(vec!["cn=admins,ou=groups,dc=example,dc=com"]),
             ),
             (
+                "a group under a nested OU, at the DN its members' memberOf names",
+                "cn=admins,ou=it,ou=staff,dc=example,dc=com",
+                LdapSearchScope::Base,
+                present_filter(),
+                |mock| {
+                    mock.expect_list_groups()
+                        .returning(|_| Ok(vec![group_in("admins", "staff\\it")]));
+                },
+                Ok(vec!["cn=admins,ou=it,ou=staff,dc=example,dc=com"]),
+            ),
+            (
                 "a group that does not exist",
                 "cn=nobody,ou=groups,dc=example,dc=com",
                 LdapSearchScope::Base,
@@ -891,15 +902,11 @@ mod tests {
                 if !members {
                     return Ok(vec![]);
                 }
-                let epoch = chrono::DateTime::from_timestamp(0, 0).unwrap().naive_utc();
                 let mut ben = user_in("ben", "people");
-                ben.groups = Some(vec![lldap_domain::types::GroupDetails {
+                ben.groups = Some(vec![lldap_domain::types::GroupRef {
                     group_id: GroupId(3),
                     display_name: "lldap_disabled".into(),
-                    creation_date: epoch,
-                    uuid: Uuid::from_name_and_date("lldap_disabled", &epoch),
-                    attributes: vec![],
-                    modified_date: epoch,
+                    ou: "groups".into(),
                 }]);
                 Ok(vec![user_in("ann", "people"), ben])
             });

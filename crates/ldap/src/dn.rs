@@ -4,7 +4,6 @@ use lldap_domain::types::{GroupName, UserId};
 use tracing::debug;
 
 pub use lldap_domain::types::DEFAULT_PRIMARY_USER_OU;
-pub const DEFAULT_PRIMARY_GROUP_OU: &str = "groups";
 
 /// The internal OU string ("people\\home") from a DN's `ou=` RDNs, in order.
 pub fn get_internal_ou_from_dn_parts(dn_parts: &[(String, String)]) -> String {

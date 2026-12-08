@@ -6,7 +6,7 @@ use lldap_access_control::{AdminBackendHandler, ReadonlyBackendHandler};
 use lldap_domain::{
     deserialize::deserialize_attribute_value,
     requests::CreateGroupRequest,
-    types::{Attribute as DomainAttribute, AttributeName, Email},
+    types::{Attribute as DomainAttribute, AttributeName, Email, ou_reads_as_users},
 };
 use lldap_domain_handlers::handler::{BackendHandler, ReadSchemaBackendHandler};
 use lldap_opaque_handler::OpaqueHandler;
@@ -139,6 +139,16 @@ pub fn consolidate_attributes(
     provided_attributes.into_values().collect()
 }
 
+pub(super) fn refuse_user_ou_for_group(ou: &str) -> FieldResult<()> {
+    if ou_reads_as_users(ou) {
+        let why = format!(
+            r#"OU "{ou}" reads as a user OU in LDAP; a group needs an OU outside "people""#
+        );
+        return Err(why.into());
+    }
+    Ok(())
+}
+
 pub async fn create_group_with_details<Handler: BackendHandler + OpaqueHandler>(
     context: &Context<Handler>,
     request: super::inputs::CreateGroupInput,
@@ -157,6 +167,7 @@ pub async fn create_group_with_details<Handler: BackendHandler + OpaqueHandler>(
         .find(|a| resolve_canonical_name(schema.group_attributes(), &a.name) == "ou")
         .and_then(|a| a.value.first().cloned())
         .unwrap_or_else(|| "groups".to_string());
+    refuse_user_ou_for_group(&ou_value)?;
 
     let attributes_for_unpack: Vec<_> = raw_attributes
         .into_iter()

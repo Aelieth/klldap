@@ -538,10 +538,28 @@ pub struct GroupDetails {
     pub modified_date: NaiveDateTime,
 }
 
+/// A group as a user's group list carries it: always whole, with the OU its DN is built from.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct GroupRef {
+    pub group_id: GroupId,
+    pub display_name: GroupName,
+    pub ou: String,
+}
+
+impl From<&Group> for GroupRef {
+    fn from(group: &Group) -> Self {
+        Self {
+            group_id: group.id,
+            display_name: group.display_name.clone(),
+            ou: group_ou(&group.attributes),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UserAndGroups {
     pub user: User,
-    pub groups: Option<Vec<GroupDetails>>,
+    pub groups: Option<Vec<GroupRef>>,
 }
 
 #[cfg(feature = "test")]
@@ -645,6 +663,18 @@ pub fn get_ou_from_attributes(attributes: &[Attribute], default: &str) -> String
 /// The one reading of a user's OU, shared by the LDAP DNs and the policy seam.
 pub fn user_ou(attributes: &[Attribute]) -> String {
     get_ou_from_attributes(attributes, DEFAULT_PRIMARY_USER_OU)
+}
+
+pub const DEFAULT_PRIMARY_GROUP_OU: &str = "groups";
+
+pub fn group_ou(attributes: &[Attribute]) -> String {
+    get_ou_from_attributes(attributes, DEFAULT_PRIMARY_GROUP_OU)
+}
+
+/// Whether a DN under this OU reads as a user's: `people`, an OU under it, or no OU at all.
+pub fn ou_reads_as_users(ou: &str) -> bool {
+    let top = ou.split('\\').map(str::trim).find(|part| !part.is_empty());
+    top.is_none_or(|top| top.eq_ignore_ascii_case(DEFAULT_PRIMARY_USER_OU))
 }
 
 pub const DISABLED_GROUP: &str = "lldap_disabled";

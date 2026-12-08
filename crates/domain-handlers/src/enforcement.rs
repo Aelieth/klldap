@@ -28,7 +28,7 @@ use crate::warn_limited;
 use async_trait::async_trait;
 use jiff::tz::TimeZone;
 use lldap_domain::requests::{CreateGroupRequest, UpdateUserRequest};
-use lldap_domain::types::{Attribute, GroupDetails, MFA_TYPE_TOTP, User, UserId, Uuid, user_ou};
+use lldap_domain::types::{Attribute, GroupName, MFA_TYPE_TOTP, User, UserId, Uuid, user_ou};
 use lldap_domain_model::error::{DomainError, Result};
 use lldap_opaque_handler::StretchGate;
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -365,11 +365,11 @@ pub struct UserFacts {
 }
 
 impl UserFacts {
-    pub fn of<'a>(user: &User, mut groups: impl Iterator<Item = &'a GroupDetails>) -> Self {
+    pub fn of<'a>(user: &User, mut groups: impl Iterator<Item = &'a GroupName>) -> Self {
         Self {
             uuid: user.uuid.clone(),
             enrolled: user.mfa_type.as_deref() == Some(MFA_TYPE_TOTP),
-            exempt: groups.any(|group| group.display_name.as_str() == MFA_DISABLED_GROUP),
+            exempt: groups.any(|group| group.as_str() == MFA_DISABLED_GROUP),
             code_at_kinit: user.code_at_kinit,
             mfa_changed_at: user.mfa_changed_at,
             created: from_naive(user.creation_date),
@@ -1070,7 +1070,10 @@ where
     H: UserBackendHandler + ?Sized,
 {
     let groups = door_read(handler.get_user_groups(&user.user_id)).await?;
-    Ok(UserFacts::of(user, groups.iter()))
+    Ok(UserFacts::of(
+        user,
+        groups.iter().map(|group| &group.display_name),
+    ))
 }
 
 pub async fn build_entries<H>(handler: &H) -> Result<Entries>
@@ -2840,6 +2843,9 @@ mod tests {
             self.parked("get_user_groups").await;
             Ok(HashSet::new())
         }
+        async fn get_user_groups_in_full(&self, _: &UserId) -> Result<Vec<GroupDetails>> {
+            unimplemented!()
+        }
         async fn ensure_kerberos_principal_consistency(&self, _: &UserId, _: bool) -> Result<()> {
             unimplemented!()
         }
@@ -4209,15 +4215,6 @@ mod tests {
 
     #[test]
     fn test_only_the_exact_name_makes_a_member_exempt_in_the_cache() {
-        let epoch = DateTime::from_timestamp(0, 0).unwrap().naive_utc();
-        let group = |name: &str| GroupDetails {
-            group_id: GroupId(1),
-            display_name: name.into(),
-            creation_date: epoch,
-            uuid: Uuid::from_name_and_date(name, &epoch),
-            attributes: vec![],
-            modified_date: epoch,
-        };
         let rows = [
             (MFA_DISABLED_GROUP, true),
             ("LLDAP_MFA_DISABLED", false),
@@ -4225,8 +4222,8 @@ mod tests {
             ("lldap_disabled", false),
         ];
         for (name, exempt) in rows {
-            let groups = [group(name)];
-            let facts = UserFacts::of(&user(LATE), groups.iter());
+            let group = GroupName::from(name);
+            let facts = UserFacts::of(&user(LATE), std::iter::once(&group));
             assert_eq!(facts.exempt, exempt, "{name}");
         }
     }

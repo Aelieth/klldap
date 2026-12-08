@@ -21,8 +21,10 @@ pub trait UserListerBackendHandler: ReadSchemaBackendHandler {
         users.sort_by_key(|entry| entry.user.user_id.clone());
         let later = |entry: &UserAndGroups| after.is_none_or(|after| entry.user.user_id > *after);
         let page = users.iter().filter(|entry| later(entry)).take(limit);
-        let listed =
-            |entry: &UserAndGroups| ListedUser::of(&entry.user, entry.groups.iter().flatten());
+        let listed = |entry: &UserAndGroups| {
+            let groups = entry.groups.iter().flatten();
+            ListedUser::of(&entry.user, groups.map(|group| &group.display_name))
+        };
         Ok(page.map(listed).collect())
     }
 }

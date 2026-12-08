@@ -3,7 +3,7 @@ use super::group::Group;
 use crate::api::Context;
 use chrono::{DateTime, TimeZone, Utc};
 use juniper::{FieldResult, GraphQLObject, graphql_object};
-use lldap_access_control::UserReadableBackendHandler;
+use lldap_access_control::{ReadonlyBackendHandler, UserReadableBackendHandler};
 use lldap_domain::types::{
     GroupName, MFA_TYPE_TOTP, User as DomainUser, UserAndGroups as DomainUserAndGroups,
 };
@@ -24,7 +24,7 @@ pub struct User<Handler: BackendHandler> {
     user: DomainUser,
     attributes: Vec<AttributeValue<Handler>>,
     schema: Arc<PublicSchema>,
-    groups: Option<Vec<Group<Handler>>>,
+    groups: Option<Vec<GroupName>>,
     alone: bool,
     _phantom: std::marker::PhantomData<Box<Handler>>,
 }
@@ -55,15 +55,8 @@ impl<Handler: BackendHandler> User<Handler> {
         DomainUserAndGroups { user, groups }: DomainUserAndGroups,
         schema: Arc<PublicSchema>,
     ) -> FieldResult<Self> {
-        let mut user = Self::from_user(user, schema.clone())?;
-        if let Some(groups) = groups {
-            user.groups = Some(
-                groups
-                    .into_iter()
-                    .map(|g| Group::<Handler>::from_group_details(g, schema.clone()))
-                    .collect::<FieldResult<Vec<_>>>()?,
-            );
-        }
+        let mut user = Self::from_user(user, schema)?;
+        user.groups = groups.map(|groups| groups.into_iter().map(|g| g.display_name).collect());
         Ok(user)
     }
 }
@@ -178,10 +171,10 @@ impl<Handler: BackendHandler + OpaqueHandler> User<Handler> {
 
     /// Whether the user is a member of the built-in lldap_disabled group.
     fn is_disabled(&self) -> bool {
-        let disabled = |name: &str| lldap_domain::types::is_disabled_group(&GroupName::from(name));
+        let disabled = lldap_domain::types::is_disabled_group;
         self.groups
             .as_ref()
-            .is_some_and(|groups| groups.iter().any(|g| disabled(g.display_name.as_str())))
+            .is_some_and(|groups| groups.iter().any(disabled))
     }
 
     /// Whether the user has a second factor enrolled (admin or self).
@@ -233,13 +226,19 @@ impl<Handler: BackendHandler + OpaqueHandler> User<Handler> {
         span.in_scope(|| {
             debug!(user_id = ?self.user.user_id);
         });
-        let handler = context
-            .get_readable_handler(self.user.user_id.clone())
-            .expect("We shouldn't be able to get there without readable permission");
-        let domain_groups = handler
-            .get_user_groups(&self.user.user_id)
-            .instrument(span)
-            .await?;
+        let user = &self.user.user_id;
+        let domain_groups = if let Some(handler) = context.get_readonly_handler() {
+            handler
+                .get_user_groups_in_full(user)
+                .instrument(span)
+                .await?
+        } else {
+            let handler = context
+                .get_readable_handler(user.clone())
+                .expect("We shouldn't be able to get there without readable permission");
+            let groups = handler.get_user_groups(user).instrument(span).await?;
+            groups.into_iter().collect()
+        };
         let mut groups = domain_groups
             .into_iter()
             .map(|g| Group::<Handler>::from_group_details(g, self.schema.clone()))

@@ -72,6 +72,7 @@ mockall::mock! {
         async fn delete_user_confirmed(&self, user_id: &UserId) -> Result<Option<String>>;
         async fn delete_user_outcome(&self, user_id: &UserId, confirmed: bool, act: bool) -> Result<DeleteOutcome>;
         async fn get_user_groups(&self, user_id: &UserId) -> Result<HashSet<GroupDetails>>;
+        async fn get_user_groups_in_full(&self, user_id: &UserId) -> Result<Vec<GroupDetails>>;
         async fn add_user_to_group(&self, user_id: &UserId, group_id: GroupId) -> Result<()>;
         async fn remove_user_from_group(&self, user_id: &UserId, group_id: GroupId) -> Result<()>;
         async fn ensure_kerberos_principal_consistency(&self, user_id: &UserId, enabled: bool) -> Result<()>;

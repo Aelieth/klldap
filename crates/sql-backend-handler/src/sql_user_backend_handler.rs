@@ -11,7 +11,7 @@ use lldap_domain::{
     requests::{CreateUserRequest, UpdateUserRequest},
     types::{
         Attribute, AttributeName, AttributeValue, Cardinality, GroupDetails, GroupId, GroupName,
-        Serialized, User, UserAndGroups, UserId, Uuid, kerberos_sync_enabled,
+        GroupRef, Serialized, User, UserAndGroups, UserId, Uuid, group_ou, kerberos_sync_enabled,
     },
 };
 use lldap_domain_handlers::enforcement::moves_ou;
@@ -40,8 +40,8 @@ use lldap_schema::{KERBEROS_SYNC, PublicSchema};
 use sea_orm::DbBackend;
 use sea_orm::{
     ActiveModelTrait, ActiveValue, ColumnTrait, ConnectionTrait, DatabaseTransaction, EntityTrait,
-    ModelTrait, PaginatorTrait, QueryFilter, QueryOrder, QuerySelect, QueryTrait, Set,
-    TransactionTrait,
+    FromQueryResult, JoinType, PaginatorTrait, QueryFilter, QueryOrder, QuerySelect, QueryTrait,
+    Select, SelectTwoModel, Selector, Set, TransactionTrait,
     sea_query::{
         Alias, Cond, Expr, Func, IntoColumnRef, IntoCondition, SimpleExpr, query::OnConflict,
     },
@@ -208,6 +208,84 @@ fn get_user_filter_expr(filter: UserRequestFilter, backend: DbBackend) -> Cond {
     }
 }
 
+/// A group of a user's list with its `ou` row, read from the second model's `B_` columns.
+#[derive(FromQueryResult)]
+struct GroupOuRow {
+    group_id: GroupId,
+    display_name: GroupName,
+    creation_date: chrono::NaiveDateTime,
+    uuid: Uuid,
+    modified_date: chrono::NaiveDateTime,
+    ou: Option<Serialized>,
+}
+
+impl GroupOuRow {
+    fn group_ref(self, schema: &PublicSchema) -> Result<GroupRef> {
+        let ou = self
+            .ou
+            .map(|value| codec::decode_attribute("ou".into(), &value, schema.group_attributes()))
+            .transpose()?;
+        Ok(GroupRef {
+            group_id: self.group_id,
+            display_name: self.display_name,
+            ou: group_ou(ou.as_slice()),
+        })
+    }
+}
+
+impl From<GroupOuRow> for GroupDetails {
+    fn from(row: GroupOuRow) -> Self {
+        GroupDetails {
+            group_id: row.group_id,
+            display_name: row.display_name,
+            creation_date: row.creation_date,
+            uuid: row.uuid,
+            attributes: vec![],
+            modified_date: row.modified_date,
+        }
+    }
+}
+
+/// Users with each group (`r1`, by name) and its `ou` row, aliases too, in stored-name order.
+fn with_group_ous(
+    users: Select<model::User>,
+) -> Selector<SelectTwoModel<model::users::Model, GroupOuRow>> {
+    let groups = Alias::new("r1");
+    let ou = Alias::new("r1_ou");
+    let mut select = users.find_also_linked(model::memberships::UserToGroup);
+    let same_group = Expr::col((ou.clone(), model::GroupAttributesColumn::GroupId))
+        .equals((groups.clone(), GroupColumn::GroupId));
+    let name = || {
+        let column = Expr::col((ou.clone(), model::GroupAttributesColumn::AttributeName));
+        SimpleExpr::FunctionCall(Func::lower(column))
+    };
+    let schema_ou = PublicSchema::shared()
+        .group_attributes()
+        .get_by_name_or_alias("ou");
+    let names = (schema_ou.into_iter()).flat_map(|a| std::iter::once(&a.name).chain(&a.aliases));
+    let named_ou = names.fold(Cond::any().add(name().eq("ou".to_owned())), |any, alias| {
+        any.add(name().eq(alias.to_lowercase()))
+    });
+    QueryTrait::query(&mut select)
+        .join_as(
+            JoinType::LeftJoin,
+            model::GroupAttributes,
+            ou.clone(),
+            Cond::all().add(same_group).add(named_ou),
+        )
+        .expr_as(
+            Expr::col((ou.clone(), model::GroupAttributesColumn::Value)),
+            Alias::new("B_ou"),
+        );
+    let stored_name = (ou, model::GroupAttributesColumn::AttributeName).into_column_ref();
+    select
+        .order_by_asc(SimpleExpr::Column(
+            (groups, GroupColumn::DisplayName).into_column_ref(),
+        ))
+        .order_by_asc(SimpleExpr::Column(stored_name))
+        .into_model()
+}
+
 fn to_value(opt_name: &Option<String>) -> ActiveValue<Option<String>> {
     match opt_name {
         None => ActiveValue::NotSet,
@@ -232,21 +310,35 @@ impl UserListerBackendHandler for SqlBackendHandler {
             .map(|f| get_user_filter_expr(f, self.sql_pool.get_database_backend()))
             .unwrap_or_else(|| SimpleExpr::Value(true.into()).into_condition());
 
-        let mut users: Vec<_> = model::User::find()
-            .filter(filters.clone())
-            .order_by_asc(UserColumn::UserId)
-            .find_with_linked(model::memberships::UserToGroup)
-            .order_by_asc(SimpleExpr::Column(
-                (Alias::new("r1"), GroupColumn::DisplayName).into_column_ref(),
-            ))
-            .all(&self.sql_pool)
-            .await?
-            .into_iter()
-            .map(|(user, groups)| UserAndGroups {
-                user: user.into(),
-                groups: Some(groups.into_iter().map(Into::<GroupDetails>::into).collect()),
-            })
-            .collect();
+        let rows = with_group_ous(
+            model::User::find()
+                .filter(filters.clone())
+                .order_by_asc(UserColumn::UserId),
+        )
+        .all(&self.sql_pool)
+        .await?;
+        // TODO: should be wrapped in a transaction
+        let schema = self.get_schema().await?;
+        let mut users = Vec::<UserAndGroups>::new();
+        for (user, group) in rows {
+            if users
+                .last()
+                .is_none_or(|last| last.user.user_id != user.user_id)
+            {
+                users.push(UserAndGroups {
+                    user: user.into(),
+                    groups: Some(Vec::new()),
+                });
+            }
+            let groups = users.last_mut().and_then(|last| last.groups.as_mut());
+            if let (Some(groups), Some(group)) = (groups, group)
+                && groups
+                    .last()
+                    .is_none_or(|last| last.group_id != group.group_id)
+            {
+                groups.push(group.group_ref(&schema)?);
+            }
+        }
 
         let attributes = model::UserAttributes::find()
             .filter(
@@ -264,8 +356,6 @@ impl UserListerBackendHandler for SqlBackendHandler {
             .await?;
 
         let mut attributes_iter = attributes.into_iter().peekable();
-        // TODO: should be wrapped in a transaction
-        let schema = self.get_schema().await?;
         for user in users.iter_mut() {
             let mut attrs: Vec<_> = attributes_iter
                 .take_while_ref(|u| u.user_id == user.user.user_id)
@@ -337,10 +427,10 @@ impl UserListerBackendHandler for SqlBackendHandler {
             .find_also_related(model::Group)
             .all(&self.sql_pool)
             .await?;
-        let mut groups = std::collections::HashMap::<UserId, Vec<GroupDetails>>::new();
+        let mut groups = std::collections::HashMap::<UserId, Vec<GroupName>>::new();
         for (membership, group) in memberships {
             let of_user = groups.entry(membership.user_id).or_default();
-            of_user.extend(group.map(GroupDetails::from));
+            of_user.extend(group.map(|group| group.display_name));
         }
         let schema = self.get_schema().await?;
         let listed = users.into_iter().map(|user| -> Result<_> {
@@ -1105,6 +1195,21 @@ impl SqlBackendHandler {
     }
 }
 
+impl SqlBackendHandler {
+    /// A user's groups by name, each once, with its `ou` row; a user who does not exist is an error.
+    async fn user_group_rows(&self, user_id: &UserId) -> Result<Vec<GroupOuRow>> {
+        let rows = with_group_ous(model::User::find_by_id(user_id.to_owned()))
+            .all(&self.sql_pool)
+            .await?;
+        if rows.is_empty() {
+            return Err(DomainError::EntityNotFound(user_id.to_string()));
+        }
+        let mut groups: Vec<_> = rows.into_iter().filter_map(|(_, group)| group).collect();
+        groups.dedup_by_key(|group| group.group_id);
+        Ok(groups)
+    }
+}
+
 #[async_trait]
 impl UserBackendHandler for SqlBackendHandler {
     #[instrument(skip_all, level = "debug", err(level = "debug"), fields(user_id = ?user_id.as_str()))]
@@ -1115,18 +1220,34 @@ impl UserBackendHandler for SqlBackendHandler {
 
     #[instrument(skip_all, level = "debug", err, fields(user_id = ?user_id.as_str()))]
     async fn get_user_groups(&self, user_id: &UserId) -> Result<HashSet<GroupDetails>> {
-        let user = model::User::find_by_id(user_id.to_owned())
-            .one(&self.sql_pool)
-            .await?
-            .ok_or_else(|| DomainError::EntityNotFound(user_id.to_string()))?;
+        let groups = self.user_group_rows(user_id).await?;
+        Ok(groups.into_iter().map(GroupDetails::from).collect())
+    }
 
-        Ok(user
-            .find_linked(model::memberships::UserToGroup)
+    #[instrument(skip_all, level = "debug", err, fields(user_id = ?user_id.as_str()))]
+    async fn get_user_groups_in_full(&self, user_id: &UserId) -> Result<Vec<GroupDetails>> {
+        let rows = self.user_group_rows(user_id).await?;
+        let mut groups: Vec<GroupDetails> = rows.into_iter().map(GroupDetails::from).collect();
+        if groups.is_empty() {
+            return Ok(groups);
+        }
+        let attributes = model::GroupAttributes::find()
+            .filter(model::GroupAttributesColumn::GroupId.is_in(groups.iter().map(|g| g.group_id)))
+            .order_by_asc(model::GroupAttributesColumn::AttributeName)
             .all(&self.sql_pool)
-            .await?
-            .into_iter()
-            .map(Into::<GroupDetails>::into)
-            .collect())
+            .await?;
+        let schema = self.get_schema().await?;
+        let mut of_group = std::collections::HashMap::<GroupId, Vec<Attribute>>::new();
+        for row in attributes {
+            let mut attribute =
+                codec::decode_attribute(row.attribute_name, &row.value, schema.group_attributes())?;
+            attribute.name = Self::canonical_group_attribute_name(&schema, attribute.name.as_str());
+            of_group.entry(row.group_id).or_default().push(attribute);
+        }
+        for group in &mut groups {
+            group.attributes = of_group.remove(&group.group_id).unwrap_or_default();
+        }
+        Ok(groups)
     }
 
     #[instrument(skip(self), level = "debug", err, fields(user_id = ?request.user_id.as_str()))]
@@ -1412,17 +1533,19 @@ impl UserBackendHandler for SqlBackendHandler {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::sql_backend_handler::tests::*;
+    use crate::sql_tables::{DbConnection, init_table};
     use lldap_auth::opaque::server::generate_random_private_key;
     use lldap_domain::requests::CreateGroupRequest;
     use lldap_domain::types::Attribute;
     use lldap_domain_handlers::handler::SubStringFilter;
     use lldap_domain_model::model::UserColumn;
     use lldap_test_utils::recording_kerberos::{KerberosOp, RECORDER_REALM, RecordingGuard};
-    use pretty_assertions::{assert_eq, assert_ne};
+    use pretty_assertions::assert_eq;
     use serial_test::serial;
+    use std::sync::{Arc, Mutex};
 
     #[tokio::test]
     async fn test_list_users_no_filter() {
@@ -1738,78 +1861,92 @@ mod tests {
         assert_eq!(users, vec!["john", "nogroup", "patrick"]);
     }
 
-    #[tokio::test]
-    async fn test_list_users_with_groups() {
-        let fixture = TestFixture::new().await;
-        let users = fixture
-            .handler
-            .list_users(None, true)
-            .await
-            .unwrap()
-            .into_iter()
-            .map(|u| {
-                (
-                    u.user.user_id.to_string(),
-                    u.user
-                        .display_name
-                        .as_deref()
-                        .unwrap_or("<unknown>")
-                        .to_owned(),
-                    u.groups
-                        .unwrap_or_default()
-                        .into_iter()
-                        .map(|g| g.group_id)
-                        .collect::<Vec<_>>(),
-                )
-            })
-            .collect::<Vec<_>>();
-        assert_eq!(
-            users,
-            vec![
-                (
-                    "bob".to_string(),
-                    "display bob".to_string(),
-                    vec![fixture.groups[0]]
-                ),
-                (
-                    "john".to_string(),
-                    "display John".to_string(),
-                    vec![fixture.groups[1]]
-                ),
-                ("nogroup".to_string(), "display NoGroup".to_string(), vec![]),
-                (
-                    "patrick".to_string(),
-                    "display patrick".to_string(),
-                    vec![fixture.groups[0], fixture.groups[1]]
-                ),
-            ]
+    /// bob in "Best Group", which has no `ou` row; patrick also in "Worst Group", under `staff\it`.
+    async fn users_in_two_ous(handler: &SqlBackendHandler) -> [GroupId; 2] {
+        for user in ["bob", "patrick", "nogroup"] {
+            insert_user_no_password(handler, user).await;
+        }
+        let group = async |name: &'static str, ou: Option<&'static str>| {
+            let ou = ou.map(|ou| Attribute {
+                name: "ou".into(),
+                value: ou.to_owned().into(),
+            });
+            let request = CreateGroupRequest {
+                display_name: name.into(),
+                attributes: Vec::from_iter(ou),
+            };
+            handler.create_group(request).await.unwrap()
+        };
+        let (best, worst) = (
+            group("Best Group", None).await,
+            group("Worst Group", Some("staff\\it")).await,
         );
+        model::GroupAttributes::delete_many()
+            .filter(model::GroupAttributesColumn::GroupId.eq(best))
+            .exec(&handler.sql_pool)
+            .await
+            .unwrap();
+        for (group, user) in [(best, "bob"), (best, "patrick"), (worst, "patrick")] {
+            insert_membership(handler, group, user).await;
+        }
+        [best, worst]
     }
 
     #[tokio::test]
-    async fn test_list_users_groups_have_different_creation_date_than_users() {
-        let fixture = TestFixture::new().await;
-        let users = fixture
-            .handler
-            .list_users(None, true)
-            .await
-            .unwrap()
-            .into_iter()
-            .map(|u| {
-                (
-                    u.user.creation_date,
-                    u.groups
-                        .unwrap_or_default()
-                        .into_iter()
-                        .map(|g| g.creation_date)
-                        .collect::<Vec<_>>(),
-                )
-            })
-            .collect::<Vec<_>>();
-        for (user_date, groups) in users {
-            for group_date in groups {
-                assert_ne!(user_date, group_date);
+    async fn test_a_users_groups_carry_the_ou_of_their_own_entry_in_every_read() {
+        scenario_a_users_groups_carry_their_own_ou(get_in_memory_db().await).await;
+    }
+
+    /// Also run by the Postgres and MySQL lanes.
+    pub(crate) async fn scenario_a_users_groups_carry_their_own_ou(mut pool: DbConnection) {
+        init_table(&pool).await.unwrap();
+        let statements = Arc::new(Mutex::new(Vec::<String>::new()));
+        let seen = statements.clone();
+        pool.set_metric_callback(move |info| seen.lock().unwrap().push(info.statement.sql.clone()));
+        let handler = SqlBackendHandler::new(generate_random_private_key(), pool);
+        let [best, worst] = users_in_two_ous(&handler).await;
+        handler.get_schema().await.unwrap();
+        statements.lock().unwrap().clear();
+        let listed = handler.list_users(None, true).await.unwrap();
+        assert_eq!((listed.len(), statements.lock().unwrap().len()), (3, 2));
+        let ous = listed[2].groups.iter().flatten().map(|g| g.ou.as_str());
+        assert_eq!(ous.collect::<Vec<_>>(), ["groups", "staff\\it"]);
+        let rows = [
+            ("bob", vec![best]),
+            ("nogroup", vec![]),
+            ("patrick", vec![best, worst]),
+        ];
+        for ((user, ids), entry) in rows.into_iter().zip(listed) {
+            let user = UserId::new(user);
+            let mut full = Vec::new();
+            for id in ids {
+                full.push(handler.get_group_details(id).await.unwrap());
             }
+            let as_ref = |g: &GroupDetails| GroupRef {
+                group_id: g.group_id,
+                display_name: g.display_name.clone(),
+                ou: group_ou(&g.attributes),
+            };
+            let refs: Vec<_> = full.iter().map(as_ref).collect();
+            let bare = |g: &GroupDetails| GroupDetails {
+                attributes: vec![],
+                ..g.clone()
+            };
+            let bare: HashSet<_> = full.iter().map(bare).collect();
+            assert_eq!(
+                (&entry.user.user_id, entry.groups.as_ref()),
+                (&user, Some(&refs))
+            );
+            assert_eq!(
+                handler.get_user_groups_in_full(&user).await.unwrap(),
+                full,
+                "{user}"
+            );
+            assert_eq!(
+                handler.get_user_groups(&user).await.unwrap(),
+                bare,
+                "{user}"
+            );
         }
     }
 
@@ -1878,29 +2015,6 @@ mod tests {
             get_user_names(&fixture.handler, None).await,
             vec!["john", "patrick"]
         );
-    }
-
-    #[tokio::test]
-    async fn test_get_user_groups() {
-        let fixture = TestFixture::new().await;
-        let get_group_ids = async |user: &'static str| {
-            let mut groups = fixture
-                .handler
-                .get_user_groups(&UserId::new(user))
-                .await
-                .unwrap()
-                .into_iter()
-                .map(|g| g.group_id)
-                .collect::<Vec<_>>();
-            groups.sort_by_key(|g| g.0);
-            groups
-        };
-        assert_eq!(get_group_ids("bob").await, vec![fixture.groups[0]]);
-        assert_eq!(
-            get_group_ids("patrick").await,
-            vec![fixture.groups[0], fixture.groups[1]]
-        );
-        assert_eq!(get_group_ids("nogroup").await, vec![]);
     }
 
     #[tokio::test]

@@ -1480,6 +1480,28 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_a_group_is_refused_an_ou_that_reads_as_a_user_ou() {
+        let create = r#"mutation { createGroupWithDetails(request: { displayName: "staff",
+            attributes: [{ name: "ou", value: ["People\\home"] }] }) { id } }"#;
+        let change = r#"mutation { changeGroupOu(groupIds: [7], newOu: "") { ok } }"#;
+        let guidance = r#"a group needs an OU outside "people""#;
+        for (query, named) in [(create, r#"OU "People\home""#), (change, r#"OU """#)] {
+            let mut mock = MockTestBackendHandler::new();
+            mock.expect_get_schema()
+                .returning(|| Ok(make_test_schema()));
+            let context = admin_context(mock);
+            let (_, errors) = execute(query, None, &root_schema(), &Variables::new(), &context)
+                .await
+                .unwrap();
+            let said: Vec<_> = errors.iter().map(|e| e.error().message()).collect();
+            let refused = said
+                .iter()
+                .any(|m| m.contains(named) && m.contains(guidance));
+            assert!(refused, "{query}: {said:?}");
+        }
+    }
+
+    #[tokio::test]
     async fn test_create_user_answers_no_sign_in_state_and_reads_none() {
         let mut mock = MockTestBackendHandler::new();
         mock.expect_get_schema()

@@ -35,6 +35,7 @@ use lldap_domain::{
         Attribute, AttributeName, Email, GroupId, LdapObjectClass, UserId, kerberos_sync_enabled,
     },
 };
+use lldap_domain_handlers::change_set::{Op, Rights, judge};
 use lldap_domain_handlers::handler::{
     BackendHandler, LockoutBackendHandler, ReadSchemaBackendHandler, UserRequestFilter,
 };
@@ -232,27 +233,35 @@ impl<Handler: FullHandler + OpaqueHandler> Mutation<Handler> {
         let mut delete_attributes: Vec<String> = user.remove_attributes.unwrap_or_default();
         // ou is managed through the OU mutations, never edited directly.
         delete_attributes.retain(|attr| schema.resolve_user_canonical_name(attr) != Some("ou"));
+        let consolidated_attributes: Vec<_> = consolidated_attributes
+            .into_iter()
+            .filter(|a| !delete_attributes.contains(&a.name))
+            .collect();
+        let sets = consolidated_attributes
+            .iter()
+            .map(|a| (a.name.as_str(), Op::Set));
+        let removals = delete_attributes
+            .iter()
+            .map(|name| (name.as_str(), Op::Remove));
+        let rights = Rights::of(&context.validation_result, &user_id, false);
+        judge(
+            schema.user_attributes(),
+            rights,
+            false,
+            removals.chain(sets),
+        )?;
         let UnpackedAttributes {
             email,
             display_name,
             attributes: insert_attributes,
-        } = unpack_attributes(
-            consolidated_attributes
-                .into_iter()
-                .filter(|a| !delete_attributes.contains(&a.name))
-                .collect(),
-            &schema,
-            is_admin,
-        )?;
+        } = unpack_attributes(consolidated_attributes, &schema, is_admin)?;
         handler
             .update_user(UpdateUserRequest {
                 user_id: user_id.clone(),
                 email: user.email.map(Into::into).or(email),
                 display_name: user.display_name.or(display_name),
                 delete_attributes: delete_attributes
-                    .clone()
                     .into_iter()
-                    .filter(|attr| attr != "mail" && attr.to_lowercase() != "displayname")
                     .map(AttributeName::from)
                     .collect(),
                 insert_attributes: insert_attributes.clone(),
@@ -1966,6 +1975,49 @@ mod tests {
             let messages: Vec<_> = errors.iter().map(|e| e.error().message()).collect();
             let text = format!("Kerberos KDC unavailable: {told}");
             assert_eq!(messages, [text.as_str()], "{query}");
+        }
+    }
+
+    #[tokio::test]
+    async fn test_removals_go_through_the_check() {
+        type Row = (bool, &'static str, Option<&'static str>);
+        let rows: [Row; 4] = [
+            (
+                false,
+                "uidNumber",
+                Some("Permission denied: Attribute uidNumber is not editable by regular users"),
+            ),
+            (
+                false,
+                "mail",
+                Some("Attribute mail is required and cannot be removed"),
+            ),
+            (
+                true,
+                "displayName",
+                Some("Attribute displayName is required and cannot be removed"),
+            ),
+            (true, "uidNumber", None),
+        ];
+        for (admin, name, refused) in rows {
+            let mut mock = MockTestBackendHandler::new();
+            mock.expect_get_schema()
+                .returning(|| Ok(PublicSchema::get()));
+            mock.expect_update_user()
+                .times(usize::from(refused.is_none()))
+                .returning(|_| Ok(()));
+            let context = match admin {
+                true => admin_context(mock),
+                false => regular_context(mock),
+            };
+            let query = format!(
+                r#"mutation {{ updateUser(user: {{id: "bob", removeAttributes: ["{name}"]}}) {{ ok }} }}"#
+            );
+            let (_, errors) = execute(&query, None, &root_schema(), &Variables::new(), &context)
+                .await
+                .unwrap();
+            let messages: Vec<_> = errors.iter().map(|e| e.error().message()).collect();
+            assert_eq!(messages, refused.into_iter().collect::<Vec<_>>(), "{name}");
         }
     }
 

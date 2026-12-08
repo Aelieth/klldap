@@ -1,9 +1,8 @@
 use crate::sql_policy_read::StatementBound;
 use crate::sql_schema_copy::SchemaCopy;
 use crate::sql_tables::DbConnection;
-use itertools::Itertools;
 use lldap_auth::opaque::server::ServerSetup;
-use lldap_domain::types::{Attribute, AttributeName, AttributeValue, UserId};
+use lldap_domain::types::{AttributeName, AttributeValue, UserId};
 use lldap_domain_handlers::enforcement::{self, PolicyCache};
 use lldap_domain_handlers::handler::SubStringFilter;
 use lldap_domain_handlers::kdc_proof::ProofSettings;
@@ -67,24 +66,7 @@ pub(crate) fn is_backend_writable_readonly_attribute(name: &str) -> bool {
     )
 }
 
-/// Names only, never values: what an update touched, for the log detail.
-pub(crate) fn describe_changes(
-    inserted: &[Attribute],
-    deleted: &[AttributeName],
-    fields: &[(&str, bool)],
-) -> String {
-    inserted
-        .iter()
-        .map(|a| a.name.as_str().to_owned())
-        .chain(deleted.iter().map(|a| format!("-{}", a.as_str())))
-        .chain(
-            fields
-                .iter()
-                .filter(|(_, changed)| *changed)
-                .map(|(name, _)| (*name).to_owned()),
-        )
-        .join(", ")
-}
+pub(crate) use lldap_domain::requests::describe_changes;
 
 pub(crate) fn attribute_value_to_db_bytes(value: &AttributeValue) -> Vec<u8> {
     lldap_domain_model::model::codec::encode_attribute_value(value)

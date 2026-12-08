@@ -730,6 +730,42 @@ mod tests {
         assert!(err.to_string().contains("between 3000 and 60000"), "{err}");
     }
 
+    #[tokio::test]
+    async fn test_a_removed_uidnumber_is_not_given_again_but_may_be_set_by_hand() {
+        let fixture = TestFixture::new().await;
+        let handler = &fixture.handler;
+        let settings = PosixSettings {
+            user_uidnumber_assign: true,
+            user_uidnumber_start: 3000,
+            user_uidnumber_max: 60000,
+            ..PosixSettings::default()
+        };
+        handler.set_posix_settings(settings).await.unwrap();
+        let set = set_attribute("bob", integer("uidnumber", 3005));
+        handler.update_user(set).await.unwrap();
+        let removal = UpdateUserRequest {
+            user_id: UserId::new("bob"),
+            delete_attributes: vec!["uidnumber".into()],
+            ..Default::default()
+        };
+        handler.update_user(removal).await.unwrap();
+        let carol = CreateUserRequest {
+            user_id: UserId::new("carol"),
+            email: "carol@example.com".into(),
+            ..Default::default()
+        };
+        handler.create_user(carol).await.unwrap();
+        let given = attribute_value(&fixture, "carol", "uidnumber").await;
+        let above = matches!(given, AttributeValue::Integer(Cardinality::Singleton(n)) if n > 3005);
+        assert!(above, "{given:?}");
+        let set = set_attribute("patrick", integer("uidnumber", 3005));
+        handler.update_user(set).await.unwrap();
+        assert_eq!(
+            attribute_value(&fixture, "patrick", "uidnumber").await,
+            AttributeValue::Integer(Cardinality::Singleton(3005))
+        );
+    }
+
     fn set_group_attribute(group_id: GroupId, attribute: Attribute) -> UpdateGroupRequest {
         UpdateGroupRequest {
             group_id,

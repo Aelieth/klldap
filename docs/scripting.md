@@ -160,6 +160,10 @@ Beyond LLDAP's users, groups, attributes and object classes, the schema exposes:
 
       Internal error: `No available {uidNumber|gidNumber} in range {start}-{max}: numbers once given are not given again`
 
+  Removing a uidNumber never frees it for the allocator: the next automatic number
+  stays above the mark. A number set by hand is checked only against the numbers users
+  hold now, so an admin may set a removed uidNumber again by hand.
+
   A new group never gets the users' default gidNumber, nor a number a user holds as
   its own gidNumber. KLLDAP's built-in groups get no automatic gidNumber; to number
   one, see the SSSD guide's [POSIX groups](SSSD_LDAP_Kerberos_Setup_Guide.md#42-sudo-rules) bullet.

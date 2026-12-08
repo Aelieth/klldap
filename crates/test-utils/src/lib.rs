@@ -68,6 +68,7 @@ mockall::mock! {
         async fn get_user_details(&self, user_id: &UserId) -> Result<User>;
         async fn create_user(&self, request: CreateUserRequest) -> Result<()>;
         async fn update_user(&self, request: UpdateUserRequest) -> Result<()>;
+        async fn update_user_with_password(&self, request: UpdateUserRequest, record: Vec<u8>) -> Result<()>;
         async fn delete_user(&self, user_id: &UserId) -> Result<()>;
         async fn delete_user_confirmed(&self, user_id: &UserId) -> Result<Option<String>>;
         async fn delete_user_outcome(&self, user_id: &UserId, confirmed: bool, act: bool) -> Result<DeleteOutcome>;

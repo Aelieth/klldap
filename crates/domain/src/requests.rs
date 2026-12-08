@@ -21,6 +21,33 @@ pub struct UpdateUserRequest {
     pub insert_attributes: Vec<Attribute>,
 }
 
+impl UpdateUserRequest {
+    pub fn described(&self) -> String {
+        let fields = [
+            ("email", self.email.is_some()),
+            ("display_name", self.display_name.is_some()),
+        ];
+        describe_changes(&self.insert_attributes, &self.delete_attributes, &fields)
+    }
+}
+
+/// Names only, never values: what an update touched, for the log detail.
+pub fn describe_changes(
+    inserted: &[Attribute],
+    deleted: &[AttributeName],
+    fields: &[(&str, bool)],
+) -> String {
+    let inserted = inserted.iter().map(|a| a.name.as_str().to_owned());
+    let deleted = deleted.iter().map(|a| format!("-{}", a.as_str()));
+    let fields = fields.iter().filter(|(_, changed)| *changed);
+    let fields = fields.map(|(name, _)| (*name).to_owned());
+    inserted
+        .chain(deleted)
+        .chain(fields)
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 #[derive(PartialEq, Eq, Debug, Serialize, Deserialize, Clone, Default)]
 pub struct CreateGroupRequest {
     pub display_name: GroupName,

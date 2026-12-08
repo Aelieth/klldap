@@ -1,6 +1,6 @@
 use crate::sql_backend_handler::{
-    SqlBackendHandler, attribute_value_to_db_bytes, bool_to_expr, describe_changes,
-    get_repeated_filter, is_backend_writable_readonly_attribute, like, lower_value_text,
+    SqlBackendHandler, attribute_value_to_db_bytes, bool_to_expr, get_repeated_filter,
+    is_backend_writable_readonly_attribute, like, lower_value_text,
 };
 use crate::sql_delete_marks::mark_deleted;
 use crate::sql_kerberos_committer::synced_on;
@@ -1060,23 +1060,14 @@ impl WritePasswordWithoutSync for SqlBackendHandler {
         self.sql_pool
             .transaction::<_, (), DomainError>(|transaction| {
                 Box::pin(async move {
-                    let now = chrono::Utc::now().naive_utc();
                     let update = model::users::ActiveModel {
-                        user_id: ActiveValue::Set(user.clone()),
-                        password_hash: ActiveValue::Set(Some(record)),
-                        password_modified_date: ActiveValue::Set(
-                            chrono::SubsecRound::trunc_subsecs(now, 0),
-                        ),
-                        modified_date: ActiveValue::Set(now),
                         krb_principal_name: ActiveValue::Set(None),
-                        ..Default::default()
+                        ..password_row(&user, record)
                     };
-                    update.update(transaction).await.map_err(|e| match e {
-                        sea_orm::DbErr::RecordNotUpdated => {
-                            DomainError::EntityNotFound(format!("No such user: '{user}'"))
-                        }
-                        e => DomainError::DatabaseError(e),
-                    })?;
+                    update
+                        .update(transaction)
+                        .await
+                        .map_err(|e| no_such_user(e, &user))?;
                     model::UserAttributes::delete_many()
                         .filter(model::UserAttributesColumn::UserId.eq(&user))
                         .filter(
@@ -1094,6 +1085,27 @@ impl WritePasswordWithoutSync for SqlBackendHandler {
             .await?;
         logging::print(&printed);
         Ok(())
+    }
+}
+
+/// A user's new password record, whole-second as a session's `iat`.
+fn password_row(user: &UserId, record: Vec<u8>) -> model::users::ActiveModel {
+    let now = chrono::Utc::now().naive_utc();
+    model::users::ActiveModel {
+        user_id: ActiveValue::Set(user.clone()),
+        password_hash: ActiveValue::Set(Some(record)),
+        password_modified_date: ActiveValue::Set(chrono::SubsecRound::trunc_subsecs(now, 0)),
+        modified_date: ActiveValue::Set(now),
+        ..Default::default()
+    }
+}
+
+fn no_such_user(e: sea_orm::DbErr, user: &UserId) -> DomainError {
+    match e {
+        sea_orm::DbErr::RecordNotUpdated => {
+            DomainError::EntityNotFound(format!("No such user: '{user}'"))
+        }
+        e => DomainError::DatabaseError(e),
     }
 }
 
@@ -1294,14 +1306,7 @@ impl UserBackendHandler for SqlBackendHandler {
         let user_id = request.user_id.clone();
         let mut left = false;
         let moves_ou = moves_ou(&request);
-        let changes = describe_changes(
-            &request.insert_attributes,
-            &request.delete_attributes,
-            &[
-                ("email", request.email.is_some()),
-                ("display_name", request.display_name.is_some()),
-            ],
-        );
+        let changes = request.described();
         if let Some(on) = requested_sync(&request) {
             let was = kerberos_sync_enabled(&self.get_user_details(&user_id).await?.attributes);
             if on != was {
@@ -1350,6 +1355,43 @@ impl UserBackendHandler for SqlBackendHandler {
         if left {
             left_for_the_start_pass(&user_id, LEFT_FOR_THE_START_PASS);
         }
+        Ok(())
+    }
+
+    #[instrument(skip_all, level = "debug", err, fields(user_id = ?request.user_id.as_str()))]
+    async fn update_user_with_password(
+        &self,
+        request: UpdateUserRequest,
+        record: Vec<u8>,
+    ) -> Result<()> {
+        require_kdc_ready()?;
+        if requested_sync(&request).is_some() || moves_ou(&request) {
+            let why = "a sync or OU change is never written with a password";
+            return Err(DomainError::InternalError(why.to_owned()));
+        }
+        let user_id = request.user_id.clone();
+        let changes = request.described();
+        let unheld = kerberos_backend().directory_only().is_some()
+            || kerberos_state() == KerberosState::Disabled;
+        let user = user_id.clone();
+        self.sql_pool
+            .transaction::<_, (), DomainError>(|transaction| {
+                Box::pin(async move {
+                    let update = password_row(&user, record);
+                    update
+                        .update(transaction)
+                        .await
+                        .map_err(|e| no_such_user(e, &user))?;
+                    Self::update_user_with_transaction(transaction, request).await?;
+                    match unheld {
+                        true => sync_still_off(transaction, &user).await,
+                        false => Ok(()),
+                    }
+                })
+            })
+            .await?;
+        logging::record(LogKind::PasswordChange, Some(user_id.as_str()), None);
+        logging::record(LogKind::UserUpdate, Some(user_id.as_str()), Some(&changes));
         Ok(())
     }
 
@@ -3723,5 +3765,47 @@ pub(crate) mod tests {
         assert_eq!(swapped(), 1, "delete");
         handler.delete_user(&UserId::new("dave")).await.unwrap_err();
         assert_eq!(swapped(), 0, "no such user");
+    }
+
+    /// A Modify's profile change and its password: a change that fails inside the transaction
+    /// (a mail another user holds) leaves the password as it was; one that succeeds writes both.
+    pub(crate) async fn whole_or_not_at_all(handler: &SqlBackendHandler) {
+        use lldap_domain_handlers::password::prepare_registration;
+        let bob = UserId::new("bob");
+        let taken = handler.get_user_details(&UserId::new("patrick")).await;
+        for (email, written) in [(Some(taken.unwrap().email), false), (None, true)] {
+            let (record, _) = prepare_registration(handler, bob.clone(), b"Plain-Pass-1")
+                .await
+                .unwrap();
+            let request = UpdateUserRequest {
+                user_id: bob.clone(),
+                email,
+                insert_attributes: vec![Attribute {
+                    name: "first_name".into(),
+                    value: "Bobby".to_owned().into(),
+                }],
+                ..Default::default()
+            };
+            let done = handler
+                .update_user_with_password(request, record.clone())
+                .await;
+            let row = model::User::find_by_id(bob.clone())
+                .one(&handler.sql_pool)
+                .await;
+            let stored = row.unwrap().and_then(|row| row.password_hash) == Some(record);
+            let user = handler.get_user_details(&bob).await.unwrap();
+            let bobby = Attribute {
+                name: "firstname".into(),
+                value: "Bobby".to_owned().into(),
+            };
+            let named = user.attributes.contains(&bobby);
+            assert_eq!((done.is_ok(), stored, named), (written, written, written));
+        }
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn test_a_profile_change_and_its_password_are_written_whole_or_not_at_all() {
+        whole_or_not_at_all(&TestFixture::new().await.handler).await;
     }
 }

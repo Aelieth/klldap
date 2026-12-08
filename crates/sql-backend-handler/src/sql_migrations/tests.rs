@@ -4520,3 +4520,32 @@ async fn test_mysql_a_users_groups_carry_their_own_ou() {
     };
     crate::sql_user_backend_handler::tests::scenario_a_users_groups_carry_their_own_ou(pool).await;
 }
+
+async fn set_with_password_lane(pool: &DbConnection) {
+    use crate::sql_backend_handler::tests::insert_user_no_password;
+    init_table(pool).await.expect("fresh init");
+    let handler = SqlBackendHandler::new(generate_random_private_key(), pool.clone());
+    insert_user_no_password(&handler, "bob").await;
+    insert_user_no_password(&handler, "patrick").await;
+    crate::sql_user_backend_handler::tests::whole_or_not_at_all(&handler).await;
+}
+
+#[tokio::test]
+#[ignore = "needs a scratch Postgres via KLLDAP_TEST_DATABASE_URL (gate postgres lane)"]
+async fn test_postgres_a_profile_change_and_its_password_are_whole_or_not_at_all() {
+    let _lane = PG_LANE_LOCK.lock().await;
+    let Some(pool) = connect_scratch_postgres().await else {
+        return;
+    };
+    set_with_password_lane(&pool).await;
+}
+
+#[tokio::test]
+#[ignore = "needs a scratch MySQL via KLLDAP_TEST_DATABASE_URL (mysql lane)"]
+async fn test_mysql_a_profile_change_and_its_password_are_whole_or_not_at_all() {
+    let _lane = MYSQL_LANE_LOCK.lock().await;
+    let Some(pool) = connect_scratch_mysql().await else {
+        return;
+    };
+    set_with_password_lane(&pool).await;
+}

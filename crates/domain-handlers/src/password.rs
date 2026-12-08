@@ -1,4 +1,4 @@
-use crate::handler::PolicyBackendHandler;
+use crate::handler::{PolicyBackendHandler, UserBackendHandler};
 use crate::instant::Timestamp;
 use crate::kerberos::{
     CREATE_WITHOUT_SYNC, CommitError, Held, HostRow, KerberosState, KerberosSync, PasswordCommit,
@@ -14,7 +14,7 @@ pub use lldap_auth::{
     PASSWORD_HAS_NUL, PASSWORD_LENGTH_UNIT, PASSWORD_MIN_LENGTH, PasswordShapeError,
     password_length, password_shape,
 };
-use lldap_domain::requests::CreateUserRequest;
+use lldap_domain::requests::{CreateUserRequest, UpdateUserRequest};
 use lldap_domain::types::UserId;
 use lldap_domain_model::error::DomainError;
 use lldap_opaque_handler::OpaqueHandler;
@@ -316,7 +316,29 @@ pub async fn change_password_everywhere(
         let request = prepare_plain(handler, user, password, min, LogKind::PasswordChange).await?;
         return finish_plain(handler, user, request).await.map(drop);
     }
-    commit_synced(handler, user, password, None, min).await
+    commit_synced(handler, user, password, Beside::Nothing, min).await
+}
+
+/// A Modify's password with its profile change: both are written, or neither is.
+pub async fn change_password_and_profile(
+    handler: &(impl OpaqueHandler + UserBackendHandler + ?Sized),
+    profile: UpdateUserRequest,
+    password: &str,
+    sync: PasswordSync,
+    min: usize,
+) -> Result<(), PasswordChangeError> {
+    let user = profile.user_id.clone();
+    if sync == PasswordSync::On {
+        return commit_synced(handler, &user, password, Beside::Update(profile), min).await;
+    }
+    let kind = LogKind::PasswordChange;
+    let (record, _) = prepared_plain(handler, &user, password, min, kind).await?;
+    realm_ready(kind, &user)?;
+    let _held = hold_plain(&user).await?;
+    handler
+        .update_user_with_password(profile, record)
+        .await
+        .map_err(|e| refused_with_row(kind, &user, change_error(e)))
 }
 
 /// A plain set's checks and stretch, before anything is written: the registration to finish.
@@ -327,12 +349,22 @@ pub async fn prepare_plain(
     min: usize,
     kind: LogKind,
 ) -> Result<ClientRegistrationFinishRequest, PasswordChangeError> {
+    let (_, request) = prepared_plain(handler, user, password, min, kind).await?;
+    Ok(request)
+}
+
+async fn prepared_plain(
+    handler: &(impl OpaqueHandler + ?Sized),
+    user: &UserId,
+    password: &str,
+    min: usize,
+    kind: LogKind,
+) -> Result<(Vec<u8>, ClientRegistrationFinishRequest), PasswordChangeError> {
     realm_ready(kind, user)?;
     password_rules(password, min).map_err(|e| refused_with_row(kind, user, e))?;
-    let (_, request) = prepare_registration(handler, user.clone(), password.as_bytes())
+    prepare_registration(handler, user.clone(), password.as_bytes())
         .await
-        .map_err(|e| refused_with_row(kind, user, change_error(e)))?;
-    Ok(request)
+        .map_err(|e| refused_with_row(kind, user, change_error(e)))
 }
 
 /// The one write of a password the switch keeps plain: upstream's `registration_finish`, held.
@@ -379,23 +411,29 @@ pub async fn create_synced_user(
     min: usize,
 ) -> Result<(), PasswordChangeError> {
     let user = request.user_id.clone();
-    commit_synced(handler, &user, password, Some(request), min).await
+    commit_synced(handler, &user, password, Beside::Create(request), min).await
+}
+
+enum Beside {
+    Nothing,
+    Create(CreateUserRequest),
+    Update(UpdateUserRequest),
 }
 
 async fn commit_synced(
     handler: &(impl OpaqueHandler + ?Sized),
     user: &UserId,
     password: &str,
-    create: Option<CreateUserRequest>,
+    beside: Beside,
     min: usize,
 ) -> Result<(), PasswordChangeError> {
     pause::here(user).await;
-    let kind = match create {
-        Some(_) => LogKind::UserCreate,
-        None => LogKind::PasswordChange,
+    let kind = match beside {
+        Beside::Create(_) => LogKind::UserCreate,
+        _ => LogKind::PasswordChange,
     };
     let kerberos = kerberos_backend();
-    let answer = match prepare_change(handler, &*kerberos, user, password, create, min).await {
+    let answer = match prepare_change(handler, &*kerberos, user, password, beside, min).await {
         Ok(rows) => {
             let change = PasswordCommit {
                 user: user.clone(),
@@ -424,11 +462,13 @@ async fn prepare_change(
     kerberos: &dyn KerberosSync,
     user: &UserId,
     password: &str,
-    create: Option<CreateUserRequest>,
+    beside: Beside,
     min: usize,
 ) -> Result<Vec<HostRow>, PasswordChangeError> {
     match settled_state_of(kerberos) {
-        KerberosState::Disabled => return Err(disabled_answer(create.is_some())),
+        KerberosState::Disabled => {
+            return Err(disabled_answer(matches!(beside, Beside::Create(_))));
+        }
         KerberosState::NotReady(cause) => return Err(realm_not_ready(&cause)),
         KerberosState::Ready => {}
     }
@@ -441,7 +481,7 @@ async fn prepare_change(
         .await
         .map_err(change_error)?;
     kill_point("opaque-prepared");
-    Ok(host_rows(user, &record, create))
+    Ok(host_rows(user, &record, beside))
 }
 
 fn disabled_answer(create: bool) -> PasswordChangeError {
@@ -451,10 +491,15 @@ fn disabled_answer(create: bool) -> PasswordChangeError {
     })
 }
 
-fn host_rows(user: &UserId, record: &[u8], create: Option<CreateUserRequest>) -> Vec<HostRow> {
+fn host_rows(user: &UserId, record: &[u8], beside: Beside) -> Vec<HostRow> {
     let target = Some(user.as_str());
     let mut rows = Vec::new();
     let mut logged = Vec::new();
+    let (create, update) = match beside {
+        Beside::Nothing => (None, None),
+        Beside::Create(request) => (Some(request), None),
+        Beside::Update(request) => (None, Some(request)),
+    };
     if let Some(request) = create {
         rows.push(HostRow::CreateUser(request));
         logged.push(logging::event(LogKind::UserCreate, target, true, None));
@@ -466,6 +511,16 @@ fn host_rows(user: &UserId, record: &[u8], create: Option<CreateUserRequest>) ->
     });
     rows.push(HostRow::SyncIs(user.clone(), true));
     logged.push(logging::event(LogKind::PasswordChange, target, true, None));
+    if let Some(request) = update {
+        let changes = request.described();
+        logged.push(logging::event(
+            LogKind::UserUpdate,
+            target,
+            true,
+            Some(&changes),
+        ));
+        rows.push(HostRow::UpdateUser(request));
+    }
     rows.extend(logged.into_iter().map(HostRow::Log));
     rows
 }
@@ -558,14 +613,20 @@ mod tests {
             user_id: bob.clone(),
             ..Default::default()
         };
-        type Row = (Option<CreateUserRequest>, Vec<&'static str>);
-        let rows: [Row; 2] = [
+        let profile = UpdateUserRequest {
+            user_id: bob.clone(),
+            display_name: Some("Bob".to_owned()),
+            ..Default::default()
+        };
+        type Row = (Beside, Vec<&'static str>, Option<&'static str>);
+        let rows: [Row; 3] = [
             (
-                None,
+                Beside::Nothing,
                 vec!["password bob", "synced bob", "log password_change"],
+                None,
             ),
             (
-                Some(request),
+                Beside::Create(request),
                 vec![
                     "create bob",
                     "password bob",
@@ -573,13 +634,28 @@ mod tests {
                     "log user_create",
                     "log password_change",
                 ],
+                None,
+            ),
+            (
+                Beside::Update(profile),
+                vec![
+                    "password bob",
+                    "synced bob",
+                    "update bob",
+                    "log password_change",
+                    "log user_update",
+                ],
+                Some("display_name"),
             ),
         ];
-        for (create, expected) in rows {
-            let rows = host_rows(&bob, b"record", create);
+        for (beside, expected, changes) in rows {
+            let rows = host_rows(&bob, b"record", beside);
             let labels: Vec<_> = rows.iter().map(HostRow::label).collect();
             assert_eq!(labels, expected);
             assert!(rows.iter().all(|row| match row {
+                HostRow::Log(event) if event.kind == LogKind::UserUpdate => {
+                    event.success && event.detail.as_deref() == changes
+                }
                 HostRow::Log(event) => event.success && event.detail.is_none(),
                 _ => true,
             }));

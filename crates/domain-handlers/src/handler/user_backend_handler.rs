@@ -5,7 +5,7 @@ use lldap_domain::{
     requests::{CreateUserRequest, UpdateUserRequest},
     types::{GroupDetails, GroupId, User, UserId},
 };
-use lldap_domain_model::error::Result;
+use lldap_domain_model::error::{DomainError, Result};
 use std::collections::HashSet;
 
 #[async_trait]
@@ -13,6 +13,15 @@ pub trait UserBackendHandler: ReadSchemaBackendHandler {
     async fn get_user_details(&self, user_id: &UserId) -> Result<User>;
     async fn create_user(&self, request: CreateUserRequest) -> Result<()>;
     async fn update_user(&self, request: UpdateUserRequest) -> Result<()>;
+    /// `update_user` and the user's new password record without sync, in one transaction.
+    async fn update_user_with_password(
+        &self,
+        _request: UpdateUserRequest,
+        _record: Vec<u8>,
+    ) -> Result<()> {
+        let why = "this backend writes no password with a profile change";
+        Err(DomainError::InternalError(why.to_owned()))
+    }
     async fn delete_user(&self, user_id: &UserId) -> Result<()>;
     /// `delete_user` with its confirmation, which lets a synced user go while the realm is closed;
     /// Some: the warning to answer with.

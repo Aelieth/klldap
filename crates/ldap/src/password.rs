@@ -173,6 +173,45 @@ pub(crate) async fn change_password<Handler: BackendHandler + OpaqueHandler>(
     Ok(())
 }
 
+/// `change_password` with a Modify's profile change, in one transaction.
+pub(crate) async fn change_password_with_profile<Handler: BackendHandler + OpaqueHandler>(
+    backend_handler: &AccessControlledBackendHandler<Handler>,
+    readable_handler: &impl UserReadableBackendHandler,
+    profile: lldap_domain::requests::UpdateUserRequest,
+    password: &str,
+) -> LdapResult<()> {
+    let user_id = profile.user_id.clone();
+    let user = readable_handler
+        .get_user_details(&user_id)
+        .await
+        .map_err(|e| LdapError {
+            code: LdapResultCode::Other,
+            message: format!("Failed to fetch user for Kerberos sync check: {e}"),
+        })?;
+    let sync_enabled = kerberos_sync_enabled(&user.attributes);
+    let sync = PasswordSync::of(sync_enabled);
+    let handler = backend_handler.unsafe_get_handler();
+    let changed = match min_length_of(handler, &user_id).await {
+        Ok(min) => {
+            use lldap_domain_handlers::password::change_password_and_profile;
+            change_password_and_profile(handler, profile, password, sync, min).await
+        }
+        Err(e) => Err(e),
+    };
+    if let Err(e) = changed {
+        warn!("LDAP password and profile change for {user_id} failed: {e}");
+        return Err(password_change_error(e));
+    }
+    if !sync_enabled
+        && let Err(e) = backend_handler
+            .ensure_kerberos_principal_consistency(&user_id, false)
+            .await
+    {
+        warn!("Failed to clear the Kerberos principal name for {user_id}: {e}");
+    }
+    Ok(())
+}
+
 /// A PasswordModify request whose passwords are wiped when it is dropped.
 pub(crate) struct PasswordModify {
     user_identity: Option<String>,

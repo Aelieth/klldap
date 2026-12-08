@@ -16,13 +16,16 @@ use lldap_domain::{
     requests::UpdateUserRequest,
     types::{Attribute, AttributeName, AttributeType, AttributeValue, Cardinality, Email, UserId},
 };
+use lldap_domain_handlers::change_set::{Op, Rights, judge};
 use lldap_domain_handlers::handler::BackendHandler;
 use lldap_opaque_handler::OpaqueHandler;
 use lldap_schema::PublicSchema;
+use std::collections::BTreeMap;
 use zeroize::Zeroizing;
 
 // The profile attribute an LDAP Modify targets, after folding wire-name aliases (sn, cn, surname,
 // jpegphoto, ...) to the schema canonical name. Bridges canonical → DB attribute name / field.
+#[derive(Clone, Copy)]
 enum ModifyTarget {
     FirstName,
     LastName,
@@ -50,29 +53,31 @@ fn modify_target(atype_lower: &str) -> ModifyTarget {
     }
 }
 
-async fn handle_password_modify<Handler: BackendHandler + OpaqueHandler>(
-    backend_handler: &AccessControlledBackendHandler<Handler>,
-    readable_handler: &impl UserReadableBackendHandler,
-    opaque_handler: &impl OpaqueHandler,
-    user_id: UserId,
-    credentials: &ValidationResults,
-    user_is_admin: bool,
-    change: &LdapModify,
-) -> LdapResult<()> {
+fn stored_as(target: ModifyTarget) -> Option<(&'static str, AttributeType)> {
+    match target {
+        ModifyTarget::FirstName => Some(("first_name", AttributeType::String)),
+        ModifyTarget::LastName => Some(("last_name", AttributeType::String)),
+        ModifyTarget::Avatar => Some(("avatar", AttributeType::Avatar)),
+        _ => None,
+    }
+}
+
+enum Change<'a> {
+    Password(Zeroizing<String>),
+    Profile {
+        target: ModifyTarget,
+        operation: &'a LdapModifyType,
+        values: Vec<String>,
+        atype: &'a str,
+    },
+}
+
+fn password_value(change: &LdapModify) -> LdapResult<Zeroizing<String>> {
     if change.operation != LdapModifyType::Replace {
         return Err(unwilling(format!(
             r#"Unsupported operation: `{:?}` for `{}`"#,
             change.operation, change.modification.atype
         )));
-    }
-    if !credentials.can_change_password(&user_id, user_is_admin) {
-        return Err(LdapError {
-            code: LdapResultCode::InsufficentAccessRights,
-            message: format!(
-                r#"User `{}` cannot modify the password of user `{}`"#,
-                credentials.user, user_id
-            ),
-        });
     }
     let [value] = change.modification.vals.as_slice() else {
         return Err(LdapError {
@@ -87,71 +92,126 @@ async fn handle_password_modify<Handler: BackendHandler + OpaqueHandler>(
         code: LdapResultCode::ConstraintViolation,
         message: "userPassword must be valid UTF-8".to_string(),
     })?;
-    let plain_pass = Zeroizing::new(plain_pass.to_owned());
-    password::change_password(
-        backend_handler,
-        readable_handler,
-        opaque_handler,
-        &user_id,
-        &plain_pass,
-    )
-    .await
+    Ok(Zeroizing::new(plain_pass.to_owned()))
 }
 
-async fn handle_profile_modify(
-    readable_handler: &impl UserReadableBackendHandler,
-    writeable_handler: &impl UserWriteableBackendHandler,
-    user_id: UserId,
-    credentials: &ValidationResults,
-    user_is_admin: bool,
-    change: &LdapModify,
-) -> LdapResult<()> {
-    if !credentials.can_change_password(&user_id, user_is_admin) {
-        return Err(LdapError {
-            code: LdapResultCode::InsufficentAccessRights,
-            message: format!(
-                r#"User `{}` cannot modify attributes of user `{}`"#,
-                credentials.user, user_id
-            ),
-        });
-    }
+fn checked_change(change: &LdapModify) -> LdapResult<Change<'_>> {
     let atype = change.modification.atype.as_str();
+    if atype.eq_ignore_ascii_case("userpassword") {
+        return password_value(change).map(Change::Password);
+    }
     let target = modify_target(&atype.to_ascii_lowercase());
-    if change.operation == LdapModifyType::Delete
-        && matches!(target, ModifyTarget::Email | ModifyTarget::DisplayName)
-    {
-        return Err(LdapError {
-            code: LdapResultCode::InsufficentAccessRights,
-            message: format!(
-                r#"Deletion of `{atype}` is not allowed via LDAP Modify (use GraphQL or protected path)"#
-            ),
-        });
-    }
-
-    let mut request = UpdateUserRequest {
-        user_id: user_id.clone(),
-        email: None,
-        display_name: None,
-        delete_attributes: Vec::new(),
-        insert_attributes: Vec::new(),
-    };
     let values = utf8_values(&change.modification.vals);
-    match change.operation {
-        LdapModifyType::Replace => replace_values(&mut request, &target, &values, atype)?,
-        LdapModifyType::Add => {
-            add_values(readable_handler, &mut request, &target, &values, atype).await?
+    let written = !matches!(target, ModifyTarget::Ou | ModifyTarget::Unsupported);
+    let refused = match change.operation {
+        LdapModifyType::Replace | LdapModifyType::Add if values.is_empty() => no_values(atype),
+        _ if written => {
+            return Ok(Change::Profile {
+                target,
+                operation: &change.operation,
+                values,
+                atype,
+            });
         }
-        LdapModifyType::Delete => {
-            delete_values(readable_handler, &mut request, &target, &values, atype).await?
+        LdapModifyType::Replace if matches!(target, ModifyTarget::Ou) => {
+            unwilling("Direct modification of 'ou' via LDAP Modify is not supported.".to_string())
         }
+        LdapModifyType::Replace => unwilling(format!(
+            "Unsupported attribute for LDAP Modify: {atype} (supported: givenName, sn, cn, mail, avatar, sshPublicKey, userPassword)"
+        )),
+        LdapModifyType::Add => unwilling(format!("Add not supported for {atype}")),
+        LdapModifyType::Delete => unwilling(format!("Deletion not supported for {atype}")),
+    };
+    Err(refused)
+}
+
+/// A Modify's profile changes as one request: the last change of an attribute is written.
+struct Fold {
+    request: UpdateUserRequest,
+    attributes: BTreeMap<&'static str, Option<Attribute>>,
+    ssh_keys: Option<Vec<String>>,
+}
+
+impl Fold {
+    async fn apply(
+        &mut self,
+        readable_handler: &impl UserReadableBackendHandler,
+        target: ModifyTarget,
+        operation: &LdapModifyType,
+        values: &[String],
+    ) -> LdapResult<()> {
+        let delete = *operation == LdapModifyType::Delete;
+        match target {
+            ModifyTarget::SshPublicKey => {
+                self.apply_ssh(readable_handler, operation, values).await?
+            }
+            ModifyTarget::DisplayName if !delete => {
+                self.request.display_name = values.first().cloned()
+            }
+            ModifyTarget::Email if !delete => {
+                self.request.email = values.first().cloned().map(Email::from)
+            }
+            _ => {
+                if let Some((name, typ)) = stored_as(target) {
+                    let attribute = match delete {
+                        true => None,
+                        false => Some(typed_attribute(name, values, typ, false)?),
+                    };
+                    self.attributes.insert(name, attribute);
+                }
+            }
+        }
+        Ok(())
     }
 
-    writeable_handler.update_user(request).await.map_err(|e| {
-        unavailable_in_directory_only(&e).unwrap_or_else(|| LdapError {
-            code: LdapResultCode::OperationsError,
-            message: format!("Error while updating user via LDAP Modify: {e:#?}"),
-        })
-    })
+    async fn apply_ssh(
+        &mut self,
+        readable_handler: &impl UserReadableBackendHandler,
+        operation: &LdapModifyType,
+        values: &[String],
+    ) -> LdapResult<()> {
+        let mut keys = match (operation, self.ssh_keys.take()) {
+            (LdapModifyType::Replace, _) => values.to_vec(),
+            (LdapModifyType::Delete, _) if values.is_empty() => Vec::new(),
+            (_, Some(keys)) => keys,
+            (_, None) => current_ssh_keys(readable_handler, &self.request.user_id).await?,
+        };
+        match operation {
+            LdapModifyType::Add => {
+                for value in values {
+                    if !keys.contains(value) {
+                        keys.push(value.clone());
+                    }
+                }
+            }
+            LdapModifyType::Delete => keys.retain(|key| !values.contains(key)),
+            LdapModifyType::Replace => {}
+        }
+        self.ssh_keys = Some(keys);
+        Ok(())
+    }
+
+    fn into_request(self) -> LdapResult<UpdateUserRequest> {
+        let Fold {
+            mut request,
+            mut attributes,
+            ssh_keys,
+        } = self;
+        if let Some(keys) = ssh_keys {
+            let keys = match keys.is_empty() {
+                true => None,
+                false => Some(ssh_keys_attribute(&keys)?),
+            };
+            attributes.insert("sshpublickey", keys);
+        }
+        for (name, attribute) in attributes {
+            match attribute {
+                Some(attribute) => request.insert_attributes.push(attribute),
+                None => request.delete_attributes.push(AttributeName::from(name)),
+            }
+        }
+        Ok(request)
+    }
 }
 
 fn unwilling(message: String) -> LdapError {
@@ -172,117 +232,6 @@ fn utf8_values(vals: &[Vec<u8>]) -> Vec<String> {
     vals.iter()
         .filter_map(|v| std::str::from_utf8(v).ok().map(str::to_owned))
         .collect()
-}
-
-// The targets Replace and Add share; returns false when the caller must decide.
-fn scalar_update(
-    request: &mut UpdateUserRequest,
-    target: &ModifyTarget,
-    values: &[String],
-) -> LdapResult<bool> {
-    let insert = |name, typ| typed_attribute(name, values, typ, false);
-    match target {
-        ModifyTarget::FirstName => request
-            .insert_attributes
-            .push(insert("first_name", AttributeType::String)?),
-        ModifyTarget::LastName => request
-            .insert_attributes
-            .push(insert("last_name", AttributeType::String)?),
-        ModifyTarget::DisplayName => request.display_name = Some(values[0].clone()),
-        ModifyTarget::Email => request.email = Some(Email::from(values[0].clone())),
-        ModifyTarget::Avatar => request
-            .insert_attributes
-            .push(insert("avatar", AttributeType::Avatar)?),
-        _ => return Ok(false),
-    }
-    Ok(true)
-}
-
-fn replace_values(
-    request: &mut UpdateUserRequest,
-    target: &ModifyTarget,
-    values: &[String],
-    atype: &str,
-) -> LdapResult<()> {
-    if values.is_empty() {
-        return Err(no_values(atype));
-    }
-    if scalar_update(request, target, values)? {
-        return Ok(());
-    }
-    match target {
-        ModifyTarget::SshPublicKey => {
-            request.insert_attributes.push(ssh_keys_attribute(values)?);
-            Ok(())
-        }
-        ModifyTarget::Ou => Err(unwilling(
-            "Direct modification of 'ou' via LDAP Modify is not supported.".to_string(),
-        )),
-        _ => Err(unwilling(format!(
-            "Unsupported attribute for LDAP Modify: {atype} (supported: givenName, sn, cn, mail, avatar, sshPublicKey, userPassword)"
-        ))),
-    }
-}
-
-async fn add_values(
-    readable_handler: &impl UserReadableBackendHandler,
-    request: &mut UpdateUserRequest,
-    target: &ModifyTarget,
-    values: &[String],
-    atype: &str,
-) -> LdapResult<()> {
-    if values.is_empty() {
-        return Err(no_values(atype));
-    }
-    if matches!(target, ModifyTarget::SshPublicKey) {
-        let mut keys = current_ssh_keys(readable_handler, &request.user_id).await?;
-        for value in values {
-            if !keys.contains(value) {
-                keys.push(value.clone());
-            }
-        }
-        request.insert_attributes.push(ssh_keys_attribute(&keys)?);
-        return Ok(());
-    }
-    if scalar_update(request, target, values)? {
-        return Ok(());
-    }
-    Err(unwilling(format!("Add not supported for {atype}")))
-}
-
-async fn delete_values(
-    readable_handler: &impl UserReadableBackendHandler,
-    request: &mut UpdateUserRequest,
-    target: &ModifyTarget,
-    values: &[String],
-    atype: &str,
-) -> LdapResult<()> {
-    let attribute = match target {
-        ModifyTarget::SshPublicKey => {
-            if !values.is_empty() {
-                let remaining: Vec<String> = current_ssh_keys(readable_handler, &request.user_id)
-                    .await?
-                    .into_iter()
-                    .filter(|key| !values.contains(key))
-                    .collect();
-                if !remaining.is_empty() {
-                    request
-                        .insert_attributes
-                        .push(ssh_keys_attribute(&remaining)?);
-                    return Ok(());
-                }
-            }
-            "sshpublickey"
-        }
-        ModifyTarget::FirstName => "first_name",
-        ModifyTarget::LastName => "last_name",
-        ModifyTarget::Avatar => "avatar",
-        _ => return Err(unwilling(format!("Deletion not supported for {atype}"))),
-    };
-    request
-        .delete_attributes
-        .push(AttributeName::from(attribute));
-    Ok(())
 }
 
 fn ssh_keys_attribute(keys: &[String]) -> LdapResult<Attribute> {
@@ -312,6 +261,114 @@ async fn current_ssh_keys(
         .unwrap_or_default())
 }
 
+/// A whole Modify is one set: judged before anything is written (RFC 4511 section 4.6), then
+/// written once, the password with it.
+async fn modify_user<Handler: BackendHandler + OpaqueHandler>(
+    opaque_handler: &impl OpaqueHandler,
+    backend_handler: &AccessControlledBackendHandler<Handler>,
+    credentials: &ValidationResults,
+    uid: UserId,
+    changes: &[LdapModify],
+) -> LdapResult<()> {
+    let readable_handler = backend_handler
+        .get_readable_handler(credentials, uid.clone())
+        .ok_or_else(|| LdapError {
+            code: LdapResultCode::InsufficentAccessRights,
+            message: format!(
+                "User `{}` cannot modify user `{}`",
+                credentials.user.as_str(),
+                uid.as_str()
+            ),
+        })?;
+    let user_is_admin = readable_handler
+        .get_user_groups(&uid)
+        .await
+        .map_err(|e| LdapError {
+            code: LdapResultCode::OperationsError,
+            message: format!("Internal error while requesting user's groups: {e:#?}"),
+        })?
+        .iter()
+        .any(|g| g.display_name == "lldap_admin".into());
+    let changes = changes
+        .iter()
+        .map(checked_change)
+        .collect::<LdapResult<Vec<_>>>()?;
+    let mut password = None;
+    let mut ops = Vec::new();
+    for change in &changes {
+        match change {
+            Change::Password(plain) => password = Some(plain),
+            Change::Profile {
+                operation, atype, ..
+            } => match operation {
+                LdapModifyType::Delete => ops.push((*atype, Op::Remove)),
+                _ => ops.push((*atype, Op::Set)),
+            },
+        }
+    }
+    let rights = Rights::of(credentials, &uid, user_is_admin);
+    let schema = PublicSchema::shared().user_attributes();
+    judge(schema, rights, password.is_some(), ops.iter().copied()).map_err(|refused| {
+        LdapError {
+            code: LdapResultCode::InsufficentAccessRights,
+            message: refused.to_string(),
+        }
+    })?;
+    if ops.is_empty() {
+        let Some(plain) = password else {
+            return Ok(());
+        };
+        return password::change_password(
+            backend_handler,
+            readable_handler,
+            opaque_handler,
+            &uid,
+            plain,
+        )
+        .await;
+    }
+    let writeable_handler = backend_handler
+        .get_writeable_handler(credentials, uid.clone())
+        .ok_or_else(|| LdapError {
+            code: LdapResultCode::InsufficentAccessRights,
+            message: format!(
+                "User `{}` cannot modify user `{}` (no write permission)",
+                credentials.user.as_str(),
+                uid.as_str()
+            ),
+        })?;
+    let mut fold = Fold {
+        request: UpdateUserRequest {
+            user_id: uid.clone(),
+            ..Default::default()
+        },
+        attributes: BTreeMap::new(),
+        ssh_keys: None,
+    };
+    for change in &changes {
+        if let Change::Profile {
+            target,
+            operation,
+            values,
+            ..
+        } = change
+        {
+            fold.apply(readable_handler, *target, operation, values)
+                .await?;
+        }
+    }
+    let request = fold.into_request()?;
+    let Some(plain) = password else {
+        return writeable_handler.update_user(request).await.map_err(|e| {
+            unavailable_in_directory_only(&e).unwrap_or_else(|| LdapError {
+                code: LdapResultCode::OperationsError,
+                message: format!("Error while updating user via LDAP Modify: {e:#?}"),
+            })
+        });
+    };
+    password::change_password_with_profile(backend_handler, readable_handler, request, plain).await
+}
+
 pub(crate) async fn handle_modify_request<Handler: BackendHandler + OpaqueHandler>(
     opaque_handler: &impl OpaqueHandler,
     backend_handler: &AccessControlledBackendHandler<Handler>,
@@ -319,81 +376,29 @@ pub(crate) async fn handle_modify_request<Handler: BackendHandler + OpaqueHandle
     credentials: &ValidationResults,
     request: &LdapModifyRequest,
 ) -> LdapResult<Vec<LdapOp>> {
-    match get_user_id_from_distinguished_name(
+    let uid = get_user_id_from_distinguished_name(
         &request.dn,
         &ldap_info.base_dn,
         &ldap_info.base_dn_str,
-    ) {
-        Ok(uid) => {
-            for change in &request.changes {
-                let readable_handler = backend_handler
-                    .get_readable_handler(credentials, uid.clone())
-                    .ok_or_else(|| LdapError {
-                        code: LdapResultCode::InsufficentAccessRights,
-                        message: format!(
-                            "User `{}` cannot modify user `{}`",
-                            credentials.user.as_str(),
-                            uid.as_str()
-                        ),
-                    })?;
-                let user_is_admin = readable_handler
-                    .get_user_groups(&uid)
-                    .await
-                    .map_err(|e| LdapError {
-                        code: LdapResultCode::OperationsError,
-                        message: format!("Internal error while requesting user's groups: {e:#?}"),
-                    })?
-                    .iter()
-                    .any(|g| g.display_name == "lldap_admin".into());
-                // Password changes are governed by can_change_password, not by write access.
-                if change
-                    .modification
-                    .atype
-                    .eq_ignore_ascii_case("userpassword")
-                {
-                    handle_password_modify(
-                        backend_handler,
-                        readable_handler,
-                        opaque_handler,
-                        uid.clone(),
-                        credentials,
-                        user_is_admin,
-                        change,
-                    )
-                    .await?;
-                    continue;
-                }
-                let writeable_handler = backend_handler
-                    .get_writeable_handler(credentials, uid.clone())
-                    .ok_or_else(|| LdapError {
-                        code: LdapResultCode::InsufficentAccessRights,
-                        message: format!(
-                            "User `{}` cannot modify user `{}` (no write permission)",
-                            credentials.user.as_str(),
-                            uid.as_str()
-                        ),
-                    })?;
-                handle_profile_modify(
-                    readable_handler,
-                    writeable_handler,
-                    uid.clone(),
-                    credentials,
-                    user_is_admin,
-                    change,
-                )
-                .await?;
-            }
-
-            Ok(vec![make_modify_response(
-                LdapResultCode::Success,
-                String::new(),
-            )])
-        }
-        Err(e) => Err(LdapError {
-            code: LdapResultCode::InvalidDNSyntax,
-            message: format!("Invalid username: {e}"),
-        }),
+    )
+    .map_err(|e| LdapError {
+        code: LdapResultCode::InvalidDNSyntax,
+        message: format!("Invalid username: {e}"),
+    })?;
+    if !request.changes.is_empty() {
+        modify_user(
+            opaque_handler,
+            backend_handler,
+            credentials,
+            uid,
+            &request.changes,
+        )
+        .await?;
     }
+    Ok(vec![make_modify_response(
+        LdapResultCode::Success,
+        String::new(),
+    )])
 }
 
 #[cfg(test)]
@@ -602,7 +607,7 @@ mod tests {
             Vec<Vec<u8>>,
             Vec<LdapOp>,
         );
-        let rows: [Row; 5] = [
+        let rows: [Row; 6] = [
             (
                 "changed",
                 Some("lldap_admin"),
@@ -637,6 +642,15 @@ mod tests {
                 ),
             ),
             (
+                "a password manager's set with a profile change",
+                Some("lldap_password_manager"),
+                vec![b"newpassword".to_vec()],
+                make_modify_failure_response(
+                    LdapResultCode::InsufficentAccessRights,
+                    "Permission denied: Attribute cn of another user",
+                ),
+            ),
+            (
                 "unbound",
                 None,
                 vec![b"newpassword".to_vec()],
@@ -650,8 +664,13 @@ mod tests {
             let mut mock = MockTestBackendHandler::new();
             setup_default_ldap_mock(&mut mock);
             if expected == make_modify_success_response() {
-                expect_password_change(&mut mock, "bob");
-                mock.expect_update_user().times(1).return_once(|_| Ok(()));
+                expect_registration_start(&mut mock, "bob");
+                mock.expect_update_user_with_password()
+                    .times(1)
+                    .return_once(|_, _| Ok(()));
+                mock.expect_ensure_kerberos_principal_consistency()
+                    .times(1)
+                    .returning(|_, _| Ok(()));
             }
             let ldap_handler = match group {
                 Some(group) => setup_bound_handler_with_group(mock, group).await,
@@ -962,7 +981,7 @@ mod tests {
                 "mail",
                 &["bob.smith@example.com"],
                 LdapResultCode::InsufficentAccessRights,
-                "User `test` cannot modify user `bob` (no write permission)",
+                "Permission denied: Attribute mail of another user",
             ),
             (
                 "Replace of an unsupported attribute",
@@ -992,7 +1011,7 @@ mod tests {
                 "mail",
                 &[],
                 LdapResultCode::InsufficentAccessRights,
-                "Deletion of `mail` is not allowed via LDAP Modify (use GraphQL or protected path)",
+                "Attribute mail is required and cannot be removed",
             ),
             (
                 "Delete of email",
@@ -1002,7 +1021,7 @@ mod tests {
                 "email",
                 &[],
                 LdapResultCode::InsufficentAccessRights,
-                "Deletion of `email` is not allowed via LDAP Modify (use GraphQL or protected path)",
+                "Attribute email is required and cannot be removed",
             ),
             (
                 "Delete of cn",
@@ -1012,7 +1031,7 @@ mod tests {
                 "cn",
                 &[],
                 LdapResultCode::InsufficentAccessRights,
-                "Deletion of `cn` is not allowed via LDAP Modify (use GraphQL or protected path)",
+                "Attribute cn is required and cannot be removed",
             ),
             (
                 "Delete of displayname",
@@ -1022,7 +1041,7 @@ mod tests {
                 "displayname",
                 &[],
                 LdapResultCode::InsufficentAccessRights,
-                "Deletion of `displayname` is not allowed via LDAP Modify (use GraphQL or protected path)",
+                "Attribute displayname is required and cannot be removed",
             ),
             (
                 "Delete of commonname",
@@ -1032,7 +1051,7 @@ mod tests {
                 "commonname",
                 &[],
                 LdapResultCode::InsufficentAccessRights,
-                "Deletion of `commonname` is not allowed via LDAP Modify (use GraphQL or protected path)",
+                "Attribute commonname is required and cannot be removed",
             ),
             (
                 "Replace of ou",
@@ -1533,6 +1552,109 @@ mod tests {
             );
             let ops = guard.map(|g| g.recorder().take_ops()).unwrap_or_default();
             assert_eq!(ops.len(), usize::from(reached), "{kdc:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn test_a_modify_is_one_set_and_one_write() {
+        const K1: &str = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOne one@lab";
+        const K2: &str = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITwo two@lab";
+        let mut mock = MockTestBackendHandler::new();
+        setup_default_schema(&mut mock);
+        mock.expect_get_user_groups()
+            .times(1)
+            .returning(|_| Ok(HashSet::new()));
+        mock.expect_get_user_details().times(1).returning(|uid| {
+            let mut user = lldap_test_utils::user_named(uid);
+            user.attributes.push(Attribute {
+                name: "sshpublickey".into(),
+                value: AttributeValue::String(Cardinality::Unbounded(vec![K1.to_owned()])),
+            });
+            Ok(user)
+        });
+        let smith = typed_attribute(
+            "last_name",
+            &["Smith".to_owned()],
+            AttributeType::String,
+            false,
+        );
+        let want = UpdateUserRequest {
+            user_id: UserId::new("bob"),
+            display_name: Some("Bob S".to_owned()),
+            delete_attributes: vec![AttributeName::from("first_name")],
+            insert_attributes: vec![
+                smith.unwrap(),
+                ssh_keys_attribute(&[K2.to_owned()]).unwrap(),
+            ],
+            ..Default::default()
+        };
+        mock.expect_update_user()
+            .with(mockall::predicate::eq(want))
+            .times(1)
+            .returning(|_| Ok(()));
+        let ldap_handler = setup_bound_admin_handler(mock).await;
+        let mut request = modify_request("bob", LdapModifyType::Replace, "sn", &["Smith"]);
+        let later: [(LdapModifyType, &str, &[&str]); 5] = [
+            (LdapModifyType::Replace, "givenName", &["Al"]),
+            (LdapModifyType::Delete, "givenName", &[]),
+            (LdapModifyType::Add, "sshPublicKey", &[K2]),
+            (LdapModifyType::Delete, "sshPublicKey", &[K1]),
+            (LdapModifyType::Replace, "cn", &["Bob S"]),
+        ];
+        for (operation, atype, vals) in later {
+            let change = modify_request("bob", operation, atype, vals);
+            request.changes.extend(change.changes);
+        }
+        assert_eq!(
+            ldap_handler.do_modify_request(&request).await,
+            make_modify_success_response()
+        );
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn test_a_modify_refused_at_a_later_change_writes_nothing() {
+        use crate::password::tests::Kdc;
+        let required = make_modify_failure_response(
+            LdapResultCode::InsufficentAccessRights,
+            "Attribute mail is required and cannot be removed",
+        );
+        let unsupported = make_modify_failure_response(
+            LdapResultCode::UnwillingToPerform,
+            "Deletion not supported for title",
+        );
+        let rows = [
+            ("then a removal of mail", false, "mail", required.clone()),
+            ("then a removal of mail, synced", true, "mail", required),
+            (
+                "then a removal of an unsupported attribute",
+                false,
+                "title",
+                unsupported,
+            ),
+        ];
+        for (label, synced, atype, expected) in rows {
+            let (guard, _offline, _) = install(Kdc::Answering(Ok(())));
+            let mut mock = MockTestBackendHandler::new();
+            if synced {
+                mock.expect_get_user_details()
+                    .returning(|uid| Ok(synced_user(uid)));
+            }
+            setup_default_ldap_mock(&mut mock);
+            mock.expect_registration_start().times(0);
+            mock.expect_update_user().times(0);
+            mock.expect_update_user_with_password().times(0);
+            let ldap_handler = setup_bound_admin_handler(mock).await;
+            let mut request = make_password_modify_request("bob");
+            let removal = modify_request("bob", LdapModifyType::Delete, atype, &[]);
+            request.changes.extend(removal.changes);
+            assert_eq!(
+                ldap_handler.do_modify_request(&request).await,
+                expected,
+                "{label}"
+            );
+            let ops = guard.map(|g| g.recorder().take_ops()).unwrap_or_default();
+            assert!(ops.is_empty(), "{label}");
         }
     }
 }

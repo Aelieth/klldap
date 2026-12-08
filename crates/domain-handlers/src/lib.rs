@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 pub mod admin_rights;
+pub mod change_set;
 pub mod enforcement;
 pub mod handler;
 pub mod inactivity;

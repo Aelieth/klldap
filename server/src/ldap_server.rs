@@ -49,11 +49,11 @@ where
             | LdapOp::ExtendedRequest(_)
     );
 
-    let (messages, unbind) = session.handle_message(msg, critical).await;
-    if unbind {
-        return Ok(false);
-    }
+    let (messages, close) = session.handle_message(msg, critical).await;
     if messages.is_empty() {
+        if close {
+            return Ok(false);
+        }
         debug!("No response");
     }
 
@@ -73,7 +73,7 @@ where
     resp.flush()
         .await
         .context("while flushing responses: {:#}")?;
-    Ok(true)
+    Ok(!close)
 }
 
 #[derive(Clone, Default)]
@@ -85,6 +85,9 @@ struct Transport {
 
 const HANDSHAKE_LIMIT: Duration = Duration::from_secs(10);
 const STOP_FLUSH_LIMIT: Duration = Duration::from_secs(1);
+const REBIND_TIMEOUT: Duration = Duration::from_secs(5);
+const REBIND_REQUIRED_NOTICE: &str = "Re-authentication required; closing connection";
+const REBIND_TIMEOUT_NOTICE: &str = "Re-authentication timed out; closing connection";
 
 async fn wait_stop(stop: &mut watch::Receiver<bool>) {
     if *stop.borrow() {
@@ -96,6 +99,26 @@ async fn wait_stop(stop: &mut watch::Receiver<bool>) {
         }
     }
     std::future::pending::<()>().await
+}
+
+async fn wait_deadline(deadline: Option<tokio::time::Instant>) {
+    match deadline {
+        Some(at) => tokio::time::sleep_until(at).await,
+        None => std::future::pending().await,
+    }
+}
+
+async fn send_notice_and_close<Writer>(resp: &mut Writer, code: LdapResultCode, message: &str)
+where
+    Writer: futures_util::Sink<LdapMsg> + Unpin,
+{
+    use futures_util::SinkExt;
+    let notice = notice_of_disconnection(code, message.to_owned());
+    let _ = tokio::time::timeout(STOP_FLUSH_LIMIT, async {
+        let _ = resp.send(notice).await;
+        let _ = resp.close().await;
+    })
+    .await;
 }
 
 async fn accept_tls(
@@ -385,23 +408,44 @@ where
     Backend: BackendHandler + LoginHandler + OpaqueHandler + 'static,
     Stream: tokio::io::AsyncRead + tokio::io::AsyncWrite + std::marker::Unpin,
 {
+    serve_with_rebind_timeout(stream, session, starttls, stop, REBIND_TIMEOUT).await
+}
+
+async fn serve_with_rebind_timeout<Stream, Backend>(
+    stream: Stream,
+    session: &mut LdapHandler<Backend>,
+    starttls: bool,
+    stop: &mut watch::Receiver<bool>,
+    rebind_timeout: Duration,
+) -> Result<Option<Stream>>
+where
+    Backend: BackendHandler + LoginHandler + OpaqueHandler + 'static,
+    Stream: tokio::io::AsyncRead + tokio::io::AsyncWrite + std::marker::Unpin,
+{
     use futures_util::SinkExt;
     use tokio_stream::StreamExt;
     let (r, w) = tokio::io::split(stream);
     let mut requests = FramedRead::new(r, FrameReader);
     let mut resp = FramedWrite::new(w, LdapCodec::default());
+    let mut rebind_deadline: Option<tokio::time::Instant> = None;
     loop {
         let frame = tokio::select! {
             biased;
             _ = wait_stop(stop) => {
-                let notice = notice_of_disconnection(
+                send_notice_and_close(
+                    &mut resp,
                     LdapResultCode::Unavailable,
-                    "Server is shutting down".to_owned(),
-                );
-                let _ = tokio::time::timeout(STOP_FLUSH_LIMIT, async {
-                    let _ = resp.send(notice).await;
-                    let _ = resp.close().await;
-                })
+                    "Server is shutting down",
+                )
+                .await;
+                return Ok(None);
+            }
+            _ = wait_deadline(rebind_deadline) => {
+                send_notice_and_close(
+                    &mut resp,
+                    LdapResultCode::StrongerAuthRequired,
+                    REBIND_TIMEOUT_NOTICE,
+                )
                 .await;
                 return Ok(None);
             }
@@ -420,6 +464,7 @@ where
                 version,
                 critical,
             } => {
+                let was_rebind = session.rebind_required();
                 for op in session.refuse_bind_version(name, version, &critical).await {
                     let answer = LdapMsg {
                         msgid,
@@ -427,6 +472,15 @@ where
                         ctrl: vec![],
                     };
                     resp.send(answer).await.context("while answering a bind")?;
+                }
+                if was_rebind {
+                    send_notice_and_close(
+                        &mut resp,
+                        LdapResultCode::StrongerAuthRequired,
+                        REBIND_REQUIRED_NOTICE,
+                    )
+                    .await;
+                    return Ok(None);
                 }
                 continue;
             }
@@ -445,8 +499,22 @@ where
             {
                 break;
             }
+            if session.rebind_required() {
+                rebind_deadline.get_or_insert_with(|| tokio::time::Instant::now() + rebind_timeout);
+            } else {
+                rebind_deadline = None;
+            }
             continue;
         };
+        if session.rebind_required() {
+            send_notice_and_close(
+                &mut resp,
+                LdapResultCode::StrongerAuthRequired,
+                REBIND_REQUIRED_NOTICE,
+            )
+            .await;
+            return Ok(None);
+        }
         if session.is_secure() {
             let answer = start_tls_answer(
                 msgid,
@@ -1286,5 +1354,126 @@ mod tests {
                 .unwrap()
                 && out.is_empty()
         );
+    }
+
+    #[tokio::test]
+    async fn test_rebind_window_disconnects_and_lets_in_flight_bind_finish() {
+        use LdapResultCode as C;
+        use futures_util::SinkExt;
+        use lldap_domain_handlers::handler::SessionFacts;
+        use lldap_domain_model::error::DomainError::AuthenticationError;
+        use lldap_test_utils::{MockTestBackendHandler as Mock, setup_default_ldap_mock};
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering::Relaxed},
+        };
+        use tokio::{io::AsyncWriteExt, spawn};
+        use tokio_stream::StreamExt;
+        let info = Box::leak(Box::new(
+            LdapInfo::new("dc=example,dc=com", vec![], vec![]).unwrap(),
+        ));
+        let ext = |id, oid: &str| LdapMsg {
+            msgid: id,
+            op: LdapOp::ExtendedRequest(LdapExtendedRequest {
+                name: oid.into(),
+                value: None,
+            }),
+            ctrl: vec![],
+        };
+        let bmsg = |id, pw| LdapMsg {
+            msgid: id,
+            op: bind("bob", pw),
+            ctrl: vec![],
+        };
+        let unpack = |m: LdapMsg| match m.op {
+            LdapOp::BindResponse(b) => (m.msgid, b.res.code, b.res.message),
+            LdapOp::ExtendedResponse(e) => (m.msgid, e.res.code, e.res.message),
+            o => panic!("{o:?}"),
+        };
+        let (req, tmo) = (
+            (0, C::StrongerAuthRequired, REBIND_REQUIRED_NOTICE.into()),
+            (0, C::StrongerAuthRequired, REBIND_TIMEOUT_NOTICE.into()),
+        );
+        let v2m = "LDAP version 2 is not supported; this server speaks version 3".into();
+        let dn = "dn:uid=bob,ou=people,dc=example,dc=com".into();
+        let cases = [
+            ("timeout", vec![tmo]),
+            ("slow_bind", vec![(4, C::Success, dn)]),
+            ("other_op", vec![req.clone()]),
+            ("starttls", vec![req.clone()]),
+            (
+                "bad_bind",
+                vec![(3, C::InvalidCredentials, "".into()), req.clone()],
+            ),
+            ("v2_bind", vec![(3, C::ProtocolError, v2m), req]),
+        ];
+        for (case, want) in cases {
+            let (stale, mut m) = (Arc::new(AtomicBool::new(true)), Mock::new());
+            let s2 = stale.clone();
+            setup_default_ldap_mock(&mut m);
+            m.expect_list_users().returning(|_, _| Ok(vec![]));
+            m.expect_session_facts().returning(move |_, _| {
+                let mut f = SessionFacts::default();
+                if s2.load(Relaxed) {
+                    f.password_set = chrono::Utc::now().naive_utc() + chrono::Duration::seconds(60);
+                }
+                Ok(f)
+            });
+            m.expect_bind().returning(|r| match r.password.as_str() {
+                "slow" => {
+                    std::thread::sleep(Duration::from_millis(600));
+                    Ok(())
+                }
+                "ok" => Ok(()),
+                _ => Err(AuthenticationError("bad".into())),
+            });
+            let (client, io) = tokio::io::duplex(4096);
+            let (r, mut w) = tokio::io::split(client);
+            let (mut s, (_tx, mut stop)) = (new_session(m, info, None), watch::channel(false));
+            let t = Duration::from_millis(300);
+            let srv = spawn(async move {
+                let _ = serve_with_rebind_timeout(io, &mut s, true, &mut stop, t).await;
+            });
+            let mut rd = FramedRead::new(r, LdapCodec::default());
+            let mut wr = FramedWrite::new(&mut w, LdapCodec::default());
+            wr.send(bmsg(1, "ok")).await.unwrap();
+            let _ = rd.next().await.unwrap().unwrap();
+            wr.send(ext(2, OID_WHOAMI)).await.unwrap();
+            let first = unpack(rd.next().await.unwrap().unwrap());
+            assert_eq!(
+                first,
+                (
+                    2,
+                    C::StrongerAuthRequired,
+                    "Password has changed; bind again".into()
+                ),
+                "{case}"
+            );
+            match case {
+                "timeout" => {}
+                "slow_bind" => {
+                    stale.store(false, Relaxed);
+                    wr.send(bmsg(3, "slow")).await.unwrap();
+                    let _ = rd.next().await.unwrap().unwrap();
+                    wr.send(ext(4, OID_WHOAMI)).await.unwrap();
+                    wr.close().await.unwrap();
+                }
+                "other_op" => wr.send(ext(3, OID_WHOAMI)).await.unwrap(),
+                "starttls" => wr.send(ext(3, OID_START_TLS)).await.unwrap(),
+                "bad_bind" => wr.send(bmsg(3, "bad")).await.unwrap(),
+                _ => {
+                    drop(wr);
+                    w.write_all(&[0x30, 12, 2, 1, 3, 0x60, 7, 2, 1, 2, 4, 0, 0x80, 0])
+                        .await
+                        .unwrap();
+                }
+            }
+            assert_eq!(
+                rd.map(|x| unpack(x.unwrap())).collect::<Vec<_>>().await,
+                want,
+                "{case}"
+            );
+            srv.await.unwrap();
+        }
     }
 }

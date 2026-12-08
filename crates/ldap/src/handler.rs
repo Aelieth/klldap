@@ -40,6 +40,19 @@ use super::delete::make_del_response;
 
 const MAX_PAGED_SEARCHES: usize = 4;
 const MAX_PAGED_ENTRIES: usize = 10_000;
+const REBIND_PASSWORD_CHANGED: &str = "Password has changed; bind again";
+const REBIND_ACCOUNT_DISABLED: &str = "Account disabled; bind again";
+const REBIND_USER_GONE: &str = "User no longer exists; bind again";
+const REBIND_REQUIRED_NOTICE: &str = "Re-authentication required; closing connection";
+
+enum BindState {
+    Anonymous,
+    Bound {
+        user: UserId,
+        bound_at: chrono::NaiveDateTime,
+    },
+    RebindRequired(UserId),
+}
 
 struct PagedSearch {
     remaining: VecDeque<LdapOp>,
@@ -82,7 +95,7 @@ pub(crate) fn make_modify_response(code: LdapResultCode, message: String) -> Lda
 }
 
 pub struct LdapHandler<Backend> {
-    bound: Option<UserId>,
+    state: BindState,
     backend_handler: AccessControlledBackendHandler<Backend>,
     ldap_info: &'static LdapInfo,
     session_uuid: uuid::Uuid,
@@ -108,9 +121,27 @@ impl<Backend> LdapHandler<Backend> {
         self.secure
     }
 
+    pub fn rebind_required(&self) -> bool {
+        matches!(self.state, BindState::RebindRequired(_))
+    }
+
+    fn actor(&self) -> Option<UserId> {
+        match &self.state {
+            BindState::Bound { user, .. } | BindState::RebindRequired(user) => Some(user.clone()),
+            BindState::Anonymous => None,
+        }
+    }
+
+    fn bound_credentials(&self) -> Option<(&UserId, chrono::NaiveDateTime)> {
+        match &self.state {
+            BindState::Bound { user, bound_at } => Some((user, *bound_at)),
+            BindState::Anonymous | BindState::RebindRequired(_) => None,
+        }
+    }
+
     /// After StartTLS the session is secure and anonymous (RFC 4513 4).
     pub fn upgraded(&mut self) {
-        self.bound = None;
+        self.state = BindState::Anonymous;
         self.paged.clear();
         self.secure = true;
     }
@@ -129,7 +160,7 @@ impl<Backend: OpaqueHandler> LdapHandler<Backend> {
 }
 
 enum Credentials<'s> {
-    Bound(&'s UserId),
+    Bound(&'s UserId, chrono::NaiveDateTime),
     Unbound(Vec<LdapOp>),
 }
 
@@ -141,7 +172,7 @@ impl<Backend: BackendHandler + LoginHandler + OpaqueHandler> LdapHandler<Backend
         peer: Option<IpAddr>,
     ) -> Self {
         Self {
-            bound: None,
+            state: BindState::Anonymous,
             backend_handler,
             ldap_info,
             session_uuid,
@@ -166,8 +197,8 @@ impl<Backend: BackendHandler + LoginHandler + OpaqueHandler> LdapHandler<Backend
     }
 
     fn get_credentials(&self) -> Credentials<'_> {
-        match self.bound.as_ref() {
-            Some(user) => Credentials::Bound(user),
+        match self.bound_credentials() {
+            Some((user, bound_at)) => Credentials::Bound(user, bound_at),
             None => Credentials::Unbound(vec![make_extended_response(
                 LdapResultCode::InsufficentAccessRights,
                 "No user currently bound".to_string(),
@@ -176,27 +207,58 @@ impl<Backend: BackendHandler + LoginHandler + OpaqueHandler> LdapHandler<Backend
     }
 
     /// The bound user's rights now, from the one authoriser: read at each operation, never kept.
-    async fn rights(&self, user: &UserId) -> LdapResult<ValidationResults> {
-        let refused = |refusal: SessionRefusal| LdapError {
-            code: match &refusal {
-                SessionRefusal::Unreadable(_) => LdapResultCode::Unavailable,
-                _ => LdapResultCode::InsufficentAccessRights,
-            },
-            message: refusal.detail().to_owned(),
+    async fn rights(
+        &self,
+        user: &UserId,
+        bound_at: chrono::NaiveDateTime,
+    ) -> LdapResult<ValidationResults> {
+        let refused = |refusal: SessionRefusal| {
+            let (code, message) = match &refusal {
+                SessionRefusal::PasswordChanged => {
+                    logging::record_failure(LogKind::AccessDenied, None, refusal.detail());
+                    (
+                        LdapResultCode::StrongerAuthRequired,
+                        REBIND_PASSWORD_CHANGED.to_owned(),
+                    )
+                }
+                SessionRefusal::Disabled => {
+                    logging::record_failure(LogKind::AccessDenied, None, refusal.detail());
+                    (
+                        LdapResultCode::StrongerAuthRequired,
+                        REBIND_ACCOUNT_DISABLED.to_owned(),
+                    )
+                }
+                SessionRefusal::Gone => {
+                    logging::record_failure(LogKind::AccessDenied, None, refusal.detail());
+                    (
+                        LdapResultCode::StrongerAuthRequired,
+                        REBIND_USER_GONE.to_owned(),
+                    )
+                }
+                SessionRefusal::Unreadable(_) => {
+                    (LdapResultCode::Unavailable, refusal.detail().to_owned())
+                }
+                SessionRefusal::Ended => (
+                    LdapResultCode::InsufficentAccessRights,
+                    refusal.detail().to_owned(),
+                ),
+            };
+            LdapError { code, message }
         };
-        let found = self
-            .backend_handler
-            .authorise(user, SessionUse::default())
-            .await;
+        let session = SessionUse {
+            made: Some(bound_at),
+            token: None,
+        };
+        let found = self.backend_handler.authorise(user, session).await;
         found.map(|(_, rights)| rights).map_err(refused)
     }
 
     async fn bound_rights(&self) -> LdapResult<ValidationResults> {
-        let user = self.bound.as_ref().ok_or_else(|| LdapError {
+        let (user, bound_at) = self.bound_credentials().ok_or_else(|| LdapError {
             code: LdapResultCode::InsufficentAccessRights,
             message: "No user currently bound".to_string(),
         })?;
-        self.rights(user).await
+        self.rights(user, bound_at).await
     }
 
     pub async fn do_search_or_dse(&self, request: &LdapSearchRequest) -> LdapResult<Vec<LdapOp>> {
@@ -274,11 +336,15 @@ impl<Backend: BackendHandler + LoginHandler + OpaqueHandler> LdapHandler<Backend
     #[instrument(skip_all, level = "debug", fields(dn = %request.dn))]
     pub async fn do_bind(&mut self, request: &LdapBindRequest) -> Vec<LdapOp> {
         // RFC 4513 4: a Bind moves the session to anonymous; only a successful one leaves it.
-        self.bound = None;
+        self.state = BindState::Anonymous;
         self.paged.clear();
+        let started_at = chrono::Utc::now().naive_utc();
         let (code, message) = match self.authenticate(request).await {
             Ok(user_id) => {
-                self.bound = Some(user_id);
+                self.state = BindState::Bound {
+                    user: user_id,
+                    bound_at: started_at,
+                };
                 (LdapResultCode::Success, "".to_string())
             }
             Err(err) => (err.code, err.message),
@@ -433,7 +499,7 @@ impl<Backend: BackendHandler + LoginHandler + OpaqueHandler> LdapHandler<Backend
     #[instrument(skip_all, level = "debug", fields(dn = %request.dn))]
     pub async fn do_modify_request(&self, request: &LdapModifyRequest) -> Vec<LdapOp> {
         let credentials = match self.get_credentials() {
-            Credentials::Bound(user) => match self.rights(user).await {
+            Credentials::Bound(user, bound_at) => match self.rights(user, bound_at).await {
                 Ok(rights) => rights,
                 Err(e) => return vec![make_modify_response(e.code, e.message)],
             },
@@ -476,8 +542,8 @@ impl<Backend: BackendHandler + LoginHandler + OpaqueHandler> LdapHandler<Backend
         &self,
         request: &mut LdapAddRequest,
     ) -> LdapResult<Vec<LdapOp>> {
-        let rights = match self.bound.as_ref() {
-            Some(user) => Some(self.rights(user).await?),
+        let rights = match self.bound_credentials() {
+            Some((user, bound_at)) => Some(self.rights(user, bound_at).await?),
             None => None,
         };
         let backend_handler = rights
@@ -492,8 +558,8 @@ impl<Backend: BackendHandler + LoginHandler + OpaqueHandler> LdapHandler<Backend
 
     #[instrument(skip_all, level = "debug")]
     pub async fn delete_user_or_group(&self, request: String) -> LdapResult<Vec<LdapOp>> {
-        let rights = match self.bound.as_ref() {
-            Some(user) => Some(self.rights(user).await?),
+        let rights = match self.bound_credentials() {
+            Some((user, bound_at)) => Some(self.rights(user, bound_at).await?),
             None => None,
         };
         let backend_handler = rights
@@ -536,16 +602,29 @@ impl<Backend: BackendHandler + LoginHandler + OpaqueHandler> LdapHandler<Backend
 
     pub async fn handle_message(
         &mut self,
-        msg: LdapMsg,
+        mut msg: LdapMsg,
         critical: &[String],
     ) -> (Vec<LdapMsg>, bool) {
+        let was_rebind = self.rebind_required();
+        if was_rebind && !matches!(msg.op, LdapOp::BindRequest(_) | LdapOp::UnbindRequest) {
+            drop(WipePasswords(&mut msg.op));
+            self.state = BindState::Anonymous;
+            self.paged.clear();
+            return (
+                vec![notice_of_disconnection(
+                    LdapResultCode::StrongerAuthRequired,
+                    REBIND_REQUIRED_NOTICE.to_owned(),
+                )],
+                true,
+            );
+        }
         let Some((ops, mut done_ctrl)) = self
             .answer_with_controls(msg.op, &msg.ctrl, critical, None)
             .await
         else {
             return (vec![], true);
         };
-        let messages = ops
+        let mut messages: Vec<LdapMsg> = ops
             .into_iter()
             .map(|op| {
                 let ctrl = if matches!(op, LdapOp::SearchResultDone(_)) {
@@ -560,6 +639,13 @@ impl<Backend: BackendHandler + LoginHandler + OpaqueHandler> LdapHandler<Backend
                 }
             })
             .collect();
+        if was_rebind && !matches!(self.state, BindState::Bound { .. }) {
+            messages.push(notice_of_disconnection(
+                LdapResultCode::StrongerAuthRequired,
+                REBIND_REQUIRED_NOTICE.to_owned(),
+            ));
+            return (messages, true);
+        }
         (messages, false)
     }
 
@@ -766,7 +852,8 @@ impl<Backend: BackendHandler + LoginHandler + OpaqueHandler> LdapHandler<Backend
         critical: &[String],
         otherwise: Option<(LdapResultCode, String)>,
     ) -> Option<(Vec<LdapOp>, Vec<LdapControl>)> {
-        let meta = RequestMeta::ldap(self.bound.clone(), self.peer);
+        let is_bind = matches!(ldap_op, LdapOp::BindRequest(_));
+        let meta = RequestMeta::ldap(self.actor(), self.peer);
         let refused = match registry::refused_control(&ldap_op, critical) {
             Some(oid) => Some(Refusal::Control(oid).answer()),
             None if self.tls_required && !self.secure && needs_tls(&ldap_op) => Some((
@@ -781,6 +868,18 @@ impl<Backend: BackendHandler + LoginHandler + OpaqueHandler> LdapHandler<Backend
                 None => self.dispatch(ldap_op, controls).await,
             };
             record_denial(response.as_ref().map(|(ops, _)| ops.as_slice()));
+            if !is_bind
+                && response
+                    .as_ref()
+                    .and_then(|(ops, _)| ops.last())
+                    .and_then(result_of)
+                    .is_some_and(|r| r.code == LdapResultCode::StrongerAuthRequired)
+                && let BindState::Bound { user, .. } =
+                    std::mem::replace(&mut self.state, BindState::Anonymous)
+            {
+                self.state = BindState::RebindRequired(user);
+                self.paged.clear();
+            }
             response
         })
         .await
@@ -807,7 +906,7 @@ impl<Backend: BackendHandler + LoginHandler + OpaqueHandler> LdapHandler<Backend
                     let name = (!request.dn.is_empty()).then_some(request.dn.as_str());
                     logging::record_as(None, LogKind::Bind, name, false, Some(TLS_REQUIRED));
                 }
-                self.bound = None;
+                self.state = BindState::Anonymous;
                 self.paged.clear();
                 vec![LdapOp::BindResponse(LdapBindResponse {
                     res: res(),
@@ -843,12 +942,12 @@ impl<Backend: BackendHandler + LoginHandler + OpaqueHandler> LdapHandler<Backend
             LdapOp::UnbindRequest => {
                 debug!(
                     "Unbind request for {}",
-                    self.bound
+                    self.actor()
                         .as_ref()
                         .map(|u| u.as_str())
                         .unwrap_or("<not bound>"),
                 );
-                self.bound = None;
+                self.state = BindState::Anonymous;
                 self.paged.clear();
                 return None;
             }
@@ -1077,6 +1176,14 @@ pub mod tests {
         }
     }
 
+    fn bind_at(h: &mut LdapHandler<MockTestBackendHandler>, s: i64) {
+        let bound_at = chrono::DateTime::from_timestamp(s, 0).unwrap().naive_utc();
+        h.state = BindState::Bound {
+            user: UserId::new("test"),
+            bound_at,
+        };
+    }
+
     pub async fn setup_bound_handler_with_group(
         mut mock: MockTestBackendHandler,
         group: &str,
@@ -1085,7 +1192,7 @@ pub mod tests {
         mock.expect_session_facts()
             .returning(move |_, _| Ok(facts.clone()));
         let mut handler = LdapHandler::new_for_tests(mock, "dc=example,dc=com");
-        handler.bound = Some(UserId::new("test"));
+        bind_at(&mut handler, chrono::Utc::now().timestamp());
         handler
     }
 
@@ -1110,15 +1217,23 @@ pub mod tests {
     #[tokio::test]
     #[serial]
     async fn test_a_bound_connection_is_answered_by_its_users_rights_at_each_operation() {
-        use LdapResultCode::{InsufficentAccessRights as Refused, Success, Unavailable};
+        use LdapResultCode::{
+            InsufficentAccessRights as R, StrongerAuthRequired as S, Success as Ok0,
+            Unavailable as U,
+        };
         let _kdc = lldap_test_utils::recording_kerberos::RecordingGuard::install();
-        let (gone, down) = ("test".into(), "down".into());
-        let groups = ["lldap_admin", "regular", "lldap_disabled"].map(|g| Ok(facts_in(g)));
-        let failed = [
-            DomainError::EntityNotFound(gone),
-            DomainError::InternalError(down),
-        ];
-        let mut reads = groups.into_iter().chain(failed.map(Err));
+        let guard = LogGuard::install_on_this_thread();
+        let mut stale = facts_in("lldap_admin");
+        stale.password_set = chrono::DateTime::from_timestamp(5, 0).unwrap().naive_utc();
+        let mut reads = [
+            Ok(facts_in("lldap_admin")),
+            Ok(facts_in("regular")),
+            Err(DomainError::InternalError("down".into())),
+            Ok(facts_in("lldap_disabled")),
+            Err(DomainError::EntityNotFound("test".into())),
+            Ok(stale),
+        ]
+        .into_iter();
         let mut mock = MockTestBackendHandler::new();
         mock.expect_session_facts()
             .returning(move |_, _| reads.next().unwrap());
@@ -1126,24 +1241,54 @@ pub mod tests {
             .times(1)
             .returning(|_, _, _| Ok(Default::default()));
         setup_default_ldap_mock(&mut mock);
-        let mut handler = LdapHandler::new_for_tests(mock, "dc=example,dc=com");
-        handler.bound = Some(UserId::new("test"));
-        let mut got = vec![];
-        for _ in 0..5 {
-            let request = LdapOp::DelRequest("uid=bob,ou=people,dc=example,dc=com".to_owned());
-            got.extend(handler.handle_ldap_message(request).await.unwrap());
-        }
-        let want = [
-            (Success, ""),
-            (Refused, "Unauthorized write"),
-            (Refused, "Account disabled"),
-            (Refused, "user not found"),
-            (Unavailable, "groups: unreadable"),
+        let peer = "198.51.100.77";
+        let mut h = LdapHandler::new_for_tests(mock, "dc=example,dc=com");
+        h.peer = Some(peer.parse().unwrap());
+        let del = || LdapMsg {
+            msgid: 1,
+            op: LdapOp::DelRequest("uid=bob,ou=people,dc=example,dc=com".into()),
+            ctrl: vec![],
+        };
+        let (ad, ug, pc) = (
+            REBIND_ACCOUNT_DISABLED,
+            REBIND_USER_GONE,
+            REBIND_PASSWORD_CHANGED,
+        );
+        let rows = [
+            (true, Ok0, "", false, None),
+            (
+                false,
+                R,
+                "Unauthorized write",
+                false,
+                Some("Unauthorized write"),
+            ),
+            (false, U, "groups: unreadable", false, None),
+            (false, S, ad, true, Some("Account disabled")),
+            (true, S, ug, true, Some("user not found")),
+            (true, S, pc, true, Some("session older than the password")),
         ];
-        let want: Vec<_> = want
-            .map(|(code, text)| make_del_response(code, text.into()))
-            .into();
-        assert_eq!(got, want, "admin, then not, disabled, gone, unreadable");
+        for (reset, code, msg, rb, log) in rows {
+            if reset {
+                bind_at(&mut h, 1);
+            }
+            let (msgs, close) = h.handle_message(del(), &[]).await;
+            let r = result_of(&msgs[0].op).unwrap();
+            let ev: Vec<_> = events_from(&guard, peer)
+                .into_iter()
+                .filter(|e| e.kind == LogKind::AccessDenied)
+                .map(|e| e.detail)
+                .collect();
+            let want_ev: Vec<_> = log.into_iter().map(|s| Some(s.to_owned())).collect();
+            let got = (&r.code, r.message.as_str(), h.rebind_required(), close, ev);
+            assert_eq!(got, (&code, msg, rb, false, want_ev), "{msg}");
+        }
+        let n = notice_of_disconnection(S, REBIND_REQUIRED_NOTICE.into());
+        let out = (
+            h.handle_message(del(), &[]).await,
+            events_from(&guard, peer).is_empty(),
+        );
+        assert_eq!(out, ((vec![n], true), true));
     }
 
     #[tokio::test]
@@ -1196,7 +1341,7 @@ pub mod tests {
                 (
                     &res.code,
                     res.message.as_str(),
-                    handler.bound.is_some(),
+                    handler.bound_credentials().is_some(),
                     denied
                 ),
                 (
@@ -1270,7 +1415,7 @@ pub mod tests {
             .filter(|e| e.kind == LogKind::AccessDenied)
             .count();
         assert_eq!(
-            (&res.code, handler.bound.is_some(), denied),
+            (&res.code, handler.bound_credentials().is_some(), denied),
             (&LdapResultCode::Success, true, 0),
             "the realm is held: every user binds while its last write is unsettled"
         );
@@ -1621,7 +1766,7 @@ pub mod tests {
                 .await
                 .is_none()
         );
-        assert!(handler.bound.is_none());
+        assert!(handler.bound_credentials().is_none());
     }
 
     // #1551 and #1553.
@@ -1702,7 +1847,7 @@ pub mod tests {
             let is_bind = matches!(op, LdapOp::BindRequest(_));
             let mut handler = setup_bound_admin_handler(MockTestBackendHandler::new()).await;
             handler.peer = Some("198.51.100.71".parse().unwrap());
-            handler.bound = None;
+            handler.state = BindState::Anonymous;
             handler.set_transport(secure, required);
             let answer = handler.handle_request(op, &[]).await.expect(label);
             let code = match answer.as_slice() {
@@ -1721,7 +1866,7 @@ pub mod tests {
                 (LogKind::Bind, name, Some(TLS_REQUIRED.to_owned()))
             });
             assert_eq!(
-                ((code == tls), rows, handler.bound.is_none()),
+                ((code == tls), rows, handler.bound_credentials().is_none()),
                 (want.is_some(), Vec::from_iter(row), true),
                 "{label}: refused for want of TLS, its rows, and anonymous after"
             );
@@ -1763,7 +1908,7 @@ pub mod tests {
             }))
         });
         let mut h = LdapHandler::new_for_tests(m, "dc=example,dc=com");
-        h.bound = Some(UserId::new("test"));
+        bind_at(&mut h, chrono::Utc::now().timestamp());
         async fn step(
             h: &mut LdapHandler<MockTestBackendHandler>,
             lim: i32,
@@ -1828,7 +1973,7 @@ pub mod tests {
             assert_eq!(step(&mut h, 0, Some((1, vec![]))).await.1, w);
         }
         h.upgraded();
-        h.bound = Some(UserId::new("test"));
+        bind_at(&mut h, chrono::Utc::now().timestamp());
         count.store(MAX_PAGED_ENTRIES + 2, Relaxed);
         assert_eq!(
             step(&mut h, 0, Some((1, vec![]))).await.1,

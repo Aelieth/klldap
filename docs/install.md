@@ -408,8 +408,10 @@ alone where `::1` cannot be used.
   the log row says *session older than the password*. After changing their own password on its
   page, the user is taken to sign-in.
 - Two limits to know. A session made in the very second of a change at the API, LDAP or kadmin
-  doors is still honoured. And a bound LDAP connection or an issued Kerberos ticket is not ended
-  by a password change, as before.
+  doors is still honoured. And an issued Kerberos ticket is not ended by a password change, as
+  before. A bound LDAP connection whose user's password has since changed is answered with result
+  8 at its next operation, and must bind again within 5 seconds or be ended (see
+  [logging.md](logging.md)).
 - **If `force_ldap_user_pass_reset` is `always`,** the admin's password is set again at each
   start, so every web session of the admin ends at each start of that server.
 - A user who has just enrolled a second factor on its page is signed out on every device, not

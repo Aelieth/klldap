@@ -674,11 +674,12 @@ mod tests {
     use lldap_domain::requests::{CreateUserRequest, UpdateUserRequest};
     use lldap_domain::types::{Attribute, LoginOutcome, UserId};
     use lldap_domain_handlers::enforcement::{
-        Attempt, Door, PolicyCache, Refusal, UNREADABLE, admit, admit_at_kdc, fill_policy_cache,
-        follow_commit, item_checks, user_written,
+        Attempt, Door, PolicyCache, Refusal, UNREADABLE, admit, admit_at_kdc_with,
+        fill_policy_cache, follow_commit, item_checks, user_written,
     };
     use lldap_domain_handlers::handler::UserBackendHandler;
     use lldap_domain_handlers::kerberos::CommitError;
+    use lldap_domain_handlers::lockout::lockout;
     use lldap_domain_handlers::logging::{LogKind, RequestMeta, with_request};
     use lldap_domain_handlers::password::{
         PASSWORD_MIN_LENGTH, PASSWORD_MIN_LENGTH_ITEM, PasswordChangeError, PasswordSync,
@@ -1470,7 +1471,7 @@ mod tests {
                 let (mut asked, mut refused) = (0_u64, Vec::new());
                 while !stop.load(Ordering::Relaxed) {
                     let attempt = Attempt::at_kdc(&user, Door::KerberosAs, None, 1_700_000_000);
-                    if let Err(refusal) = admit_at_kdc(cache, &attempt, &checks) {
+                    if let Err(refusal) = admit_at_kdc_with(cache, lockout(), &attempt, &checks) {
                         refused.push(refusal);
                     }
                     asked += 1;

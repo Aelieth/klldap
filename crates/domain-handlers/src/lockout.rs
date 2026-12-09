@@ -1123,10 +1123,6 @@ impl Lockout {
         Ok(Some(self.lock_state(user, policy, address)))
     }
 
-    pub fn kdc_state(&self, cache: &PolicyCache, user: &UserId) -> Option<LockState> {
-        self.kdc_state_from(cache, user, None)
-    }
-
     pub fn kdc_state_from(
         &self,
         cache: &PolicyCache,

@@ -2299,7 +2299,10 @@ pub(crate) mod tests {
         threshold(&h, "e1factorou", "9").await;
         let user = UserId::new("e1factor");
         let ticket = || {
-            let lock = h.lockout.kdc_state(h.policy_cache, &user).unwrap();
+            let lock = h
+                .lockout
+                .kdc_state_from(h.policy_cache, &user, None)
+                .unwrap();
             h.lockout.ticket_issued(h.policy_cache, &lock, lock_clock())
         };
         for i in 0..2 {
@@ -2420,7 +2423,10 @@ pub(crate) mod tests {
             let h = h.with_mfa_policy(policy);
             assert!(!bind(&h, "e1exempt", "nope").await);
             let user = UserId::new("e1exempt");
-            let lock = h.lockout.kdc_state(h.policy_cache, &user).unwrap();
+            let lock = h
+                .lockout
+                .kdc_state_from(h.policy_cache, &user, None)
+                .unwrap();
             let _ = h.lockout.ticket_issued(h.policy_cache, &lock, lock_clock());
             assert_eq!(viewed(&h, "e1exempt"), count, "{label}");
         }
@@ -2461,7 +2467,10 @@ pub(crate) mod tests {
             assert!(!bind(&h, "e2ticket", "nope").await, "{label}");
             let user = UserId::new("e2ticket");
             let asks = h.mfa_requirement(&user).await.unwrap() == MfaRequirement::Totp;
-            let lock = h.lockout.kdc_state(h.policy_cache, &user).unwrap();
+            let lock = h
+                .lockout
+                .kdc_state_from(h.policy_cache, &user, None)
+                .unwrap();
             let _ = h.lockout.ticket_issued(h.policy_cache, &lock, lock_clock());
             assert_eq!(
                 (viewed(&h, "e2ticket"), asks),

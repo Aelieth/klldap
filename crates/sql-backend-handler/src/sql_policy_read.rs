@@ -853,7 +853,7 @@ pub(crate) mod tests {
             judged.map_err(|refusal| (refusal.door, refusal.detail()))
         };
         let before = verdict();
-        let lock = h.lockout.kdc_state(h.policy_cache, &user);
+        let lock = h.lockout.kdc_state_from(h.policy_cache, &user, None);
         let step = lock
             .as_ref()
             .map(|lock| h.lockout.failure(lock, lock_clock()));

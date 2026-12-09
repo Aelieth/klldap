@@ -1812,14 +1812,6 @@ where
 }
 
 /// The KDC's verdict: from memory, without a wait. A user the cache lacks is refused.
-pub fn admit_at_kdc(
-    cache: &PolicyCache,
-    attempt: &Attempt<'_>,
-    checks: &[Arc<dyn ItemCheck>],
-) -> std::result::Result<(), Refusal> {
-    admit_at_kdc_with(cache, lockout(), attempt, checks)
-}
-
 pub fn admit_at_kdc_with(
     cache: &PolicyCache,
     lockout: &Lockout,
@@ -2438,7 +2430,11 @@ mod tests {
             let user = UserId::new(user);
             let attempt = Attempt::at_kdc(&user, Door::KerberosAs, None, 1_700_000_000);
             let reads = cache.reads();
-            assert_eq!(admit_at_kdc(&cache, &attempt, checks), expected, "{user}");
+            assert_eq!(
+                admit_at_kdc_with(&cache, lockout(), &attempt, checks),
+                expected,
+                "{user}"
+            );
             let got_poke = tokio::time::timeout(Duration::from_millis(20), cache.poked())
                 .await
                 .is_ok();
@@ -3103,7 +3099,7 @@ mod tests {
         let (late, checks) = (UserId::new(LATE), default_item_checks());
         for door in [Door::KerberosAs, Door::KerberosTgs, Door::KerberosS4u] {
             let attempt = Attempt::new(&late, door);
-            let verdict = admit_at_kdc(&cache, &attempt, &checks);
+            let verdict = admit_at_kdc_with(&cache, lockout(), &attempt, &checks);
             assert_eq!(verdict, Ok(()), "{door:?}: no `policy: unreadable`");
         }
         assert_eq!(

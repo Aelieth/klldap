@@ -259,10 +259,10 @@ for ctl in "svc $SVC K1svcPass2026!" "ctl $CTL K1ctlPass2026!"; do
 done
 
 kadmin_q "addprinc -pw K1orphanPass2026! $ORPHAN" >"$D/orphan.txt" 2>&1 || true
-if grep -qF "Kerberos database constraints violated" "$D/orphan.txt"; then
-    p_ok "orphan: addprinc of $ORPHAN, one part and no directory user, says Kerberos database constraints violated"
+if grep -qF "Operation requires \`\`add'' privilege while creating \"$ORPHAN@$REALM\"" "$D/orphan.txt"; then
+    p_ok "orphan: addprinc of $ORPHAN, one part and no directory user, says Operation requires \`\`add'' privilege (docs/kerberos.md:601-603)"
 else
-    p_bad "orphan: expected 'Kerberos database constraints violated' for $ORPHAN (see orphan.txt)"
+    p_bad "orphan: expected \"Operation requires \`\`add'' privilege\" for $ORPHAN (see orphan.txt)"
 fi
 no_principal "$ORPHAN" orphan
 

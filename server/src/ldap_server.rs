@@ -16,10 +16,11 @@ use std::net::IpAddr;
 use std::time::Duration;
 use tokio::sync::watch;
 use tokio_rustls::TlsAcceptor as RustlsTlsAcceptor;
-use tokio_util::bytes::BytesMut;
+use tokio_util::bytes::{Buf, BytesMut};
 use tokio_util::codec::{Decoder, FramedRead, FramedWrite};
 use tracing::{debug, info, instrument, warn};
 use uuid::Uuid;
+use zeroize::Zeroize;
 
 #[instrument(skip_all, level = "debug", name = "LDAP request", fields(session_id = %session.session_uuid()))]
 async fn handle_ldap_message<Backend, Writer>(
@@ -229,38 +230,61 @@ impl Decoder for FrameReader {
         let size = match header(buf) {
             Ok(None) => return Ok(None),
             Ok(Some((_, head, len))) => head.saturating_add(len),
-            Err(()) => return Ok(Some(Frame::Refused(UNDECODABLE))),
+            Err(()) => {
+                consume_and_wipe(buf, buf.len());
+                return Ok(Some(Frame::Refused(UNDECODABLE)));
+            }
         };
         if size > ldap3_proto::DEFAULT_MAX_BER_SIZE {
+            consume_and_wipe(buf, buf.len());
             return Ok(Some(Frame::Refused("is over the size limit")));
         }
         if buf.len() < size {
             buf.reserve(size - buf.len());
             return Ok(None);
         }
-        let mut frame = buf.split_to(size);
-        if let Err(reason) = nesting(&frame) {
-            return Ok(Some(Frame::Refused(reason)));
-        }
-        Ok(Some(match facts(&frame) {
-            Err(reason) => Frame::Refused(reason),
-            Ok(Facts { op, .. }) if !REQUESTS.contains(&op) => Frame::Refused("is not a request"),
-            Ok(Facts {
-                msgid,
-                critical,
-                bind: Some((version, name)),
-                ..
-            }) if version != 3 => Frame::OtherVersion {
-                msgid,
-                name,
-                version,
-                critical,
-            },
-            Ok(Facts { critical, .. }) => match LdapCodec::default().decode(&mut frame) {
-                Ok(Some(msg)) => Frame::Message(msg, critical),
-                _ => Frame::Refused(UNDECODABLE),
-            },
-        }))
+        let result = if let Err(reason) = nesting(&buf[..size]) {
+            Frame::Refused(reason)
+        } else {
+            match facts(&buf[..size]) {
+                Err(reason) => Frame::Refused(reason),
+                Ok(Facts { op, .. }) if !REQUESTS.contains(&op) => {
+                    Frame::Refused("is not a request")
+                }
+                Ok(Facts {
+                    msgid,
+                    critical,
+                    bind: Some((version, name)),
+                    ..
+                }) if version != 3 => Frame::OtherVersion {
+                    msgid,
+                    name,
+                    version,
+                    critical,
+                },
+                Ok(Facts { critical, .. }) => {
+                    let mut frame = BytesMut::from(&buf[..size]);
+                    let decoded = LdapCodec::default().decode(&mut frame);
+                    frame.as_mut().zeroize();
+                    frame.spare_capacity_mut().zeroize();
+                    match decoded {
+                        Ok(Some(msg)) => Frame::Message(msg, critical),
+                        _ => Frame::Refused(UNDECODABLE),
+                    }
+                }
+            }
+        };
+        consume_and_wipe(buf, size);
+        Ok(Some(result))
+    }
+}
+
+fn consume_and_wipe(buf: &mut BytesMut, len: usize) {
+    buf[..len].zeroize();
+    if len == buf.len() {
+        buf.clear();
+    } else {
+        buf.advance(len);
     }
 }
 
@@ -1475,5 +1499,15 @@ mod tests {
             );
             srv.await.unwrap();
         }
+    }
+
+    #[test]
+    fn frame_reader_clears_buffer() {
+        let raw = [
+            0x30, 14, 2, 1, 1, 0x60, 9, 2, 1, 3, 4, 0, 0x80, 2, b'p', b'w',
+        ];
+        let mut b = BytesMut::from(&raw[..]);
+        let got = FrameReader.decode(&mut b);
+        assert!(matches!(got, Ok(Some(Frame::Message(..)))) && b.is_empty());
     }
 }

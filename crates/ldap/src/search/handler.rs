@@ -78,12 +78,15 @@ fn no_such_object() -> LdapError {
 
 // Keeps entries under `base`; with `child_rdn_count` (one-level searches) only entries with
 // exactly that many RDNs, i.e. direct children.
-fn retain_under_base(ops: &mut Vec<LdapOp>, base: &str, child_rdn_count: Option<usize>) {
-    let base_lower = base.to_ascii_lowercase();
+fn retain_under_base(
+    ops: &mut Vec<LdapOp>,
+    base_parts: &[(String, String)],
+    child_rdn_count: Option<usize>,
+) {
     ops.retain(|op| match op {
         LdapOp::SearchResultEntry(entry) => match parse_distinguished_name(&entry.dn) {
             Ok(parts) => {
-                entry.dn.to_ascii_lowercase().ends_with(&base_lower)
+                crate::dn::is_subtree(&parts, base_parts)
                     && child_rdn_count.is_none_or(|count| parts.len() == count)
             }
             Err(_) => false,
@@ -92,12 +95,26 @@ fn retain_under_base(ops: &mut Vec<LdapOp>, base: &str, child_rdn_count: Option<
     });
 }
 
-fn retain_exact_dn(ops: &mut Vec<LdapOp>, base: &str) {
-    let base_lower = base.to_ascii_lowercase();
+fn retain_exact_dn(ops: &mut Vec<LdapOp>, base_parts: &[(String, String)]) {
     ops.retain(|op| match op {
-        LdapOp::SearchResultEntry(entry) => entry.dn.to_ascii_lowercase() == base_lower,
+        LdapOp::SearchResultEntry(entry) => parse_distinguished_name(&entry.dn)
+            .is_ok_and(|parts| crate::dn::dn_equals(&parts, base_parts)),
         _ => true,
     });
+}
+
+fn attrs_need_groups(attrs: &[String]) -> bool {
+    attrs.is_empty()
+        || attrs.iter().any(|a| {
+            a == "*"
+                || a == "+"
+                || a.eq_ignore_ascii_case("memberof")
+                || a.eq_ignore_ascii_case("ismemberof")
+        })
+}
+
+fn dn_matches_parts(dn: &str, target: &[(String, String)]) -> bool {
+    parse_distinguished_name(dn).is_ok_and(|parts| crate::dn::dn_equals(&parts, target))
 }
 
 pub(crate) fn include_operational(attrs: &[String]) -> bool {
@@ -208,7 +225,7 @@ where
                 let user_results = get_user_list(
                     ldap_info,
                     &request.filter,
-                    true,
+                    attrs_need_groups(&request.attrs),
                     &request.base,
                     backend,
                     &schema,
@@ -285,7 +302,7 @@ where
                 let user_results = get_user_list(
                     ldap_info,
                     &request.filter,
-                    true,
+                    attrs_need_groups(&request.attrs),
                     &request.base,
                     backend,
                     &schema,
@@ -309,8 +326,8 @@ where
 
                 let child_rdn_count =
                     (request.scope == LdapSearchScope::OneLevel).then_some(dn_parts.len() + 1);
-                retain_under_base(&mut user_ops, &request.base, child_rdn_count);
-                retain_under_base(&mut group_ops, &request.base, child_rdn_count);
+                retain_under_base(&mut user_ops, &dn_parts, child_rdn_count);
+                retain_under_base(&mut group_ops, &dn_parts, child_rdn_count);
 
                 results.extend(user_ops);
                 results.extend(group_ops);
@@ -330,18 +347,31 @@ where
             };
             let schema = read_schema(backend).await?;
             let probe = LdapFilter::Equality("uid".to_string(), user_id.to_string());
-            if get_user_list(ldap_info, &probe, false, &request.base, backend, &schema)
-                .await?
-                .is_empty()
-            {
+            let probed =
+                get_user_list(ldap_info, &probe, false, &request.base, backend, &schema).await?;
+            if !probed.iter().any(|u| {
+                let dn = crate::dn::build_user_dn(
+                    &u.user.user_id,
+                    &crate::attributes::get_user_ou(&u.user),
+                    &ldap_info.base_dn_str,
+                );
+                dn_matches_parts(&dn, &dn_parts)
+            }) {
                 return Err(no_such_object());
             }
             let filter = LdapFilter::And(vec![probe, request.filter.clone()]);
-            let users =
-                get_user_list(ldap_info, &filter, true, &request.base, backend, &schema).await?;
+            let users = get_user_list(
+                ldap_info,
+                &filter,
+                attrs_need_groups(&request.attrs),
+                &request.base,
+                backend,
+                &schema,
+            )
+            .await?;
             let mut results: Vec<LdapOp> =
                 convert_users_to_ldap_op(users, &request.attrs, ldap_info, &schema).collect();
-            retain_exact_dn(&mut results, &request.base);
+            retain_exact_dn(&mut results, &dn_parts);
             results.push(make_search_success());
             Ok(results)
         }
@@ -355,10 +385,12 @@ where
             };
             let schema = read_schema(backend).await?;
             let probe = LdapFilter::Equality("cn".to_string(), group_name.to_string());
-            if get_groups_list(ldap_info, &probe, &request.base, backend, &schema)
-                .await?
-                .is_empty()
-            {
+            let probed =
+                get_groups_list(ldap_info, &probe, &request.base, backend, &schema).await?;
+            if !probed.iter().any(|g| {
+                let dn = crate::attributes::group_dn(&GroupRef::from(g), &ldap_info.base_dn_str);
+                dn_matches_parts(&dn, &dn_parts)
+            }) {
                 return Err(no_such_object());
             }
             let filter = LdapFilter::And(vec![probe, request.filter.clone()]);
@@ -367,7 +399,7 @@ where
             let mut results: Vec<LdapOp> =
                 convert_groups_to_ldap_op(groups, &request.attrs, ldap_info, &None, &schema)
                     .collect();
-            retain_exact_dn(&mut results, &request.base);
+            retain_exact_dn(&mut results, &dn_parts);
             results.push(make_search_success());
             Ok(results)
         }
@@ -403,8 +435,8 @@ where
     let group = groups
         .into_iter()
         .find(|g| {
-            crate::attributes::group_dn(&GroupRef::from(g), &ldap_info.base_dn_str)
-                .eq_ignore_ascii_case(&request.base)
+            let dn = crate::attributes::group_dn(&GroupRef::from(g), &ldap_info.base_dn_str);
+            dn_matches_parts(&dn, &dn_parts)
         })
         .ok_or_else(no_such_object)?;
 
@@ -419,7 +451,7 @@ where
         UserRequestFilter::And(vec![member_filter, user_filter])
     };
     let users = backend
-        .list_users(Some(combined), true)
+        .list_users(Some(combined), attrs_need_groups(&request.attrs))
         .await
         .map_err(|e| {
             warn_limited!("A search was answered with an error of the server's own: {e}");
@@ -448,7 +480,7 @@ where
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::handler::tests::{setup_bound_admin_handler, setup_bound_handler_with_group};
     use crate::search::make_search_request;
@@ -473,7 +505,7 @@ mod tests {
         }
     }
 
-    fn group_in(name: &str, ou: &str) -> Group {
+    pub(crate) fn group_in(name: &str, ou: &str) -> Group {
         let epoch = chrono::DateTime::from_timestamp(0, 0).unwrap().naive_utc();
         Group {
             id: GroupId(7),
@@ -634,6 +666,21 @@ mod tests {
                     }
                 }
             }
+        }
+        let mut m = MockTestBackendHandler::new();
+        setup_default_ldap_mock(&mut m);
+        m.expect_list_users()
+            .returning(|_, _| Ok(vec![user_in("bob", "people")]));
+        m.expect_list_groups()
+            .returning(|_| Ok(vec![group_in("admins", "groups")]));
+        let h = setup_bound_admin_handler(m).await;
+        for (dn, ok) in [
+            ("uid=bob, ou=people, dc=example, dc=com", true),
+            ("uid=bob,ou=lab,dc=example,dc=com", false),
+            ("cn=admins,ou=other,dc=example,dc=com", false),
+        ] {
+            let req = request(dn, LdapSearchScope::Base, present_filter());
+            assert_eq!(h.do_search_or_dse(&req).await.is_ok(), ok, "{dn}");
         }
     }
 

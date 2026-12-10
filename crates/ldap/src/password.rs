@@ -3,7 +3,7 @@ use crate::{
         error::{LdapError, LdapResult},
         utils::LdapInfo,
     },
-    dn::get_user_id_from_distinguished_name,
+    dn::{get_user_id_and_ou, get_user_id_from_distinguished_name},
     handler::make_extended_response,
     registry::Refusal,
 };
@@ -12,7 +12,7 @@ use ldap3_proto::proto::{
 };
 use lldap_access_control::{AccessControlledBackendHandler, UserReadableBackendHandler};
 use lldap_auth::access_control::ValidationResults;
-use lldap_domain::types::{UserId, kerberos_sync_enabled};
+use lldap_domain::types::{User, UserId, kerberos_sync_enabled};
 use lldap_domain_handlers::handler::{BackendHandler, BindRequest, LoginHandler};
 use lldap_domain_handlers::password::{
     PasswordChangeError, PasswordSync, change_password_everywhere, min_length_of,
@@ -53,6 +53,25 @@ pub(crate) fn parse_bind_request<'a>(
         }
     };
     Ok((user_id, password))
+}
+
+pub(crate) async fn reject_bind(
+    login_handler: &impl LoginHandler,
+    user_id: UserId,
+    password: &str,
+    detail: &'static str,
+) -> LdapResult<UserId> {
+    let request = BindRequest {
+        name: user_id,
+        password: password.to_owned().into(),
+    };
+    match login_handler.reject_bind(request, detail).await {
+        Err(e) => Err(refused(e)),
+        Ok(()) => Err(LdapError {
+            code: LdapResultCode::InvalidCredentials,
+            message: String::new(),
+        }),
+    }
 }
 
 pub(crate) async fn bind(
@@ -152,6 +171,16 @@ pub(crate) async fn change_password<Handler: BackendHandler + OpaqueHandler>(
             code: LdapResultCode::Other,
             message: format!("Failed to fetch user for Kerberos sync check: {e}"),
         })?;
+    change_password_for_user(backend_handler, opaque_handler, &user, password).await
+}
+
+pub(crate) async fn change_password_for_user<Handler: BackendHandler + OpaqueHandler>(
+    backend_handler: &AccessControlledBackendHandler<Handler>,
+    opaque_handler: &impl OpaqueHandler,
+    user: &User,
+    password: &str,
+) -> LdapResult<()> {
+    let user_id = &user.user_id;
     let sync_enabled = kerberos_sync_enabled(&user.attributes);
     let sync = PasswordSync::of(sync_enabled);
     let changed = match min_length_of(backend_handler.unsafe_get_handler(), user_id).await {
@@ -173,21 +202,16 @@ pub(crate) async fn change_password<Handler: BackendHandler + OpaqueHandler>(
     Ok(())
 }
 
-/// `change_password` with a Modify's profile change, in one transaction.
-pub(crate) async fn change_password_with_profile<Handler: BackendHandler + OpaqueHandler>(
+/// `change_password_for_user` with a Modify's profile change, in one transaction.
+pub(crate) async fn change_password_with_profile_for_user<
+    Handler: BackendHandler + OpaqueHandler,
+>(
     backend_handler: &AccessControlledBackendHandler<Handler>,
-    readable_handler: &impl UserReadableBackendHandler,
+    user: &User,
     profile: lldap_domain::requests::UpdateUserRequest,
     password: &str,
 ) -> LdapResult<()> {
     let user_id = profile.user_id.clone();
-    let user = readable_handler
-        .get_user_details(&user_id)
-        .await
-        .map_err(|e| LdapError {
-            code: LdapResultCode::Other,
-            message: format!("Failed to fetch user for Kerberos sync check: {e}"),
-        })?;
     let sync_enabled = kerberos_sync_enabled(&user.attributes);
     let sync = PasswordSync::of(sync_enabled);
     let handler = backend_handler.unsafe_get_handler();
@@ -208,6 +232,56 @@ pub(crate) async fn change_password_with_profile<Handler: BackendHandler + Opaqu
             .await
     {
         warn!("Failed to clear the Kerberos principal name for {user_id}: {e}");
+    }
+    Ok(())
+}
+
+pub(crate) async fn check_password_modify_ou<Handler: BackendHandler + OpaqueHandler>(
+    credentials: &ValidationResults,
+    ldap_info: &LdapInfo,
+    backend_handler: &AccessControlledBackendHandler<Handler>,
+    request: &PasswordModify,
+) -> LdapResult<()> {
+    let (Some(_), Some(dn)) = (&request.new_password, &request.user_identity) else {
+        return Ok(());
+    };
+    let Ok((uid, provided_ou)) = get_user_id_and_ou(
+        &dn.to_ascii_lowercase(),
+        &ldap_info.base_dn,
+        &ldap_info.base_dn_str,
+    ) else {
+        return Ok(());
+    };
+    let Some(readable) = backend_handler.get_readable_handler(credentials, uid.clone()) else {
+        return Ok(());
+    };
+    let user_is_admin = readable
+        .get_user_groups(&uid)
+        .await
+        .map_err(|e| LdapError {
+            code: LdapResultCode::OperationsError,
+            message: format!("Internal error while requesting user's groups: {e:#?}"),
+        })?
+        .iter()
+        .any(|g| g.display_name == "lldap_admin".into());
+    if !credentials.can_change_password(&uid, user_is_admin) {
+        return Ok(());
+    }
+    let user = readable.get_user_details(&uid).await.map_err(|e| match e {
+        DomainError::EntityNotFound(_) => LdapError {
+            code: LdapResultCode::NoSuchObject,
+            message: "Could not find user".to_string(),
+        },
+        e => LdapError {
+            code: LdapResultCode::Other,
+            message: format!("Failed to fetch user for Kerberos sync check: {e}"),
+        },
+    })?;
+    if !provided_ou.eq_ignore_ascii_case(&crate::attributes::get_user_ou(&user)) {
+        return Err(LdapError {
+            code: LdapResultCode::NoSuchObject,
+            message: "Could not find user".to_string(),
+        });
     }
     Ok(())
 }
@@ -595,6 +669,18 @@ pub mod tests {
                 "{label}"
             );
         }
+        let mut m = MockTestBackendHandler::new();
+        setup_default_ldap_mock(&mut m);
+        let mut h = setup_bound_admin_handler(m).await;
+        let req = LdapPasswordModifyRequest {
+            user_identity: Some("uid=bob,ou=lab,dc=example,dc=com".into()),
+            old_password: None,
+            new_password: Some("pw".into()),
+        };
+        let op = LdapOp::ExtendedRequest(req.into());
+        let want =
+            make_extended_response(LdapResultCode::NoSuchObject, "Could not find user".into());
+        assert_eq!(h.handle_ldap_message(op).await, Some(vec![want]));
     }
 
     pub fn synced_user(uid: &UserId) -> lldap_domain::types::User {

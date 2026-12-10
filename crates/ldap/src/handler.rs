@@ -4,9 +4,7 @@ use crate::{
         error::{LdapError, LdapResult},
         utils::LdapInfo,
     },
-    create, delete,
-    dn::internal_ou_to_ldap_rdn_chain,
-    modify,
+    create, delete, modify,
     password::{self, do_password_modification},
     registry::{self, Extension, Refusal},
     search::{
@@ -30,7 +28,6 @@ use lldap_domain_handlers::handler::{BackendHandler, LoginHandler, SessionRefusa
 use lldap_domain_handlers::logging::{self, LogKind, NO_PASSWORD, RequestMeta, with_request};
 use lldap_mfa::without_password;
 use lldap_opaque_handler::OpaqueHandler;
-use lldap_schema::PublicSchema;
 use std::collections::{HashMap, VecDeque};
 use std::net::IpAddr;
 use tracing::{debug, instrument};
@@ -159,11 +156,6 @@ impl<Backend: OpaqueHandler> LdapHandler<Backend> {
     }
 }
 
-enum Credentials<'s> {
-    Bound(&'s UserId, chrono::NaiveDateTime),
-    Unbound(Vec<LdapOp>),
-}
-
 impl<Backend: BackendHandler + LoginHandler + OpaqueHandler> LdapHandler<Backend> {
     pub fn new(
         backend_handler: AccessControlledBackendHandler<Backend>,
@@ -194,16 +186,6 @@ impl<Backend: BackendHandler + LoginHandler + OpaqueHandler> LdapHandler<Backend
             uuid::Uuid::parse_str("550e8400-e29b-41d4-a716-446655440000").unwrap(),
             Some(std::net::Ipv4Addr::LOCALHOST.into()),
         )
-    }
-
-    fn get_credentials(&self) -> Credentials<'_> {
-        match self.bound_credentials() {
-            Some((user, bound_at)) => Credentials::Bound(user, bound_at),
-            None => Credentials::Unbound(vec![make_extended_response(
-                LdapResultCode::InsufficentAccessRights,
-                "No user currently bound".to_string(),
-            )]),
-        }
     }
 
     /// The bound user's rights now, from the one authoriser: read at each operation, never kept.
@@ -400,17 +382,13 @@ impl<Backend: BackendHandler + LoginHandler + OpaqueHandler> LdapHandler<Backend
                     "Bind rejected - OU mismatch: provided='{}', stored='{}'",
                     provided_ou, stored_ou
                 );
-                logging::record_as(
-                    Some(&user_id),
-                    LogKind::Bind,
-                    None,
-                    false,
-                    Some("ou mismatch"),
-                );
-                return Err(LdapError {
-                    code: LdapResultCode::InvalidCredentials,
-                    message: "".to_string(),
-                });
+                return password::reject_bind(
+                    self.get_login_handler(),
+                    user_id,
+                    password,
+                    "ou mismatch",
+                )
+                .await;
             }
         }
         // Wrong passwords and unknown users are recorded by the login handler itself.
@@ -428,6 +406,16 @@ impl<Backend: BackendHandler + LoginHandler + OpaqueHandler> LdapHandler<Backend
                         Ok(rights) => rights,
                         Err(e) => return vec![make_extended_response(e.code, e.message)],
                     };
+                    if let Err(e) = password::check_password_modify_ou(
+                        &credentials,
+                        self.ldap_info,
+                        &self.backend_handler,
+                        &password_request,
+                    )
+                    .await
+                    {
+                        return vec![make_extended_response(e.code, e.message)];
+                    }
                     do_password_modification(
                         &credentials,
                         self.ldap_info,
@@ -449,44 +437,19 @@ impl<Backend: BackendHandler + LoginHandler + OpaqueHandler> LdapHandler<Backend
                     Ok(rights) => rights,
                     Err(e) => return vec![make_extended_response(e.code, e.message)],
                 };
-                let user_id = credentials.user.clone();
-
                 let backend = self.backend_handler.unsafe_get_handler();
-
-                let user_filter = LdapFilter::Equality("uid".to_string(), user_id.to_string());
-                let users = crate::search::get_user_list(
-                    self.ldap_info,
-                    &user_filter,
-                    false,
-                    &self.ldap_info.base_dn_str,
-                    backend,
-                    PublicSchema::shared(),
-                )
-                .await
-                .unwrap_or_default();
-
-                let user_ou = if let Some(uag) = users.first() {
-                    crate::attributes::get_user_ou(&uag.user)
-                } else {
-                    crate::dn::DEFAULT_PRIMARY_USER_OU.to_string()
+                let user_ou = match backend.get_user_details(&credentials.user).await {
+                    Ok(user) => crate::attributes::get_user_ou(&user),
+                    Err(_) => crate::dn::DEFAULT_PRIMARY_USER_OU.to_string(),
                 };
-
-                let rdn_chain = internal_ou_to_ldap_rdn_chain(&user_ou);
-                let ou_part: String = rdn_chain
-                    .iter()
-                    .map(|(k, v)| format!("{}={}", k, v))
-                    .collect::<Vec<_>>()
-                    .join(",");
-
-                let authz_id = if ou_part.is_empty() {
-                    format!("dn:uid={},{}", user_id, self.ldap_info.base_dn_str)
-                } else {
-                    format!(
-                        "dn:uid={},{},{}",
-                        user_id, ou_part, self.ldap_info.base_dn_str
+                let authz_id = format!(
+                    "dn:{}",
+                    crate::dn::build_user_dn(
+                        &credentials.user,
+                        &user_ou,
+                        &self.ldap_info.base_dn_str
                     )
-                };
-
+                );
                 vec![make_extended_response(LdapResultCode::Success, authz_id)]
             }
             Some(Extension::StartTls) | None => {
@@ -498,12 +461,9 @@ impl<Backend: BackendHandler + LoginHandler + OpaqueHandler> LdapHandler<Backend
 
     #[instrument(skip_all, level = "debug", fields(dn = %request.dn))]
     pub async fn do_modify_request(&self, request: &LdapModifyRequest) -> Vec<LdapOp> {
-        let credentials = match self.get_credentials() {
-            Credentials::Bound(user, bound_at) => match self.rights(user, bound_at).await {
-                Ok(rights) => rights,
-                Err(e) => return vec![make_modify_response(e.code, e.message)],
-            },
-            Credentials::Unbound(err) => return err,
+        let credentials = match self.bound_rights().await {
+            Ok(rights) => rights,
+            Err(e) => return vec![make_modify_response(e.code, e.message)],
         };
         modify::handle_modify_request(
             self.get_opaque_handler(),
@@ -960,7 +920,13 @@ impl<Backend: BackendHandler + LoginHandler + OpaqueHandler> LdapHandler<Backend
             LdapOp::CompareRequest(request) => (
                 self.do_compare(request)
                     .await
-                    .unwrap_or_else(|e: LdapError| vec![make_search_error(e.code, e.message)]),
+                    .unwrap_or_else(|e: LdapError| {
+                        vec![compare::make_compare_response(
+                            e.code,
+                            String::new(),
+                            e.message,
+                        )]
+                    }),
                 vec![],
             ),
             LdapOp::AbandonRequest(_) => (vec![], vec![]),
@@ -1473,6 +1439,14 @@ pub mod tests {
                 "No user currently bound".to_string(),
             )])
         );
+        let cmp = LdapCompareRequest {
+            dn: "uid=b,dc=e".into(),
+            atype: "cn".into(),
+            val: vec![],
+        };
+        let op = LdapOp::CompareRequest(cmp);
+        let got = unbound.handle_ldap_message(op).await.unwrap();
+        assert_eq!(result_of_op(&got[0]).0, "compare");
         let events = events_from(&guard, "198.51.100.2");
         let summary: Vec<_> = events
             .iter()
@@ -1480,7 +1454,7 @@ pub mod tests {
             .collect();
         assert_eq!(
             summary,
-            vec![(LogKind::AccessDenied, None, Some("No user currently bound")); 2]
+            vec![(LogKind::AccessDenied, None, Some("No user currently bound")); 3]
         );
     }
 
@@ -1578,12 +1552,12 @@ pub mod tests {
         use ldap3_proto::proto::LdapBindCred;
         let mut mock = MockTestBackendHandler::new();
         setup_default_ldap_mock(&mut mock);
-        // Refused before the password is checked: no login-handler success row.
         mock.expect_bind().times(0);
+        mock.expect_reject_bind()
+            .withf(|req, detail| req.name.as_str() == "bob" && detail == "ou mismatch")
+            .times(1)
+            .returning(|_, _| Err(DomainError::AuthenticationError("bad".into())));
         let mut handler = LdapHandler::new_for_tests(mock, "dc=example,dc=com");
-        handler.peer = Some("198.51.100.4".parse().unwrap());
-        let guard = LogGuard::install_on_this_thread();
-
         let response = handler
             .handle_ldap_message(LdapOp::BindRequest(LdapBindRequest {
                 dn: "uid=bob,ou=lab,dc=example,dc=com".to_string(),
@@ -1597,12 +1571,6 @@ pub mod tests {
                 ""
             ))
         );
-
-        let events = events_from(&guard, "198.51.100.4");
-        assert_eq!(events.len(), 1);
-        assert_eq!(events[0].kind, LogKind::Bind);
-        assert_eq!(events[0].actor.as_deref(), Some("bob"));
-        assert_eq!(events[0].detail.as_deref(), Some("ou mismatch"));
     }
 
     fn whoami() -> LdapOp {
@@ -1885,7 +1853,8 @@ pub mod tests {
         );
         let (c, a) = (count.clone(), admin.clone());
         let mut m = MockTestBackendHandler::new();
-        m.expect_get_schema().returning(|| Ok(PublicSchema::get()));
+        m.expect_get_schema()
+            .returning(|| Ok(lldap_schema::PublicSchema::get()));
         m.expect_get_allowed_ous()
             .returning(|| Ok(vec!["people".into()]));
         m.expect_list_groups().returning(|_| Ok(vec![]));

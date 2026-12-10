@@ -44,12 +44,7 @@ pub fn get_search_scope(
     if matches!(ldap_scope, LdapSearchScope::Base | LdapSearchScope::Subtree)
         && dn_parts.len() > base_dn.len()
     {
-        let full_dn = dn_parts
-            .iter()
-            .map(|(k, v)| format!("{}={}", k, v))
-            .collect::<Vec<_>>()
-            .join(",");
-        match crate::dn::get_user_or_group_id_from_distinguished_name(&full_dn, base_dn) {
+        match crate::dn::user_or_group_from_parts(dn_parts, base_dn) {
             crate::dn::UserOrGroupName::User(_) => return SearchScope::LeafUser,
             crate::dn::UserOrGroupName::Group(_) => return SearchScope::LeafGroup,
             _ => {}

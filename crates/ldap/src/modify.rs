@@ -3,7 +3,7 @@ use crate::{
         error::{LdapError, LdapResult, unavailable_in_directory_only},
         utils::{LdapInfo, typed_attribute},
     },
-    dn::get_user_id_from_distinguished_name,
+    dn::get_user_id_and_ou,
     handler::make_modify_response,
     password,
 };
@@ -14,10 +14,13 @@ use lldap_access_control::{
 use lldap_auth::access_control::ValidationResults;
 use lldap_domain::{
     requests::UpdateUserRequest,
-    types::{Attribute, AttributeName, AttributeType, AttributeValue, Cardinality, Email, UserId},
+    types::{
+        Attribute, AttributeName, AttributeType, AttributeValue, Cardinality, Email, User, UserId,
+    },
 };
 use lldap_domain_handlers::change_set::{Op, Rights, judge};
 use lldap_domain_handlers::handler::BackendHandler;
+use lldap_domain_model::error::DomainError;
 use lldap_opaque_handler::OpaqueHandler;
 use lldap_schema::PublicSchema;
 use std::collections::BTreeMap;
@@ -133,18 +136,16 @@ struct Fold {
 }
 
 impl Fold {
-    async fn apply(
+    fn apply(
         &mut self,
-        readable_handler: &impl UserReadableBackendHandler,
+        user: &User,
         target: ModifyTarget,
         operation: &LdapModifyType,
         values: &[String],
     ) -> LdapResult<()> {
         let delete = *operation == LdapModifyType::Delete;
         match target {
-            ModifyTarget::SshPublicKey => {
-                self.apply_ssh(readable_handler, operation, values).await?
-            }
+            ModifyTarget::SshPublicKey => self.apply_ssh(user, operation, values),
             ModifyTarget::DisplayName if !delete => {
                 self.request.display_name = values.first().cloned()
             }
@@ -164,17 +165,12 @@ impl Fold {
         Ok(())
     }
 
-    async fn apply_ssh(
-        &mut self,
-        readable_handler: &impl UserReadableBackendHandler,
-        operation: &LdapModifyType,
-        values: &[String],
-    ) -> LdapResult<()> {
+    fn apply_ssh(&mut self, user: &User, operation: &LdapModifyType, values: &[String]) {
         let mut keys = match (operation, self.ssh_keys.take()) {
             (LdapModifyType::Replace, _) => values.to_vec(),
             (LdapModifyType::Delete, _) if values.is_empty() => Vec::new(),
             (_, Some(keys)) => keys,
-            (_, None) => current_ssh_keys(readable_handler, &self.request.user_id).await?,
+            (_, None) => ssh_keys_of(user),
         };
         match operation {
             LdapModifyType::Add => {
@@ -188,7 +184,6 @@ impl Fold {
             LdapModifyType::Replace => {}
         }
         self.ssh_keys = Some(keys);
-        Ok(())
     }
 
     fn into_request(self) -> LdapResult<UpdateUserRequest> {
@@ -238,19 +233,8 @@ fn ssh_keys_attribute(keys: &[String]) -> LdapResult<Attribute> {
     typed_attribute("sshpublickey", keys, AttributeType::String, true)
 }
 
-async fn current_ssh_keys(
-    readable_handler: &impl UserReadableBackendHandler,
-    user_id: &UserId,
-) -> LdapResult<Vec<String>> {
-    let user = readable_handler
-        .get_user_details(user_id)
-        .await
-        .map_err(|e| LdapError {
-            code: LdapResultCode::OperationsError,
-            message: format!("Failed to read current user: {e}"),
-        })?;
-    Ok(user
-        .attributes
+fn ssh_keys_of(user: &User) -> Vec<String> {
+    user.attributes
         .iter()
         .find(|a| a.name.as_str() == "sshpublickey")
         .and_then(|a| match &a.value {
@@ -258,7 +242,7 @@ async fn current_ssh_keys(
             AttributeValue::String(Cardinality::Singleton(key)) => Some(vec![key.clone()]),
             _ => None,
         })
-        .unwrap_or_default())
+        .unwrap_or_default()
 }
 
 /// A whole Modify is one set: judged before anything is written (RFC 4511 section 4.6), then
@@ -268,6 +252,7 @@ async fn modify_user<Handler: BackendHandler + OpaqueHandler>(
     backend_handler: &AccessControlledBackendHandler<Handler>,
     credentials: &ValidationResults,
     uid: UserId,
+    provided_ou: &str,
     changes: &[LdapModify],
 ) -> LdapResult<()> {
     let readable_handler = backend_handler
@@ -314,18 +299,31 @@ async fn modify_user<Handler: BackendHandler + OpaqueHandler>(
             message: refused.to_string(),
         }
     })?;
+    let user = readable_handler
+        .get_user_details(&uid)
+        .await
+        .map_err(|e| match e {
+            DomainError::EntityNotFound(_) => LdapError {
+                code: LdapResultCode::NoSuchObject,
+                message: "Could not find user".to_string(),
+            },
+            e => LdapError {
+                code: LdapResultCode::OperationsError,
+                message: format!("Failed to read current user: {e}"),
+            },
+        })?;
+    if !provided_ou.eq_ignore_ascii_case(&crate::attributes::get_user_ou(&user)) {
+        return Err(LdapError {
+            code: LdapResultCode::NoSuchObject,
+            message: "Could not find user".to_string(),
+        });
+    }
     if ops.is_empty() {
         let Some(plain) = password else {
             return Ok(());
         };
-        return password::change_password(
-            backend_handler,
-            readable_handler,
-            opaque_handler,
-            &uid,
-            plain,
-        )
-        .await;
+        return password::change_password_for_user(backend_handler, opaque_handler, &user, plain)
+            .await;
     }
     let writeable_handler = backend_handler
         .get_writeable_handler(credentials, uid.clone())
@@ -353,8 +351,7 @@ async fn modify_user<Handler: BackendHandler + OpaqueHandler>(
             ..
         } = change
         {
-            fold.apply(readable_handler, *target, operation, values)
-                .await?;
+            fold.apply(&user, *target, operation, values)?;
         }
     }
     let request = fold.into_request()?;
@@ -366,7 +363,7 @@ async fn modify_user<Handler: BackendHandler + OpaqueHandler>(
             })
         });
     };
-    password::change_password_with_profile(backend_handler, readable_handler, request, plain).await
+    password::change_password_with_profile_for_user(backend_handler, &user, request, plain).await
 }
 
 pub(crate) async fn handle_modify_request<Handler: BackendHandler + OpaqueHandler>(
@@ -376,25 +373,22 @@ pub(crate) async fn handle_modify_request<Handler: BackendHandler + OpaqueHandle
     credentials: &ValidationResults,
     request: &LdapModifyRequest,
 ) -> LdapResult<Vec<LdapOp>> {
-    let uid = get_user_id_from_distinguished_name(
-        &request.dn,
-        &ldap_info.base_dn,
-        &ldap_info.base_dn_str,
+    let (uid, provided_ou) =
+        get_user_id_and_ou(&request.dn, &ldap_info.base_dn, &ldap_info.base_dn_str).map_err(
+            |e| LdapError {
+                code: LdapResultCode::InvalidDNSyntax,
+                message: format!("Invalid username: {e}"),
+            },
+        )?;
+    modify_user(
+        opaque_handler,
+        backend_handler,
+        credentials,
+        uid,
+        &provided_ou,
+        &request.changes,
     )
-    .map_err(|e| LdapError {
-        code: LdapResultCode::InvalidDNSyntax,
-        message: format!("Invalid username: {e}"),
-    })?;
-    if !request.changes.is_empty() {
-        modify_user(
-            opaque_handler,
-            backend_handler,
-            credentials,
-            uid,
-            &request.changes,
-        )
-        .await?;
-    }
+    .await?;
     Ok(vec![make_modify_response(
         LdapResultCode::Success,
         String::new(),
@@ -607,7 +601,7 @@ mod tests {
             Vec<Vec<u8>>,
             Vec<LdapOp>,
         );
-        let rows: [Row; 6] = [
+        let rows: [Row; 7] = [
             (
                 "changed",
                 Some("lldap_admin"),
@@ -654,10 +648,16 @@ mod tests {
                 "unbound",
                 None,
                 vec![b"newpassword".to_vec()],
-                vec![make_extended_response(
+                make_modify_failure_response(
                     LdapResultCode::InsufficentAccessRights,
-                    "No user currently bound".to_string(),
-                )],
+                    "No user currently bound",
+                ),
+            ),
+            (
+                "wrong ou",
+                Some("lldap_admin"),
+                vec![b"newpassword".to_vec()],
+                make_modify_failure_response(LdapResultCode::NoSuchObject, "Could not find user"),
             ),
         ];
         for (label, group, vals, expected) in rows {
@@ -677,6 +677,9 @@ mod tests {
                 None => LdapHandler::new_for_tests(mock, "dc=example,dc=com"),
             };
             let mut request = make_password_modify_request("bob");
+            if label == "wrong ou" {
+                request.dn = "uid=bob,ou=lab,dc=example,dc=com".to_string();
+            }
             request.changes[0].modification.vals = vals.clone();
             let cn = modify_request("bob", LdapModifyType::Replace, "cn", &["Bob"]);
             request.changes.extend(cn.changes);

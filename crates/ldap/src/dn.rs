@@ -100,6 +100,10 @@ pub fn is_subtree(subtree: &[(String, String)], base_tree: &[(String, String)]) 
     true
 }
 
+pub(crate) fn dn_equals(a: &[(String, String)], b: &[(String, String)]) -> bool {
+    a.len() == b.len() && is_subtree(a, b)
+}
+
 fn make_dn_pair<I>(mut iter: I) -> LdapResult<(String, String)>
 where
     I: Iterator<Item = String>,
@@ -165,6 +169,38 @@ impl UserOrGroupName {
 
 /// `uid=` or `cn=` under `people` (or no OU) is a user; `cn=` under any other OU is a
 /// group, so groups may live under custom and nested OUs.
+pub(crate) fn user_or_group_from_parts(
+    parts: &[(String, String)],
+    base_tree: &[(String, String)],
+) -> UserOrGroupName {
+    if !is_subtree(parts, base_tree) {
+        return UserOrGroupName::BadSubStree;
+    }
+
+    let mut ou_count = 0usize;
+    let mut primary_ou = "";
+    for (k, v) in parts {
+        if k.eq_ignore_ascii_case("ou") {
+            ou_count += 1;
+            primary_ou = v.as_str();
+        }
+    }
+
+    if parts.len() == base_tree.len() + ou_count + 1 {
+        let rdn = &parts[0];
+        let is_user_ou =
+            primary_ou.eq_ignore_ascii_case(DEFAULT_PRIMARY_USER_OU) || primary_ou.is_empty();
+
+        if rdn.0.eq_ignore_ascii_case("uid") || (rdn.0.eq_ignore_ascii_case("cn") && is_user_ou) {
+            return UserOrGroupName::User(UserId::from(rdn.1.clone()));
+        } else if rdn.0.eq_ignore_ascii_case("cn") && !is_user_ou {
+            return UserOrGroupName::Group(GroupName::from(rdn.1.clone()));
+        }
+    }
+
+    UserOrGroupName::UnexpectedFormat
+}
+
 pub fn get_user_or_group_id_from_distinguished_name(
     dn: &str,
     base_tree: &[(String, String)],
@@ -173,35 +209,19 @@ pub fn get_user_or_group_id_from_distinguished_name(
         Ok(p) => p,
         Err(e) => return UserOrGroupName::InvalidSyntax(e),
     };
-    if !is_subtree(&parts, base_tree) {
-        return UserOrGroupName::BadSubStree;
+    user_or_group_from_parts(&parts, base_tree)
+}
+
+pub(crate) fn get_user_id_and_ou(
+    dn: &str,
+    base_tree: &[(String, String)],
+    base_dn_str: &str,
+) -> LdapResult<(UserId, String)> {
+    let parts = parse_distinguished_name(dn)?;
+    match user_or_group_from_parts(&parts, base_tree) {
+        UserOrGroupName::User(user_id) => Ok((user_id, get_internal_ou_from_dn_parts(&parts))),
+        err => Err(err.into_ldap_error(dn, format!(r#""uid=id,ou=...,{}""#, base_dn_str))),
     }
-
-    let ou_chain: Vec<(String, String)> = parts
-        .iter()
-        .filter(|(k, _)| k.eq_ignore_ascii_case("ou"))
-        .cloned()
-        .collect();
-
-    let primary_ou = ou_chain
-        .last()
-        .map(|(_, v)| v.to_ascii_lowercase())
-        .unwrap_or_default();
-
-    if parts.len() == base_tree.len() + ou_chain.len() + 1 {
-        let rdn = &parts[0];
-        let rdn_type = rdn.0.to_ascii_lowercase();
-
-        let is_user_ou = primary_ou == DEFAULT_PRIMARY_USER_OU || primary_ou.is_empty();
-
-        if rdn_type == "uid" || (rdn_type == "cn" && is_user_ou) {
-            return UserOrGroupName::User(UserId::from(rdn.1.clone()));
-        } else if rdn_type == "cn" && !is_user_ou {
-            return UserOrGroupName::Group(GroupName::from(rdn.1.clone()));
-        }
-    }
-
-    UserOrGroupName::UnexpectedFormat
 }
 
 pub fn get_user_id_from_distinguished_name(
@@ -265,9 +285,9 @@ pub fn build_user_dn(user_id: &UserId, internal_ou: &str, base_dn_str: &str) -> 
         .collect::<Vec<_>>()
         .join(",");
     if ou_part.is_empty() {
-        format!("uid={},{}", user_id, base_dn_str)
+        format!("uid={user_id},{base_dn_str}")
     } else {
-        format!("uid={},{}", user_id, ou_part + "," + base_dn_str)
+        format!("uid={user_id},{ou_part},{base_dn_str}")
     }
 }
 
@@ -279,9 +299,9 @@ pub fn build_group_dn(group_name: &GroupName, internal_ou: &str, base_dn_str: &s
         .collect::<Vec<_>>()
         .join(",");
     if ou_part.is_empty() {
-        format!("cn={},{}", group_name, base_dn_str)
+        format!("cn={group_name},{base_dn_str}")
     } else {
-        format!("cn={},{}", group_name, ou_part + "," + base_dn_str)
+        format!("cn={group_name},{ou_part},{base_dn_str}")
     }
 }
 

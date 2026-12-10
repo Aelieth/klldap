@@ -218,9 +218,8 @@ pub fn get_user_attribute(
     ignored_user_attributes: &[AttributeName],
     schema: &PublicSchema,
 ) -> Option<Vec<Vec<u8>>> {
-    let attribute = AttributeName::from(attribute.as_str());
     let attribute_values = match crate::schema::get_schema_manager()
-        .map_user_field(&attribute, schema)
+        .map_user_field(attribute, schema)
     {
         UserFieldType::ObjectClass => user_object_classes_bytes(user, schema),
         UserFieldType::Dn => return None,
@@ -299,13 +298,13 @@ pub fn get_user_attribute(
                 }
             }
             _ => {
-                if is_ignored_attribute(&attribute, ignored_user_attributes) {
+                if is_ignored_attribute(attribute, ignored_user_attributes) {
                     return None;
                 }
                 let is_unknown = crate::schema::get_schema_manager()
                     .resolve_attribute(attribute.as_str())
                     .is_none();
-                get_custom_attribute(&user.attributes, &attribute).or_else(|| {
+                get_custom_attribute(&user.attributes, attribute).or_else(|| {
                     if is_unknown {
                         tracing::debug!(r#"Ignoring unrecognized user attribute: {}. Add to "ignored_user_attributes"."#, attribute);
                     }

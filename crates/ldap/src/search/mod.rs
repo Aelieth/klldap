@@ -9,7 +9,6 @@ pub mod scope;
 pub mod subschema;
 pub mod sudo;
 
-pub(crate) use handler::get_user_list;
 pub use handler::{do_asq_search, do_search};
 pub use results::{convert_groups_to_ldap_op, convert_users_to_ldap_op};
 pub use root_dse::{is_root_dse_request, is_subschema_entry_request, root_dse_response};

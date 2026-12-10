@@ -1,6 +1,20 @@
 use crate::core::error::LdapResult;
+use crate::dn::{dn_equals, parse_distinguished_name};
 use ldap3_proto::proto::{LdapCompareRequest, LdapOp, LdapResult as LdapResultOp, LdapResultCode};
 use lldap_domain::types::AttributeName;
+
+pub(crate) fn make_compare_response(
+    code: LdapResultCode,
+    matcheddn: String,
+    message: String,
+) -> LdapOp {
+    LdapOp::CompareResult(LdapResultOp {
+        code,
+        matcheddn,
+        message,
+        referral: vec![],
+    })
+}
 
 /// Compares against the entry whose DN matches the request exactly, so the OUs the search
 /// layer returns alongside the target do not affect the result.
@@ -19,10 +33,11 @@ pub fn compare(
         })
         .collect();
 
-    // Exact DN match, case-insensitive per LDAP rules.
-    let matching_entry = entries
-        .iter()
-        .find(|e| e.dn.eq_ignore_ascii_case(&request.dn));
+    let req_parts = parse_distinguished_name(&request.dn).ok();
+    let matching_entry = entries.iter().find(|e| match &req_parts {
+        Some(target) => parse_distinguished_name(&e.dn).is_ok_and(|p| dn_equals(&p, target)),
+        None => e.dn.eq_ignore_ascii_case(&request.dn),
+    });
 
     match matching_entry {
         Some(entry) => {
@@ -30,23 +45,21 @@ pub fn compare(
                 AttributeName::from(&attr.atype) == attr_name && attr.vals.contains(&request.val)
             });
 
-            Ok(vec![LdapOp::CompareResult(LdapResultOp {
-                code: if attribute_exists {
+            Ok(vec![make_compare_response(
+                if attribute_exists {
                     LdapResultCode::CompareTrue
                 } else {
                     LdapResultCode::CompareFalse
                 },
-                matcheddn: request.dn,
-                message: "".to_string(),
-                referral: vec![],
-            })])
+                request.dn,
+                "".to_string(),
+            )])
         }
-        None => Ok(vec![LdapOp::CompareResult(LdapResultOp {
-            code: LdapResultCode::NoSuchObject,
-            matcheddn: base_dn.to_string(),
-            message: "".to_string(),
-            referral: vec![],
-        })]),
+        None => Ok(vec![make_compare_response(
+            LdapResultCode::NoSuchObject,
+            base_dn.to_string(),
+            "".to_string(),
+        )]),
     }
 }
 
@@ -94,6 +107,14 @@ mod tests {
                 referral: vec![],
             })])
         );
+        let dn = "uid=bob, ou=people, dc=example, dc=com";
+        let req = LdapCompareRequest {
+            dn: dn.into(),
+            atype: "uid".into(),
+            val: b"bob".into(),
+        };
+        let ok = make_compare_response(LdapResultCode::CompareTrue, dn.into(), String::new());
+        assert_eq!(ldap_handler.do_compare(req).await, Ok(vec![ok]));
     }
 
     #[tokio::test]

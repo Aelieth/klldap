@@ -1,11 +1,15 @@
+use crate::attributes::get_user_ou;
 use crate::core::{
     error::{LdapError, LdapResult, unavailable_in_directory_only},
     utils::LdapInfo,
 };
-use crate::dn::{UserOrGroupName, get_user_or_group_id_from_distinguished_name};
+use crate::dn::{
+    UserOrGroupName, get_internal_ou_from_dn_parts, parse_distinguished_name,
+    user_or_group_from_parts,
+};
 use ldap3_proto::proto::{LdapOp, LdapResult as LdapResultOp, LdapResultCode};
 use lldap_access_control::AdminBackendHandler;
-use lldap_domain::types::{GroupName, UserId};
+use lldap_domain::types::{GroupName, GroupRef, UserId};
 use lldap_domain_handlers::handler::{DeleteOutcome, GroupRequestFilter};
 use lldap_domain_model::error::DomainError;
 use tracing::instrument;
@@ -26,9 +30,13 @@ pub(crate) async fn delete_user_or_group(
     request: String,
 ) -> LdapResult<Vec<LdapOp>> {
     let base_dn_str = &ldap_info.base_dn_str;
-    match get_user_or_group_id_from_distinguished_name(&request, &ldap_info.base_dn) {
-        UserOrGroupName::User(user_id) => delete_user(backend_handler, user_id).await,
-        UserOrGroupName::Group(group_name) => delete_group(backend_handler, group_name).await,
+    let parts = parse_distinguished_name(&request)?;
+    let provided_ou = get_internal_ou_from_dn_parts(&parts);
+    match user_or_group_from_parts(&parts, &ldap_info.base_dn) {
+        UserOrGroupName::User(user_id) => delete_user(backend_handler, user_id, &provided_ou).await,
+        UserOrGroupName::Group(group_name) => {
+            delete_group(backend_handler, group_name, &provided_ou).await
+        }
         err => Err(err.into_ldap_error(
             &request,
             format!(r#""uid=id,ou=people,{base_dn_str}" or "cn=id,ou=groups,{base_dn_str}""#),
@@ -40,8 +48,9 @@ pub(crate) async fn delete_user_or_group(
 async fn delete_user(
     backend_handler: &impl AdminBackendHandler,
     user_id: UserId,
+    provided_ou: &str,
 ) -> LdapResult<Vec<LdapOp>> {
-    backend_handler
+    let user = backend_handler
         .get_user_details(&user_id)
         .await
         .map_err(|err| match err {
@@ -54,6 +63,12 @@ async fn delete_user(
                 message: format!("Error while finding user: {e:?}"),
             },
         })?;
+    if !provided_ou.eq_ignore_ascii_case(&get_user_ou(&user)) {
+        return Err(LdapError {
+            code: LdapResultCode::NoSuchObject,
+            message: "Could not find user".to_string(),
+        });
+    }
     let deleted = backend_handler.delete_user_outcome(&user_id, false, true);
     let outcome = deleted.await.map_err(|e| {
         unavailable_in_directory_only(&e).unwrap_or_else(|| LdapError {
@@ -71,6 +86,7 @@ async fn delete_user(
 async fn delete_group(
     backend_handler: &impl AdminBackendHandler,
     group_name: GroupName,
+    provided_ou: &str,
 ) -> LdapResult<Vec<LdapOp>> {
     let groups = backend_handler
         .list_groups(Some(GroupRequestFilter::DisplayName(group_name.clone())))
@@ -81,7 +97,9 @@ async fn delete_group(
         })?;
     let group_id = groups
         .iter()
-        .find(|g| g.display_name == group_name)
+        .find(|g| {
+            g.display_name == group_name && provided_ou.eq_ignore_ascii_case(&GroupRef::from(*g).ou)
+        })
         .map(|g| g.id)
         .ok_or_else(|| LdapError {
             code: LdapResultCode::NoSuchObject,
@@ -380,5 +398,25 @@ mod tests {
                 r#"Error while deleting group: InternalError("WTF?")"#.to_string()
             )])
         );
+    }
+
+    #[tokio::test]
+    async fn test_delete_wrong_ou() {
+        let mut m = MockTestBackendHandler::new();
+        lldap_test_utils::setup_default_ldap_mock(&mut m);
+        m.expect_list_groups().return_once(|_| {
+            Ok(vec![crate::search::handler::tests::group_in(
+                "bob", "groups",
+            )])
+        });
+        let mut h = setup_bound_admin_handler(m).await;
+        for (dn, msg) in [
+            ("uid=bob,ou=lab,dc=example,dc=com", "Could not find user"),
+            ("cn=bob,ou=other,dc=example,dc=com", "Could not find group"),
+        ] {
+            let got = h.handle_ldap_message(LdapOp::DelRequest(dn.into())).await;
+            let want = make_del_response(LdapResultCode::NoSuchObject, msg.into());
+            assert_eq!(got, Some(vec![want]));
+        }
     }
 }

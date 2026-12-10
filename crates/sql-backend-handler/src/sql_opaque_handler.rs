@@ -694,6 +694,37 @@ impl LoginHandler for SqlBackendHandler {
         };
         self.match_password(&name, password, kind).await.map(drop)
     }
+
+    async fn reject_bind(&self, request: BindRequest, detail: &'static str) -> Result<()> {
+        let BindRequest { name, password } = request;
+        if without_password(&password) {
+            logging::record_as(Some(&name), LogKind::Bind, None, false, Some(NO_PASSWORD));
+            return Err(invalid_credentials(&name));
+        }
+        if door_read(self.is_user_disabled(&name)).await? {
+            logging::record_as(
+                Some(&name),
+                LogKind::Bind,
+                None,
+                false,
+                Some("account disabled"),
+            );
+            return Err(invalid_credentials(&name));
+        }
+        let Some(requirement) = self.bind_requirement(&name).await? else {
+            return Err(unknown_user(&name, LogKind::Bind));
+        };
+        let password = match requirement {
+            MfaRequirement::Totp => split_totp_suffix(&password)
+                .map(|(password, _)| password)
+                .unwrap_or(password.as_str()),
+            _ => password.as_str(),
+        };
+        let (lock, door, now) = self.match_password(&name, password, LogKind::Bind).await?;
+        logging::record_as(Some(&name), LogKind::Bind, None, false, Some(detail));
+        self.count_failure(lock.as_ref(), door, now).await;
+        Err(invalid_credentials(&name))
+    }
 }
 
 impl SqlBackendHandler {
@@ -3773,5 +3804,28 @@ mod tests {
             (1, 1, 0),
             "a taken start is marked for the server's prune, which removes it once expired"
         );
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn test_reject_bind_locks_without_success() {
+        use crate::sql_lockout_handler::tests as doors;
+        use lldap_domain_handlers::lockout::{DURATION, THRESHOLD};
+        let (h, uid) = (doors::handler().await, UserId::new("r1u"));
+        doors::user_in(&h, "r1u", "r1ou").await;
+        doors::policy_on(&h, "r1ou", &[(THRESHOLD, "2"), (DURATION, "0")]).await;
+        let log = LogGuard::install_on_this_thread();
+        for pw in ["Wrong-Pass-1", doors::RIGHT] {
+            let r = BindRequest {
+                name: uid.clone(),
+                password: pw.to_owned().into(),
+            };
+            assert!(h.reject_bind(r, "caller refused").await.is_err());
+        }
+        let st = h.lock_state(&uid).await.unwrap().unwrap();
+        let evs = log.recorder().take_events();
+        let rows: Vec<_> = evs.iter().filter(|e| e.kind == LogKind::Bind).collect();
+        assert!(st.locked(lock_clock()) && rows.len() == 2 && rows.iter().all(|e| !e.success));
+        assert_eq!(rows[1].detail.as_deref(), Some("caller refused"));
     }
 }

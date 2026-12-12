@@ -406,48 +406,74 @@ mod tests {
     };
     use ldap3_proto::proto::LdapPartialAttribute;
     use lldap_domain::{deserialize, types::*};
+    use lldap_domain_handlers::logging::capture::Lines;
     use lldap_domain_model::error::DomainError;
     use lldap_test_utils::MockTestBackendHandler;
     use lldap_test_utils::recording_kerberos::{KerberosOp, RecordingGuard};
+    use lldap_test_utils::recording_log::LogGuard;
     use mockall::predicate::eq;
     use pretty_assertions::assert_eq;
     use serial_test::serial;
 
+    fn pa(atype: &str, vals: &[&str]) -> LdapPartialAttribute {
+        LdapPartialAttribute {
+            atype: atype.to_owned(),
+            vals: vals.iter().map(|v| v.as_bytes().to_vec()).collect(),
+        }
+    }
+
+    fn pa_bytes(atype: &str, vals: Vec<Vec<u8>>) -> LdapPartialAttribute {
+        LdapPartialAttribute {
+            atype: atype.to_owned(),
+            vals,
+        }
+    }
+
+    fn ok_add() -> LdapResult<Vec<LdapOp>> {
+        Ok(vec![make_add_response(
+            LdapResultCode::Success,
+            String::new(),
+        )])
+    }
+
+    fn fail_events(log: &LogGuard) -> Vec<(LogKind, Option<String>, Option<String>)> {
+        log.recorder()
+            .take_events()
+            .into_iter()
+            .filter(|e| !e.success)
+            .map(|e| (e.kind, e.target, e.detail))
+            .collect()
+    }
+
     #[test]
     fn test_add_keeps_each_attributes_values_and_refuses_a_name_given_twice() {
-        let attribute = |name: &str, vals: &[&str]| LdapAttribute {
-            atype: name.to_owned(),
-            vals: vals.iter().map(|v| v.as_bytes().to_vec()).collect(),
+        let a = |n: &str, v: &[&str]| LdapAttribute {
+            atype: n.to_owned(),
+            vals: v.iter().map(|s| s.as_bytes().to_vec()).collect(),
         };
         let parsed = parse_attributes(vec![
-            attribute("sshPublicKey", &["k1", "k2"]),
-            attribute("objectClass", &["person"]),
+            a("sshPublicKey", &["k1", "k2"]),
+            a("objectClass", &["person"]),
         ])
         .unwrap();
-        let code = |attributes| parse_attributes(attributes).err().map(|e| e.code);
+        let code = |attrs| parse_attributes(attrs).err().map(|e| e.code);
+        let two = [b"a".to_vec(), b"b".to_vec()];
         assert_eq!(
             (
                 parsed.get("sshpublickey").map(Vec::len),
                 parsed.contains_key("objectclass"),
-                code(vec![attribute("mail", &["a"]), attribute("MAIL", &["b"])]),
-                code(vec![attribute("mail", &[])]),
-            ),
-            (
-                Some(2),
-                false,
-                Some(LdapResultCode::ProtocolError),
-                Some(LdapResultCode::ConstraintViolation),
-            )
-        );
-        let two = [b"a".to_vec(), b"b".to_vec()];
-        assert_eq!(
-            (
+                code(vec![a("mail", &["a"]), a("MAIL", &["b"])]),
+                code(vec![a("mail", &[])]),
                 schema_values("keys", true, &two).unwrap(),
                 schema_values("keys", false, &two).err().map(|e| e.code),
                 schema_values("keys", false, &[vec![0xff]]).unwrap(),
                 single("mail", &two).err().map(|e| e.code),
             ),
             (
+                Some(2),
+                false,
+                Some(LdapResultCode::ProtocolError),
+                Some(LdapResultCode::ConstraintViolation),
                 Some(vec!["a".to_owned(), "b".to_owned()]),
                 Some(LdapResultCode::ConstraintViolation),
                 None,
@@ -494,258 +520,169 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_create_user_rejects_non_utf8_password() {
-        let mock = MockTestBackendHandler::new();
-        let ldap_handler = setup_bound_admin_handler(mock).await;
-        let mut request = LdapAddRequest {
-            dn: "uid=bob,ou=people,dc=example,dc=com".to_owned(),
-            attributes: vec![LdapPartialAttribute {
-                atype: "userPassword".to_owned(),
-                vals: vec![vec![0xff, 0xfe]],
-            }],
-        };
-        assert_eq!(
-            ldap_handler.create_user_or_group(&mut request).await,
-            Err(LdapError {
-                code: LdapResultCode::ConstraintViolation,
-                message: "userPassword must be valid UTF-8".to_string(),
-            })
-        );
-    }
-
-    #[test]
-    fn test_the_password_leaves_the_add_request_before_any_other_attribute() {
-        let attribute = |atype: &str, vals: &[&str]| LdapPartialAttribute {
-            atype: atype.to_owned(),
-            vals: vals.iter().map(|v| v.as_bytes().to_vec()).collect(),
-        };
-        type Row = (
-            &'static str,
-            Vec<LdapPartialAttribute>,
-            Result<Option<&'static str>, &'static str>,
-        );
-        let rows: [Row; 5] = [
-            ("no password", vec![], Ok(None)),
+    async fn test_add_password_extraction_and_validation() {
+        let single_err = "Expected a single value for attribute userPassword";
+        let empty_err = "Missing value for attribute userpassword";
+        let rows = [
+            (vec![], Ok(None)),
+            (vec![pa("userPassword", &["s3cret"])], Ok(Some("s3cret"))),
             (
-                "one value",
-                vec![attribute("userPassword", &["s3cret"])],
-                Ok(Some("s3cret")),
-            ),
-            (
-                "the last of two attributes",
                 vec![
-                    attribute("userpassword", &["first"]),
-                    attribute("USERPASSWORD", &["last"]),
+                    pa("userpassword", &["first"]),
+                    pa("USERPASSWORD", &["last"]),
                 ],
                 Ok(Some("last")),
             ),
-            (
-                "two values",
-                vec![attribute("userPassword", &["a", "b"])],
-                Err("Expected a single value for attribute userPassword"),
-            ),
-            (
-                "no value",
-                vec![attribute("userPassword", &[])],
-                Err("Missing value for attribute userpassword"),
-            ),
+            (vec![pa("userPassword", &["a", "b"])], Err(single_err)),
+            (vec![pa("userPassword", &[])], Err(empty_err)),
         ];
-        for (label, passwords, expected) in rows {
-            let mut attributes = vec![attribute("cn", &["Bob"])];
-            attributes.extend(passwords);
-            let got = one_password(take_password(&mut attributes))
-                .map(|p| p.map(|p| String::from_utf8_lossy(&p).into_owned()))
+        for (pws, expected) in rows {
+            let mut attrs = vec![pa("cn", &["Bob"])];
+            attrs.extend(pws);
+            let got = one_password(take_password(&mut attrs))
+                .map(|p| p.map(|b| String::from_utf8_lossy(&b).into_owned()))
                 .map_err(|e| e.message);
-            let left: Vec<_> = attributes.iter().map(|a| a.atype.as_str()).collect();
-            let expected = expected
-                .map(|p| p.map(str::to_owned))
-                .map_err(str::to_owned);
-            assert_eq!((got, left), (expected, vec!["cn"]), "{label}");
+            let left: Vec<_> = attrs.iter().map(|a| a.atype.as_str()).collect();
+            assert_eq!(
+                (got, left),
+                (
+                    expected
+                        .map(|o| o.map(str::to_owned))
+                        .map_err(str::to_owned),
+                    vec!["cn"]
+                )
+            );
         }
-    }
-
-    #[tokio::test]
-    async fn test_an_add_reads_its_password_before_any_other_attribute() {
-        let two = |atype: &str, a: &str, b: &str| LdapPartialAttribute {
-            atype: atype.to_owned(),
-            vals: vec![a.as_bytes().to_vec(), b.as_bytes().to_vec()],
-        };
-        for dn in [
-            "uid=bob,ou=people,dc=example,dc=com",
-            "cn=bob,ou=groups,dc=example,dc=com",
+        let h = setup_bound_admin_handler(MockTestBackendHandler::new()).await;
+        const U: &str = "uid=bob,ou=people,dc=example,dc=com";
+        const G: &str = "cn=bob,ou=groups,dc=example,dc=com";
+        for (dn, attrs, msg) in [
+            (
+                U,
+                vec![pa_bytes("userPassword", vec![vec![0xff, 0xfe]])],
+                "userPassword must be valid UTF-8",
+            ),
+            (
+                U,
+                vec![pa("cn", &["Bob", "Bobby"]), pa("userPassword", &["a", "b"])],
+                single_err,
+            ),
+            (
+                G,
+                vec![pa("cn", &["Bob", "Bobby"]), pa("userPassword", &["a", "b"])],
+                single_err,
+            ),
         ] {
-            let ldap_handler = setup_bound_admin_handler(MockTestBackendHandler::new()).await;
-            let mut request = LdapAddRequest {
-                dn: dn.to_owned(),
-                attributes: vec![two("cn", "Bob", "Bobby"), two("userPassword", "a", "b")],
+            let mut req = LdapAddRequest {
+                dn: dn.into(),
+                attributes: attrs,
             };
             assert_eq!(
-                ldap_handler.create_user_or_group(&mut request).await,
-                Err(constraint_violation(
-                    "Expected a single value for attribute userPassword".to_owned()
-                )),
-                "{dn}"
+                h.create_user_or_group(&mut req).await,
+                Err(constraint_violation(msg.into()))
             );
         }
     }
 
     #[tokio::test]
     async fn test_the_password_bytes_of_an_add_are_zeroed_whichever_check_refuses_it() {
-        let attribute = |atype: &str, vals: Vec<Vec<u8>>| LdapPartialAttribute {
-            atype: atype.to_owned(),
-            vals,
-        };
-        let answer = |code, message: &str| vec![make_add_response(code, message.to_owned())];
-        let unauthorized = answer(
+        let ans = |c, m: &str| vec![make_add_response(c, m.to_owned())];
+        let unauth = ans(
             LdapResultCode::InsufficentAccessRights,
             "Unauthorized write",
         );
-        type Row = (
-            &'static str,
-            Option<&'static str>,
-            LdapPartialAttribute,
-            Vec<LdapOp>,
-            Vec<LdapPartialAttribute>,
+        let two_err = ans(
+            LdapResultCode::ConstraintViolation,
+            "Expected a single value for attribute userPassword",
         );
-        let rows: [Row; 3] = [
+        let z = |n: &str| vec![pa("cn", &["Bob"]), pa_bytes(n, vec![vec![0; 6]])];
+        let rows = [
             (
-                "unbound",
                 None,
-                attribute("userPassword", vec![b"s3cret".to_vec()]),
-                unauthorized.clone(),
-                vec![
-                    attribute("cn", vec![b"Bob".to_vec()]),
-                    attribute("userPassword", vec![vec![0; 6]]),
-                ],
+                pa("userPassword", &["s3cret"]),
+                unauth.clone(),
+                z("userPassword"),
             ),
             (
-                "not an admin",
                 Some("regular"),
-                attribute("USERPASSWORD", vec![b"s3cret".to_vec()]),
-                unauthorized,
-                vec![
-                    attribute("cn", vec![b"Bob".to_vec()]),
-                    attribute("USERPASSWORD", vec![vec![0; 6]]),
-                ],
+                pa("USERPASSWORD", &["s3cret"]),
+                unauth,
+                z("USERPASSWORD"),
             ),
             (
-                "an admin, two values",
                 Some("lldap_admin"),
-                attribute("userPassword", vec![b"one".to_vec(), b"two".to_vec()]),
-                answer(
-                    LdapResultCode::ConstraintViolation,
-                    "Expected a single value for attribute userPassword",
-                ),
+                pa("userPassword", &["one", "two"]),
+                two_err,
                 vec![],
             ),
         ];
-        let pairs = |attributes: Vec<LdapPartialAttribute>| -> Vec<(String, Vec<Vec<u8>>)> {
-            attributes.into_iter().map(|a| (a.atype, a.vals)).collect()
+        let pairs = |a: Vec<LdapPartialAttribute>| -> Vec<_> {
+            a.into_iter().map(|x| (x.atype, x.vals)).collect()
         };
-        for (label, group, password, expected, left) in rows {
-            let mock = MockTestBackendHandler::new();
-            let ldap_handler = match group {
-                Some(group) => setup_bound_handler_with_group(mock, group).await,
-                None => LdapHandler::new_for_tests(mock, "dc=example,dc=com"),
+        for (group, pw, expected, left) in rows {
+            let m = MockTestBackendHandler::new();
+            let h = match group {
+                Some(g) => setup_bound_handler_with_group(m, g).await,
+                None => LdapHandler::new_for_tests(m, "dc=example,dc=com"),
             };
             let mut op = LdapOp::AddRequest(LdapAddRequest {
-                dn: "uid=bob,ou=people,dc=example,dc=com".to_owned(),
-                attributes: vec![attribute("cn", vec![b"Bob".to_vec()]), password],
+                dn: "uid=bob,ou=people,dc=example,dc=com".into(),
+                attributes: vec![pa("cn", &["Bob"]), pw],
             });
-            let response = ldap_handler.answer_and_wipe(&mut op).await;
-            let LdapOp::AddRequest(request) = op else {
+            let resp = h.answer_and_wipe(&mut op).await;
+            let LdapOp::AddRequest(req) = op else {
                 unreachable!()
             };
-            assert_eq!(
-                (response, pairs(request.attributes)),
-                (expected, pairs(left)),
-                "{label}"
-            );
+            assert_eq!((resp, pairs(req.attributes)), (expected, pairs(left)));
         }
     }
 
     #[tokio::test]
     async fn test_create_user_persists_schema_known_extra_attributes() {
         let mut mock = MockTestBackendHandler::new();
-
         mock.expect_get_schema().times(1).returning(|| {
-            let mut schema = PublicSchema::get();
-            schema
-                .0
-                .user_attributes
+            let mut s = PublicSchema::get();
+            s.0.user_attributes
                 .attributes
                 .push(lldap_schema::AttributeSchema {
-                    name: "gatecustom".to_owned(),
-                    aliases: vec![],
-                    attribute_type: AttributeType::String,
-                    is_list: false,
-                    is_visible: true,
-                    is_editable: true,
                     is_hardcoded: false,
-                    is_readonly: false,
+                    ..lldap_schema::AttributeSchema::editable("gatecustom", AttributeType::String)
                 });
-            Ok(schema)
+            Ok(s)
         });
         mock.expect_create_user()
-            .with(mockall::predicate::function(|req: &CreateUserRequest| {
-                let value_of = |n: &str| {
-                    req.attributes
+            .with(mockall::predicate::function(|r: &CreateUserRequest| {
+                let v = |n: &str| {
+                    r.attributes
                         .iter()
                         .find(|a| a.name.as_str() == n)
-                        .map(|a| a.value.clone())
+                        .map(|a| &a.value)
                 };
-                value_of("gatecustom")
-                    == Some(AttributeValue::String(Cardinality::Singleton(
-                        "brought by ldapadd".to_owned(),
+                v("gatecustom")
+                    == Some(&AttributeValue::String(Cardinality::Singleton(
+                        "brought by ldapadd".into(),
                     )))
-                    && value_of("sshpublickey").is_some()
-                    && value_of("uidnumber")
-                        == Some(AttributeValue::Integer(Cardinality::Singleton(4242)))
-                    && value_of("creationdate").is_none()
-                    && value_of("junkattr").is_none()
+                    && v("sshpublickey").is_some()
+                    && v("uidnumber")
+                        == Some(&AttributeValue::Integer(Cardinality::Singleton(4242)))
+                    && v("creationdate").is_none()
+                    && v("junkattr").is_none()
             }))
             .times(1)
             .return_once(|_| Ok(()));
-
-        let ldap_handler = setup_bound_admin_handler(mock).await;
-
-        let mut request = LdapAddRequest {
-            dn: "uid=bob,ou=people,dc=example,dc=com".to_owned(),
+        let h = setup_bound_admin_handler(mock).await;
+        let mut req = LdapAddRequest {
+            dn: "uid=bob,ou=people,dc=example,dc=com".into(),
             attributes: vec![
-                LdapPartialAttribute {
-                    atype: "cn".to_owned(),
-                    vals: vec![b"Bob".to_vec()],
-                },
-                LdapPartialAttribute {
-                    atype: "gatecustom".to_owned(),
-                    vals: vec![b"brought by ldapadd".to_vec()],
-                },
-                LdapPartialAttribute {
-                    atype: "sshPublicKey".to_owned(),
-                    vals: vec![b"ssh-rsa AAAATestKey gate@test".to_vec()],
-                },
-                LdapPartialAttribute {
-                    atype: "uidNumber".to_owned(),
-                    vals: vec![b"4242".to_vec()],
-                },
-                LdapPartialAttribute {
-                    atype: "createTimestamp".to_owned(),
-                    vals: vec![b"20200101000000Z".to_vec()],
-                },
-                LdapPartialAttribute {
-                    atype: "junkattr".to_owned(),
-                    vals: vec![b"dropped with a warning".to_vec()],
-                },
+                pa("cn", &["Bob"]),
+                pa("gatecustom", &["brought by ldapadd"]),
+                pa("sshPublicKey", &["ssh-rsa AAAATestKey gate@test"]),
+                pa("uidNumber", &["4242"]),
+                pa("createTimestamp", &["20200101000000Z"]),
+                pa("junkattr", &["dropped with a warning"]),
             ],
         };
-
-        assert_eq!(
-            ldap_handler.create_user_or_group(&mut request).await,
-            Ok(vec![make_add_response(
-                LdapResultCode::Success,
-                String::new()
-            )])
-        );
+        assert_eq!(h.create_user_or_group(&mut req).await, ok_add());
     }
 
     #[tokio::test]
@@ -784,150 +721,86 @@ mod tests {
         );
     }
 
-    #[derive(Clone, Default)]
-    struct Warnings(std::sync::Arc<std::sync::Mutex<Vec<String>>>);
-
-    struct Message(String);
-
-    impl tracing::field::Visit for Message {
-        fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
-            if field.name() == "message" {
-                self.0 = format!("{value:?}");
-            }
-        }
-    }
-
-    impl tracing::Subscriber for Warnings {
-        fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
-            true
-        }
-        fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
-            tracing::span::Id::from_u64(1)
-        }
-        fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
-        fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
-        fn event(&self, event: &tracing::Event<'_>) {
-            if *event.metadata().level() == tracing::Level::WARN {
-                let mut message = Message(String::new());
-                event.record(&mut message);
-                self.0.lock().unwrap().push(message.0);
-            }
-        }
-        fn enter(&self, _: &tracing::span::Id) {}
-        fn exit(&self, _: &tracing::span::Id) {}
-    }
-
     #[tokio::test]
     async fn test_a_group_add_with_a_password_warns_and_does_not_keep_it() {
-        const WARNING: &str = "LDAP add: ignoring attribute userpassword (not in the schema)";
-        type Row = (&'static str, &'static [&'static str], LdapResult<()>, usize);
-        let rows: [Row; 3] = [
-            ("one value", &["s3cret"], Ok(()), 1),
+        const W: &str = "LDAP add: ignoring attribute userpassword (not in the schema)";
+        let cv = |m: &str| Err(constraint_violation(m.into()));
+        let rows: [(&[&str], LdapResult<()>, usize); 3] = [
+            (&["s3cret"], Ok(()), 1),
             (
-                "two values",
                 &["a", "b"],
-                Err(constraint_violation(
-                    "Expected a single value for attribute userPassword".to_owned(),
-                )),
+                cv("Expected a single value for attribute userPassword"),
                 0,
             ),
-            (
-                "no value",
-                &[],
-                Err(constraint_violation(
-                    "Missing value for attribute userpassword".to_owned(),
-                )),
-                0,
-            ),
+            (&[], cv("Missing value for attribute userpassword"), 0),
         ];
-        for (label, vals, expected, warned) in rows {
-            let warnings = Warnings::default();
-            let _default = tracing::subscriber::set_default(warnings.clone());
-            let mut mock = MockTestBackendHandler::new();
-            mock.expect_create_group()
+        for (vals, expected, warned) in rows {
+            let (lines, _guard) = Lines::capture();
+            let mut m = MockTestBackendHandler::new();
+            let ou = Attribute {
+                name: "ou".into(),
+                value: "groups".to_string().into(),
+            };
+            m.expect_create_group()
                 .with(eq(CreateGroupRequest {
                     display_name: GroupName::new("bob"),
-                    attributes: vec![Attribute {
-                        name: "ou".into(),
-                        value: "groups".to_string().into(),
-                    }],
+                    attributes: vec![ou],
                 }))
                 .times(usize::from(expected.is_ok()))
                 .return_once(|_| Ok(GroupId(5)));
-            let ldap_handler = setup_bound_admin_handler(mock).await;
-            let mut request = LdapAddRequest {
-                dn: "cn=bob,ou=groups,dc=example,dc=com".to_owned(),
-                attributes: vec![LdapPartialAttribute {
-                    atype: "userPassword".to_owned(),
-                    vals: vals.iter().map(|v| v.as_bytes().to_vec()).collect(),
-                }],
+            let h = setup_bound_admin_handler(m).await;
+            let mut req = LdapAddRequest {
+                dn: "cn=bob,ou=groups,dc=example,dc=com".into(),
+                attributes: vec![pa("userPassword", vals)],
             };
-            let expected =
-                expected.map(|()| vec![make_add_response(LdapResultCode::Success, String::new())]);
             assert_eq!(
-                ldap_handler.create_user_or_group(&mut request).await,
-                expected,
-                "{label}"
+                h.create_user_or_group(&mut req).await,
+                expected.map(|()| ok_add().unwrap())
             );
-            assert_eq!(
-                warnings.0.lock().unwrap().clone(),
-                vec![WARNING.to_owned(); warned],
-                "{label}"
-            );
+            let warns: Vec<_> = lines
+                .take()
+                .into_iter()
+                .filter(|l| l.level == tracing::Level::WARN)
+                .map(|l| l.text)
+                .collect();
+            assert_eq!(warns, vec![W.to_owned(); warned]);
         }
     }
 
     #[tokio::test]
     async fn test_create_group_persists_schema_known_attributes() {
-        let mut mock = MockTestBackendHandler::new();
-        mock.expect_get_schema()
+        let mut m = MockTestBackendHandler::new();
+        m.expect_get_schema()
             .times(1)
             .returning(|| Ok(PublicSchema::get()));
-        mock.expect_create_group()
+        let attrs = vec![
+            Attribute {
+                name: "ou".into(),
+                value: "groups".to_string().into(),
+            },
+            Attribute {
+                name: "gidnumber".into(),
+                value: 4242i64.into(),
+            },
+        ];
+        m.expect_create_group()
             .with(eq(CreateGroupRequest {
                 display_name: GroupName::new("builders"),
-                attributes: vec![
-                    Attribute {
-                        name: "ou".into(),
-                        value: "groups".to_string().into(),
-                    },
-                    Attribute {
-                        name: "gidnumber".into(),
-                        value: 4242i64.into(),
-                    },
-                ],
+                attributes: attrs,
             }))
             .times(1)
             .return_once(|_| Ok(GroupId(5)));
-        let ldap_handler = setup_bound_admin_handler(mock).await;
-        let mut request = LdapAddRequest {
-            dn: "cn=builders,ou=groups,dc=example,dc=com".to_owned(),
+        let h = setup_bound_admin_handler(m).await;
+        let mut req = LdapAddRequest {
+            dn: "cn=builders,ou=groups,dc=example,dc=com".into(),
             attributes: vec![
-                LdapPartialAttribute {
-                    atype: "objectClass".to_owned(),
-                    vals: vec![b"posixGroup".to_vec()],
-                },
-                LdapPartialAttribute {
-                    atype: "gidNumber".to_owned(),
-                    vals: vec![b"4242".to_vec()],
-                },
-                LdapPartialAttribute {
-                    atype: "member".to_owned(),
-                    vals: vec![b"uid=bob,ou=people,dc=example,dc=com".to_vec()],
-                },
-                LdapPartialAttribute {
-                    atype: "creationDate".to_owned(),
-                    vals: vec![b"20260101000000Z".to_vec()],
-                },
+                pa("objectClass", &["posixGroup"]),
+                pa("gidNumber", &["4242"]),
+                pa("member", &["uid=bob,ou=people,dc=example,dc=com"]),
+                pa("creationDate", &["20260101000000Z"]),
             ],
         };
-        assert_eq!(
-            ldap_handler.create_user_or_group(&mut request).await,
-            Ok(vec![make_add_response(
-                LdapResultCode::Success,
-                String::new()
-            )])
-        );
+        assert_eq!(h.create_user_or_group(&mut req).await, ok_add());
     }
 
     #[tokio::test]
@@ -977,93 +850,76 @@ mod tests {
         );
     }
 
-    fn add_user_request(extra: Vec<LdapPartialAttribute>) -> LdapAddRequest {
-        let mut attributes = vec![LdapPartialAttribute {
-            atype: "cn".to_owned(),
-            vals: vec![b"Bob".to_vec()],
-        }];
-        attributes.extend(extra);
+    fn add_user_request(dn: &str, synced: bool, pw: Option<&str>) -> LdapAddRequest {
+        let mut attributes = vec![pa("cn", &["Bob"])];
+        if synced {
+            attributes.push(pa("kerberossync", &["1"]));
+        }
+        if let Some(pw) = pw {
+            attributes.push(pa("userPassword", &[pw]));
+        }
         LdapAddRequest {
-            dn: "uid=bob,ou=people,dc=example,dc=com".to_owned(),
+            dn: dn.to_owned(),
             attributes,
         }
     }
 
-    fn add_rows(user: &str) -> Vec<String> {
+    fn add_rows(u: &str) -> Vec<String> {
         vec![
-            format!("create {user}"),
-            format!("password {user}"),
-            format!("synced {user}"),
-            "log user_create".to_owned(),
-            "log password_change".to_owned(),
+            format!("create {u}"),
+            format!("password {u}"),
+            format!("synced {u}"),
+            "log user_create".into(),
+            "log password_change".into(),
         ]
     }
 
-    fn synced_with_password() -> Vec<LdapPartialAttribute> {
-        vec![
-            LdapPartialAttribute {
-                atype: "kerberossync".to_owned(),
-                vals: vec![b"1".to_vec()],
-            },
-            LdapPartialAttribute {
-                atype: "userPassword".to_owned(),
-                vals: vec![b"s3cret-pw".to_vec()],
-            },
-        ]
+    fn missing_user_mock(policy: bool) -> MockTestBackendHandler {
+        let mut m = MockTestBackendHandler::new();
+        if policy {
+            m.expect_bounded_policy_levels().returning(|_| Ok(vec![]));
+        }
+        m.expect_get_user_details()
+            .returning(|u| Err(DomainError::EntityNotFound(u.to_string())));
+        m
+    }
+
+    fn err(code: LdapResultCode, msg: impl Into<String>) -> LdapResult<Vec<LdapOp>> {
+        Err(LdapError {
+            code,
+            message: msg.into(),
+        })
     }
 
     #[tokio::test]
     #[serial]
-    async fn test_create_user_kerberos_matrix() {
+    async fn test_create_user_kerberos_and_plain_outcomes() {
+        use LdapResultCode as C;
+        use lldap_domain_handlers::kerberos::{CREATE_WITHOUT_SYNC, closed_to_writes};
+        use lldap_domain_handlers::password::{PASSWORD_HAS_NUL, realm_not_ready};
+        use lldap_test_utils::recording_kerberos::{DEGRADED_CAUSE, DEGRADED_CLASS, DegradedGuard};
+        const DN: &str = "uid=bob,ou=people,dc=example,dc=com";
         let guard = RecordingGuard::install();
-        let cases = [
-            ("kerberossync with a password", true, true),
-            ("a password without kerberossync", false, true),
-            ("kerberossync without a password", true, false),
-        ];
-        for (label, synced, with_password) in cases {
-            let one_transaction = synced && with_password;
-            let mut mock = MockTestBackendHandler::new();
-            mock.expect_bounded_policy_levels()
-                .times(usize::from(with_password))
+        for (synced, with_pw) in [(true, true), (false, true), (true, false)] {
+            let one_tx = synced && with_pw;
+            let mut m = missing_user_mock(false);
+            m.expect_bounded_policy_levels()
+                .times(usize::from(with_pw))
                 .returning(|_| Ok(vec![]));
-            mock.expect_get_user_details()
-                .returning(|u| Err(DomainError::EntityNotFound(u.to_string())));
-            mock.expect_create_user()
-                .times(usize::from(!one_transaction))
+            m.expect_create_user()
+                .times(usize::from(!one_tx))
                 .return_once(|_| Ok(()));
-            if one_transaction {
-                expect_registration_start(&mut mock, "bob");
-                mock.expect_registration_finish().times(0);
-            } else if with_password {
-                expect_password_registration(&mut mock, "bob");
+            if one_tx {
+                expect_registration_start(&mut m, "bob");
+                m.expect_registration_finish().times(0);
+            } else if with_pw {
+                expect_password_registration(&mut m, "bob");
             }
-            mock.expect_ensure_kerberos_principal_consistency().times(0);
-            let mut extra = vec![];
-            if synced {
-                extra.push(LdapPartialAttribute {
-                    atype: "kerberossync".to_owned(),
-                    vals: vec![b"1".to_vec()],
-                });
-            }
-            if with_password {
-                extra.push(LdapPartialAttribute {
-                    atype: "userPassword".to_owned(),
-                    vals: vec![b"s3cret-pw".to_vec()],
-                });
-            }
-            let ldap_handler = setup_bound_admin_handler(mock).await;
-            assert_eq!(
-                ldap_handler
-                    .create_user_or_group(&mut add_user_request(extra))
-                    .await,
-                Ok(vec![make_add_response(
-                    LdapResultCode::Success,
-                    String::new()
-                )]),
-                "{label}"
-            );
-            let expected = if one_transaction {
+            m.expect_ensure_kerberos_principal_consistency().times(0);
+            let h = setup_bound_admin_handler(m).await;
+            let mut req = add_user_request(DN, synced, with_pw.then_some("s3cret-pw"));
+            assert_eq!(h.create_user_or_group(&mut req).await, ok_add());
+            let ops = if one_tx {
                 vec![KerberosOp::CommitPassword {
                     username: "bob".into(),
                     password: "s3cret-pw".into(),
@@ -1072,484 +928,261 @@ mod tests {
             } else {
                 vec![]
             };
-            assert_eq!(guard.recorder().take_ops(), expected, "{label}");
+            assert_eq!(guard.recorder().take_ops(), ops);
+        }
+        let short = "the password must be at least 8 characters";
+        for synced in [false, true] {
+            for (pw, msg) in [
+                ("pässwör", short),
+                ("a\0aaaaaaa", PASSWORD_HAS_NUL),
+                ("", short),
+            ] {
+                let mut m = missing_user_mock(true);
+                m.expect_create_user().times(0);
+                m.expect_registration_start().times(0);
+                m.expect_registration_finish().times(0);
+                let h = setup_bound_admin_handler(m).await;
+                let got = h
+                    .create_user_or_group(&mut add_user_request(DN, synced, Some(pw)))
+                    .await;
+                assert_eq!(
+                    (got, guard.recorder().take_ops()),
+                    (err(C::UnwillingToPerform, msg), vec![])
+                );
+            }
+        }
+        let mut m = MockTestBackendHandler::new();
+        m.expect_bounded_policy_levels().returning(|_| Ok(vec![]));
+        m.expect_get_user_details().returning(|u| {
+            Ok(User {
+                user_id: u.clone(),
+                ..Default::default()
+            })
+        });
+        m.expect_create_user().times(0);
+        m.expect_registration_start().times(0);
+        let h = setup_bound_admin_handler(m).await;
+        let got = h
+            .create_user_or_group(&mut add_user_request(DN, true, Some("s3cret-pw")))
+            .await;
+        assert!(
+            matches!(&got, Err(e) if e.code == C::OperationsError)
+                && guard.recorder().take_ops().is_empty()
+        );
+        drop(guard);
+
+        let mut m = MockTestBackendHandler::new();
+        m.expect_bounded_policy_levels().returning(|_| Ok(vec![]));
+        m.expect_registration_start()
+            .times(1)
+            .return_once(|_| Err(DomainError::Busy("full".into())));
+        m.expect_create_user().times(0);
+        let h = setup_bound_admin_handler(m).await;
+        let busy = h
+            .create_user_or_group(&mut add_user_request(DN, false, Some("s3cret-pw")))
+            .await;
+        assert_eq!(busy.map_err(|e| e.code), Err(C::Busy));
+
+        let mut m = missing_user_mock(true);
+        m.expect_create_user().times(0);
+        m.expect_registration_start().times(0);
+        let h = setup_bound_admin_handler(m).await;
+        let dis = h
+            .create_user_or_group(&mut add_user_request(DN, true, Some("s3cret-pw")))
+            .await;
+        assert_eq!(dis, err(C::UnwillingToPerform, CREATE_WITHOUT_SYNC));
+
+        let log = LogGuard::install_on_this_thread();
+        let mut m = missing_user_mock(true);
+        m.expect_create_user().times(0);
+        m.expect_registration_start().times(0);
+        let h = setup_bound_admin_handler(m).await;
+        let _deg = DegradedGuard::install();
+        let refused = realm_not_ready(DEGRADED_CAUSE).to_string();
+        let got = h
+            .create_user_or_group(&mut add_user_request(DN, false, Some("Bob-Pass-1")))
+            .await;
+        assert_eq!(
+            (got, fail_events(&log)),
+            (
+                err(C::Unavailable, refused.clone()),
+                vec![(LogKind::UserCreate, Some("bob".into()), Some(refused))]
+            )
+        );
+        drop(_deg);
+
+        let mut m = missing_user_mock(true);
+        m.expect_create_user().times(1).return_once(|_| Ok(()));
+        expect_password_registration(&mut m, "bob");
+        m.expect_ensure_kerberos_principal_consistency().times(0);
+        let h = setup_bound_admin_handler(m).await;
+        let _dir = DegradedGuard::install_directory_only();
+        assert_eq!(
+            h.create_user_or_group(&mut add_user_request(DN, false, Some("Bob-Pass-1")))
+                .await,
+            ok_add()
+        );
+        drop(_dir);
+
+        for dir_only in [false, true] {
+            let de = DomainError::KdcUnavailable(if dir_only {
+                closed_to_writes(DEGRADED_CLASS)
+            } else {
+                format!("{DEGRADED_CAUSE}; try again")
+            });
+            let want = if dir_only {
+                err(C::Unavailable, de.to_string())
+            } else {
+                err(
+                    C::OperationsError,
+                    format!("Could not create user: {de:#?}"),
+                )
+            };
+            let mut m = MockTestBackendHandler::new();
+            m.expect_create_user()
+                .times(1)
+                .return_once(move |_| Err(de));
+            let h = setup_bound_admin_handler(m).await;
+            let _kdc = if dir_only {
+                DegradedGuard::install_directory_only()
+            } else {
+                DegradedGuard::install()
+            };
+            assert_eq!(
+                h.create_user_or_group(&mut add_user_request(DN, true, None))
+                    .await,
+                want
+            );
         }
     }
 
     #[tokio::test]
     #[serial]
     async fn test_create_user_with_a_password_is_one_transaction_or_nothing() {
+        const DN: &str = "uid=bob,ou=people,dc=example,dc=com";
         for (kdc, code, message) in kdc_rows() {
             let (guard, _offline, reached) = install(kdc.clone());
-            let mut mock = MockTestBackendHandler::new();
-            mock.expect_bounded_policy_levels()
-                .returning(|_| Ok(vec![]));
-            mock.expect_get_user_details()
-                .returning(|u| Err(DomainError::EntityNotFound(u.to_string())));
-            mock.expect_create_user().times(0);
-            mock.expect_delete_user().times(0);
+            let mut m = missing_user_mock(true);
+            m.expect_create_user().times(0);
+            m.expect_delete_user().times(0);
             if reached {
-                expect_registration_start(&mut mock, "bob");
+                expect_registration_start(&mut m, "bob");
             } else {
-                mock.expect_registration_start().times(0);
+                m.expect_registration_start().times(0);
             }
-            mock.expect_registration_finish().times(0);
-            let ldap_handler = setup_bound_admin_handler(mock).await;
-            let expected = match code {
+            m.expect_registration_finish().times(0);
+            let h = setup_bound_admin_handler(m).await;
+            let want = match code {
                 LdapResultCode::Success => Ok(vec![make_add_response(code, message)]),
-                code => Err(LdapError { code, message }),
+                code => err(code, message),
             };
             assert_eq!(
-                ldap_handler
-                    .create_user_or_group(&mut add_user_request(synced_with_password()))
+                h.create_user_or_group(&mut add_user_request(DN, true, Some("s3cret-pw")))
                     .await,
-                expected,
+                want,
                 "{kdc:?}"
             );
-            let ops = guard.map(|g| g.recorder().take_ops()).unwrap_or_default();
-            let rows: Vec<_> = ops
+            let rows: Vec<_> = guard
+                .map(|g| g.recorder().take_ops())
+                .unwrap_or_default()
                 .into_iter()
                 .map(|op| match op {
                     KerberosOp::CommitPassword { rows, .. } => rows,
                     other => panic!("{other:?}"),
                 })
                 .collect();
-            let expected = match reached {
-                true => vec![add_rows("bob")],
-                false => vec![],
-            };
-            assert_eq!(rows, expected, "{kdc:?}");
-        }
-    }
-
-    #[tokio::test]
-    #[serial]
-    async fn test_an_add_with_a_short_password_makes_nothing() {
-        use lldap_domain_handlers::password::PASSWORD_HAS_NUL;
-        let refusals = [
-            ("pässwör", "the password must be at least 8 characters"),
-            ("a\0aaaaaaa", PASSWORD_HAS_NUL),
-            ("", "the password must be at least 8 characters"),
-        ];
-        for (synced, (password, refusal)) in [false, true]
-            .into_iter()
-            .flat_map(|synced| refusals.map(|row| (synced, row)))
-        {
-            let guard = RecordingGuard::install();
-            let mut mock = MockTestBackendHandler::new();
-            mock.expect_bounded_policy_levels()
-                .returning(|_| Ok(vec![]));
-            mock.expect_get_user_details()
-                .returning(|u| Err(DomainError::EntityNotFound(u.to_string())));
-            mock.expect_create_user().times(0);
-            mock.expect_registration_start().times(0);
-            mock.expect_registration_finish().times(0);
-            let mut extra = vec![LdapPartialAttribute {
-                atype: "userPassword".to_owned(),
-                vals: vec![password.as_bytes().to_vec()],
-            }];
-            if synced {
-                extra.push(LdapPartialAttribute {
-                    atype: "kerberossync".to_owned(),
-                    vals: vec![b"1".to_vec()],
-                });
-            }
-            let ldap_handler = setup_bound_admin_handler(mock).await;
             assert_eq!(
-                (
-                    ldap_handler
-                        .create_user_or_group(&mut add_user_request(extra))
-                        .await,
-                    guard.recorder().take_ops()
-                ),
-                (
-                    Err(LdapError {
-                        code: LdapResultCode::UnwillingToPerform,
-                        message: refusal.to_owned(),
-                    }),
+                rows,
+                if reached {
+                    vec![add_rows("bob")]
+                } else {
                     vec![]
-                ),
-                "synced {synced}, {password:?}"
+                },
+                "{kdc:?}"
             );
         }
     }
 
     #[tokio::test]
     #[serial]
-    async fn test_a_plain_add_with_a_password_while_not_ready_makes_nothing() {
-        use lldap_domain_handlers::password::realm_not_ready;
-        use lldap_test_utils::recording_kerberos::{DEGRADED_CAUSE, DegradedGuard};
-        use lldap_test_utils::recording_log::LogGuard;
-        let mut mock = MockTestBackendHandler::new();
-        mock.expect_bounded_policy_levels()
-            .returning(|_| Ok(vec![]));
-        mock.expect_get_user_details()
-            .returning(|u| Err(DomainError::EntityNotFound(u.to_string())));
-        mock.expect_create_user().times(0);
-        mock.expect_registration_start().times(0);
-        mock.expect_registration_finish().times(0);
-        let ldap_handler = setup_bound_admin_handler(mock).await;
-        let _degraded = DegradedGuard::install();
-        let log = LogGuard::install_on_this_thread();
-        let password = vec![LdapPartialAttribute {
-            atype: "userPassword".to_owned(),
-            vals: vec![b"Bob-Pass-1".to_vec()],
-        }];
-        let got = ldap_handler
-            .create_user_or_group(&mut add_user_request(password))
-            .await;
-        let rows: Vec<_> = log
-            .recorder()
-            .take_events()
-            .into_iter()
-            .filter(|e| e.target.as_deref() == Some("bob"))
-            .map(|e| (e.kind, e.success, e.detail))
-            .collect();
-        let refused = realm_not_ready(DEGRADED_CAUSE).to_string();
-        assert_eq!(
-            (got, rows),
-            (
-                Err(LdapError {
-                    code: LdapResultCode::Unavailable,
-                    message: refused.clone(),
-                }),
-                vec![(LogKind::UserCreate, false, Some(refused))]
-            )
-        );
-    }
-
-    #[tokio::test]
-    #[serial]
-    async fn test_a_plain_add_at_a_full_stretch_gate_is_51_and_makes_nothing() {
-        let mut mock = MockTestBackendHandler::new();
-        mock.expect_bounded_policy_levels()
-            .returning(|_| Ok(vec![]));
-        let busy = Err(DomainError::Busy("full".to_owned()));
-        mock.expect_registration_start()
-            .times(1)
-            .return_once(|_| busy);
-        mock.expect_create_user().times(0);
-        let ldap_handler = setup_bound_admin_handler(mock).await;
-        let mut plain = add_user_request(synced_with_password().split_off(1));
-        let got = ldap_handler.create_user_or_group(&mut plain).await;
-        assert_eq!(got.map_err(|e| e.code), Err(LdapResultCode::Busy));
-    }
-
-    #[tokio::test]
-    #[serial]
-    async fn test_a_plain_add_with_a_password_goes_on_in_directory_only() {
-        use lldap_test_utils::recording_kerberos::DegradedGuard;
-        let mut mock = MockTestBackendHandler::new();
-        mock.expect_bounded_policy_levels()
-            .returning(|_| Ok(vec![]));
-        mock.expect_get_user_details()
-            .returning(|u| Err(DomainError::EntityNotFound(u.to_string())));
-        mock.expect_create_user().times(1).return_once(|_| Ok(()));
-        expect_password_registration(&mut mock, "bob");
-        mock.expect_ensure_kerberos_principal_consistency().times(0);
-        let ldap_handler = setup_bound_admin_handler(mock).await;
-        let _closed = DegradedGuard::install_directory_only();
-        let password = vec![LdapPartialAttribute {
-            atype: "userPassword".to_owned(),
-            vals: vec![b"Bob-Pass-1".to_vec()],
-        }];
-        assert_eq!(
-            ldap_handler
-                .create_user_or_group(&mut add_user_request(password))
-                .await,
-            Ok(vec![make_add_response(
-                LdapResultCode::Success,
-                String::new()
-            )])
-        );
-    }
-
-    #[tokio::test]
-    #[serial]
-    async fn test_a_synced_add_refused_for_the_realm_is_52_only_in_directory_only() {
-        use lldap_domain_handlers::kerberos::closed_to_writes;
-        use lldap_test_utils::recording_kerberos::{DEGRADED_CAUSE, DEGRADED_CLASS, DegradedGuard};
-        let refused = |directory_only| {
-            DomainError::KdcUnavailable(match directory_only {
-                true => closed_to_writes(DEGRADED_CLASS),
-                false => format!("{DEGRADED_CAUSE}; try again"),
-            })
-        };
-        let rows = [
-            (
-                false,
-                LdapResultCode::OperationsError,
-                format!("Could not create user: {:#?}", refused(false)),
-            ),
-            (true, LdapResultCode::Unavailable, refused(true).to_string()),
-        ];
-        for (directory_only, code, message) in rows {
-            let mut mock = MockTestBackendHandler::new();
-            mock.expect_create_user()
-                .times(1)
-                .return_once(move |_| Err(refused(directory_only)));
-            let ldap_handler = setup_bound_admin_handler(mock).await;
-            let _kdc = match directory_only {
-                true => DegradedGuard::install_directory_only(),
-                false => DegradedGuard::install(),
-            };
-            let synced = vec![LdapPartialAttribute {
-                atype: "kerberossync".to_owned(),
-                vals: vec![b"1".to_vec()],
-            }];
-            assert_eq!(
-                ldap_handler
-                    .create_user_or_group(&mut add_user_request(synced))
-                    .await,
-                Err(LdapError { code, message }),
-                "directory-only {directory_only}"
-            );
-        }
-    }
-
-    #[tokio::test]
-    #[serial]
-    async fn test_a_synced_add_with_kerberos_disabled_makes_nothing() {
-        use lldap_domain_handlers::kerberos::CREATE_WITHOUT_SYNC;
-        let mut mock = MockTestBackendHandler::new();
-        mock.expect_bounded_policy_levels()
-            .returning(|_| Ok(vec![]));
-        mock.expect_get_user_details()
-            .returning(|u| Err(DomainError::EntityNotFound(u.to_string())));
-        mock.expect_create_user().times(0);
-        mock.expect_registration_start().times(0);
-        mock.expect_registration_finish().times(0);
-        let ldap_handler = setup_bound_admin_handler(mock).await;
-        assert_eq!(
-            ldap_handler
-                .create_user_or_group(&mut add_user_request(synced_with_password()))
-                .await,
-            Err(LdapError {
-                code: LdapResultCode::UnwillingToPerform,
-                message: CREATE_WITHOUT_SYNC.to_owned(),
-            })
-        );
-    }
-
-    #[tokio::test]
-    #[serial]
-    async fn test_create_synced_user_that_exists_is_refused_as_before() {
-        let guard = RecordingGuard::install();
-        let mut mock = MockTestBackendHandler::new();
-        mock.expect_bounded_policy_levels()
-            .returning(|_| Ok(vec![]));
-        mock.expect_get_user_details().returning(|u| {
-            Ok(User {
-                user_id: u.clone(),
-                ..Default::default()
-            })
-        });
-        mock.expect_create_user().times(0);
-        mock.expect_registration_start().times(0);
-        mock.expect_registration_finish().times(0);
-        let ldap_handler = setup_bound_admin_handler(mock).await;
-        let got = ldap_handler
-            .create_user_or_group(&mut add_user_request(synced_with_password()))
-            .await;
-        assert!(
-            matches!(&got, Err(e) if e.code == LdapResultCode::OperationsError),
-            "{got:?}"
-        );
-        assert_eq!(guard.recorder().take_ops(), vec![]);
-    }
-
-    fn sales_add(synced: bool, password: &str) -> LdapAddRequest {
-        let mut attributes = vec![LdapPartialAttribute {
-            atype: "userPassword".to_owned(),
-            vals: vec![password.as_bytes().to_vec()],
-        }];
-        if synced {
-            attributes.push(LdapPartialAttribute {
-                atype: "kerberossync".to_owned(),
-                vals: vec![b"1".to_vec()],
-            });
-        }
-        LdapAddRequest {
-            dn: "uid=bob,ou=Sales,ou=people,dc=example,dc=com".to_owned(),
-            attributes,
-        }
-    }
-
-    #[tokio::test]
-    #[serial]
-    async fn test_an_add_is_held_to_the_minimum_of_the_ou_its_dn_names() {
+    async fn test_add_enforces_ou_password_policy() {
         use lldap_domain_handlers::policies::{AttachedPolicy, PolicyId, PolicyLevel};
-        use lldap_test_utils::recording_log::LogGuard;
-        let (eleven, twelve) = ("Eleven-11ch", "Twelve-12chr");
-        let short = "the password must be at least 12 characters";
-        let unreadable = "the password policy could not be read; try again";
-        type Row = (bool, bool, &'static str, Option<&'static str>);
-        let rows: [Row; 6] = [
-            (false, true, eleven, Some(short)),
-            (true, true, eleven, Some(short)),
-            (false, true, twelve, None),
-            (true, true, twelve, None),
-            (false, false, twelve, Some(unreadable)),
-            (true, false, twelve, Some(unreadable)),
+        const S: &str = "uid=bob,ou=Sales,ou=people,dc=example,dc=com";
+        const R: &str = "uid=bob,dc=example,dc=com";
+        const K: &str = "people\\sales";
+        let (p11, p12) = ("Eleven-11ch", "Twelve-12chr");
+        let short = Some("the password must be at least 12 characters");
+        let unread = Some("the password policy could not be read; try again");
+        let rows = [
+            (S, K, false, true, true, p11, short),
+            (S, K, true, true, true, p11, short),
+            (S, K, false, true, true, p12, None),
+            (S, K, true, true, true, p12, None),
+            (S, K, false, false, true, p12, unread),
+            (S, K, true, false, true, p12, unread),
+            (R, "", false, true, false, p11, None),
+            (R, "", false, true, true, p11, short),
         ];
-        assert_eq!((eleven.chars().count(), twelve.chars().count()), (11, 12));
-        for (synced, readable, password, refusal) in rows {
+        for (dn, ou_key, synced, readable, has_pol, pw, refusal) in rows {
             let guard = RecordingGuard::install();
             let log = LogGuard::install_on_this_thread();
-            let levels = match readable {
-                true => Ok(vec![PolicyLevel {
-                    ou_key: "people\\sales".to_owned(),
+            let policy = has_pol.then(|| AttachedPolicy {
+                id: PolicyId(1),
+                name: ou_key.into(),
+                items: [("password-min-length".into(), "12".into())].into(),
+            });
+            let levels = if readable {
+                Ok(vec![PolicyLevel {
+                    ou_key: ou_key.into(),
                     blocked: false,
-                    policy: Some(AttachedPolicy {
-                        id: PolicyId(1),
-                        name: "sales".to_owned(),
-                        items: [("password-min-length".to_owned(), "12".to_owned())].into(),
-                    }),
-                }]),
-                false => Err(DomainError::InternalError("down".to_owned())),
+                    policy,
+                }])
+            } else {
+                Err(DomainError::InternalError("down".into()))
             };
             let made = refusal.is_none();
-            let mut mock = MockTestBackendHandler::new();
-            mock.expect_bounded_policy_levels()
-                .withf(|ou| ou == "people\\sales")
+            let mut m = missing_user_mock(false);
+            m.expect_bounded_policy_levels()
+                .withf(move |o| o == ou_key)
                 .times(1)
                 .return_once(move |_| levels);
-            mock.expect_get_user_details()
-                .returning(|u| Err(DomainError::EntityNotFound(u.to_string())));
-            mock.expect_create_user()
+            m.expect_create_user()
                 .times(usize::from(made && !synced))
                 .return_once(|_| Ok(()));
             match (made, synced) {
-                (true, false) => expect_password_registration(&mut mock, "bob"),
+                (true, false) => expect_password_registration(&mut m, "bob"),
                 (true, true) => {
-                    expect_registration_start(&mut mock, "bob");
-                    mock.expect_registration_finish().times(0);
+                    expect_registration_start(&mut m, "bob");
+                    m.expect_registration_finish().times(0);
                 }
                 (false, _) => {
-                    mock.expect_registration_start().times(0);
-                    mock.expect_registration_finish().times(0);
+                    m.expect_registration_start().times(0);
+                    m.expect_registration_finish().times(0);
                 }
             }
-            let ldap_handler = setup_bound_admin_handler(mock).await;
-            let got = ldap_handler
-                .create_user_or_group(&mut sales_add(synced, password))
+            let h = setup_bound_admin_handler(m).await;
+            let got = h
+                .create_user_or_group(&mut add_user_request(dn, synced, Some(pw)))
                 .await;
-            let failed: Vec<_> = log
-                .recorder()
-                .take_events()
-                .into_iter()
-                .filter(|e| !e.success)
-                .map(|e| (e.kind, e.target, e.detail))
-                .collect();
-            let ops = match (made, synced) {
-                (true, true) => vec![KerberosOp::CommitPassword {
+            let ops = if made && synced {
+                vec![KerberosOp::CommitPassword {
                     username: "bob".into(),
-                    password: password.into(),
+                    password: pw.into(),
                     rows: add_rows("bob"),
-                }],
-                _ => vec![],
+                }]
+            } else {
+                vec![]
             };
-            let (answer, rows) = match refusal {
-                None => (
-                    Ok(vec![make_add_response(
-                        LdapResultCode::Success,
-                        String::new(),
-                    )]),
-                    vec![],
-                ),
-                Some(refusal) => (
-                    Err(LdapError {
-                        code: LdapResultCode::UnwillingToPerform,
-                        message: refusal.to_owned(),
-                    }),
-                    vec![(
-                        LogKind::UserCreate,
-                        Some("bob".to_owned()),
-                        Some(refusal.to_owned()),
-                    )],
+            let (ans, evs) = match refusal {
+                None => (ok_add(), vec![]),
+                Some(r) => (
+                    err(LdapResultCode::UnwillingToPerform, r),
+                    vec![(LogKind::UserCreate, Some("bob".into()), Some(r.into()))],
                 ),
             };
             assert_eq!(
-                (got, guard.recorder().take_ops(), failed),
-                (answer, ops, rows),
-                "synced {synced}, readable {readable}, {password}"
-            );
-        }
-    }
-
-    #[tokio::test]
-    #[serial]
-    async fn test_an_add_whose_dn_names_no_ou_is_held_to_the_roots_minimum() {
-        use lldap_domain_handlers::policies::{AttachedPolicy, PolicyId, PolicyLevel};
-        use lldap_test_utils::recording_log::LogGuard;
-        let eleven = "Eleven-11ch";
-        let short = "the password must be at least 12 characters";
-        for (root_policy, refusal) in [(false, None), (true, Some(short))] {
-            let _guard = RecordingGuard::install();
-            let log = LogGuard::install_on_this_thread();
-            let policy = root_policy.then(|| AttachedPolicy {
-                id: PolicyId(1),
-                name: "root".to_owned(),
-                items: [("password-min-length".to_owned(), "12".to_owned())].into(),
-            });
-            let levels = vec![PolicyLevel {
-                ou_key: String::new(),
-                blocked: false,
-                policy,
-            }];
-            let made = refusal.is_none();
-            let mut mock = MockTestBackendHandler::new();
-            mock.expect_bounded_policy_levels()
-                .withf(|ou| ou.is_empty())
-                .times(1)
-                .return_once(move |_| Ok(levels));
-            mock.expect_get_user_details()
-                .returning(|u| Err(DomainError::EntityNotFound(u.to_string())));
-            mock.expect_create_user()
-                .times(usize::from(made))
-                .return_once(|_| Ok(()));
-            match made {
-                true => expect_password_registration(&mut mock, "bob"),
-                false => {
-                    mock.expect_registration_start().times(0);
-                    mock.expect_registration_finish().times(0);
-                }
-            }
-            let ldap_handler = setup_bound_admin_handler(mock).await;
-            let mut request = sales_add(false, eleven);
-            request.dn = "uid=bob,dc=example,dc=com".to_owned();
-            let got = ldap_handler.create_user_or_group(&mut request).await;
-            let failed: Vec<_> = log
-                .recorder()
-                .take_events()
-                .into_iter()
-                .filter(|e| !e.success)
-                .map(|e| (e.kind, e.target, e.detail))
-                .collect();
-            let (answer, rows) = match refusal {
-                None => (
-                    Ok(vec![make_add_response(
-                        LdapResultCode::Success,
-                        String::new(),
-                    )]),
-                    vec![],
-                ),
-                Some(refusal) => (
-                    Err(LdapError {
-                        code: LdapResultCode::UnwillingToPerform,
-                        message: refusal.to_owned(),
-                    }),
-                    vec![(
-                        LogKind::UserCreate,
-                        Some("bob".to_owned()),
-                        Some(refusal.to_owned()),
-                    )],
-                ),
-            };
-            assert_eq!(
-                (got, failed),
-                (answer, rows),
-                "no OU in the DN reads the root's key; a root policy of 12: {root_policy}"
+                (got, guard.recorder().take_ops(), fail_events(&log)),
+                (ans, ops, evs)
             );
         }
     }

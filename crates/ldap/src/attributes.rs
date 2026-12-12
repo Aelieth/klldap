@@ -514,54 +514,52 @@ fn build_entry(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use lldap_domain::types::UserId;
+    use lldap_domain::types::{GroupId, GroupMember, UserId, Uuid};
     use pretty_assertions::assert_eq;
     use std::collections::{BTreeMap, HashSet};
 
+    fn epoch() -> chrono::NaiveDateTime {
+        chrono::Utc.timestamp_opt(0, 0).unwrap().naive_utc()
+    }
+
     fn sample_user() -> User {
-        let epoch = chrono::Utc.timestamp_opt(0, 0).unwrap().naive_utc();
+        let e = epoch();
         User {
             user_id: UserId::new("bob"),
             email: "bob@example.com".into(),
-            display_name: Some("Bob".to_string()),
-            creation_date: epoch,
-            modified_date: epoch,
-            password_modified_date: epoch,
-            uuid: lldap_domain::types::Uuid::from_name_and_date("bob", &epoch),
-            attributes: vec![],
-            krb_principal_name: None,
-            mfa_type: None,
-            code_at_kinit: false,
-            mfa_changed_at: None,
+            display_name: Some("Bob".into()),
+            creation_date: e,
+            modified_date: e,
+            password_modified_date: e,
+            uuid: Uuid::from_name_and_date("bob", &e),
+            ..Default::default()
         }
     }
 
     fn sample_group() -> Group {
-        let epoch = chrono::Utc.timestamp_opt(0, 0).unwrap().naive_utc();
+        let e = epoch();
         Group {
-            id: lldap_domain::types::GroupId(1),
+            id: GroupId(1),
             display_name: "admins".into(),
-            creation_date: epoch,
-            uuid: lldap_domain::types::Uuid::from_name_and_date("admins", &epoch),
+            creation_date: e,
+            uuid: Uuid::from_name_and_date("admins", &e),
             users: vec![],
             attributes: vec![],
-            modified_date: epoch,
+            modified_date: e,
         }
     }
 
-    fn emitted(entry: &LdapSearchResultEntry) -> HashSet<String> {
-        entry
-            .attributes
+    fn emitted(e: &LdapSearchResultEntry) -> HashSet<String> {
+        e.attributes
             .iter()
             .map(|a| a.atype.to_ascii_lowercase())
             .collect()
     }
 
     fn expanded(attrs: &[&str]) -> ExpandedAttributes {
-        crate::schema::SchemaManager::default().expand_attribute_wildcards(
-            &attrs.iter().map(|s| (*s).to_string()).collect::<Vec<_>>(),
-            PublicSchema::shared(),
-        )
+        let v: Vec<String> = attrs.iter().map(|s| (*s).to_string()).collect();
+        crate::schema::SchemaManager::default()
+            .expand_attribute_wildcards(&v, PublicSchema::shared())
     }
 
     fn user_entry(attrs: &[&str]) -> LdapSearchResultEntry {
@@ -586,9 +584,8 @@ mod tests {
         )
     }
 
-    fn atype_vals<'a>(entry: &'a LdapSearchResultEntry, atype: &str) -> Option<&'a Vec<Vec<u8>>> {
-        entry
-            .attributes
+    fn atype_vals<'a>(e: &'a LdapSearchResultEntry, atype: &str) -> Option<&'a Vec<Vec<u8>>> {
+        e.attributes
             .iter()
             .find(|a| a.atype == atype)
             .map(|a| &a.vals)
@@ -596,25 +593,25 @@ mod tests {
 
     #[test]
     fn test_schema_statics_are_pinned() {
-        let users: Vec<String> = get_default_user_object_classes()
+        let u: Vec<_> = get_default_user_object_classes()
             .into_iter()
             .map(|c| c.to_string())
             .collect();
-        for class in [
+        for c in [
             "top",
             "person",
             "inetOrgPerson",
             "posixAccount",
             "ldapPublicKey",
         ] {
-            assert!(users.contains(&class.to_string()), "{class}");
+            assert!(u.iter().any(|x| x == c), "{c}");
         }
-        let groups: Vec<String> = get_default_group_object_classes()
+        let g: Vec<_> = get_default_group_object_classes()
             .into_iter()
             .map(|c| c.to_string())
             .collect();
-        for class in ["groupOfUniqueNames", "groupOfNames", "posixGroup"] {
-            assert!(groups.contains(&class.to_string()), "{class}");
+        for c in ["groupOfUniqueNames", "groupOfNames", "posixGroup"] {
+            assert!(g.iter().any(|x| x == c), "{c}");
         }
         assert!(USER_SCHEMA_ATTRIBUTE_NAMES.contains("mail"));
         assert!(USER_SCHEMA_ATTRIBUTE_NAMES.contains("email"));
@@ -631,222 +628,132 @@ mod tests {
             include_custom_attributes: true,
             include_operational_attributes: false,
         };
-        let user = User {
-            user_id: UserId::new("bob"),
-            email: "bob@example.com".into(),
-            attributes: vec![
-                Attribute {
-                    name: AttributeName::from("mycustomattr"),
-                    value: vec!["hello".to_string()].into(),
-                },
-                Attribute {
-                    name: AttributeName::from("mail"),
-                    value: vec!["skip".to_string()].into(),
-                },
-            ],
-            ..Default::default()
+        let mk = |n: &str, v: &str| Attribute {
+            name: AttributeName::from(n),
+            value: vec![v.to_string()].into(),
         };
-        let entry = make_ldap_search_user_result_entry(
-            user,
+        let mut u = sample_user();
+        u.attributes = vec![mk("mycustomattr", "hello"), mk("mail", "skip")];
+        let ue = make_ldap_search_user_result_entry(
+            u,
             "dc=example,dc=com",
             custom_only(),
             None,
             &[],
             PublicSchema::shared(),
         );
-        assert!(entry.attributes.iter().any(|a| a.atype == "mycustomattr"));
-        assert!(!entry.attributes.iter().any(|a| a.atype == "mail"));
+        assert!(atype_vals(&ue, "mycustomattr").is_some() && atype_vals(&ue, "mail").is_none());
 
-        let mut group = sample_group();
-        group.attributes = vec![
-            Attribute {
-                name: AttributeName::from("mycustomattr"),
-                value: vec!["hello".to_string()].into(),
-            },
-            Attribute {
-                name: AttributeName::from("displayname"),
-                value: vec!["skip".to_string()].into(),
-            },
-        ];
-        let entry = make_ldap_search_group_result_entry(
-            group,
+        let mut g = sample_group();
+        g.attributes = vec![mk("mycustomattr", "hello"), mk("displayname", "skip")];
+        let ge = make_ldap_search_group_result_entry(
+            g,
             "dc=example,dc=com",
             custom_only(),
             &None,
             &[],
             PublicSchema::shared(),
         );
-        assert!(entry.attributes.iter().any(|a| a.atype == "mycustomattr"));
-        assert!(!entry.attributes.iter().any(|a| a.atype == "displayname"));
+        assert!(
+            atype_vals(&ge, "mycustomattr").is_some() && atype_vals(&ge, "displayname").is_none()
+        );
     }
 
     #[test]
     fn test_entry_star_plus_and_explicit_virtuals() {
-        const INJECTED: [&str; 5] = [
-            "hassubordinates",
-            "structuralobjectclass",
-            "subschemasubentry",
-            "creatorsname",
-            "modifiersname",
+        const INJ: &str =
+            "hassubordinates structuralobjectclass subschemasubentry creatorsname modifiersname";
+        const UP: &str = "uid createtimestamp modifytimestamp pwdchangedtime entryuuid entrydn hassubordinates structuralobjectclass subschemasubentry creatorsname modifiersname";
+        const UA: &str = "createtimestamp hassubordinates creatorsname entryuuid entrydn";
+        const GP: &str = "cn createtimestamp hassubordinates creatorsname entryuuid";
+        let cases: &[(bool, &[&str], &str, &str)] = &[
+            (false, &["*"], "uid mail objectclass", UA),
+            (false, &["+"], UP, "logindisabled"),
+            (false, &["loginDisabled"], "", INJ),
+            (false, &["sudoHost"], "", INJ),
+            (true, &["*"], "cn", "createtimestamp hassubordinates"),
+            (true, &["+"], GP, ""),
         ];
-        type Case<'a> = (&'a str, bool, &'a [&'a str], Vec<&'a str>, Vec<&'a str>);
-        let cases: Vec<Case> = vec![
-            (
-                "user *",
-                false,
-                &["*"],
-                vec!["uid", "mail", "objectclass"],
-                vec![
-                    "createtimestamp",
-                    "hassubordinates",
-                    "creatorsname",
-                    "entryuuid",
-                    "entrydn",
-                ],
-            ),
-            (
-                "user +",
-                false,
-                &["+"],
-                vec![
-                    "uid",
-                    "createtimestamp",
-                    "modifytimestamp",
-                    "pwdchangedtime",
-                    "entryuuid",
-                    "entrydn",
-                    "hassubordinates",
-                    "structuralobjectclass",
-                    "subschemasubentry",
-                    "creatorsname",
-                    "modifiersname",
-                ],
-                vec!["logindisabled"],
-            ),
-            (
-                "user loginDisabled: deliberate, an explicit virtual injects no operational attributes",
-                false,
-                &["loginDisabled"],
-                vec![],
-                INJECTED.to_vec(),
-            ),
-            (
-                "user sudoHost: deliberate, same rule",
-                false,
-                &["sudoHost"],
-                vec![],
-                INJECTED.to_vec(),
-            ),
-            (
-                "group *",
-                true,
-                &["*"],
-                vec!["cn"],
-                vec!["createtimestamp", "hassubordinates"],
-            ),
-            (
-                "group +",
-                true,
-                &["+"],
-                vec![
-                    "cn",
-                    "createtimestamp",
-                    "hassubordinates",
-                    "creatorsname",
-                    "entryuuid",
-                ],
-                vec![],
-            ),
-        ];
-        for (label, group, attrs, present, absent) in cases {
-            let names = if group {
-                emitted(&group_entry(attrs))
+        for &(is_grp, attrs, present, absent) in cases {
+            let names = emitted(&if is_grp {
+                group_entry(attrs)
             } else {
-                emitted(&user_entry(attrs))
-            };
-            for name in present {
-                assert!(names.contains(name), "{label}: missing {name}");
+                user_entry(attrs)
+            });
+            for n in present.split_whitespace() {
+                assert!(names.contains(n), "{attrs:?} missing {n}");
             }
-            for name in absent {
-                assert!(!names.contains(name), "{label}: unexpected {name}");
+            for n in absent.split_whitespace() {
+                assert!(!names.contains(n), "{attrs:?} unexpected {n}");
             }
         }
+        let ts = vec![b"19700101000000.000000000Z".to_vec()];
         assert_eq!(
             atype_vals(&user_entry(&["+"]), "createTimestamp"),
-            Some(&vec![b"19700101000000.000000000Z".to_vec()]),
-            "generalized time"
+            Some(&ts)
         );
     }
 
     #[test]
     fn test_the_built_in_group_attributes_follow_their_group_in_any_case() {
-        let member_of = |name: &str| GroupRef {
-            group_id: lldap_domain::types::GroupId(7),
-            display_name: name.into(),
-            ou: "staff\\it".into(),
-        };
-        let (disabled, sudo) = (Some(vec![b"TRUE".to_vec()]), Some(vec![b"ALL".to_vec()]));
-        let (on, off) = (Some(vec![b"TRUE".to_vec()]), Some(vec![b"FALSE".to_vec()]));
+        let t = Some(vec![b"TRUE".to_vec()]);
+        let f = Some(vec![b"FALSE".to_vec()]);
+        let all = Some(vec![b"ALL".to_vec()]);
+        let dn = Some(vec![b"cn=admins,ou=it,ou=staff,dc=example,dc=com".to_vec()]);
         let rows = [
-            (ACCOUNT_ENABLED, "LLDAP_Disabled", off),
-            (ACCOUNT_ENABLED, "lldap_disabled_x", on),
-            ("loginDisabled", "lldap_disabled", disabled.clone()),
-            ("loginDisabled", "LLDAP_Disabled", disabled.clone()),
-            ("loginDisabled", "LLDAP_DISABLED", disabled),
-            ("loginDisabled", "lldap_disabled_x", None),
-            ("sudoHost", "lldap_sudohost", sudo.clone()),
-            ("sudoHost", "LLDAP_SudoHost", sudo.clone()),
-            ("sudoHost", "LLDAP_SUDOHOST", sudo),
-            ("sudoHost", "lldap_sudohost_x", None),
-            (
-                "memberOf",
-                "admins",
-                Some(vec![b"cn=admins,ou=it,ou=staff,dc=example,dc=com".to_vec()]),
-            ),
+            (ACCOUNT_ENABLED, "LLDAP_Disabled", &f),
+            (ACCOUNT_ENABLED, "lldap_disabled_x", &t),
+            ("loginDisabled", "lldap_disabled", &t),
+            ("loginDisabled", "LLDAP_Disabled", &t),
+            ("loginDisabled", "LLDAP_DISABLED", &t),
+            ("loginDisabled", "lldap_disabled_x", &None),
+            ("sudoHost", "lldap_sudohost", &all),
+            ("sudoHost", "LLDAP_SudoHost", &all),
+            ("sudoHost", "LLDAP_SUDOHOST", &all),
+            ("sudoHost", "lldap_sudohost_x", &None),
+            ("memberOf", "admins", &dn),
         ];
-        for (attribute, name, expected) in rows {
-            let groups = [member_of(name)];
+        for (attr, name, want) in rows {
+            let grps = [GroupRef {
+                group_id: GroupId(7),
+                display_name: name.into(),
+                ou: "staff\\it".into(),
+            }];
             let got = get_user_attribute(
                 &sample_user(),
-                &AttributeName::from(attribute),
+                &AttributeName::from(attr),
                 "dc=example,dc=com",
-                Some(&groups[..]),
+                Some(&grps[..]),
                 &[],
                 PublicSchema::shared(),
             );
-            assert_eq!(got, expected, "{attribute} for a member of {name}");
+            assert_eq!(&got, want, "{attr} for {name}");
         }
     }
 
     #[test]
     fn test_display_name_hybrid_emission() {
-        // `*` emits both cn and displayName; explicit requests get only what they asked.
+        let bob = Some(vec![b"Bob".to_vec()]);
+        let adm = Some(vec![b"admins".to_vec()]);
         let star = user_entry(&["*"]);
-        assert_eq!(atype_vals(&star, "cn"), Some(&vec![b"Bob".to_vec()]));
         assert_eq!(
-            atype_vals(&star, "displayName"),
-            Some(&vec![b"Bob".to_vec()])
+            (atype_vals(&star, "cn"), atype_vals(&star, "displayName")),
+            (bob.as_ref(), bob.as_ref())
         );
-
         let dn = user_entry(&["displayName"]);
-        assert_eq!(atype_vals(&dn, "displayName"), Some(&vec![b"Bob".to_vec()]));
-        assert!(
-            atype_vals(&dn, "cn").is_none(),
-            "explicit displayName must not emit cn"
-        );
-
-        let cn = user_entry(&["cn"]);
-        assert_eq!(atype_vals(&cn, "cn"), Some(&vec![b"Bob".to_vec()]));
-        assert!(
-            atype_vals(&cn, "displayName").is_none(),
-            "explicit cn must not emit displayName"
-        );
-
-        let gstar = group_entry(&["*"]);
-        assert_eq!(atype_vals(&gstar, "cn"), Some(&vec![b"admins".to_vec()]));
         assert_eq!(
-            atype_vals(&gstar, "displayName"),
-            Some(&vec![b"admins".to_vec()])
+            (atype_vals(&dn, "displayName"), atype_vals(&dn, "cn")),
+            (bob.as_ref(), None)
+        );
+        let cn = user_entry(&["cn"]);
+        assert_eq!(
+            (atype_vals(&cn, "cn"), atype_vals(&cn, "displayName")),
+            (bob.as_ref(), None)
+        );
+        let g = group_entry(&["*"]);
+        assert_eq!(
+            (atype_vals(&g, "cn"), atype_vals(&g, "displayName")),
+            (adm.as_ref(), adm.as_ref())
         );
     }
 
@@ -854,22 +761,22 @@ mod tests {
     fn test_group_membership_wires_and_group_id() {
         let mut group = sample_group();
         group.users = vec![
-            lldap_domain::types::GroupMember {
+            GroupMember {
                 user_id: UserId::new("bob"),
                 ou: "people".into(),
             },
-            lldap_domain::types::GroupMember {
+            GroupMember {
                 user_id: UserId::new("alice"),
                 ou: "people\\lab".into(),
             },
         ];
         let schema = PublicSchema::shared();
-        let values = |attribute: &str, user_filter: Option<&str>| {
+        let vals = |a: &str, u: Option<&str>| {
             get_group_attribute(
                 &group,
                 "dc=example,dc=com",
-                &AttributeName::from(attribute),
-                &user_filter.map(UserId::new),
+                &AttributeName::from(a),
+                &u.map(UserId::new),
                 &[],
                 schema,
             )
@@ -879,18 +786,14 @@ mod tests {
             b"uid=alice,ou=lab,ou=people,dc=example,dc=com".to_vec(),
             b"uid=bob,ou=people,dc=example,dc=com".to_vec(),
         ];
-        assert_eq!(values("member", None), dns);
-        assert_eq!(values("uniqueMember", None), dns);
-        assert_eq!(
-            values("memberUid", None),
-            vec![b"alice".to_vec(), b"bob".to_vec()]
-        );
-        assert_eq!(values("member", Some("bob")), vec![dns[1].clone()]);
-        assert_eq!(values("uniqueMember", Some("bob")), vec![dns[1].clone()]);
-        assert_eq!(values("memberUid", Some("bob")), vec![b"bob".to_vec()]);
+        let uids = vec![b"alice".to_vec(), b"bob".to_vec()];
+        assert_eq!(vals("member", None), dns);
+        assert_eq!(vals("uniqueMember", None), dns);
+        assert_eq!(vals("memberUid", None), uids);
+        assert_eq!(vals("member", Some("bob")), vec![dns[1].clone()]);
+        assert_eq!(vals("uniqueMember", Some("bob")), vec![dns[1].clone()]);
+        assert_eq!(vals("memberUid", Some("bob")), vec![b"bob".to_vec()]);
 
-        // RFC 2307 posixGroup: memberUid is bare login names, sorted and deduped; on `*`,
-        // member and uniqueMember ride along (groupOf(Unique)Names MUST).
         let entry = |attrs: &[&str]| {
             make_ldap_search_group_result_entry(
                 group.clone(),
@@ -901,30 +804,27 @@ mod tests {
                 schema,
             )
         };
-        let expected = vec![b"alice".to_vec(), b"bob".to_vec()];
-        assert_eq!(
-            atype_vals(&entry(&["memberUid"]), "memberUid"),
-            Some(&expected)
-        );
-        assert_eq!(atype_vals(&entry(&["*"]), "memberUid"), Some(&expected));
-        let member_entry = entry(&["member"]);
-        let member_dns = atype_vals(&member_entry, "member").unwrap();
-        assert!(member_dns.iter().all(|v| v.starts_with(b"uid=")));
+        assert_eq!(atype_vals(&entry(&["memberUid"]), "memberUid"), Some(&uids));
         let star = entry(&["*"]);
-        for atype in ["member", "uniqueMember"] {
-            let vals = atype_vals(&star, atype).unwrap_or_else(|| panic!("* missing {atype}"));
+        assert_eq!(atype_vals(&star, "memberUid"), Some(&uids));
+        for a in ["member", "uniqueMember"] {
             assert!(
-                vals.iter().all(|v| v.starts_with(b"uid=")),
-                "{atype} not DNs"
+                atype_vals(&star, a)
+                    .unwrap()
+                    .iter()
+                    .all(|v| v.starts_with(b"uid="))
             );
         }
-
-        // A memberless group must not emit empty member/uniqueMember/memberUid on `*`.
+        assert!(
+            atype_vals(&entry(&["member"]), "member")
+                .unwrap()
+                .iter()
+                .all(|v| v.starts_with(b"uid="))
+        );
         let empty = group_entry(&["*"]);
-        assert!(atype_vals(&empty, "member").is_none());
-        assert!(atype_vals(&empty, "uniqueMember").is_none());
-        assert!(atype_vals(&empty, "memberUid").is_none());
-
+        for a in ["member", "uniqueMember", "memberUid"] {
+            assert!(atype_vals(&empty, a).is_none());
+        }
         assert_eq!(
             atype_vals(&group_entry(&["groupid"]), "groupid"),
             Some(&vec![b"1".to_vec()])
@@ -933,24 +833,17 @@ mod tests {
 
     #[test]
     fn test_star_does_not_cross_object_class_wires() {
-        // Membership is group-only and gecos user-only; shared expand must not leak
-        // them onto the other class.
         let ustar = user_entry(&["*"]);
-        assert!(atype_vals(&ustar, "member").is_none());
-        assert!(atype_vals(&ustar, "uniqueMember").is_none());
-        assert!(atype_vals(&ustar, "memberUid").is_none());
-        let expected = vec![b"Bob".to_vec()];
-        assert_eq!(atype_vals(&ustar, "gecos"), Some(&expected));
-        assert_eq!(
-            atype_vals(&user_entry(&["gecos"]), "gecos"),
-            Some(&expected)
-        );
+        for a in ["member", "uniqueMember", "memberUid"] {
+            assert!(atype_vals(&ustar, a).is_none());
+        }
+        let bob = vec![b"Bob".to_vec()];
+        assert_eq!(atype_vals(&ustar, "gecos"), Some(&bob));
+        assert_eq!(atype_vals(&user_entry(&["gecos"]), "gecos"), Some(&bob));
         assert!(atype_vals(&group_entry(&["*"]), "gecos").is_none());
-
-        // gecos mirrors display_name; a null display_name omits it.
         let mut u = sample_user();
         u.display_name = None;
-        let entry = make_ldap_search_user_result_entry(
+        let e = make_ldap_search_user_result_entry(
             u,
             "dc=example,dc=com",
             expanded(&["gecos"]),
@@ -958,7 +851,7 @@ mod tests {
             &[],
             PublicSchema::shared(),
         );
-        assert!(atype_vals(&entry, "gecos").is_none());
+        assert!(atype_vals(&e, "gecos").is_none());
     }
 
     #[test]
@@ -968,18 +861,15 @@ mod tests {
         schema.0.extra_group_object_classes = vec!["myGroupClass".into()];
 
         let mut u = sample_user();
-        let classes_no_uid = user_object_classes_bytes(&u, &schema);
-        assert!(classes_no_uid.contains(&b"inetOrgPerson".to_vec()));
-        assert!(classes_no_uid.contains(&b"myUserClass".to_vec()));
-        assert!(!classes_no_uid.contains(&b"posixAccount".to_vec()));
+        let uc = user_object_classes_bytes(&u, &schema);
+        assert!(uc.contains(&b"inetOrgPerson".to_vec()) && uc.contains(&b"myUserClass".to_vec()));
+        assert!(!uc.contains(&b"posixAccount".to_vec()));
         assert_eq!(
-            classes_no_uid
-                .iter()
+            uc.iter()
                 .filter(|c| c.eq_ignore_ascii_case(b"person"))
                 .count(),
             1
         );
-
         u.attributes.push(Attribute {
             name: "uidnumber".into(),
             value: 1000i64.into(),
@@ -987,11 +877,9 @@ mod tests {
         assert!(user_object_classes_bytes(&u, &schema).contains(&b"posixAccount".to_vec()));
 
         let mut g = sample_group();
-        let g_no_gid = group_object_classes_bytes(&g, &schema);
-        assert!(g_no_gid.contains(&b"groupOfNames".to_vec()));
-        assert!(g_no_gid.contains(&b"myGroupClass".to_vec()));
-        assert!(!g_no_gid.contains(&b"posixGroup".to_vec()));
-
+        let gc = group_object_classes_bytes(&g, &schema);
+        assert!(gc.contains(&b"groupOfNames".to_vec()) && gc.contains(&b"myGroupClass".to_vec()));
+        assert!(!gc.contains(&b"posixGroup".to_vec()));
         g.attributes.push(Attribute {
             name: "gidnumber".into(),
             value: 2000i64.into(),

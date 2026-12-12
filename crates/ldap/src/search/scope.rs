@@ -235,18 +235,15 @@ fn substring_matches(haystack: &str, sub: &ldap3_proto::proto::LdapSubstringFilt
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ldap3_proto::LdapFilter;
+    use ldap3_proto::LdapFilter as F;
     use ldap3_proto::proto::LdapSubstringFilter;
     use pretty_assertions::assert_eq;
 
     fn make_dn(dn: &str) -> Vec<(String, String)> {
         dn.split(',')
-            .map(|part| {
-                let mut split = part.split('=');
-                (
-                    split.next().unwrap().trim().to_string(),
-                    split.next().unwrap().trim().to_string(),
-                )
+            .map(|p| {
+                let (k, v) = p.split_once('=').unwrap();
+                (k.trim().into(), v.trim().into())
             })
             .collect()
     }
@@ -256,260 +253,120 @@ mod tests {
             &make_dn("dc=example,dc=com"),
             &make_dn(dn),
             &scope,
-            &["people".to_string(), "groups".to_string()],
+            &["people".into(), "groups".into()],
         )
     }
 
     #[test]
     fn test_search_scope_resolution() {
-        use LdapSearchScope::{Base, OneLevel, Subtree};
-        let cases = [
-            (
-                "the base itself",
-                "dc=example,dc=com",
-                Base,
-                SearchScope::Root,
-            ),
-            (
-                "a top-level OU",
-                "ou=people,dc=example,dc=com",
-                OneLevel,
-                SearchScope::Container,
-            ),
-            (
-                "a user at base scope",
-                "uid=alice,ou=people,dc=example,dc=com",
-                Base,
-                SearchScope::LeafUser,
-            ),
-            (
-                "a group at base scope",
-                "cn=admins,ou=groups,dc=example,dc=com",
-                Base,
-                SearchScope::LeafGroup,
-            ),
-            (
-                "a user at subtree scope (RFC 4511 4.5.1.2)",
-                "uid=alice,ou=people,dc=example,dc=com",
-                Subtree,
-                SearchScope::LeafUser,
-            ),
-            (
-                "a group at subtree scope",
-                "cn=admins,ou=groups,dc=example,dc=com",
-                Subtree,
-                SearchScope::LeafGroup,
-            ),
-            (
-                "a foreign base",
-                "ou=other,dc=evil,dc=com",
-                Subtree,
-                SearchScope::Invalid,
-            ),
-            (
-                "an unknown top-level OU resolves as a container",
-                "ou=users,dc=example,dc=com",
-                Subtree,
-                SearchScope::Container,
-            ),
-        ];
-        for (label, dn, scope, expected) in cases {
-            assert_eq!(scope_of(dn, scope), expected, "{label}");
+        use LdapSearchScope::{Base as B, OneLevel as O, Subtree as S};
+        use SearchScope as R;
+        for (dn, sc, want) in [
+            ("dc=example,dc=com", B, R::Root),
+            ("ou=people,dc=example,dc=com", O, R::Container),
+            ("uid=alice,ou=people,dc=example,dc=com", B, R::LeafUser),
+            ("cn=admins,ou=groups,dc=example,dc=com", B, R::LeafGroup),
+            ("uid=alice,ou=people,dc=example,dc=com", S, R::LeafUser),
+            ("cn=admins,ou=groups,dc=example,dc=com", S, R::LeafGroup),
+            ("ou=other,dc=evil,dc=com", S, R::Invalid),
+            ("ou=users,dc=example,dc=com", S, R::Container),
+        ] {
+            assert_eq!(scope_of(dn, sc), want, "{dn}");
         }
         assert_ne!(
-            scope_of("uid=alice,ou=people,dc=example,dc=com", OneLevel),
-            SearchScope::LeafUser,
-            "one-level at a leaf is not the entry itself"
+            scope_of("uid=alice,ou=people,dc=example,dc=com", O),
+            R::LeafUser
         );
-        assert!(
-            matches!(
-                scope_of("ou=office,ou=people,dc=example,dc=com", Subtree),
-                SearchScope::Container | SearchScope::Unknown
-            ),
-            "a nested OU"
-        );
+        assert!(matches!(
+            scope_of("ou=office,ou=people,dc=example,dc=com", S),
+            R::Container | R::Unknown
+        ));
     }
 
     #[test]
     fn test_ou_matches_filter_cases() {
-        let eq =
-            |field: &str, value: &str| LdapFilter::Equality(field.to_string(), value.to_string());
-        let sub = |field: &str, any: &str| {
-            LdapFilter::Substring(
-                field.to_string(),
+        let eq = |k: &str, v: &str| F::Equality(k.into(), v.into());
+        let sub = |k: &str, a: &str| {
+            F::Substring(
+                k.into(),
                 LdapSubstringFilter {
                     initial: None,
-                    any: vec![any.to_string()],
+                    any: vec![a.into()],
                     final_: None,
                 },
             )
         };
         let both = || {
-            LdapFilter::And(vec![
+            F::And(vec![
                 eq("objectClass", "organizationalUnit"),
                 eq("ou", "office"),
             ])
         };
-        let either = || LdapFilter::Or(vec![eq("ou", "office"), eq("ou", "people")]);
-        let negated = || LdapFilter::Not(Box::new(eq("ou", "office")));
-        let cases = [
-            (
-                "(ou=office) matches office",
-                "office",
-                eq("ou", "office"),
-                true,
-            ),
-            (
-                "(ou=office) does not match people",
-                "people",
-                eq("ou", "office"),
-                false,
-            ),
-            (
-                "(objectClass=organizationalUnit) matches",
-                "office",
-                eq("objectClass", "organizationalUnit"),
-                true,
-            ),
-            (
-                "And(objectClass, ou=office) matches office",
-                "office",
-                both(),
-                true,
-            ),
-            (
-                "And(objectClass, ou=office) does not match people",
-                "people",
-                both(),
-                false,
-            ),
-            (
-                "Present(ou) matches: deliberate, Present is not expanded to every attribute",
-                "people",
-                LdapFilter::Present("ou".to_string()),
-                true,
-            ),
-            (
-                "Present(mail) does not match: deliberate",
-                "people",
-                LdapFilter::Present("mail".to_string()),
-                false,
-            ),
-            (
-                "Or(ou=office, ou=people) matches office",
-                "office",
-                either(),
-                true,
-            ),
-            (
-                "Or(ou=office, ou=people) matches people",
-                "people",
-                either(),
-                true,
-            ),
-            (
-                "Or(ou=office, ou=people) does not match groups",
-                "groups",
-                either(),
-                false,
-            ),
-            ("Not(ou=office) matches people", "people", negated(), true),
-            (
-                "Not(ou=office) does not match office",
-                "office",
-                negated(),
-                false,
-            ),
-            (
-                "GreaterOrEqual is unsupported",
-                "office",
-                LdapFilter::GreaterOrEqual("cn".to_string(), "a".to_string()),
-                false,
-            ),
-            (
-                "(cn=*aelieth*) never matches an OU",
-                "family",
-                sub("cn", "aelieth"),
-                false,
-            ),
-            (
-                "(ou=*fam*) matches family",
-                "family",
-                sub("ou", "fam"),
-                true,
-            ),
-            (
-                "(ou=*fam*) matches the nested leaf people\\family",
-                "people\\family",
-                sub("ou", "fam"),
-                true,
-            ),
-            (
-                "(ou=*fam*) does not match groups",
-                "groups",
-                sub("ou", "fam"),
-                false,
-            ),
-            (
-                "(cn=aelieth) never matches an OU",
-                "family",
-                eq("cn", "aelieth"),
-                false,
-            ),
-            (
-                "(ou=family) matches the nested leaf people\\family",
-                "people\\family",
-                eq("ou", "family"),
-                true,
-            ),
-            (
-                "(ou=people) does not match the nested leaf people\\family",
-                "people\\family",
-                eq("ou", "people"),
-                false,
-            ),
-        ];
-        for (label, ou, filter, expected) in cases {
-            assert_eq!(ou_matches_filter(ou, &filter), expected, "{label}");
+        let either = || F::Or(vec![eq("ou", "office"), eq("ou", "people")]);
+        let neg = || F::Not(Box::new(eq("ou", "office")));
+        for (ou, f, want) in [
+            ("office", eq("ou", "office"), true),
+            ("people", eq("ou", "office"), false),
+            ("office", eq("objectClass", "organizationalUnit"), true),
+            ("office", both(), true),
+            ("people", both(), false),
+            ("people", F::Present("ou".into()), true),
+            ("people", F::Present("mail".into()), false),
+            ("office", either(), true),
+            ("people", either(), true),
+            ("groups", either(), false),
+            ("people", neg(), true),
+            ("office", neg(), false),
+            ("office", F::GreaterOrEqual("cn".into(), "a".into()), false),
+            ("family", sub("cn", "aelieth"), false),
+            ("family", sub("ou", "fam"), true),
+            ("people\\family", sub("ou", "fam"), true),
+            ("groups", sub("ou", "fam"), false),
+            ("family", eq("cn", "aelieth"), false),
+            ("people\\family", eq("ou", "family"), true),
+            ("people\\family", eq("ou", "people"), false),
+        ] {
+            assert_eq!(ou_matches_filter(ou, &f), want, "{ou} {f:?}");
         }
     }
 
     #[test]
-    fn test_make_ou_entry_shapes() {
-        let entry = make_ou_entry("people", "dc=example,dc=com", false);
-        assert_eq!(entry.dn, "ou=people,dc=example,dc=com");
-        assert_eq!(entry.attributes.len(), 2);
+    fn test_make_ou_entry_shapes_and_operational() {
+        let e = make_ou_entry("people", "dc=example,dc=com", false);
+        assert_eq!(
+            (e.dn.as_str(), e.attributes.len()),
+            ("ou=people,dc=example,dc=com", 2)
+        );
         assert_eq!(
             make_ou_entry("", "dc=example,dc=com", false).dn,
             "dc=example,dc=com"
         );
-        let ous = vec!["people".to_string(), "groups".to_string()];
-        let ops = build_ou_entries(&ous, "dc=example,dc=com", false);
+        let ops = build_ou_entries(
+            &["people".into(), "groups".into()],
+            "dc=example,dc=com",
+            false,
+        );
         assert_eq!(ops.len(), 2);
         let LdapOp::SearchResultEntry(first) = &ops[0] else {
-            panic!("expected an entry");
+            panic!("expected entry")
         };
         assert!(first.dn.contains("ou=people"));
-    }
 
-    #[test]
-    fn test_make_ou_entry_with_operational() {
-        let entry = make_ou_entry("office", "dc=example,dc=com", true);
-        let names: Vec<&str> = entry.attributes.iter().map(|a| a.atype.as_str()).collect();
-        assert!(names.contains(&"hasSubordinates"));
-        assert!(names.contains(&"structuralObjectClass"));
-        assert!(names.contains(&"subschemaSubentry"));
-        assert!(names.contains(&"entryUUID"));
-        // OU `+` emits entryDN and creators/modifiers like users and groups.
-        assert!(names.contains(&"entryDN"));
-        assert!(names.contains(&"creatorsName"));
-        assert!(names.contains(&"modifiersName"));
+        let op = make_ou_entry("office", "dc=example,dc=com", true);
+        let names: Vec<&str> = op.attributes.iter().map(|a| a.atype.as_str()).collect();
+        for a in [
+            "hasSubordinates",
+            "structuralObjectClass",
+            "subschemaSubentry",
+            "entryUUID",
+            "entryDN",
+            "creatorsName",
+            "modifiersName",
+        ] {
+            assert!(names.contains(&a), "{a}");
+        }
         assert!(!names.contains(&"memberOf"));
-        let entry_dn = entry
-            .attributes
-            .iter()
-            .find(|a| a.atype == "entryDN")
-            .unwrap();
-        assert_eq!(entry_dn.vals, vec![entry.dn.clone().into_bytes()]);
+        let dn = op.attributes.iter().find(|a| a.atype == "entryDN").unwrap();
+        assert_eq!(dn.vals, vec![op.dn.into_bytes()]);
     }
 }

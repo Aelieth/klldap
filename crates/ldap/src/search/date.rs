@@ -104,48 +104,33 @@ mod tests {
     #[test]
     fn test_a_date_operand_is_read_as_utc_with_its_precision() {
         let at = |s: &str| NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M:%S%.f").unwrap();
-        let ns = Duration::nanoseconds;
+        let (ns, ms, s, m, h) = (
+            Duration::nanoseconds,
+            Duration::milliseconds,
+            Duration::seconds,
+            Duration::minutes,
+            Duration::hours,
+        );
         let rows: [(&str, Option<(&str, Duration)>); 18] = [
-            (
-                "20261202193854Z",
-                Some(("2026-12-02 19:38:54", Duration::seconds(1))),
-            ),
+            ("20261202193854Z", Some(("2026-12-02 19:38:54", s(1)))),
             (
                 "20261202193854.123456789Z",
                 Some(("2026-12-02 19:38:54.123456789", ns(1))),
             ),
             (
                 "20261202193854,5Z",
-                Some(("2026-12-02 19:38:54.5", Duration::milliseconds(100))),
+                Some(("2026-12-02 19:38:54.5", ms(100))),
             ),
-            (
-                "202612021938Z",
-                Some(("2026-12-02 19:38:00", Duration::minutes(1))),
-            ),
-            (
-                "2026120219Z",
-                Some(("2026-12-02 19:00:00", Duration::hours(1))),
-            ),
-            (
-                "2026120219.5Z",
-                Some(("2026-12-02 19:30:00", Duration::minutes(6))),
-            ),
-            (
-                "20261202193854+0200",
-                Some(("2026-12-02 17:38:54", Duration::seconds(1))),
-            ),
-            (
-                "20261202193854-05",
-                Some(("2026-12-03 00:38:54", Duration::seconds(1))),
-            ),
+            ("202612021938Z", Some(("2026-12-02 19:38:00", m(1)))),
+            ("2026120219Z", Some(("2026-12-02 19:00:00", h(1)))),
+            ("2026120219.5Z", Some(("2026-12-02 19:30:00", m(6)))),
+            ("20261202193854+0200", Some(("2026-12-02 17:38:54", s(1)))),
+            ("20261202193854-05", Some(("2026-12-03 00:38:54", s(1)))),
             (
                 "20261202235960Z",
-                Some(("2026-12-02 23:59:59.999999999", Duration::seconds(1))),
+                Some(("2026-12-02 23:59:59.999999999", s(1))),
             ),
-            (
-                "2026-12-02T19:38:54Z",
-                Some(("2026-12-02 19:38:54", Duration::seconds(1))),
-            ),
+            ("2026-12-02T19:38:54Z", Some(("2026-12-02 19:38:54", s(1)))),
             (
                 "2026-12-02T19:38:54.25+01:00",
                 Some(("2026-12-02 18:38:54.25", ns(10_000_000))),
@@ -158,25 +143,17 @@ mod tests {
             ("20261202193854+2", None),
             ("garbage", None),
         ];
-        for (operand, want) in rows {
-            let want = want.map(|(utc, precision)| (at(utc), precision));
-            assert_eq!(parse_date_operand(operand), want, "{operand}");
+        for (op, want) in rows {
+            assert_eq!(
+                parse_date_operand(op),
+                want.map(|(u, p)| (at(u), p)),
+                "{op}"
+            );
         }
-    }
-
-    #[test]
-    fn test_the_dates_this_server_writes_are_read_back_exactly() {
-        let written = at_nanos(1_764_704_334, 123_456_789);
-        let text = String::from_utf8(crate::attributes::to_generalized_time(&written)).unwrap();
-        assert_eq!(
-            parse_date_operand(&text),
-            Some((written, Duration::nanoseconds(1)))
-        );
-    }
-
-    fn at_nanos(seconds: i64, nanos: u32) -> NaiveDateTime {
-        DateTime::from_timestamp(seconds, nanos)
+        let written = DateTime::from_timestamp(1_764_704_334, 123_456_789)
             .unwrap()
-            .naive_utc()
+            .naive_utc();
+        let text = String::from_utf8(crate::attributes::to_generalized_time(&written)).unwrap();
+        assert_eq!(parse_date_operand(&text), Some((written, ns(1))));
     }
 }

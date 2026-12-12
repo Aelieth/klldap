@@ -318,110 +318,85 @@ pub(crate) async fn search_rule<B: UserAndGroupListerBackendHandler>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use LdapFilter as F;
     use pretty_assertions::assert_eq;
 
     fn rule() -> Entry {
-        let rule = SudoRule {
-            name: BUILT_IN.to_owned(),
-            users: vec!["ann".to_owned(), "ben".to_owned()],
-            hosts: vec!["ALL".to_owned()],
-            commands: vec!["ALL".to_owned()],
+        let r = SudoRule {
+            name: BUILT_IN.into(),
+            users: vec!["ann".into(), "ben".into()],
+            hosts: vec!["ALL".into()],
+            commands: vec!["ALL".into()],
         };
         let now = NaiveDateTime::parse_from_str("2026-12-02 19:38:54", "%Y-%m-%d %H:%M:%S");
-        rule_attributes(&rule, now.unwrap())
+        rule_attributes(&r, now.unwrap())
     }
 
-    fn eq(n: &str, v: &str) -> LdapFilter {
-        LdapFilter::Equality(n.to_owned(), v.to_owned())
+    fn eq(n: &str, v: &str) -> F {
+        F::Equality(n.into(), v.into())
     }
 
-    fn present(n: &str) -> LdapFilter {
-        LdapFilter::Present(n.to_owned())
-    }
-
-    // Addendum B's two captured filters, with the host terms SSSD sends.
-    fn sssd(smart: bool) -> LdapFilter {
-        let hosts = LdapFilter::Or(vec![
-            LdapFilter::And(vec![
-                LdapFilter::Not(Box::new(present("sudoHost"))),
+    fn sssd(smart: bool) -> F {
+        let sub = LdapSubstringFilter {
+            initial: Some("+".into()),
+            any: vec![],
+            final_: None,
+        };
+        let hosts = F::Or(vec![
+            F::And(vec![
+                F::Not(Box::new(F::Present("sudoHost".into()))),
                 eq("cn", "defaults"),
             ]),
             eq("sudoHost", "ALL"),
             eq("sudoHost", "client.example.com"),
             eq("sudoHost", "client"),
             eq("sudoHost", "192.0.2.7"),
-            LdapFilter::Substring(
-                "sudoHost".to_owned(),
-                LdapSubstringFilter {
-                    initial: Some("+".to_owned()),
-                    any: vec![],
-                    final_: None,
-                },
-            ),
+            F::Substring("sudoHost".into(), sub),
         ]);
-        let class = eq("objectClass", "sudoRole");
-        let head = match smart {
-            false => class,
-            true => LdapFilter::And(vec![
-                class,
-                LdapFilter::GreaterOrEqual("modifyTimestamp".to_owned(), "20261202193800Z".into()),
-            ]),
+        let cls = eq("objectClass", "sudoRole");
+        let head = if smart {
+            F::And(vec![
+                cls,
+                F::GreaterOrEqual("modifyTimestamp".into(), "20261202193800Z".into()),
+            ])
+        } else {
+            cls
         };
-        LdapFilter::And(vec![head, hosts])
+        F::And(vec![head, hosts])
     }
 
     #[test]
     fn test_the_rule_answers_sssds_filters_and_the_rest_by_sudos_matching_rules() {
-        let rows = [
-            ("SSSD's full refresh", sssd(false), Truth::True),
-            ("SSSD's smart refresh", sssd(true), Truth::True),
-            ("by cn, any case", eq("CN", "LLDAP_SUDOHOST"), Truth::True),
+        use Truth::{False as No, True as Yes, Undefined as Un};
+        for (f, want) in [
+            (sssd(false), Yes),
+            (sssd(true), Yes),
+            (eq("CN", "LLDAP_SUDOHOST"), Yes),
+            (eq("sudoHost", "all"), No),
+            (eq("sudoUser", "ann"), Yes),
+            (eq("sudoUser", "cat"), No),
             (
-                "sudoHost is case-exact",
-                eq("sudoHost", "all"),
-                Truth::False,
+                F::GreaterOrEqual("modifyTimestamp".into(), "20261202193855Z".into()),
+                No,
             ),
-            ("a member", eq("sudoUser", "ann"), Truth::True),
-            ("not a member", eq("sudoUser", "cat"), Truth::False),
-            (
-                "a later time",
-                LdapFilter::GreaterOrEqual("modifyTimestamp".into(), "20261202193855Z".into()),
-                Truth::False,
-            ),
-            (
-                "an unknown attribute",
-                eq("shoeSize", "12"),
-                Truth::Undefined,
-            ),
-            (
-                "NOT of an unknown one",
-                LdapFilter::Not(Box::new(eq("shoeSize", "12"))),
-                Truth::Undefined,
-            ),
-            (
-                "the container's class",
-                eq("objectClass", "organizationalUnit"),
-                Truth::False,
-            ),
-        ];
-        for (label, filter, want) in rows {
-            assert_eq!(eval(&filter, &rule()), want, "{label}");
+            (eq("shoeSize", "12"), Un),
+            (F::Not(Box::new(eq("shoeSize", "12"))), Un),
+            (eq("objectClass", "organizationalUnit"), No),
+        ] {
+            assert_eq!(eval(&f, &rule()), want, "{f:?}");
         }
-        assert_eq!(eval(&sssd(false), &container_attributes()), Truth::False);
+        assert_eq!(eval(&sssd(false), &container_attributes()), No);
     }
 
     #[test]
     fn test_a_rule_gives_the_attributes_asked_for() {
-        let names = |asked: &[&str]| -> Vec<String> {
-            let asked: Vec<String> = asked.iter().map(|a| (*a).to_owned()).collect();
-            selected(&rule(), &asked)
-                .into_iter()
-                .map(|a| a.atype)
-                .collect()
+        let names = |a: &[&str]| -> Vec<String> {
+            let v: Vec<String> = a.iter().map(|s| (*s).to_owned()).collect();
+            selected(&rule(), &v).into_iter().map(|x| x.atype).collect()
         };
-        let users = ["objectClass", "cn", "sudoUser", "sudoHost", "sudoCommand"];
-        assert_eq!(names(&[]), users);
-        assert_eq!(names(&["*"]), users);
+        let u = ["objectClass", "cn", "sudoUser", "sudoHost", "sudoCommand"];
+        assert_eq!(names(&[]), u);
+        assert_eq!(names(&["*"]), u);
         assert_eq!(names(&["+"]), ["modifyTimestamp"]);
         assert_eq!(
             names(&["sudoUser", "modifyTimestamp"]),

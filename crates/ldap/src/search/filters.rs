@@ -80,21 +80,16 @@ mod tests {
         let d = at("2026-12-02 19:38:54");
         let bday = |v| U::AttributeEquality(A::from("birthday"), v);
         let uid = |u| U::UserId(UserId::new(u));
+        let ueq = |c, v: &str| U::Equality(c, v.into());
+        let sp1 = span("2026-12-02 19:38:54", "2026-12-02 19:38:55");
+        let sp2 = span("2026-12-02 19:38:54.123456", "2026-12-02 19:38:54.123457");
         for (n, v, want) in [
             ("uid", "Bob", uid("bob")),
             ("user_id", "Bob", uid("bob")),
-            (
-                "email",
-                "A@B.co",
-                U::Equality(C::LowercaseEmail, "a@b.co".into()),
-            ),
-            ("cn", "Bob", U::Equality(C::DisplayName, "bob".into())),
-            ("gecos", "Bob", U::Equality(C::DisplayName, "bob".into())),
-            (
-                "krbPrincipalName",
-                "A@EX",
-                U::Equality(C::KrbPrincipalName, "a@ex".into()),
-            ),
+            ("email", "A@B.co", ueq(C::LowercaseEmail, "a@b.co")),
+            ("cn", "Bob", ueq(C::DisplayName, "bob")),
+            ("gecos", "Bob", ueq(C::DisplayName, "bob")),
+            ("krbPrincipalName", "A@EX", ueq(C::KrbPrincipalName, "a@ex")),
             (
                 "memberOf",
                 "cn=adm,ou=groups,dc=example,dc=com",
@@ -126,80 +121,61 @@ mod tests {
             ("birthday", "20261202193854Z", bday(d.into())),
             ("birthday", "2026-12-02T19:38:54Z", bday(d.into())),
             ("birthday", "yesterday", U::False),
-            (
-                "modifyTimestamp",
-                "20261202193854Z",
-                span("2026-12-02 19:38:54", "2026-12-02 19:38:55"),
-            ),
-            (
-                "modifyTimestamp",
-                "20261202193854.123456789Z",
-                span("2026-12-02 19:38:54.123456", "2026-12-02 19:38:54.123457"),
-            ),
+            ("modifyTimestamp", "20261202193854Z", sp1),
+            ("modifyTimestamp", "20261202193854.123456789Z", sp2),
         ] {
             assert_eq!(run(eq(n, v)), Ok(want), "{n}={v}");
         }
         let sub = |a: &str, v| F::Substring(a.into(), sf(v));
         let pres = |a: &str| F::Present(a.into());
+        let ge = |a: &str, v: &str| F::GreaterOrEqual(a.into(), v.into());
+        let le = |a: &str, v: &str| F::LessOrEqual(a.into(), v.into());
         let grp = |g: &str| Ok(U::MemberOf(g.into()));
-        let extra: Vec<(&str, F, Result<U, E>)> = vec![
-            ("accEn pres", pres(ACCOUNT_ENABLED), Ok(U::True)),
-            ("memOf*", pres("memberOf"), Ok(U::MemberOfAnyGroup)),
+        let d_half = at("2026-12-02 19:38:54.5");
+        let extra: Vec<(F, Result<U, E>)> = vec![
+            (pres(ACCOUNT_ENABLED), Ok(U::True)),
+            (pres("memberOf"), Ok(U::MemberOfAnyGroup)),
             (
-                "date ge",
-                F::GreaterOrEqual("createTimestamp".into(), "20261202193854.5Z".into()),
-                Ok(U::GreaterOrEqual(
-                    C::CreationDate,
-                    at("2026-12-02 19:38:54.5"),
-                )),
+                ge("createTimestamp", "20261202193854.5Z"),
+                Ok(U::GreaterOrEqual(C::CreationDate, d_half)),
             ),
             (
-                "date le",
-                F::LessOrEqual("pwdChangedTime".into(), "2026-12-02T20:38:54+01:00".into()),
+                le("pwdChangedTime", "2026-12-02T20:38:54+01:00"),
                 Ok(U::LessOrEqual(C::PasswordModifiedDate, d)),
             ),
+            (ge("modifyTimestamp", "yesterday"), Ok(U::False)),
+            (eq("sshPublicKey", "k"), u53.clone()),
+            (sub("sshPublicKey", "ssh-"), u53.clone()),
             (
-                "date bad",
-                F::GreaterOrEqual("modifyTimestamp".into(), "yesterday".into()),
-                Ok(U::False),
-            ),
-            ("list eq", eq("sshPublicKey", "k"), u53.clone()),
-            ("list sub", sub("sshPublicKey", "ssh-"), u53.clone()),
-            (
-                "sub cn",
                 sub("cn", "ae"),
                 Ok(U::SubString(C::DisplayName, sf("ae").into())),
             ),
             (
-                "sub given",
                 sub("givenName", "jo"),
                 Ok(U::AttributeSubString(A::from("firstname"), sf("jo").into())),
             ),
-            ("sub memOf", sub("memberOf", "adm"), u53.clone()),
-            ("sub sudo+", sub("sudoHost", "+"), Ok(U::False)),
-            ("sub sudoA", sub("sudoHost", "AL"), grp("lldap_sudohost")),
-            ("sub disT", sub("loginDisabled", "TR"), grp(DISABLED_GROUP)),
-            ("sub accF", sub(ACCOUNT_ENABLED, "FA"), grp(DISABLED_GROUP)),
-            ("sub accE", sub(ACCOUNT_ENABLED, "E"), Ok(U::True)),
-            ("approx", F::Approx("uid".into(), "bob".into()), u53),
+            (sub("memberOf", "adm"), u53.clone()),
+            (sub("sudoHost", "+"), Ok(U::False)),
+            (sub("sudoHost", "AL"), grp("lldap_sudohost")),
+            (sub("loginDisabled", "TR"), grp(DISABLED_GROUP)),
+            (sub(ACCOUNT_ENABLED, "FA"), grp(DISABLED_GROUP)),
+            (sub(ACCOUNT_ENABLED, "E"), Ok(U::True)),
+            (F::Approx("uid".into(), "bob".into()), u53),
             (
-                "and false",
                 F::And(vec![eq("objectClass", "posixGroup"), eq("uid", "bob")]),
                 Ok(U::False),
             ),
             (
-                "or true",
                 F::Or(vec![eq("objectClass", "person"), eq("uid", "bob")]),
                 Ok(U::True),
             ),
             (
-                "not not",
                 F::Not(Box::new(F::Not(Box::new(eq("uid", "bob"))))),
                 Ok(uid("bob")),
             ),
         ];
-        for (label, f, want) in extra {
-            assert_eq!(run(f), want, "{label}");
+        for (f, want) in extra {
+            assert_eq!(run(f.clone()), want, "{f:?}");
         }
     }
 
@@ -217,6 +193,7 @@ mod tests {
         ]);
         let u53 = Err(E::UnwillingToPerform);
         let mem = |u| G::Member(UserId::new(u));
+        let fnd = G::AttributeEquality(A::from("founded"), d.into());
         for (n, v, want) in [
             ("member", "bar", mem("bar")),
             ("uniqueMember", "bar", mem("bar")),
@@ -238,34 +215,24 @@ mod tests {
             ("objectClass", "myUserClass", G::False),
             ("no_such_attr", "x", G::False),
             ("modifyTimestamp", "20261202193854Z", span),
-            (
-                "founded",
-                "20261202193854Z",
-                G::AttributeEquality(A::from("founded"), d.into()),
-            ),
+            ("founded", "20261202193854Z", fnd),
             ("founded", "yesterday", G::False),
         ] {
             assert_eq!(run(eq(n, v)), Ok(want), "{n}={v}");
         }
         let sub = |a: &str, v| F::Substring(a.into(), sf(v));
         let ge = |a: &str, v: &str| F::GreaterOrEqual(a.into(), v.into());
-        for (label, f, want) in [
+        for (f, want) in [
             (
-                "date bad",
                 F::LessOrEqual("createTimestamp".into(), "yesterday".into()),
                 Ok(G::False),
             ),
+            (ge("pwdChangedTime", "20261202193854Z"), Ok(G::False)),
+            (F::Present("memberOf".into()), Ok(G::False)),
+            (sub("member", "bo"), u53.clone()),
+            (sub("nope", "x"), Ok(G::False)),
+            (F::Approx("cn".into(), "admins".into()), u53),
             (
-                "pwd ge",
-                ge("pwdChangedTime", "20261202193854Z"),
-                Ok(G::False),
-            ),
-            ("memOf*", F::Present("memberOf".into()), Ok(G::False)),
-            ("sub mem", sub("member", "bo"), u53.clone()),
-            ("sub unk", sub("nope", "x"), Ok(G::False)),
-            ("approx", F::Approx("cn".into(), "admins".into()), u53),
-            (
-                "and false",
                 F::And(vec![
                     eq("objectClass", "posixAccount"),
                     eq("memberUid", "bob"),
@@ -273,7 +240,7 @@ mod tests {
                 Ok(G::False),
             ),
         ] {
-            assert_eq!(run(f), want, "{label}");
+            assert_eq!(run(f.clone()), want, "{f:?}");
         }
     }
 }

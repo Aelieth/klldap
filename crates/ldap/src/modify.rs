@@ -405,6 +405,7 @@ mod tests {
     use crate::handler::{LdapHandler, make_extended_response};
     use crate::password::tests::{
         committed, expect_password_change, expect_registration_start, install, kdc_rows,
+        synced_user,
     };
     use ldap3_proto::proto::LdapResult as LdapResultOp;
     use lldap_domain::types::{GroupDetails, GroupId, User, UserId};
@@ -569,134 +570,78 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_modify_password_rejects_non_utf8() {
-        let mut mock = MockTestBackendHandler::new();
-        setup_default_ldap_mock(&mut mock);
-        let ldap_handler = setup_bound_admin_handler(mock).await;
-        let request = LdapModifyRequest {
-            dn: "uid=bob,ou=people,dc=example,dc=com".to_string(),
-            changes: vec![LdapModify {
-                operation: LdapModifyType::Replace,
-                modification: ldap3_proto::LdapPartialAttribute {
-                    atype: "userPassword".to_string(),
-                    vals: vec![vec![0xff, 0xfe]],
-                },
-            }],
-        };
-        assert_eq!(
-            ldap_handler.do_modify_request(&request).await,
-            make_modify_failure_response(
-                LdapResultCode::ConstraintViolation,
-                "userPassword must be valid UTF-8"
-            )
-        );
-    }
-
-    #[tokio::test]
     #[serial]
     async fn test_the_password_bytes_of_a_modify_are_zeroed_on_every_exit() {
-        type Row = (
-            &'static str,
-            Option<&'static str>,
-            Vec<Vec<u8>>,
-            Vec<LdapOp>,
+        use LdapResultCode as C;
+        let ok = make_modify_success_response();
+        let f = make_modify_failure_response;
+        let pw: &[&[u8]] = &[b"newpassword"];
+        let (adm, reg, pm) = (
+            Some("lldap_admin"),
+            Some("regular"),
+            Some("lldap_password_manager"),
         );
-        let rows: [Row; 7] = [
-            (
-                "changed",
-                Some("lldap_admin"),
-                vec![b"newpassword".to_vec()],
-                make_modify_success_response(),
-            ),
-            (
-                "two values",
-                Some("lldap_admin"),
-                vec![b"one".to_vec(), b"two".to_vec()],
-                make_modify_failure_response(
-                    LdapResultCode::InvalidAttributeSyntax,
-                    "Wrong number of values for password attribute: 2",
-                ),
-            ),
-            (
-                "not UTF-8",
-                Some("lldap_admin"),
-                vec![vec![0xff, 0xfe]],
-                make_modify_failure_response(
-                    LdapResultCode::ConstraintViolation,
-                    "userPassword must be valid UTF-8",
-                ),
-            ),
-            (
-                "refused",
-                Some("regular"),
-                vec![b"newpassword".to_vec()],
-                make_modify_failure_response(
-                    LdapResultCode::InsufficentAccessRights,
-                    "User `test` cannot modify user `bob`",
-                ),
-            ),
-            (
-                "a password manager's set with a profile change",
-                Some("lldap_password_manager"),
-                vec![b"newpassword".to_vec()],
-                make_modify_failure_response(
-                    LdapResultCode::InsufficentAccessRights,
-                    "Permission denied: Attribute cn of another user",
-                ),
-            ),
-            (
-                "unbound",
-                None,
-                vec![b"newpassword".to_vec()],
-                make_modify_failure_response(
-                    LdapResultCode::InsufficentAccessRights,
-                    "No user currently bound",
-                ),
-            ),
-            (
-                "wrong ou",
-                Some("lldap_admin"),
-                vec![b"newpassword".to_vec()],
-                make_modify_failure_response(LdapResultCode::NoSuchObject, "Could not find user"),
-            ),
+        let r2 = f(
+            C::InvalidAttributeSyntax,
+            "Wrong number of values for password attribute: 2",
+        );
+        let ru = f(C::ConstraintViolation, "userPassword must be valid UTF-8");
+        let rr = f(
+            C::InsufficentAccessRights,
+            "User `test` cannot modify user `bob`",
+        );
+        let rp = f(
+            C::InsufficentAccessRights,
+            "Permission denied: Attribute cn of another user",
+        );
+        let rb = f(C::InsufficentAccessRights, "No user currently bound");
+        let ro = f(C::NoSuchObject, "Could not find user");
+        let rows = [
+            ("changed", adm, pw, ok.clone()),
+            ("two", adm, &[b"one".as_slice(), b"two"][..], r2),
+            ("utf8", adm, &[&[0xffu8, 0xfe][..]][..], ru),
+            ("refused", reg, pw, rr),
+            ("pm", pm, pw, rp),
+            ("unbound", None, pw, rb),
+            ("wrong ou", adm, pw, ro),
         ];
         for (label, group, vals, expected) in rows {
-            let mut mock = MockTestBackendHandler::new();
-            setup_default_ldap_mock(&mut mock);
-            if expected == make_modify_success_response() {
-                expect_registration_start(&mut mock, "bob");
-                mock.expect_update_user_with_password()
+            let mut m = MockTestBackendHandler::new();
+            setup_default_ldap_mock(&mut m);
+            if expected == ok {
+                expect_registration_start(&mut m, "bob");
+                m.expect_update_user_with_password()
                     .times(1)
                     .return_once(|_, _| Ok(()));
-                mock.expect_ensure_kerberos_principal_consistency()
+                m.expect_ensure_kerberos_principal_consistency()
                     .times(1)
                     .returning(|_, _| Ok(()));
             }
-            let ldap_handler = match group {
-                Some(group) => setup_bound_handler_with_group(mock, group).await,
-                None => LdapHandler::new_for_tests(mock, "dc=example,dc=com"),
+            let h = match group {
+                Some(g) => setup_bound_handler_with_group(m, g).await,
+                None => LdapHandler::new_for_tests(m, "dc=example,dc=com"),
             };
-            let mut request = make_password_modify_request("bob");
+            let mut req = make_password_modify_request("bob");
             if label == "wrong ou" {
-                request.dn = "uid=bob,ou=lab,dc=example,dc=com".to_string();
+                req.dn = "uid=bob,ou=lab,dc=example,dc=com".into();
             }
-            request.changes[0].modification.vals = vals.clone();
+            req.changes[0].modification.vals = vals.iter().map(|v| v.to_vec()).collect();
             let cn = modify_request("bob", LdapModifyType::Replace, "cn", &["Bob"]);
-            request.changes.extend(cn.changes);
-            let mut op = LdapOp::ModifyRequest(request);
-            let response = ldap_handler.answer_and_wipe(&mut op).await;
-            let LdapOp::ModifyRequest(request) = op else {
+            req.changes.extend(cn.changes);
+            let mut op = LdapOp::ModifyRequest(req);
+            let resp = h.answer_and_wipe(&mut op).await;
+            let LdapOp::ModifyRequest(req) = op else {
                 unreachable!()
             };
-            let zeroed: Vec<Vec<u8>> = vals.iter().map(|v| vec![0; v.len()]).collect();
-            let left: Vec<_> = request
+            let z: Vec<_> = vals.iter().map(|v| vec![0; v.len()]).collect();
+            let left: Vec<_> = req
                 .changes
-                .iter()
-                .map(|c| c.modification.vals.clone())
+                .into_iter()
+                .map(|c| c.modification.vals)
                 .collect();
             assert_eq!(
-                (response, left),
-                (expected, vec![zeroed, vec![b"Bob".to_vec()]]),
+                (resp, left),
+                (expected, vec![z, vec![b"Bob".to_vec()]]),
                 "{label}"
             );
         }
@@ -705,45 +650,44 @@ mod tests {
     #[tokio::test]
     #[serial]
     async fn test_the_password_bytes_of_a_modify_are_zeroed_when_its_answer_is_dropped_or_panics() {
-        let rows = [
-            ("dropped while it waits", false, "pending"),
-            ("panicked", true, "a test fault"),
-        ];
-        for (label, panics, expected) in rows {
+        for (label, panics, expected) in
+            [("dropped", false, "pending"), ("panicked", true, "fault")]
+        {
             let mut mock = MockTestBackendHandler::new();
             setup_default_ldap_mock(&mut mock);
             if panics {
                 mock.expect_registration_start()
-                    .returning(|_| panic!("a test fault"));
+                    .returning(|_| panic!("fault"));
             } else {
                 expect_registration_start(&mut mock, "bob");
             }
-            let ldap_handler = setup_bound_admin_handler(mock).await;
-            let mut request = make_password_modify_request("bob");
-            let cn = modify_request("bob", LdapModifyType::Replace, "cn", &["Bob"]);
-            request.changes.extend(cn.changes);
-            let mut op = LdapOp::ModifyRequest(request);
-            let mut answer = Box::pin(ldap_handler.answer_and_wipe(&mut op));
+            let h = setup_bound_admin_handler(mock).await;
+            let mut req = make_password_modify_request("bob");
+            req.changes
+                .extend(modify_request("bob", LdapModifyType::Replace, "cn", &["Bob"]).changes);
+            let mut op = LdapOp::ModifyRequest(req);
+            let mut answer = Box::pin(h.answer_and_wipe(&mut op));
             let polled = std::future::poll_fn(|cx| {
-                let poll = AssertUnwindSafe(|| answer.as_mut().poll(cx));
-                Poll::Ready(std::panic::catch_unwind(poll))
+                Poll::Ready(std::panic::catch_unwind(AssertUnwindSafe(|| {
+                    answer.as_mut().poll(cx)
+                })))
             })
             .await;
             let outcome = match polled {
                 Ok(Poll::Pending) => "pending",
                 Ok(Poll::Ready(_)) => "answered",
-                Err(payload) => payload.downcast_ref::<&str>().copied().unwrap_or("?"),
+                Err(p) => p.downcast_ref::<&str>().copied().unwrap_or("?"),
             };
-            // Leaked, not dropped: after the panic only the unwinding can have zeroed the bytes.
+            // Leaked on panic: only unwinding can have zeroed the bytes.
             if panics {
                 std::mem::forget(answer);
             } else {
                 drop(answer);
             }
-            let LdapOp::ModifyRequest(request) = op else {
+            let LdapOp::ModifyRequest(req) = op else {
                 unreachable!()
             };
-            let left: Vec<_> = request
+            let left: Vec<_> = req
                 .changes
                 .into_iter()
                 .map(|c| c.modification.vals)
@@ -756,18 +700,8 @@ mod tests {
         }
     }
 
-    fn modify_request(
-        user: &str,
-        operation: LdapModifyType,
-        atype: &str,
-        vals: &[&str],
-    ) -> LdapModifyRequest {
-        modify_request_at(
-            &format!("uid={user},ou=people,dc=example,dc=com"),
-            operation,
-            atype,
-            vals,
-        )
+    fn modify_request(u: &str, op: LdapModifyType, a: &str, vals: &[&str]) -> LdapModifyRequest {
+        modify_request_at(&format!("uid={u},ou=people,dc=example,dc=com"), op, a, vals)
     }
 
     fn modify_request_at(
@@ -798,325 +732,116 @@ mod tests {
 
     #[tokio::test]
     async fn test_modify_replace_routes_wire_names() {
-        type Check = fn(&UpdateUserRequest) -> bool;
-        type Case<'a> = (
-            &'a str,
-            &'a str,
-            &'a str,
-            LdapModifyType,
-            &'a str,
-            &'a [&'a str],
-            Check,
-        );
-        let cases: Vec<Case> = vec![
+        use LdapModifyType::{Add as A, Delete as D, Replace as R};
+        const ADM: &str = "lldap_admin";
+        const REG: &str = "regular";
+        const SSH: &str = "ssh-rsa AAAAB3NzaC1yc2E testuser@host";
+        enum Chk {
+            Ins(&'static str),
+            Mail,
+            Cn(&'static str),
+            Del(&'static str),
+        }
+        use Chk::*;
+        let cases = [
             (
-                "givenName as self",
-                "regular",
+                REG,
                 "test",
-                LdapModifyType::Replace,
+                R,
                 "givenName",
-                &["Alice"],
-                |r| inserts(r, "first_name"),
+                &["Alice"][..],
+                Ins("first_name"),
             ),
-            (
-                "sn as admin",
-                "lldap_admin",
-                "bob",
-                LdapModifyType::Replace,
-                "sn",
-                &["Smith"],
-                |r| inserts(r, "last_name"),
-            ),
-            (
-                "mail as admin",
-                "lldap_admin",
-                "bob",
-                LdapModifyType::Replace,
-                "mail",
-                &["bob.smith@example.com"],
-                |r| r.email.is_some(),
-            ),
-            (
-                "cn as self",
-                "regular",
-                "test",
-                LdapModifyType::Replace,
-                "cn",
-                &["Test User"],
-                |r| r.display_name == Some("Test User".to_string()),
-            ),
-            (
-                "avatar as admin",
-                "lldap_admin",
-                "bob",
-                LdapModifyType::Replace,
-                "avatar",
-                &[PNG],
-                |r| inserts(r, "avatar"),
-            ),
-            (
-                "sshPublicKey as admin",
-                "lldap_admin",
-                "bob",
-                LdapModifyType::Replace,
-                "sshPublicKey",
-                &[
-                    "ssh-rsa AAAAB3NzaC1yc2EAAAADAQABCCCBAQCExampleRSAKeyForTestingOnly2048bit testuser@otherlab",
-                ],
-                |r| inserts(r, "sshpublickey"),
-            ),
-            (
-                "surname",
-                "lldap_admin",
-                "bob",
-                LdapModifyType::Replace,
-                "surname",
-                &["Smith"],
-                |r| inserts(r, "last_name"),
-            ),
-            (
-                "commonname",
-                "lldap_admin",
-                "bob",
-                LdapModifyType::Replace,
-                "commonname",
-                &["Bob"],
-                |r| r.display_name == Some("Bob".to_string()),
-            ),
-            (
-                "given_name",
-                "lldap_admin",
-                "bob",
-                LdapModifyType::Replace,
-                "given_name",
-                &["Alice"],
-                |r| inserts(r, "first_name"),
-            ),
-            (
-                "jpeg_photo",
-                "lldap_admin",
-                "bob",
-                LdapModifyType::Replace,
-                "jpeg_photo",
-                &[PNG],
-                |r| inserts(r, "avatar"),
-            ),
-            (
-                "ssh_public_key",
-                "lldap_admin",
-                "bob",
-                LdapModifyType::Replace,
-                "ssh_public_key",
-                &["ssh-rsa AAAAB3NzaC1yc2E testuser@host"],
-                |r| inserts(r, "sshpublickey"),
-            ),
-            (
-                "Add givenName",
-                "lldap_admin",
-                "bob",
-                LdapModifyType::Add,
-                "givenName",
-                &["Alice"],
-                |r| inserts(r, "first_name"),
-            ),
-            (
-                "Delete givenName",
-                "lldap_admin",
-                "bob",
-                LdapModifyType::Delete,
-                "givenName",
-                &[],
-                |r| {
-                    r.delete_attributes
-                        .iter()
-                        .any(|a| a.as_str() == "first_name")
-                },
-            ),
+            (ADM, "bob", R, "sn", &["Smith"], Ins("last_name")),
+            (ADM, "bob", R, "mail", &["bob@example.com"], Mail),
+            (REG, "test", R, "cn", &["Test User"], Cn("Test User")),
+            (ADM, "bob", R, "avatar", &[PNG], Ins("avatar")),
+            (ADM, "bob", R, "sshPublicKey", &[SSH], Ins("sshpublickey")),
+            (ADM, "bob", R, "surname", &["Smith"], Ins("last_name")),
+            (ADM, "bob", R, "commonname", &["Bob"], Cn("Bob")),
+            (ADM, "bob", R, "given_name", &["Alice"], Ins("first_name")),
+            (ADM, "bob", R, "jpeg_photo", &[PNG], Ins("avatar")),
+            (ADM, "bob", R, "ssh_public_key", &[SSH], Ins("sshpublickey")),
+            (ADM, "bob", A, "givenName", &["Alice"], Ins("first_name")),
+            (ADM, "bob", D, "givenName", &[], Del("first_name")),
         ];
-        for (label, group, target, operation, atype, vals, check) in cases {
+        for (group, target, op, atype, vals, chk) in cases {
             let mut mock = MockTestBackendHandler::new();
             setup_default_ldap_mock(&mut mock);
-            let target_id = UserId::new(target);
+            let tid = UserId::new(target);
             mock.expect_update_user()
-                .withf(move |req| req.user_id == target_id && check(req))
+                .withf(move |r| {
+                    r.user_id == tid
+                        && match chk {
+                            Ins(n) => inserts(r, n),
+                            Mail => r.email.is_some(),
+                            Cn(v) => r.display_name.as_deref() == Some(v),
+                            Del(n) => r.delete_attributes.iter().any(|a| a.as_str() == n),
+                        }
+                })
                 .times(1)
                 .return_once(|_| Ok(()));
-            let ldap_handler = setup_bound_handler_with_group(mock, group).await;
+            let h = setup_bound_handler_with_group(mock, group).await;
+            let req = modify_request(target, op.clone(), atype, vals);
             assert_eq!(
-                ldap_handler
-                    .do_modify_request(&modify_request(target, operation, atype, vals))
-                    .await,
+                h.do_modify_request(&req).await,
                 make_modify_success_response(),
-                "{label}"
+                "{atype}"
             );
         }
     }
 
     #[tokio::test]
     async fn test_modify_refusals() {
-        let bob = "uid=bob,ou=people,dc=example,dc=com";
-        type Case<'a> = (
-            &'a str,
-            &'a str,
-            &'a str,
-            LdapModifyType,
-            &'a str,
-            &'a [&'a str],
-            LdapResultCode,
-            &'a str,
-        );
-        let cases: Vec<Case> = vec![
-            (
-                "password under a foreign base DN",
-                "lldap_admin",
-                "uid=bob,ou=people,dc=example,dc=fr",
-                LdapModifyType::Replace,
-                "userPassword",
-                &["newpassword"],
-                LdapResultCode::InvalidDNSyntax,
-                "Invalid username: Not a subtree of the base tree",
-            ),
-            (
-                "mail as password manager",
-                "lldap_password_manager",
-                bob,
-                LdapModifyType::Replace,
-                "mail",
-                &["bob.smith@example.com"],
-                LdapResultCode::InsufficentAccessRights,
-                "Permission denied: Attribute mail of another user",
-            ),
-            (
-                "Replace of an unsupported attribute",
-                "lldap_admin",
-                bob,
-                LdapModifyType::Replace,
-                "title",
-                &["Manager"],
-                LdapResultCode::UnwillingToPerform,
-                "Unsupported attribute for LDAP Modify: title (supported: givenName, sn, cn, mail, avatar, sshPublicKey, userPassword)",
-            ),
-            (
-                "Replace of kerberossync: this door never changes sync",
-                "lldap_admin",
-                bob,
-                LdapModifyType::Replace,
-                "kerberossync",
-                &["1"],
-                LdapResultCode::UnwillingToPerform,
-                "Unsupported attribute for LDAP Modify: kerberossync (supported: givenName, sn, cn, mail, avatar, sshPublicKey, userPassword)",
-            ),
-            (
-                "Delete of mail",
-                "lldap_admin",
-                bob,
-                LdapModifyType::Delete,
-                "mail",
-                &[],
-                LdapResultCode::InsufficentAccessRights,
-                "Attribute mail is required and cannot be removed",
-            ),
-            (
-                "Delete of email",
-                "lldap_admin",
-                bob,
-                LdapModifyType::Delete,
-                "email",
-                &[],
-                LdapResultCode::InsufficentAccessRights,
-                "Attribute email is required and cannot be removed",
-            ),
-            (
-                "Delete of cn",
-                "lldap_admin",
-                bob,
-                LdapModifyType::Delete,
-                "cn",
-                &[],
-                LdapResultCode::InsufficentAccessRights,
-                "Attribute cn is required and cannot be removed",
-            ),
-            (
-                "Delete of displayname",
-                "lldap_admin",
-                bob,
-                LdapModifyType::Delete,
-                "displayname",
-                &[],
-                LdapResultCode::InsufficentAccessRights,
-                "Attribute displayname is required and cannot be removed",
-            ),
-            (
-                "Delete of commonname",
-                "lldap_admin",
-                bob,
-                LdapModifyType::Delete,
-                "commonname",
-                &[],
-                LdapResultCode::InsufficentAccessRights,
-                "Attribute commonname is required and cannot be removed",
-            ),
-            (
-                "Replace of ou",
-                "lldap_admin",
-                bob,
-                LdapModifyType::Replace,
-                "ou",
-                &["labs"],
-                LdapResultCode::UnwillingToPerform,
-                "Direct modification of 'ou' via LDAP Modify is not supported.",
-            ),
-            (
-                "Replace without values",
-                "lldap_admin",
-                bob,
-                LdapModifyType::Replace,
-                "givenName",
-                &[],
-                LdapResultCode::InvalidAttributeSyntax,
-                "No values provided for givenName",
-            ),
-            (
-                "Add without values",
-                "lldap_admin",
-                bob,
-                LdapModifyType::Add,
-                "givenName",
-                &[],
-                LdapResultCode::InvalidAttributeSyntax,
-                "No values provided for givenName",
-            ),
-            (
-                "Add of an unsupported attribute",
-                "lldap_admin",
-                bob,
-                LdapModifyType::Add,
-                "title",
-                &["Boss"],
-                LdapResultCode::UnwillingToPerform,
-                "Add not supported for title",
-            ),
-            (
-                "Delete of an unsupported attribute",
-                "lldap_admin",
-                bob,
-                LdapModifyType::Delete,
-                "title",
-                &[],
-                LdapResultCode::UnwillingToPerform,
-                "Deletion not supported for title",
-            ),
+        use LdapModifyType::{Add as A, Delete as D, Replace as R};
+        use LdapResultCode::{
+            InsufficentAccessRights as Iar, InvalidAttributeSyntax as Ias, InvalidDNSyntax as Idn,
+            UnwillingToPerform as Uwp,
+        };
+        const ADM: &str = "lldap_admin";
+        const PWM: &str = "lldap_password_manager";
+        const BOB: &str = "uid=bob,ou=people,dc=example,dc=com";
+        const FR: &str = "uid=bob,ou=people,dc=example,dc=fr";
+        const SUP: &str =
+            "(supported: givenName, sn, cn, mail, avatar, sshPublicKey, userPassword)";
+        let m_fr = "Invalid username: Not a subtree of the base tree";
+        let m_pm = "Permission denied: Attribute mail of another user";
+        let m_ou = "Direct modification of 'ou' via LDAP Modify is not supported.";
+        let m_nv = "No values provided for givenName";
+        let m_ad = "Add not supported for title";
+        let m_dl = "Deletion not supported for title";
+        let m_t = format!("Unsupported attribute for LDAP Modify: title {SUP}");
+        let m_k = format!("Unsupported attribute for LDAP Modify: kerberossync {SUP}");
+        let cases = [
+            (ADM, FR, R, "userPassword", &["newpassword"][..], Idn, m_fr),
+            (PWM, BOB, R, "mail", &["bob@example.com"], Iar, m_pm),
+            (ADM, BOB, R, "title", &["Manager"], Uwp, &m_t),
+            (ADM, BOB, R, "kerberossync", &["1"], Uwp, &m_k),
+            (ADM, BOB, R, "ou", &["labs"], Uwp, m_ou),
+            (ADM, BOB, R, "givenName", &[], Ias, m_nv),
+            (ADM, BOB, A, "givenName", &[], Ias, m_nv),
+            (ADM, BOB, A, "title", &["Boss"], Uwp, m_ad),
+            (ADM, BOB, D, "title", &[], Uwp, m_dl),
         ];
-        for (label, group, dn, operation, atype, vals, code, message) in cases {
-            let mut mock = MockTestBackendHandler::new();
-            setup_default_ldap_mock(&mut mock);
-            let ldap_handler = setup_bound_handler_with_group(mock, group).await;
+        for (group, dn, op, atype, vals, code, msg) in cases {
+            let mut m = MockTestBackendHandler::new();
+            setup_default_ldap_mock(&mut m);
+            let h = setup_bound_handler_with_group(m, group).await;
+            let req = modify_request_at(dn, op.clone(), atype, vals);
             assert_eq!(
-                ldap_handler
-                    .do_modify_request(&modify_request_at(dn, operation, atype, vals))
-                    .await,
-                make_modify_failure_response(code, message),
-                "{label}"
+                h.do_modify_request(&req).await,
+                make_modify_failure_response(code.clone(), msg)
+            );
+        }
+        for atype in ["mail", "email", "cn", "displayname", "commonname"] {
+            let mut m = MockTestBackendHandler::new();
+            setup_default_ldap_mock(&mut m);
+            let h = setup_bound_admin_handler(m).await;
+            let msg = format!("Attribute {atype} is required and cannot be removed");
+            let req = modify_request_at(BOB, D, atype, &[]);
+            assert_eq!(
+                h.do_modify_request(&req).await,
+                make_modify_failure_response(Iar, &msg)
             );
         }
     }
@@ -1126,128 +851,90 @@ mod tests {
     async fn test_a_modify_refused_for_the_realm_is_52_only_in_directory_only() {
         use lldap_domain_handlers::kerberos::closed_to_writes;
         use lldap_test_utils::recording_kerberos::{DEGRADED_CAUSE, DEGRADED_CLASS, DegradedGuard};
-        let refused = |directory_only| {
-            DomainError::KdcUnavailable(match directory_only {
-                true => closed_to_writes(DEGRADED_CLASS),
-                false => format!("{DEGRADED_CAUSE}; try again"),
-            })
-        };
-        let rows = [
-            (
-                false,
-                LdapResultCode::OperationsError,
-                format!(
-                    "Error while updating user via LDAP Modify: {:#?}",
-                    refused(false)
-                ),
-            ),
-            (true, LdapResultCode::Unavailable, refused(true).to_string()),
-        ];
-        for (directory_only, code, message) in rows {
+        for dir_only in [false, true] {
+            let err = DomainError::KdcUnavailable(if dir_only {
+                closed_to_writes(DEGRADED_CLASS)
+            } else {
+                format!("{DEGRADED_CAUSE}; try again")
+            });
+            let (code, msg) = if dir_only {
+                (LdapResultCode::Unavailable, err.to_string())
+            } else {
+                (
+                    LdapResultCode::OperationsError,
+                    format!("Error while updating user via LDAP Modify: {err:#?}"),
+                )
+            };
             let mut mock = MockTestBackendHandler::new();
             setup_default_ldap_mock(&mut mock);
             mock.expect_update_user()
                 .times(1)
-                .return_once(move |_| Err(refused(directory_only)));
-            let ldap_handler = setup_bound_admin_handler(mock).await;
-            let _kdc = match directory_only {
-                true => DegradedGuard::install_directory_only(),
-                false => DegradedGuard::install(),
+                .return_once(move |_| Err(err));
+            let h = setup_bound_admin_handler(mock).await;
+            let _kdc = if dir_only {
+                DegradedGuard::install_directory_only()
+            } else {
+                DegradedGuard::install()
             };
-            let request = modify_request("bob", LdapModifyType::Replace, "cn", &["Bob"]);
             assert_eq!(
-                ldap_handler.do_modify_request(&request).await,
-                make_modify_failure_response(code, &message),
-                "directory-only {directory_only}"
+                h.do_modify_request(&modify_request(
+                    "bob",
+                    LdapModifyType::Replace,
+                    "cn",
+                    &["Bob"]
+                ))
+                .await,
+                make_modify_failure_response(code, &msg),
+                "directory-only {dir_only}"
             );
         }
     }
 
-    fn user_with_ssh_keys(
-        keys: &[&str],
-    ) -> impl Fn(&UserId) -> Result<User, DomainError> + 'static {
-        let keys: Vec<String> = keys.iter().map(|k| (*k).to_owned()).collect();
-        move |uid| {
-            Ok(User {
-                user_id: uid.clone(),
-                attributes: vec![Attribute {
-                    name: "sshpublickey".into(),
-                    value: AttributeValue::String(Cardinality::Unbounded(keys.clone())),
-                }],
-                ..Default::default()
-            })
-        }
-    }
-
-    fn mock_with_ssh_keys(keys: &[&str]) -> MockTestBackendHandler {
-        let mut mock = MockTestBackendHandler::new();
-        setup_default_schema(&mut mock);
-        mock.expect_get_allowed_ous()
-            .returning(|| Ok(vec!["people".to_string(), "groups".to_string()]));
-        mock.expect_get_user_details()
-            .returning(user_with_ssh_keys(keys));
-        mock.expect_get_user_groups()
-            .returning(|_| Ok(HashSet::new()));
-        mock
-    }
-
-    fn ssh_keys_of(req: &UpdateUserRequest) -> Option<Vec<String>> {
-        req.insert_attributes
-            .iter()
-            .find(|a| a.name.as_str() == "sshpublickey")
-            .map(|a| match &a.value {
-                AttributeValue::String(Cardinality::Unbounded(list)) => list.clone(),
-                AttributeValue::String(Cardinality::Singleton(key)) => vec![key.clone()],
-                other => panic!("unexpected sshpublickey value {other:?}"),
-            })
-    }
-
     #[tokio::test]
     async fn test_modify_ssh_key_list_ops() {
-        type Case<'a> = (
-            &'a str,
-            &'a [&'a str],
-            LdapModifyType,
-            &'a [&'a str],
-            Option<Vec<&'a str>>,
-        );
-        let cases: Vec<Case> = vec![
+        use LdapModifyType::{Add, Delete};
+        let cases = [
             (
-                "Add merges with the stored keys and dedups",
-                &["ssh-ed25519 AAA old"],
-                LdapModifyType::Add,
-                &["ssh-ed25519 BBB new", "ssh-ed25519 AAA old"],
-                Some(vec!["ssh-ed25519 AAA old", "ssh-ed25519 BBB new"]),
+                &["ssh-ed25519 AAA old"][..],
+                Add,
+                &["ssh-ed25519 BBB new", "ssh-ed25519 AAA old"][..],
+                Some(&["ssh-ed25519 AAA old", "ssh-ed25519 BBB new"][..]),
             ),
             (
-                "Delete of one value keeps the rest",
                 &["ssh-ed25519 AAA", "ssh-ed25519 BBB"],
-                LdapModifyType::Delete,
+                Delete,
                 &["ssh-ed25519 AAA"],
-                Some(vec!["ssh-ed25519 BBB"]),
+                Some(&["ssh-ed25519 BBB"][..]),
             ),
-            (
-                "Delete without values removes the attribute",
-                &["ssh-ed25519 AAA"],
-                LdapModifyType::Delete,
-                &[],
-                None,
-            ),
-            (
-                "Delete of the last value removes the attribute",
-                &["ssh-ed25519 AAA"],
-                LdapModifyType::Delete,
-                &["ssh-ed25519 AAA"],
-                None,
-            ),
+            (&["ssh-ed25519 AAA"], Delete, &[], None),
+            (&["ssh-ed25519 AAA"], Delete, &["ssh-ed25519 AAA"], None),
         ];
-        for (label, existing, operation, vals, kept) in cases {
-            let mut mock = mock_with_ssh_keys(existing);
-            let kept: Option<Vec<String>> =
-                kept.map(|keys| keys.into_iter().map(str::to_owned).collect());
+        for (existing, op, vals, kept) in cases {
+            let mut mock = MockTestBackendHandler::new();
+            setup_default_schema(&mut mock);
+            mock.expect_get_allowed_ous()
+                .returning(|| Ok(vec!["people".into(), "groups".into()]));
+            let stored: Vec<String> = existing.iter().map(|k| (*k).to_owned()).collect();
+            mock.expect_get_user_details().returning(move |uid| {
+                Ok(User {
+                    user_id: uid.clone(),
+                    attributes: vec![Attribute {
+                        name: "sshpublickey".into(),
+                        value: AttributeValue::String(Cardinality::Unbounded(stored.clone())),
+                    }],
+                    ..Default::default()
+                })
+            });
+            mock.expect_get_user_groups()
+                .returning(|_| Ok(HashSet::new()));
+            let want: Option<Vec<String>> =
+                kept.map(|ks| ks.iter().map(|k| (*k).to_owned()).collect());
             mock.expect_update_user()
-                .withf(move |req| match &kept {
-                    Some(keys) => ssh_keys_of(req) == Some(keys.clone()),
+                .withf(move |req| match &want {
+                    Some(keys) => req.insert_attributes.iter().any(|a| {
+                        a.name.as_str() == "sshpublickey"
+                            && matches!(&a.value, AttributeValue::String(Cardinality::Unbounded(l)) if l == keys)
+                    }),
                     None => {
                         req.insert_attributes.is_empty()
                             && req.delete_attributes == vec![AttributeName::from("sshpublickey")]
@@ -1255,71 +942,38 @@ mod tests {
                 })
                 .times(1)
                 .return_once(|_| Ok(()));
-            let ldap_handler = setup_bound_admin_handler(mock).await;
+            let h = setup_bound_admin_handler(mock).await;
             assert_eq!(
-                ldap_handler
-                    .do_modify_request(&modify_request("bob", operation, "sshPublicKey", vals))
+                h.do_modify_request(&modify_request("bob", op.clone(), "sshPublicKey", vals))
                     .await,
-                make_modify_success_response(),
-                "{label}"
+                make_modify_success_response()
             );
         }
     }
 
-    fn synced_user(uid: &lldap_domain::types::UserId) -> lldap_domain::types::User {
-        lldap_domain::types::User {
-            user_id: uid.clone(),
-            email: format!("{}@example.com", uid.as_str()).into(),
-            display_name: None,
-            creation_date: chrono::Utc::now().naive_utc(),
-            modified_date: chrono::Utc::now().naive_utc(),
-            password_modified_date: chrono::Utc::now().naive_utc(),
-            uuid: lldap_domain::types::Uuid::from_name_and_date(
-                uid.as_str(),
-                &chrono::Utc::now().naive_utc(),
-            ),
-            attributes: vec![Attribute {
-                name: "kerberossync".into(),
-                value: 1i64.into(),
-            }],
-            krb_principal_name: None,
-            mfa_type: None,
-            code_at_kinit: false,
-            mfa_changed_at: None,
-        }
-    }
-
-    fn lldap_disabled_membership() -> HashSet<GroupDetails> {
-        let mut set = HashSet::new();
-        set.insert(GroupDetails {
-            group_id: GroupId(2),
-            display_name: "lldap_disabled".into(),
-            creation_date: chrono::Utc::now().naive_utc(),
-            modified_date: chrono::Utc::now().naive_utc(),
-            uuid: lldap_domain::types::Uuid::from_name_and_date(
-                "lldap_disabled",
-                &chrono::Utc::now().naive_utc(),
-            ),
-            attributes: vec![],
-        });
-        set
-    }
-
-    // A kerberossync=1 user's password and keys change in one transaction; a user already in
-    // lldap_disabled is committed alike, as the change reads that state under its lock.
     #[tokio::test]
     #[serial]
     async fn test_modify_password_kerberos_matrix() {
         use mockall::predicate::eq;
         const CAUSE: &str = "the database did not answer";
-        let cases = [
-            ("sync enabled", true, false, false),
-            ("sync disabled", false, false, false),
-            ("in lldap_disabled", true, true, false),
-            ("the change fails: nothing written", true, false, true),
-            ("in lldap_disabled, the change fails", true, true, true),
-        ];
-        for (label, synced, disabled, fails) in cases {
+        let disabled_set = || {
+            let now = chrono::Utc::now().naive_utc();
+            HashSet::from([GroupDetails {
+                group_id: GroupId(2),
+                display_name: "lldap_disabled".into(),
+                creation_date: now,
+                modified_date: now,
+                uuid: lldap_domain::types::Uuid::from_name_and_date("lldap_disabled", &now),
+                attributes: vec![],
+            }])
+        };
+        for (synced, disabled, fails) in [
+            (true, false, false),
+            (false, false, false),
+            (true, true, false),
+            (true, false, true),
+            (true, true, true),
+        ] {
             let guard = if fails {
                 RecordingGuard::install_failing(CAUSE)
             } else {
@@ -1334,7 +988,7 @@ mod tests {
             if disabled {
                 mock.expect_get_user_groups()
                     .with(eq(UserId::new("bob")))
-                    .returning(|_| Ok(lldap_disabled_membership()));
+                    .returning(move |_| Ok(disabled_set()));
             }
             setup_default_ldap_mock(&mut mock);
             if synced {
@@ -1344,7 +998,7 @@ mod tests {
             } else {
                 expect_password_change(&mut mock, "bob");
             }
-            let expected_response = if fails {
+            let expected = if fails {
                 make_modify_failure_response(
                     LdapResultCode::Other,
                     &format!("password change failed: {CAUSE}"),
@@ -1352,183 +1006,21 @@ mod tests {
             } else {
                 make_modify_success_response()
             };
-            let ldap_handler = setup_bound_admin_handler(mock).await;
+            let h = setup_bound_admin_handler(mock).await;
             assert_eq!(
-                ldap_handler
-                    .do_modify_request(&make_password_modify_request("bob"))
+                h.do_modify_request(&make_password_modify_request("bob"))
                     .await,
-                expected_response,
-                "{label}"
+                expected
             );
-            let expected = match synced {
-                true => vec![committed("bob", "newpassword")],
-                false => vec![],
-            };
-            assert_eq!(guard.recorder().take_ops(), expected, "{label}");
-        }
-    }
-
-    #[tokio::test]
-    #[serial]
-    async fn test_a_short_password_is_refused_at_modify_and_password_modify() {
-        use lldap_domain_handlers::password::PASSWORD_HAS_NUL;
-        let dn = "uid=bob,ou=people,dc=example,dc=com";
-        let refusals = [
-            (
-                "Short-7",
-                "pässwör",
-                "the password must be at least 8 characters",
-            ),
-            ("a\0aaaaaaa", "b\0bbbbbbb", PASSWORD_HAS_NUL),
-            ("", "", "the password must be at least 8 characters"),
-        ];
-        for (synced, (replaced, sent, refusal)) in [false, true]
-            .into_iter()
-            .flat_map(|synced| refusals.map(|row| (synced, row)))
-        {
-            let guard = RecordingGuard::install();
-            let mut mock = MockTestBackendHandler::new();
-            if synced {
-                mock.expect_get_user_details()
-                    .returning(|uid| Ok(synced_user(uid)));
-            }
-            setup_default_ldap_mock(&mut mock);
-            mock.expect_registration_start().times(0);
-            mock.expect_registration_finish().times(0);
-            mock.expect_ensure_kerberos_principal_consistency().times(0);
-            let mut ldap_handler = setup_bound_admin_handler(mock).await;
-            let modify = LdapModifyRequest {
-                dn: dn.to_owned(),
-                changes: vec![LdapModify {
-                    operation: LdapModifyType::Replace,
-                    modification: ldap3_proto::LdapPartialAttribute {
-                        atype: "userPassword".to_string(),
-                        vals: vec![replaced.as_bytes().to_vec()],
-                    },
-                }],
-            };
-            let modified = ldap_handler.do_modify_request(&modify).await;
-            let extended = LdapOp::ExtendedRequest(
-                ldap3_proto::proto::LdapPasswordModifyRequest {
-                    user_identity: Some(dn.to_owned()),
-                    old_password: None,
-                    new_password: Some(sent.to_string()),
-                }
-                .into(),
-            );
-            let extended = ldap_handler.handle_ldap_message(extended).await;
             assert_eq!(
-                (modified, extended, guard.recorder().take_ops()),
-                (
-                    make_modify_failure_response(LdapResultCode::UnwillingToPerform, refusal),
-                    Some(vec![make_extended_response(
-                        LdapResultCode::UnwillingToPerform,
-                        refusal.to_owned()
-                    )]),
+                guard.recorder().take_ops(),
+                if synced {
+                    vec![committed("bob", "newpassword")]
+                } else {
                     vec![]
-                ),
-                "synced {synced}, {sent:?}"
-            );
-        }
-    }
-
-    #[tokio::test]
-    #[serial]
-    async fn test_the_users_minimum_is_asked_at_modify_and_password_modify() {
-        use lldap_domain_handlers::logging::LogKind;
-        use lldap_test_utils::recording_log::LogGuard;
-        let dn = "uid=bob,ou=people,dc=example,dc=com";
-        let eleven = "Eleven-11ch";
-        let rows: [(bool, Option<usize>, &str); 4] = [
-            (
-                false,
-                Some(12),
-                "the password must be at least 12 characters",
-            ),
-            (
-                true,
-                Some(12),
-                "the password must be at least 12 characters",
-            ),
-            (
-                false,
-                None,
-                "the password policy could not be read; try again",
-            ),
-            (
-                true,
-                None,
-                "the password policy could not be read; try again",
-            ),
-        ];
-        assert_eq!(eleven.chars().count(), 11);
-        for (synced, min, refusal) in rows {
-            let guard = RecordingGuard::install();
-            let log = LogGuard::install_on_this_thread();
-            let mut mock = MockTestBackendHandler::new();
-            mock.expect_bounded_policy_entry()
-                .with(mockall::predicate::eq(UserId::new("bob")))
-                .times(2)
-                .returning(move |uid| {
-                    let entry = min.map(|min| lldap_test_utils::minimum_entry(uid, min));
-                    entry.ok_or_else(|| DomainError::InternalError("down".to_owned()))
-                });
-            if synced {
-                mock.expect_get_user_details()
-                    .returning(|uid| Ok(synced_user(uid)));
-            }
-            setup_default_ldap_mock(&mut mock);
-            mock.expect_registration_start().times(0);
-            mock.expect_registration_finish().times(0);
-            mock.expect_ensure_kerberos_principal_consistency().times(0);
-            let mut ldap_handler = setup_bound_admin_handler(mock).await;
-            let modify = LdapModifyRequest {
-                dn: dn.to_owned(),
-                changes: vec![LdapModify {
-                    operation: LdapModifyType::Replace,
-                    modification: ldap3_proto::LdapPartialAttribute {
-                        atype: "userPassword".to_string(),
-                        vals: vec![eleven.as_bytes().to_vec()],
-                    },
-                }],
-            };
-            let modified = ldap_handler.do_modify_request(&modify).await;
-            let extended = LdapOp::ExtendedRequest(
-                ldap3_proto::proto::LdapPasswordModifyRequest {
-                    user_identity: Some(dn.to_owned()),
-                    old_password: None,
-                    new_password: Some(eleven.to_owned()),
                 }
-                .into(),
-            );
-            let extended = ldap_handler.handle_ldap_message(extended).await;
-            let logged: Vec<_> = log
-                .recorder()
-                .take_events()
-                .into_iter()
-                .filter(|e| e.kind == LogKind::PasswordChange)
-                .map(|e| (e.target, e.success, e.detail))
-                .collect();
-            let row = || (Some("bob".to_owned()), false, Some(refusal.to_owned()));
-            assert_eq!(
-                (modified, extended, guard.recorder().take_ops(), logged),
-                (
-                    make_modify_failure_response(LdapResultCode::UnwillingToPerform, refusal),
-                    Some(vec![make_extended_response(
-                        LdapResultCode::UnwillingToPerform,
-                        refusal.to_owned()
-                    )]),
-                    vec![],
-                    vec![row(), row()]
-                ),
-                "synced {synced}, {refusal}"
             );
         }
-    }
-
-    #[tokio::test]
-    #[serial]
-    async fn test_modify_password_answers_each_outcome_of_a_synced_change() {
         for (kdc, code, message) in kdc_rows() {
             let (guard, _offline, reached) = install(kdc.clone());
             let mut mock = MockTestBackendHandler::new();
@@ -1541,25 +1033,105 @@ mod tests {
                 mock.expect_registration_start().times(0);
             }
             mock.expect_registration_finish().times(0);
-            let ldap_handler = setup_bound_admin_handler(mock).await;
+            let h = setup_bound_admin_handler(mock).await;
             let expected = match code {
                 LdapResultCode::Success => make_modify_success_response(),
                 code => make_modify_failure_response(code, &message),
             };
             assert_eq!(
-                ldap_handler
-                    .do_modify_request(&make_password_modify_request("bob"))
+                h.do_modify_request(&make_password_modify_request("bob"))
                     .await,
                 expected,
                 "{kdc:?}"
             );
-            let ops = guard.map(|g| g.recorder().take_ops()).unwrap_or_default();
-            assert_eq!(ops.len(), usize::from(reached), "{kdc:?}");
+            assert_eq!(
+                guard
+                    .map(|g| g.recorder().take_ops())
+                    .unwrap_or_default()
+                    .len(),
+                usize::from(reached),
+                "{kdc:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn test_password_policy_refusals_at_modify_and_password_modify() {
+        use lldap_domain_handlers::logging::LogKind;
+        use lldap_domain_handlers::password::PASSWORD_HAS_NUL;
+        use lldap_test_utils::recording_log::LogGuard;
+        let dn = "uid=bob,ou=people,dc=example,dc=com";
+        let m8 = "the password must be at least 8 characters";
+        let m12 = "the password must be at least 12 characters";
+        let mrd = "the password policy could not be read; try again";
+        let rows: [(&str, &str, Option<Option<usize>>, &str); 5] = [
+            ("Short-7", "pässwör", None, m8),
+            ("a\0aaaaaaa", "b\0bbbbbbb", None, PASSWORD_HAS_NUL),
+            ("", "", None, m8),
+            ("Eleven-11ch", "Eleven-11ch", Some(Some(12)), m12),
+            ("Eleven-11ch", "Eleven-11ch", Some(None), mrd),
+        ];
+        for synced in [false, true] {
+            for &(rep, sent, policy, refusal) in &rows {
+                let guard = RecordingGuard::install();
+                let log = LogGuard::install_on_this_thread();
+                let mut m = MockTestBackendHandler::new();
+                if let Some(min) = policy {
+                    m.expect_bounded_policy_entry()
+                        .with(mockall::predicate::eq(UserId::new("bob")))
+                        .times(2)
+                        .returning(move |uid| {
+                            min.map(|x| lldap_test_utils::minimum_entry(uid, x))
+                                .ok_or_else(|| DomainError::InternalError("down".into()))
+                        });
+                }
+                if synced {
+                    m.expect_get_user_details()
+                        .returning(|uid| Ok(synced_user(uid)));
+                }
+                setup_default_ldap_mock(&mut m);
+                m.expect_registration_start().times(0);
+                m.expect_registration_finish().times(0);
+                m.expect_ensure_kerberos_principal_consistency().times(0);
+                let mut h = setup_bound_admin_handler(m).await;
+                let mr = modify_request("bob", LdapModifyType::Replace, "userPassword", &[rep]);
+                let modified = h.do_modify_request(&mr).await;
+                let ext = ldap3_proto::proto::LdapPasswordModifyRequest {
+                    user_identity: Some(dn.into()),
+                    old_password: None,
+                    new_password: Some(sent.into()),
+                };
+                let extended = h
+                    .handle_ldap_message(LdapOp::ExtendedRequest(ext.into()))
+                    .await;
+                let c = LdapResultCode::UnwillingToPerform;
+                assert_eq!(
+                    (modified, extended, guard.recorder().take_ops()),
+                    (
+                        make_modify_failure_response(c.clone(), refusal),
+                        Some(vec![make_extended_response(c, refusal.into())]),
+                        vec![],
+                    )
+                );
+                if policy.is_some() {
+                    let evs: Vec<_> = log
+                        .recorder()
+                        .take_events()
+                        .into_iter()
+                        .filter(|e| e.kind == LogKind::PasswordChange)
+                        .map(|e| (e.target, e.success, e.detail))
+                        .collect();
+                    let row = || (Some("bob".into()), false, Some(refusal.into()));
+                    assert_eq!(evs, vec![row(), row()]);
+                }
+            }
         }
     }
 
     #[tokio::test]
     async fn test_a_modify_is_one_set_and_one_write() {
+        use LdapModifyType::{Add, Delete, Replace};
         const K1: &str = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOne one@lab";
         const K2: &str = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITwo two@lab";
         let mut mock = MockTestBackendHandler::new();
@@ -1571,23 +1143,18 @@ mod tests {
             let mut user = lldap_test_utils::user_named(uid);
             user.attributes.push(Attribute {
                 name: "sshpublickey".into(),
-                value: AttributeValue::String(Cardinality::Unbounded(vec![K1.to_owned()])),
+                value: AttributeValue::String(Cardinality::Unbounded(vec![K1.into()])),
             });
             Ok(user)
         });
-        let smith = typed_attribute(
-            "last_name",
-            &["Smith".to_owned()],
-            AttributeType::String,
-            false,
-        );
         let want = UpdateUserRequest {
             user_id: UserId::new("bob"),
-            display_name: Some("Bob S".to_owned()),
+            display_name: Some("Bob S".into()),
             delete_attributes: vec![AttributeName::from("first_name")],
             insert_attributes: vec![
-                smith.unwrap(),
-                ssh_keys_attribute(&[K2.to_owned()]).unwrap(),
+                typed_attribute("last_name", &["Smith".into()], AttributeType::String, false)
+                    .unwrap(),
+                ssh_keys_attribute(&[K2.into()]).unwrap(),
             ],
             ..Default::default()
         };
@@ -1595,21 +1162,19 @@ mod tests {
             .with(mockall::predicate::eq(want))
             .times(1)
             .returning(|_| Ok(()));
-        let ldap_handler = setup_bound_admin_handler(mock).await;
-        let mut request = modify_request("bob", LdapModifyType::Replace, "sn", &["Smith"]);
-        let later: [(LdapModifyType, &str, &[&str]); 5] = [
-            (LdapModifyType::Replace, "givenName", &["Al"]),
-            (LdapModifyType::Delete, "givenName", &[]),
-            (LdapModifyType::Add, "sshPublicKey", &[K2]),
-            (LdapModifyType::Delete, "sshPublicKey", &[K1]),
-            (LdapModifyType::Replace, "cn", &["Bob S"]),
-        ];
-        for (operation, atype, vals) in later {
-            let change = modify_request("bob", operation, atype, vals);
-            request.changes.extend(change.changes);
+        let h = setup_bound_admin_handler(mock).await;
+        let mut req = modify_request("bob", Replace, "sn", &["Smith"]);
+        for (op, a, v) in [
+            (Replace, "givenName", &["Al"][..]),
+            (Delete, "givenName", &[]),
+            (Add, "sshPublicKey", &[K2]),
+            (Delete, "sshPublicKey", &[K1]),
+            (Replace, "cn", &["Bob S"]),
+        ] {
+            req.changes.extend(modify_request("bob", op, a, v).changes);
         }
         assert_eq!(
-            ldap_handler.do_modify_request(&request).await,
+            h.do_modify_request(&req).await,
             make_modify_success_response()
         );
     }
@@ -1626,17 +1191,11 @@ mod tests {
             LdapResultCode::UnwillingToPerform,
             "Deletion not supported for title",
         );
-        let rows = [
-            ("then a removal of mail", false, "mail", required.clone()),
-            ("then a removal of mail, synced", true, "mail", required),
-            (
-                "then a removal of an unsupported attribute",
-                false,
-                "title",
-                unsupported,
-            ),
-        ];
-        for (label, synced, atype, expected) in rows {
+        for (synced, atype, expected) in [
+            (false, "mail", required.clone()),
+            (true, "mail", required),
+            (false, "title", unsupported),
+        ] {
             let (guard, _offline, _) = install(Kdc::Answering(Ok(())));
             let mut mock = MockTestBackendHandler::new();
             if synced {
@@ -1647,17 +1206,21 @@ mod tests {
             mock.expect_registration_start().times(0);
             mock.expect_update_user().times(0);
             mock.expect_update_user_with_password().times(0);
-            let ldap_handler = setup_bound_admin_handler(mock).await;
-            let mut request = make_password_modify_request("bob");
-            let removal = modify_request("bob", LdapModifyType::Delete, atype, &[]);
-            request.changes.extend(removal.changes);
+            let h = setup_bound_admin_handler(mock).await;
+            let mut req = make_password_modify_request("bob");
+            req.changes
+                .extend(modify_request("bob", LdapModifyType::Delete, atype, &[]).changes);
             assert_eq!(
-                ldap_handler.do_modify_request(&request).await,
+                h.do_modify_request(&req).await,
                 expected,
-                "{label}"
+                "{synced} {atype}"
             );
-            let ops = guard.map(|g| g.recorder().take_ops()).unwrap_or_default();
-            assert!(ops.is_empty(), "{label}");
+            assert!(
+                guard
+                    .map(|g| g.recorder().take_ops())
+                    .unwrap_or_default()
+                    .is_empty()
+            );
         }
     }
 }

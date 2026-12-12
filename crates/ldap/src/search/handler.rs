@@ -536,133 +536,132 @@ pub(crate) mod tests {
             .collect()
     }
 
+    fn eq_filter(n: &str, v: &str) -> LdapFilter {
+        LdapFilter::Equality(n.into(), v.into())
+    }
+
     fn person_filter() -> LdapFilter {
-        LdapFilter::Equality("objectClass".to_string(), "person".to_string())
+        eq_filter("objectClass", "person")
     }
 
     fn present_filter() -> LdapFilter {
-        LdapFilter::Present("objectClass".to_string())
+        LdapFilter::Present("objectClass".into())
+    }
+
+    fn custom_schema() -> lldap_domain_model::error::Result<PublicSchema> {
+        let mut schema = PublicSchema::get();
+        for (name, typ, is_list, is_visible) in [
+            ("nickname", AttributeType::String, false, true),
+            ("birthday", AttributeType::DateTime, false, true),
+            ("tags", AttributeType::String, true, true),
+            ("secret", AttributeType::String, false, false),
+        ] {
+            schema.0.user_attributes.attributes.push(AttributeSchema {
+                is_list,
+                is_visible,
+                is_hardcoded: false,
+                ..AttributeSchema::editable(name, typ)
+            });
+        }
+        Ok(schema)
     }
 
     #[tokio::test]
     async fn test_base_scope_lookup_matrix() {
-        type Setup = fn(&mut MockTestBackendHandler);
-        type Case<'a> = (
-            &'a str,
-            &'a str,
-            LdapSearchScope,
-            LdapFilter,
-            Setup,
-            Result<Vec<&'a str>, LdapResultCode>,
-        );
-        let cases: Vec<Case> = vec![
+        use LdapResultCode::{NoSuchObject as NSO, Other};
+        use LdapSearchScope::{Base as B, Subtree as S};
+        const BOB: &str = "uid=bob,ou=people,dc=example,dc=com";
+        const NOBODY: &str = "uid=nobody,ou=people,dc=example,dc=com";
+        const ADM: &str = "cn=admins,ou=groups,dc=example,dc=com";
+        const IT: &str = "cn=admins,ou=it,ou=staff,dc=example,dc=com";
+        const NOGRP: &str = "cn=nobody,ou=groups,dc=example,dc=com";
+        enum Setup {
+            Bob,
+            NoUser,
+            BobReject,
+            Adm,
+            ItAdm,
+            NoGrp,
+            Both,
+            GrpErr,
+        }
+        use Setup::*;
+        let cases = [
+            (BOB, B, person_filter(), Bob, Ok(&[BOB][..])),
+            (NOBODY, B, person_filter(), NoUser, Err(NSO)),
+            (BOB, B, eq_filter("uid", "alice"), BobReject, Ok(&[][..])),
+            (ADM, B, present_filter(), Adm, Ok(&[ADM][..])),
+            (IT, B, present_filter(), ItAdm, Ok(&[IT][..])),
+            (NOGRP, B, present_filter(), NoGrp, Err(NSO)),
             (
-                "a user that exists",
-                "uid=bob,ou=people,dc=example,dc=com",
-                LdapSearchScope::Base,
-                person_filter(),
-                |mock| {
-                    mock.expect_list_users()
-                        .returning(|_, _| Ok(vec![user_in("bob", "people")]));
-                },
-                Ok(vec!["uid=bob,ou=people,dc=example,dc=com"]),
-            ),
-            (
-                "a user that does not exist",
-                "uid=nobody,ou=people,dc=example,dc=com",
-                LdapSearchScope::Base,
-                person_filter(),
-                |mock| {
-                    mock.expect_list_users().returning(|_, _| Ok(vec![]));
-                },
-                Err(LdapResultCode::NoSuchObject),
-            ),
-            (
-                "a group that exists",
-                "cn=admins,ou=groups,dc=example,dc=com",
-                LdapSearchScope::Base,
-                present_filter(),
-                |mock| {
-                    mock.expect_list_groups()
-                        .returning(|_| Ok(vec![group_in("admins", "groups")]));
-                },
-                Ok(vec!["cn=admins,ou=groups,dc=example,dc=com"]),
-            ),
-            (
-                "a group under a nested OU, at the DN its members' memberOf names",
-                "cn=admins,ou=it,ou=staff,dc=example,dc=com",
-                LdapSearchScope::Base,
-                present_filter(),
-                |mock| {
-                    mock.expect_list_groups()
-                        .returning(|_| Ok(vec![group_in("admins", "staff\\it")]));
-                },
-                Ok(vec!["cn=admins,ou=it,ou=staff,dc=example,dc=com"]),
-            ),
-            (
-                "a group that does not exist",
-                "cn=nobody,ou=groups,dc=example,dc=com",
-                LdapSearchScope::Base,
-                present_filter(),
-                |mock| {
-                    mock.expect_list_groups().returning(|_| Ok(vec![]));
-                },
-                Err(LdapResultCode::NoSuchObject),
-            ),
-            (
-                "an OU that does not exist is a success with no entries",
                 "ou=users,dc=example,dc=com",
-                LdapSearchScope::Subtree,
+                S,
                 person_filter(),
-                |mock| {
-                    mock.expect_list_users()
-                        .returning(|_, _| Ok(vec![user_in("bob", "people")]));
-                    mock.expect_list_groups()
-                        .returning(|_| Ok(vec![group_in("admins", "groups")]));
-                },
-                Ok(vec![]),
+                Both,
+                Ok(&[][..]),
             ),
-            (
-                "a backend error",
-                "cn=admins,ou=groups,dc=example,dc=com",
-                LdapSearchScope::Base,
-                present_filter(),
-                |mock| {
-                    mock.expect_list_groups().returning(|_| {
-                        Err(DomainError::InternalError(
-                            "Error getting groups".to_string(),
-                        ))
-                    });
-                },
-                Err(LdapResultCode::Other),
-            ),
+            (ADM, B, present_filter(), GrpErr, Err(Other)),
         ];
-        for (label, base, scope, filter, setup, expected) in cases {
-            let mut mock = MockTestBackendHandler::new();
-            setup_default_ldap_mock(&mut mock);
-            setup(&mut mock);
-            let handler = setup_bound_admin_handler(mock).await;
-            let result = handler
-                .do_search_or_dse(&request(base, scope, filter))
+        for (base, scope, filter, setup, expected) in cases {
+            let mut m = MockTestBackendHandler::new();
+            setup_default_ldap_mock(&mut m);
+            match setup {
+                Bob => {
+                    m.expect_list_users()
+                        .returning(|_, _| Ok(vec![user_in("bob", "people")]));
+                }
+                NoUser => {
+                    m.expect_list_users().returning(|_, _| Ok(vec![]));
+                }
+                BobReject => {
+                    m.expect_list_users()
+                        .times(1)
+                        .return_once(|_, _| Ok(vec![user_in("bob", "people")]));
+                    m.expect_list_users().return_once(|_, _| Ok(vec![]));
+                }
+                Adm => {
+                    m.expect_list_groups()
+                        .returning(|_| Ok(vec![group_in("admins", "groups")]));
+                }
+                ItAdm => {
+                    m.expect_list_groups()
+                        .returning(|_| Ok(vec![group_in("admins", "staff\\it")]));
+                }
+                NoGrp => {
+                    m.expect_list_groups().returning(|_| Ok(vec![]));
+                }
+                Both => {
+                    m.expect_list_users()
+                        .returning(|_, _| Ok(vec![user_in("bob", "people")]));
+                    m.expect_list_groups()
+                        .returning(|_| Ok(vec![group_in("admins", "groups")]));
+                }
+                GrpErr => {
+                    m.expect_list_groups().returning(|_| {
+                        Err(DomainError::InternalError("Error getting groups".into()))
+                    });
+                }
+            }
+            let h = setup_bound_admin_handler(m).await;
+            let res = h
+                .do_search_or_dse(&request(base, scope.clone(), filter.clone()))
                 .await;
             match expected {
                 Ok(dns) => {
-                    let ops = result.unwrap_or_else(|e| panic!("{label}: {e:?}"));
-                    assert_eq!(entry_dns(&ops), dns, "{label}");
-                    assert_eq!(ops.len(), dns.len() + 1, "{label}");
-                    assert_eq!(ops.last(), Some(&make_search_success()), "{label}");
+                    let ops = res.unwrap_or_else(|e| panic!("{base}: {e:?}"));
+                    let want: Vec<_> = dns.iter().map(|s| s.to_string()).collect();
+                    assert_eq!(
+                        (entry_dns(&ops), ops.len(), ops.last()),
+                        (want, dns.len() + 1, Some(&make_search_success()))
+                    );
                 }
                 Err(code) => {
-                    let err = result
+                    let err = res
                         .err()
-                        .unwrap_or_else(|| panic!("{label}: expected {code:?}"));
-                    assert_eq!(err.code, code, "{label}");
-                    if code == LdapResultCode::Other {
-                        assert!(
-                            err.message.starts_with("Error while listing groups"),
-                            "{label}: {}",
-                            err.message
-                        );
+                        .unwrap_or_else(|| panic!("{base}: expected {code:?}"));
+                    assert_eq!(err.code, code, "{base}");
+                    if code == Other {
+                        assert!(err.message.starts_with("Error while listing groups"));
                     }
                 }
             }
@@ -679,8 +678,13 @@ pub(crate) mod tests {
             ("uid=bob,ou=lab,dc=example,dc=com", false),
             ("cn=admins,ou=other,dc=example,dc=com", false),
         ] {
-            let req = request(dn, LdapSearchScope::Base, present_filter());
-            assert_eq!(h.do_search_or_dse(&req).await.is_ok(), ok, "{dn}");
+            assert_eq!(
+                h.do_search_or_dse(&request(dn, B, present_filter()))
+                    .await
+                    .is_ok(),
+                ok,
+                "{dn}"
+            );
         }
     }
 
@@ -688,47 +692,52 @@ pub(crate) mod tests {
     async fn test_a_search_whose_user_list_fails_is_said_within_the_budget_and_answered_other() {
         use lldap_domain_handlers::logging::capture::{BUDGET, Lines};
         type Listed = fn() -> lldap_domain_model::error::Result<Vec<UserAndGroups>>;
-        let answers: Listed = || Ok(vec![user_in("bob", "people")]);
-        let fails: Listed = || Err(DomainError::InternalError("away".to_owned()));
-        let given_up: Listed = || Err(DomainError::NotAnswered);
-        let other = Some(LdapResultCode::Other);
-        let rows = [
-            ("the list answers", answers, None, 0),
-            ("the list fails", fails, other.clone(), BUDGET),
-            ("the list is given up", given_up, other, BUDGET),
+        let rows: [(Listed, Option<LdapResultCode>, usize); 3] = [
+            (|| Ok(vec![user_in("bob", "people")]), None, 0),
+            (
+                || Err(DomainError::InternalError("away".into())),
+                Some(LdapResultCode::Other),
+                BUDGET,
+            ),
+            (
+                || Err(DomainError::NotAnswered),
+                Some(LdapResultCode::Other),
+                BUDGET,
+            ),
         ];
-        for (label, listed, refused, said) in rows {
+        for (listed, refused, said) in rows {
             let mut mock = MockTestBackendHandler::new();
             setup_default_ldap_mock(&mut mock);
             mock.expect_list_users().returning(move |_, _| listed());
             mock.expect_list_groups().returning(|_| Ok(vec![]));
-            let handler = setup_bound_admin_handler(mock).await;
-            let base = "dc=example,dc=com";
-            let search = request(base, LdapSearchScope::Subtree, person_filter());
+            let h = setup_bound_admin_handler(mock).await;
+            let search = request(
+                "dc=example,dc=com",
+                LdapSearchScope::Subtree,
+                person_filter(),
+            );
             let (lines, _guard) = Lines::capture();
             for _ in 0..100 {
-                let answered = handler.do_search_or_dse(&search).await;
-                assert_eq!(answered.err().map(|e| e.code), refused, "{label}");
+                assert_eq!(
+                    h.do_search_or_dse(&search).await.err().map(|e| e.code),
+                    refused
+                );
             }
-            assert_eq!(lines.take_loud().len(), said, "{label}");
+            assert_eq!(lines.take_loud().len(), said);
         }
     }
 
-    // A bind that cannot read the whole directory only ever asks the backend for itself.
     #[tokio::test]
     async fn test_regular_bind_search_is_narrowed_to_self() {
         let mut mock = MockTestBackendHandler::new();
         setup_default_ldap_mock(&mut mock);
         mock.expect_list_users()
-            .withf(|filter, _| {
-                matches!(filter, Some(UserRequestFilter::And(parts))
-                    if parts.contains(&UserRequestFilter::UserId(UserId::new("test"))))
-            })
+            .withf(|filter, _| matches!(filter, Some(UserRequestFilter::And(p)) if p.contains(&UserRequestFilter::UserId(UserId::new("test")))))
             .times(1)
             .returning(|_, _| Ok(vec![user_in("test", "people")]));
         mock.expect_list_groups().returning(|_| Ok(vec![]));
-        let handler = setup_bound_handler_with_group(mock, "regular").await;
-        let ops = handler
+        let h = setup_bound_handler_with_group(mock, "regular").await;
+        let ops = h
             .do_search_or_dse(&request(
                 "dc=example,dc=com",
                 LdapSearchScope::Subtree,
@@ -743,26 +752,6 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn test_base_search_on_a_user_the_filter_rejects_is_success_only() {
-        let mut mock = MockTestBackendHandler::new();
-        setup_default_ldap_mock(&mut mock);
-        mock.expect_list_users()
-            .times(1)
-            .return_once(|_, _| Ok(vec![user_in("bob", "people")]));
-        mock.expect_list_users().return_once(|_, _| Ok(vec![]));
-        let handler = setup_bound_admin_handler(mock).await;
-        let ops = handler
-            .do_search_or_dse(&request(
-                "uid=bob,ou=people,dc=example,dc=com",
-                LdapSearchScope::Base,
-                LdapFilter::Equality("uid".to_string(), "alice".to_string()),
-            ))
-            .await
-            .unwrap();
-        assert_eq!(ops, vec![make_search_success()]);
-    }
-
-    #[tokio::test]
     async fn test_one_level_search_keeps_only_direct_children() {
         let mut mock = MockTestBackendHandler::new();
         setup_default_ldap_mock(&mut mock);
@@ -773,38 +762,33 @@ pub(crate) mod tests {
             ])
         });
         mock.expect_list_groups().returning(|_| Ok(vec![]));
-        let handler = setup_bound_admin_handler(mock).await;
-        let mut request = make_search_request(
+        let h = setup_bound_admin_handler(mock).await;
+        let mut req = request(
             "ou=people,dc=example,dc=com",
+            LdapSearchScope::OneLevel,
             person_filter(),
-            vec!["objectClass"],
         );
-        request.scope = LdapSearchScope::OneLevel;
-        let ops = handler.do_search_or_dse(&request).await.unwrap();
-        let dns = entry_dns(&ops);
+        let dns = entry_dns(&h.do_search_or_dse(&req).await.unwrap());
         assert!(
-            dns.contains(&"uid=bob,ou=people,dc=example,dc=com".to_string()),
-            "{dns:?}"
+            dns.contains(&"uid=bob,ou=people,dc=example,dc=com".into())
+                && !dns.iter().any(|d| d.starts_with("uid=alice,"))
         );
+        req.scope = LdapSearchScope::Subtree;
         assert!(
-            !dns.iter().any(|dn| dn.starts_with("uid=alice,")),
-            "one-level must hide the nested user: {dns:?}"
+            entry_dns(&h.do_search_or_dse(&req).await.unwrap())
+                .iter()
+                .any(|d| d.starts_with("uid=alice,"))
         );
-        request.scope = LdapSearchScope::Subtree;
-        let dns = entry_dns(&handler.do_search_or_dse(&request).await.unwrap());
-        assert!(dns.iter().any(|dn| dn.starts_with("uid=alice,")), "{dns:?}");
     }
 
     #[test]
     fn test_include_operational_is_plus_or_any_always_operational() {
         assert!(!include_operational(&[]));
-        assert!(!include_operational(&["*".into()]));
-        assert!(!include_operational(&["uid".into()]));
-        // loginDisabled/sudoHost are explicit-only virtuals, not operational.
-        assert!(!include_operational(&["loginDisabled".into()]));
-        assert!(!include_operational(&["sudoHost".into()]));
-        assert!(include_operational(&["+".into()]));
+        for name in ["*", "uid", "loginDisabled", "sudoHost"] {
+            assert!(!include_operational(&[name.into()]), "{name}");
+        }
         for name in [
+            "+",
             "hasSubordinates",
             "structuralObjectClass",
             "subschemaSubentry",
@@ -835,65 +819,53 @@ pub(crate) mod tests {
                 "o",
                 "hasSubordinates",
                 "structuralObjectClass",
-                "subschemaSubentry",
+                "subschemaSubentry"
             ]
         );
-        assert!(!names.contains(&"entryDN"));
-        assert!(!names.contains(&"entryUUID"));
-        assert!(!names.contains(&"creatorsName"));
-        let dc = entry.attributes.iter().find(|a| a.atype == "dc").unwrap();
-        assert_eq!(dc.vals, vec![b"example".to_vec()]);
-        let subschema = entry
-            .attributes
-            .iter()
-            .find(|a| a.atype == "subschemaSubentry")
-            .unwrap();
+        let val = |k| {
+            entry
+                .attributes
+                .iter()
+                .find(|a| a.atype == k)
+                .unwrap()
+                .vals
+                .clone()
+        };
         assert_eq!(
-            subschema.vals,
-            vec![b"cn=Subschema,dc=example,dc=com".to_vec()]
+            (val("dc"), val("subschemaSubentry")),
+            (
+                vec![b"example".to_vec()],
+                vec![b"cn=Subschema,dc=example,dc=com".to_vec()]
+            )
         );
     }
 
-    // #1534: an attribute an admin made and marked not visible reaches only a caller who can read
-    // everything, by search and by Compare; a visible one reaches every caller.
     #[tokio::test]
     async fn test_a_hidden_custom_attribute_reaches_only_a_caller_who_reads_everything() {
-        let rows = [
+        for (group, sees) in [
             ("regular", false),
             ("lldap_strict_readonly", true),
             ("lldap_admin", true),
-        ];
-        for (group, sees) in rows {
+        ] {
             let mut mock = MockTestBackendHandler::new();
-            mock.expect_get_schema().returning(|| {
-                let mut schema = PublicSchema::get();
-                for (name, is_visible) in [("secret", false), ("nickname", true)] {
-                    schema.0.user_attributes.attributes.push(AttributeSchema {
-                        is_visible,
-                        is_hardcoded: false,
-                        ..AttributeSchema::editable(name, AttributeType::String)
-                    });
-                }
-                Ok(schema)
-            });
+            mock.expect_get_schema().returning(custom_schema);
             setup_default_ldap_mock(&mut mock);
             mock.expect_list_users().returning(|_, _| {
-                let mut user = user_in("test", "people");
-                for (name, value) in [("secret", "s3"), ("nickname", "nick")] {
-                    let value = value.to_string().into();
-                    user.user.attributes.push(Attribute {
-                        name: name.into(),
-                        value,
+                let mut u = user_in("test", "people");
+                for (k, v) in [("secret", "s3"), ("nickname", "nick")] {
+                    u.user.attributes.push(Attribute {
+                        name: k.into(),
+                        value: v.to_string().into(),
                     });
                 }
-                Ok(vec![user])
+                Ok(vec![u])
             });
             mock.expect_list_groups().returning(|_| Ok(vec![]));
-            let handler = setup_bound_handler_with_group(mock, group).await;
+            let h = setup_bound_handler_with_group(mock, group).await;
             let dn = "uid=test,ou=people,dc=example,dc=com";
             let mut search = make_search_request(dn, present_filter(), vec!["*"]);
             search.scope = LdapSearchScope::Base;
-            let ops = handler.do_search_or_dse(&search).await.unwrap();
+            let ops = h.do_search_or_dse(&search).await.unwrap();
             let mut names: Vec<String> = ops
                 .iter()
                 .filter_map(|op| match op {
@@ -905,101 +877,56 @@ pub(crate) mod tests {
                 .filter(|n| n == "secret" || n == "nickname")
                 .collect();
             names.sort();
-            let compare = ldap3_proto::proto::LdapCompareRequest {
-                dn: dn.to_owned(),
-                atype: "secret".to_owned(),
+            let cmp = ldap3_proto::proto::LdapCompareRequest {
+                dn: dn.into(),
+                atype: "secret".into(),
                 val: b"s3".to_vec(),
             };
-            let compared = match handler.do_compare(compare).await.unwrap().as_slice() {
-                [LdapOp::CompareResult(r)] => r.code.clone(),
-                other => panic!("{group}: {other:?}"),
+            let cmp_res = h.do_compare(cmp).await.unwrap();
+            let [LdapOp::CompareResult(r)] = cmp_res.as_slice() else {
+                panic!("{group}")
             };
-            let want = match sees {
-                true => (vec!["nickname", "secret"], LdapResultCode::CompareTrue),
-                false => (vec!["nickname"], LdapResultCode::CompareFalse),
+            let want: (&[&str], LdapResultCode) = if sees {
+                (&["nickname", "secret"], LdapResultCode::CompareTrue)
+            } else {
+                (&["nickname"], LdapResultCode::CompareFalse)
             };
             assert_eq!(
-                (names, compared),
+                (names, r.code.clone()),
                 (want.0.iter().map(|s| s.to_string()).collect(), want.1),
                 "{group}"
             );
         }
     }
 
-    // 4.2: the rule under ou=sudoers for a caller who reads everything, its members not disabled;
-    // nothing from the directory's base (Phil's ruling 4), for a restricted caller, or where an
-    // admin's own OU is named sudoers.
     #[tokio::test]
     async fn test_the_sudo_rule_is_served_only_under_ou_sudoers_and_only_to_full_readers() {
+        use LdapSearchScope::{Base as B, OneLevel as O, Subtree as S};
         let sssd = || {
             LdapFilter::And(vec![
-                LdapFilter::Equality("objectClass".into(), "sudoRole".into()),
+                eq_filter("objectClass", "sudoRole"),
                 LdapFilter::Or(vec![
-                    LdapFilter::Equality("sudoHost".into(), "ALL".into()),
-                    LdapFilter::Equality("sudoHost".into(), "client.example.com".into()),
+                    eq_filter("sudoHost", "ALL"),
+                    eq_filter("sudoHost", "client.example.com"),
                 ]),
             ])
         };
         let rule = "cn=lldap_sudohost,ou=sudoers,dc=example,dc=com";
-        type Row<'a> = (
-            &'a str,
-            &'a str,
-            &'a str,
-            LdapSearchScope,
-            bool,
-            Vec<&'a str>,
-        );
-        let rows: [Row; 6] = [
+        let ou = "ou=sudoers,dc=example,dc=com";
+        for (group, base, scope, sudoers_ou, served) in [
+            ("lldap_strict_readonly", ou, S, false, true),
+            ("lldap_admin", ou, O, false, true),
+            ("lldap_admin", rule, B, false, true),
             (
-                "SSSD, under ou=sudoers",
-                "lldap_strict_readonly",
-                "ou=sudoers,dc=example,dc=com",
-                LdapSearchScope::Subtree,
-                false,
-                vec![rule],
-            ),
-            (
-                "an admin, one level",
-                "lldap_admin",
-                "ou=sudoers,dc=example,dc=com",
-                LdapSearchScope::OneLevel,
-                false,
-                vec![rule],
-            ),
-            (
-                "the rule itself",
-                "lldap_admin",
-                rule,
-                LdapSearchScope::Base,
-                false,
-                vec![rule],
-            ),
-            (
-                "SSSD, from the base",
                 "lldap_strict_readonly",
                 "dc=example,dc=com",
-                LdapSearchScope::Subtree,
+                S,
                 false,
-                vec![],
-            ),
-            (
-                "a restricted caller",
-                "regular",
-                "ou=sudoers,dc=example,dc=com",
-                LdapSearchScope::Subtree,
                 false,
-                vec![],
             ),
-            (
-                "an admin's OU named sudoers",
-                "lldap_admin",
-                "ou=sudoers,dc=example,dc=com",
-                LdapSearchScope::Subtree,
-                true,
-                vec![],
-            ),
-        ];
-        for (label, group, base, scope, sudoers_ou, want) in rows {
+            ("regular", ou, S, false, false),
+            ("lldap_admin", ou, S, true, false),
+        ] {
             let mut mock = MockTestBackendHandler::new();
             if sudoers_ou {
                 mock.expect_get_allowed_ous()
@@ -1007,11 +934,10 @@ pub(crate) mod tests {
             }
             setup_default_ldap_mock(&mut mock);
             mock.expect_list_users().returning(|filter, _| {
-                // The members, also when a restricted caller's own id is ANDed in.
                 let sudo = UserRequestFilter::MemberOf("lldap_sudohost".into());
                 let members = match &filter {
-                    Some(UserRequestFilter::And(parts)) => {
-                        parts.contains(&sudo) && !parts.contains(&UserRequestFilter::False)
+                    Some(UserRequestFilter::And(p)) => {
+                        p.contains(&sudo) && !p.contains(&UserRequestFilter::False)
                     }
                     Some(f) => *f == sudo,
                     None => false,
@@ -1028,12 +954,13 @@ pub(crate) mod tests {
                 Ok(vec![user_in("ann", "people"), ben])
             });
             mock.expect_list_groups().returning(|_| Ok(vec![]));
-            let handler = setup_bound_handler_with_group(mock, group).await;
+            let h = setup_bound_handler_with_group(mock, group).await;
             let mut search = request(base, scope, sssd());
-            search.attrs = vec!["sudoUser".to_owned()];
-            let ops = handler.do_search_or_dse(&search).await.unwrap();
-            assert_eq!(entry_dns(&ops), want, "{label}");
-            let users: Vec<Vec<u8>> = (ops.iter())
+            search.attrs = vec!["sudoUser".into()];
+            let ops = h.do_search_or_dse(&search).await.unwrap();
+            let want_dns: Vec<String> = if served { vec![rule.into()] } else { vec![] };
+            let users: Vec<Vec<u8>> = ops
+                .iter()
                 .filter_map(|op| match op {
                     LdapOp::SearchResultEntry(e) if e.dn == rule => Some(e.attributes.clone()),
                     _ => None,
@@ -1041,120 +968,82 @@ pub(crate) mod tests {
                 .flatten()
                 .flat_map(|a| a.vals)
                 .collect();
-            let members = match want.is_empty() {
-                true => vec![],
-                false => vec![b"ann".to_vec()],
-            };
             assert_eq!(
-                users, members,
-                "{label}: the members, the disabled one left out"
+                (entry_dns(&ops), users),
+                (
+                    want_dns,
+                    if served {
+                        vec![b"ann".to_vec()]
+                    } else {
+                        vec![]
+                    }
+                ),
+                "{group} {base}"
             );
         }
     }
 
-    // 4.3: a filter on an attribute an admin made works by equality, presence and substring; `>=`
-    // on a custom date and equality on a list are refused (53); a restricted caller cannot filter
-    // on one marked not visible.
     #[tokio::test]
     async fn test_a_filter_on_an_admin_made_attribute_resolves_in_the_callers_schema() {
         use ldap3_proto::proto::LdapSubstringFilter;
         use std::sync::{Arc, Mutex};
-        type Row = (
-            &'static str,
-            &'static str,
-            LdapFilter,
-            Result<&'static str, LdapResultCode>,
-        );
-        let eq = |n: &str, v: &str| LdapFilter::Equality(n.to_owned(), v.to_owned());
         let part = LdapSubstringFilter {
             initial: None,
-            any: vec!["ic".to_owned()],
+            any: vec!["ic".into()],
             final_: None,
         };
         let refused = Err(LdapResultCode::UnwillingToPerform);
-        let after = LdapFilter::GreaterOrEqual("birthday".to_owned(), "20261202000000Z".to_owned());
-        let rows: [Row; 6] = [
+        let rows: [(&str, LdapFilter, Result<&str, LdapResultCode>); 6] = [
             (
-                "equality",
                 "lldap_admin",
-                eq("nickname", "nick"),
+                eq_filter("nickname", "nick"),
                 Ok("AttributeEquality"),
             ),
             (
-                "presence",
                 "lldap_admin",
-                LdapFilter::Present("nickname".to_owned()),
+                LdapFilter::Present("nickname".into()),
                 Ok("CustomAttributePresent"),
             ),
             (
-                "substring",
                 "lldap_admin",
-                LdapFilter::Substring("nickname".to_owned(), part),
+                LdapFilter::Substring("nickname".into(), part),
                 Ok("AttributeSubString"),
             ),
-            ("a custom date >=", "lldap_admin", after, refused.clone()),
             (
-                "equality on a list",
                 "lldap_admin",
-                eq("tags", "a"),
-                refused,
+                LdapFilter::GreaterOrEqual("birthday".into(), "20261202000000Z".into()),
+                refused.clone(),
             ),
-            (
-                "a hidden one, restricted",
-                "regular",
-                eq("secret", "s3"),
-                Ok(""),
-            ),
+            ("lldap_admin", eq_filter("tags", "a"), refused),
+            ("regular", eq_filter("secret", "s3"), Ok("")),
         ];
-        for (label, group, filter, want) in rows {
+        for (group, filter, want) in rows {
             let mut mock = MockTestBackendHandler::new();
-            mock.expect_get_schema().returning(|| {
-                let mut schema = PublicSchema::get();
-                let made = [
-                    ("nickname", AttributeType::String, false, true),
-                    ("birthday", AttributeType::DateTime, false, true),
-                    ("tags", AttributeType::String, true, true),
-                    ("secret", AttributeType::String, false, false),
-                ];
-                for (name, typ, is_list, is_visible) in made {
-                    schema.0.user_attributes.attributes.push(AttributeSchema {
-                        is_list,
-                        is_visible,
-                        is_hardcoded: false,
-                        ..AttributeSchema::editable(name, typ)
-                    });
-                }
-                Ok(schema)
-            });
+            mock.expect_get_schema().returning(custom_schema);
             setup_default_ldap_mock(&mut mock);
             let seen = Arc::new(Mutex::new(Vec::new()));
-            let record = seen.clone();
-            mock.expect_list_users().returning(move |filter, _| {
-                record.lock().unwrap().push(format!("{filter:?}"));
+            let rec = seen.clone();
+            mock.expect_list_users().returning(move |f, _| {
+                rec.lock().unwrap().push(format!("{f:?}"));
                 Ok(vec![])
             });
             mock.expect_list_groups().returning(|_| Ok(vec![]));
-            let handler = setup_bound_handler_with_group(mock, group).await;
-            let search = request(
-                "ou=people,dc=example,dc=com",
-                LdapSearchScope::Subtree,
-                filter,
-            );
-            let got = match handler.do_search_or_dse(&search).await {
+            let h = setup_bound_handler_with_group(mock, group).await;
+            let got = match h
+                .do_search_or_dse(&request(
+                    "ou=people,dc=example,dc=com",
+                    LdapSearchScope::Subtree,
+                    filter,
+                ))
+                .await
+            {
                 Ok(_) => Ok(seen.lock().unwrap().first().cloned().unwrap_or_default()),
                 Err(e) => Err(e.code),
             };
             match want {
-                Ok("") => assert_eq!(
-                    got,
-                    Ok(String::new()),
-                    "{label}: list_users must be skipped"
-                ),
-                Ok(node) => assert!(
-                    got.as_ref().is_ok_and(|f| f.contains(node)),
-                    "{label}: {got:?}"
-                ),
-                Err(code) => assert_eq!(got.map(drop), Err(code), "{label}"),
+                Ok("") => assert_eq!(got, Ok(String::new())),
+                Ok(node) => assert!(got.as_ref().is_ok_and(|f| f.contains(node)), "{got:?}"),
+                Err(code) => assert_eq!(got.map(drop), Err(code)),
             }
         }
     }
@@ -1167,89 +1056,85 @@ pub(crate) mod tests {
             s.0.extra_group_object_classes = vec!["myGroupClass".into()];
             Ok(s)
         };
-        let eq = |n: &str, v: &str| LdapFilter::Equality(n.to_owned(), v.to_owned());
-
-        let mut mock = MockTestBackendHandler::new();
-        mock.expect_get_schema().returning(sql_schema);
-        setup_default_ldap_mock(&mut mock);
-        mock.expect_list_users()
+        let base = |f| request("dc=example,dc=com", LdapSearchScope::Subtree, f);
+        let and = |a, b| LdapFilter::And(vec![a, b]);
+        let mut m = MockTestBackendHandler::new();
+        m.expect_get_schema().returning(sql_schema);
+        setup_default_ldap_mock(&mut m);
+        m.expect_list_users()
             .times(2)
             .returning(|_, _| Ok(vec![user_in("bob", "people")]));
-        mock.expect_list_groups().times(0);
-        let base = |f| request("dc=example,dc=com", LdapSearchScope::Subtree, f);
-        let handler = setup_bound_admin_handler(mock).await;
-        let ops = handler
-            .do_search_or_dse(&base(LdapFilter::And(vec![
-                eq("objectClass", "myUserClass"),
-                eq("uid", "bob"),
-            ])))
+        m.expect_list_groups().times(0);
+        let h = setup_bound_admin_handler(m).await;
+        let ops = h
+            .do_search_or_dse(&base(and(
+                eq_filter("objectClass", "myUserClass"),
+                eq_filter("uid", "bob"),
+            )))
             .await
             .unwrap();
         let ge = LdapFilter::GreaterOrEqual("pwdChangedTime".into(), "20200101000000Z".into());
-        let pwd = handler.do_search_or_dse(&base(ge)).await.unwrap();
+        let pwd = h.do_search_or_dse(&base(ge)).await.unwrap();
         assert_eq!(entry_dns(&pwd), vec!["uid=bob,ou=people,dc=example,dc=com"]);
         assert_eq!(pwd.last(), Some(&make_search_success()));
         let ocs: Vec<String> = ops
             .iter()
             .filter_map(|op| match op {
-                LdapOp::SearchResultEntry(e) if e.dn.contains("uid=bob") => e
-                    .attributes
-                    .iter()
-                    .find(|a| a.atype == "objectClass")
-                    .map(|a| {
-                        a.vals
-                            .iter()
-                            .map(|v| String::from_utf8_lossy(v).into_owned())
-                            .collect::<Vec<_>>()
-                    }),
+                LdapOp::SearchResultEntry(e) if e.dn.contains("uid=bob") => {
+                    e.attributes.iter().find(|a| a.atype == "objectClass")
+                }
                 _ => None,
             })
-            .flatten()
+            .flat_map(|a| {
+                a.vals
+                    .iter()
+                    .map(|v| String::from_utf8_lossy(v).into_owned())
+            })
             .collect();
         assert!(ocs.iter().any(|c| c == "inetOrgPerson") && ocs.iter().any(|c| c == "myUserClass"));
         assert!(!ocs.iter().any(|c| c == "posixAccount"));
 
-        let mut mock2 = MockTestBackendHandler::new();
-        mock2.expect_get_schema().returning(sql_schema);
-        setup_default_ldap_mock(&mut mock2);
-        mock2.expect_list_users().times(0);
-        mock2
-            .expect_list_groups()
+        let mut m2 = MockTestBackendHandler::new();
+        m2.expect_get_schema().returning(sql_schema);
+        setup_default_ldap_mock(&mut m2);
+        m2.expect_list_users().times(0);
+        m2.expect_list_groups()
             .times(1)
             .returning(|_| Ok(vec![group_in("admins", "groups")]));
-        let handler2 = setup_bound_admin_handler(mock2).await;
-        handler2
-            .do_search_or_dse(&base(LdapFilter::And(vec![
-                eq("objectClass", "posixGroup"),
-                eq("cn", "admins"),
-            ])))
-            .await
-            .unwrap();
+        let h2 = setup_bound_admin_handler(m2).await;
+        h2.do_search_or_dse(&base(and(
+            eq_filter("objectClass", "posixGroup"),
+            eq_filter("cn", "admins"),
+        )))
+        .await
+        .unwrap();
         let sub = ldap3_proto::proto::LdapSubstringFilter {
             initial: Some("+".into()),
             any: vec![],
             final_: None,
         };
-        let f = LdapFilter::Substring("sudoHost".into(), sub);
-        let sudo = handler2.do_search_or_dse(&base(f)).await.unwrap();
-        assert_eq!(sudo, vec![make_search_success()]);
-
+        let ok = vec![make_search_success()];
+        assert_eq!(
+            h2.do_search_or_dse(&base(LdapFilter::Substring("sudoHost".into(), sub)))
+                .await
+                .unwrap(),
+            ok
+        );
         let (lines, _guard) = lldap_domain_handlers::logging::capture::Lines::capture();
+        let bob_dn = "uid=bob,ou=people,dc=example,dc=com";
+        let adm_dn = "cn=admins,ou=groups,dc=example,dc=com";
         for (f, want) in [
-            (eq("member", "cn=admins,ou=groups,dc=example,dc=com"), 0),
+            (eq_filter("member", adm_dn), 0),
             (
-                LdapFilter::And(vec![
-                    eq("objectClass", "groupOfNames"),
-                    eq("dn", "uid=bob,ou=people,dc=example,dc=com"),
-                ]),
+                and(
+                    eq_filter("objectClass", "groupOfNames"),
+                    eq_filter("dn", bob_dn),
+                ),
                 0,
             ),
-            (eq("member", "foo=bar,baz"), 1),
+            (eq_filter("member", "foo=bar,baz"), 1),
         ] {
-            assert_eq!(
-                handler2.do_search_or_dse(&base(f)).await.unwrap(),
-                vec![make_search_success()]
-            );
+            assert_eq!(h2.do_search_or_dse(&base(f)).await.unwrap(), ok);
             let warns = lines
                 .take()
                 .into_iter()

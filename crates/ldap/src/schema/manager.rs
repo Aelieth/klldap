@@ -354,300 +354,125 @@ impl Default for SchemaManager {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use lldap_domain_model::model::UserColumn;
+    use lldap_domain_model::model::UserColumn as C;
     use pretty_assertions::assert_eq;
     use std::collections::HashSet;
 
-    fn keys(exp: &ExpandedAttributes) -> HashSet<String> {
-        exp.attribute_keys
-            .values()
-            .map(|s| s.to_ascii_lowercase())
-            .collect()
-    }
-
     fn expand(attrs: &[&str]) -> ExpandedAttributes {
-        SchemaManager::default().expand_attribute_wildcards(
-            &attrs.iter().map(|s| (*s).to_string()).collect::<Vec<_>>(),
-            PublicSchema::shared(),
-        )
+        let v: Vec<String> = attrs.iter().map(|s| (*s).to_string()).collect();
+        SchemaManager::default().expand_attribute_wildcards(&v, PublicSchema::shared())
     }
 
     #[test]
     fn test_expand_attribute_wildcards_is_pinned() {
-        const OPERATIONAL: [&str; 9] = [
-            "createtimestamp",
-            "modifytimestamp",
-            "pwdchangedtime",
-            "entryuuid",
-            "hassubordinates",
-            "entrydn",
-            "memberof",
-            "creatorsname",
-            "modifiersname",
+        const OP: &str = "createtimestamp modifytimestamp pwdchangedtime entryuuid hassubordinates entrydn memberof creatorsname modifiersname";
+        const ALL_OP: &str = "uid createtimestamp modifytimestamp pwdchangedtime entryuuid hassubordinates structuralobjectclass subschemasubentry entrydn memberof creatorsname modifiersname";
+        const STAR_P: &str = "uid mail objectclass cn displayname";
+        const STAR_A: &str = "createtimestamp modifytimestamp pwdchangedtime entryuuid hassubordinates entrydn memberof creatorsname modifiersname member uniquemember memberuid gecos";
+        let (t, f) = (Some(true), Some(false));
+        let cases = [
+            (&["*"][..], t, f, STAR_P, STAR_A),
+            (&[], t, f, "uid mail objectclass", OP),
+            (&["+"], t, t, ALL_OP, "logindisabled sudohost"),
+            (&["1.1"], f, f, "", "uid objectclass"),
+            (&["displayName"], None, None, "displayname", "cn"),
+            (&["cn"], None, None, "cn", "displayname"),
+            (&["memberUid"], None, None, "memberuid", ""),
+            (&["uid"], None, None, "uid", "memberuid"),
+            (&["gecos"], None, None, "gecos", ""),
+            (&["createTimestamp"], f, t, "createtimestamp", ""),
+            (&["entryUUID"], None, t, "entryuuid", ""),
+            (&["entryDN"], None, t, "entrydn", ""),
+            (&["creatorsName"], None, t, "creatorsname", ""),
+            (&["loginDisabled"], None, f, "logindisabled", ""),
+            (&["sudoHost"], None, f, "sudohost", ""),
         ];
-        const ALWAYS_OPERATIONAL: [&str; 11] = [
-            "createtimestamp",
-            "modifytimestamp",
-            "pwdchangedtime",
-            "entryuuid",
-            "hassubordinates",
-            "structuralobjectclass",
-            "subschemasubentry",
-            "entrydn",
-            "memberof",
-            "creatorsname",
-            "modifiersname",
-        ];
-        // Membership wires and gecos are builder inserts on `*`, not shared expand.
-        type Case<'a> = (
-            &'a str,
-            &'a [&'a str],
-            Option<bool>,
-            Option<bool>,
-            Vec<&'a str>,
-            Vec<&'a str>,
-        );
-        let cases: Vec<Case> = vec![
-            (
-                "*",
-                &["*"],
-                Some(true),
-                Some(false),
-                vec!["uid", "mail", "objectclass", "cn", "displayname"],
-                [
-                    OPERATIONAL.as_slice(),
-                    &["member", "uniquemember", "memberuid", "gecos"],
-                ]
-                .concat(),
-            ),
-            (
-                "nothing requested",
-                &[],
-                Some(true),
-                Some(false),
-                vec!["uid", "mail", "objectclass"],
-                OPERATIONAL.to_vec(),
-            ),
-            (
-                "+",
-                &["+"],
-                Some(true),
-                Some(true),
-                [&["uid"], ALWAYS_OPERATIONAL.as_slice()].concat(),
-                vec!["logindisabled", "sudohost"],
-            ),
-            (
-                "1.1",
-                &["1.1"],
-                Some(false),
-                Some(false),
-                vec![],
-                vec!["uid", "objectclass"],
-            ),
-            (
-                "displayName",
-                &["displayName"],
-                None,
-                None,
-                vec!["displayname"],
-                vec!["cn"],
-            ),
-            ("cn", &["cn"], None, None, vec!["cn"], vec!["displayname"]),
-            (
-                "memberUid",
-                &["memberUid"],
-                None,
-                None,
-                vec!["memberuid"],
-                vec![],
-            ),
-            ("uid", &["uid"], None, None, vec!["uid"], vec!["memberuid"]),
-            ("gecos", &["gecos"], None, None, vec!["gecos"], vec![]),
-            (
-                "createTimestamp",
-                &["createTimestamp"],
-                Some(false),
-                Some(true),
-                vec!["createtimestamp"],
-                vec![],
-            ),
-            (
-                "entryUUID",
-                &["entryUUID"],
-                None,
-                Some(true),
-                vec!["entryuuid"],
-                vec![],
-            ),
-            (
-                "entryDN",
-                &["entryDN"],
-                None,
-                Some(true),
-                vec!["entrydn"],
-                vec![],
-            ),
-            (
-                "creatorsName",
-                &["creatorsName"],
-                None,
-                Some(true),
-                vec!["creatorsname"],
-                vec![],
-            ),
-            (
-                "loginDisabled: deliberate, an explicit virtual does not switch the operational bucket on",
-                &["loginDisabled"],
-                None,
-                Some(false),
-                vec!["logindisabled"],
-                vec![],
-            ),
-            (
-                "sudoHost: deliberate, same rule",
-                &["sudoHost"],
-                None,
-                Some(false),
-                vec!["sudohost"],
-                vec![],
-            ),
-        ];
-        for (label, attrs, custom, operational, present, absent) in cases {
+        for (attrs, custom, op, present, absent) in cases {
             let exp = expand(attrs);
-            if let Some(custom) = custom {
-                assert_eq!(
-                    exp.include_custom_attributes, custom,
-                    "{label}: include_custom_attributes"
-                );
+            if let Some(c) = custom {
+                assert_eq!(exp.include_custom_attributes, c, "{attrs:?}");
             }
-            if let Some(operational) = operational {
-                assert_eq!(
-                    exp.include_operational_attributes, operational,
-                    "{label}: include_operational_attributes"
-                );
+            if let Some(o) = op {
+                assert_eq!(exp.include_operational_attributes, o, "{attrs:?}");
             }
-            let k = keys(&exp);
-            for name in present {
-                assert!(k.contains(name), "{label}: missing {name}");
+            let k: HashSet<String> = exp
+                .attribute_keys
+                .values()
+                .map(|s| s.to_ascii_lowercase())
+                .collect();
+            for n in present.split_whitespace() {
+                assert!(k.contains(n), "{attrs:?} missing {n}");
             }
-            for name in absent {
-                assert!(!k.contains(name), "{label}: unexpected {name}");
+            for n in absent.split_whitespace() {
+                assert!(!k.contains(n), "{attrs:?} unexpected {n}");
             }
         }
         assert!(expand(&["1.1"]).attribute_keys.is_empty());
-        // The wire case survives expansion.
-        let wire = |attrs: &[&str]| -> Vec<String> {
-            expand(attrs).attribute_keys.values().cloned().collect()
-        };
-        assert!(wire(&["displayName"]).contains(&"displayName".to_string()));
+        let wire = |a: &[&str]| -> Vec<String> { expand(a).attribute_keys.into_values().collect() };
+        assert!(wire(&["displayName"]).iter().any(|s| s == "displayName"));
         let star = wire(&["*"]);
-        assert!(star.contains(&"cn".to_string()) && star.contains(&"displayName".to_string()));
+        assert!(star.iter().any(|s| s == "cn") && star.iter().any(|s| s == "displayName"));
     }
 
     #[test]
     fn test_resolve_and_is_operational_normalized() {
+        use LogicalAttr as L;
         let sm = SchemaManager::default();
-        let cases: &[(&str, bool, &str, Option<LogicalAttr>)] = &[
-            (
-                "objectclass",
-                false,
-                "objectClass",
-                Some(LogicalAttr::ObjectClass),
-            ),
-            ("memberof", true, "memberOf", Some(LogicalAttr::MemberOf)),
-            ("ismemberof", true, "memberOf", Some(LogicalAttr::MemberOf)),
-            ("dn", false, "dn", Some(LogicalAttr::Dn)),
-            ("distinguishedname", false, "dn", Some(LogicalAttr::Dn)),
-            ("entrydn", true, "entryDN", Some(LogicalAttr::EntryDn)),
-            (
-                "hassubordinates",
-                true,
-                "hasSubordinates",
-                Some(LogicalAttr::Operational),
-            ),
+        let (op, pri) = (Some(L::Operational), |c| Some(L::Primary(c)));
+        let cases: &[(&str, bool, &str, Option<L>)] = &[
+            ("objectclass", false, "objectClass", Some(L::ObjectClass)),
+            ("memberof", true, "memberOf", Some(L::MemberOf)),
+            ("ismemberof", true, "memberOf", Some(L::MemberOf)),
+            ("dn", false, "dn", Some(L::Dn)),
+            ("distinguishedname", false, "dn", Some(L::Dn)),
+            ("entrydn", true, "entryDN", Some(L::EntryDn)),
+            ("hassubordinates", true, "hasSubordinates", op),
             (
                 "createtimestamp",
                 true,
                 "createTimestamp",
-                Some(LogicalAttr::Primary(UserColumn::CreationDate)),
+                pri(C::CreationDate),
             ),
             (
                 "creationdate",
                 true,
                 "createTimestamp",
-                Some(LogicalAttr::Primary(UserColumn::CreationDate)),
+                pri(C::CreationDate),
             ),
-            (
-                "creationtimestamp",
-                true,
-                "createTimestamp",
-                Some(LogicalAttr::Operational),
-            ),
+            ("creationtimestamp", true, "createTimestamp", op),
             (
                 "modifytimestamp",
                 true,
                 "modifyTimestamp",
-                Some(LogicalAttr::Primary(UserColumn::ModifiedDate)),
+                pri(C::ModifiedDate),
             ),
-            (
-                "modifydate",
-                true,
-                "modifyTimestamp",
-                Some(LogicalAttr::Operational),
-            ),
+            ("modifydate", true, "modifyTimestamp", op),
             (
                 "pwdchangedtime",
                 true,
                 "pwdChangedTime",
-                Some(LogicalAttr::Primary(UserColumn::PasswordModifiedDate)),
+                pri(C::PasswordModifiedDate),
             ),
-            (
-                "creatorsname",
-                true,
-                "creatorsName",
-                Some(LogicalAttr::Operational),
-            ),
-            (
-                "entryuuid",
-                true,
-                "entryUUID",
-                Some(LogicalAttr::Operational),
-            ),
-            ("uuid", true, "entryUUID", Some(LogicalAttr::Operational)),
-            (
-                "logindisabled",
-                false,
-                "loginDisabled",
-                Some(LogicalAttr::Operational),
-            ),
-            (
-                "sudohost",
-                false,
-                "sudoHost",
-                Some(LogicalAttr::Operational),
-            ),
-            (
-                "userid",
-                false,
-                "uid",
-                Some(LogicalAttr::Primary(UserColumn::UserId)),
-            ),
+            ("creatorsname", true, "creatorsName", op),
+            ("entryuuid", true, "entryUUID", op),
+            ("uuid", true, "entryUUID", op),
+            ("logindisabled", false, "loginDisabled", op),
+            ("sudohost", false, "sudoHost", op),
+            ("userid", false, "uid", pri(C::UserId)),
             ("nope", false, "nope", None),
         ];
-        for &(name, operational, canon, ref logical) in cases {
+        for &(name, is_op, canon, ref logical) in cases {
+            assert_eq!(sm.is_operational(name), is_op, "{name}");
+            assert_eq!(sm.get_canonical_name(name), canon, "{name}");
             assert_eq!(
-                sm.is_operational(name),
-                operational,
-                "is_operational({name})"
+                sm.resolve_attribute(name).map(|(l, _)| l),
+                *logical,
+                "{name}"
             );
-            assert_eq!(sm.get_canonical_name(name), canon, "canonical({name})");
-            let resolved = sm.resolve_attribute(name).map(|(l, _)| l);
-            assert_eq!(resolved, *logical, "logical({name})");
         }
-        // gecos resolves to the display_name column.
         assert_eq!(
             sm.map_user_field(&AttributeName::from("gecos"), PublicSchema::shared()),
-            UserFieldType::PrimaryField(UserColumn::DisplayName)
+            UserFieldType::PrimaryField(C::DisplayName)
         );
     }
 }

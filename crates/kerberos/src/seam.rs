@@ -1313,16 +1313,32 @@ mod tests {
     use super::*;
     use crate::boot;
     use crate::embedded::EmbeddedKerberos;
-    use crate::embedded::tests::{TempRealm, synced, unmarked};
-    use krb5_kdc::Error as StoreError;
-    use krb5_kdc::ModifyPrincipal;
+    use crate::embedded::tests::{TempRealm, ask, kinit_code, synced, unmarked};
     use krb5_kdc::host::{Caller, RowChange, WriteIntent, conformance};
+    use krb5_kdc::{AdminFields, Error as StoreError, KeyEntry, ModifyPrincipal, PrincipalStore};
     use krb5_types::{HostAddress, PrincipalName};
-    use lldap_domain::types::UserId;
-    use lldap_domain_handlers::kerberos::KerberosSync;
-    use lldap_domain_handlers::lockout::LockWrite;
+    use lldap_auth::opaque::server::{generate_random_private_key, registration};
+    use lldap_domain::requests::{CreateUserRequest, UpdateUserRequest};
+    use lldap_domain::types::{Attribute, GroupId, UserId};
+    use lldap_domain_handlers::enforcement::{
+        CacheFollower, PolicyCache, fill_policy_cache, policy_cache,
+    };
+    use lldap_domain_handlers::handler::{BindRequest, LoginHandler, UserBackendHandler};
+    use lldap_domain_handlers::kerberos::{
+        CommitError, DegradedKerberos, KerberosSync, NoopKerberos, PasswordCommit, SYNC_CHANGED,
+        UserChange, UserStep, set_kerberos_backend, set_thread_kerberos_backend,
+    };
+    use lldap_domain_handlers::lockout::{LockStore, LockWrite};
+    use lldap_domain_handlers::password::{
+        ANSWER_LOST, PASSWORD_MIN_LENGTH_ITEM, PasswordChangeError, PasswordSync,
+        change_password_everywhere, create_synced_user, finish_plain, pause, prepare_registration,
+        realm_not_ready,
+    };
+    use lldap_domain_handlers::policies::{CreatePolicyRequest, UpdatePolicyRequest};
     use lldap_sql_backend_handler::{
-        KerberosCommitterHandle, sql_tables::init_table, start_unregistered_committer,
+        KerberosCommitterHandle, SqlBackendHandler, sql_tables::init_table,
+        start_committer_losing_an_answer, start_committer_watching_for,
+        start_unregistered_committer,
     };
     use lldap_test_utils::recording_log::LogGuard;
     use pretty_assertions::assert_eq;
@@ -1335,7 +1351,13 @@ mod tests {
     use std::time::Duration;
     use tokio::runtime::Runtime;
 
+    const REALM: &str = "EXAMPLE.COM";
+    const BOB_AT: &str = "bob@EXAMPLE.COM";
+    const ALICE_AT: &str = "alice@EXAMPLE.COM";
+
     type Connect<'a> = &'a dyn Fn(usize, &Runtime) -> DatabaseConnection;
+    type Reconnect<'a> = &'a dyn Fn(&Runtime) -> DatabaseConnection;
+    type Rows = Vec<(LogKind, Option<String>, Option<String>)>;
 
     struct Nothing;
 
@@ -1353,6 +1375,375 @@ mod tests {
         }
     }
 
+    fn runtime() -> Runtime {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap()
+    }
+
+    fn sqlite_one_connection(url: &str, runtime: &Runtime) -> DatabaseConnection {
+        let mut opts = ConnectOptions::new(url.to_owned());
+        opts.max_connections(1).sqlx_logging(false);
+        runtime.block_on(Database::connect(opts)).unwrap()
+    }
+
+    fn mem_sqlite(runtime: &Runtime) -> DatabaseConnection {
+        sqlite_one_connection("sqlite::memory:", runtime)
+    }
+
+    fn on_temp_sqlite(tag: &str, f: impl FnOnce(Reconnect)) {
+        let dir = std::env::temp_dir().join(format!("klldap-{tag}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let url = format!("sqlite://{}?mode=rwc", dir.join("test.db").display());
+        f(&|rt| sqlite_one_connection(&url, rt));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn on_temp_sqlite_n(tag: &str, f: fn(Connect)) {
+        let dir = std::env::temp_dir().join(format!("klldap-{tag}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.clone();
+        f(&move |n, rt| {
+            let url = format!(
+                "sqlite://{}?mode=rwc",
+                file.join(format!("{n}.db")).display()
+            );
+            sqlite_one_connection(&url, rt)
+        });
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn pg_url() -> Option<String> {
+        let Ok(url) = std::env::var("KLLDAP_TEST_DATABASE_URL") else {
+            eprintln!("KLLDAP_TEST_DATABASE_URL not set; skipping");
+            return None;
+        };
+        if !url.starts_with("postgres://") && !url.starts_with("postgresql://") {
+            eprintln!("KLLDAP_TEST_DATABASE_URL is not a postgres URL; skipping");
+            return None;
+        }
+        Some(url)
+    }
+
+    fn pg_schema_pool(url: &str, schema: &str, create: bool, rt: &Runtime) -> DatabaseConnection {
+        rt.block_on(async {
+            if create {
+                let admin = Database::connect(url).await.unwrap();
+                for s in [
+                    format!("DROP SCHEMA IF EXISTS {schema} CASCADE"),
+                    format!("CREATE SCHEMA {schema}"),
+                ] {
+                    admin.execute_unprepared(&s).await.unwrap();
+                }
+            }
+            let mut opts = ConnectOptions::new(url.to_owned());
+            opts.set_schema_search_path(schema.to_owned())
+                .max_connections(2)
+                .sqlx_logging(false);
+            Database::connect(opts).await.unwrap()
+        })
+    }
+
+    fn on_scratch_postgres(prefix: &str, rows: fn(Reconnect)) {
+        let Some(url) = pg_url() else { return };
+        let schema = format!("{prefix}_{}", std::process::id());
+        let made = AtomicBool::new(false);
+        rows(&|rt| pg_schema_pool(&url, &schema, !made.swap(true, Ordering::Relaxed), rt));
+    }
+
+    fn on_scratch_postgres_n(prefix: &str, rows: fn(Connect)) {
+        let Some(url) = pg_url() else { return };
+        rows(&move |n, rt| {
+            let schema = format!("{prefix}_{}_{n}", std::process::id());
+            pg_schema_pool(&url, &schema, true, rt)
+        });
+    }
+
+    fn mysql_server() -> Option<String> {
+        let Ok(url) = std::env::var("KLLDAP_TEST_DATABASE_URL") else {
+            eprintln!("KLLDAP_TEST_DATABASE_URL not set; skipping");
+            return None;
+        };
+        if !url.starts_with("mysql://") {
+            eprintln!("KLLDAP_TEST_DATABASE_URL is not a mysql URL; skipping");
+            return None;
+        }
+        Some(
+            url.split('?')
+                .next()
+                .unwrap_or(&url)
+                .rsplit_once('/')
+                .unwrap()
+                .0
+                .to_owned(),
+        )
+    }
+
+    fn mysql_db_pool(server: &str, db: &str, create: bool, rt: &Runtime) -> DatabaseConnection {
+        rt.block_on(async {
+            if create {
+                let admin = Database::connect(format!("{server}/mysql")).await.unwrap();
+                for s in [
+                    format!("DROP DATABASE IF EXISTS `{db}`"),
+                    format!("CREATE DATABASE `{db}`"),
+                ] {
+                    admin.execute_unprepared(&s).await.unwrap();
+                }
+            }
+            let mut opts = ConnectOptions::new(format!("{server}/{db}"));
+            opts.max_connections(2).sqlx_logging(false);
+            Database::connect(opts).await.unwrap()
+        })
+    }
+
+    fn on_scratch_mysql(prefix: &str, rows: fn(Reconnect)) {
+        let Some(server) = mysql_server() else { return };
+        let db = format!("{prefix}_{}", std::process::id());
+        let made = AtomicBool::new(false);
+        rows(&|rt| mysql_db_pool(&server, &db, !made.swap(true, Ordering::Relaxed), rt));
+    }
+
+    fn on_scratch_mysql_n(prefix: &str, rows: fn(Connect)) {
+        let Some(server) = mysql_server() else { return };
+        rows(&move |n, rt| {
+            let db = format!("{prefix}_{}_{n}", std::process::id());
+            mysql_db_pool(&server, &db, true, rt)
+        });
+    }
+
+    fn committer_on(
+        connect: Reconnect,
+        runtime: &Runtime,
+    ) -> (KerberosCommitterHandle, DatabaseConnection) {
+        let pool = connect(runtime);
+        runtime.block_on(async {
+            init_table(&pool).await.unwrap();
+            (start_unregistered_committer(pool.clone()), pool)
+        })
+    }
+
+    fn served(
+        committer: &KerberosCommitterHandle,
+        temp: &TempRealm,
+        records: Option<Records>,
+    ) -> Arc<SqlRealm> {
+        let settings = &temp.settings;
+        let host = SqlRealm::new(committer.store());
+        Arc::new(host.serving(&settings.realm, &settings.supported_enctypes, records))
+    }
+
+    fn open_store_pair(
+        temp: &TempRealm,
+        host: &Arc<SqlRealm>,
+    ) -> (krb5_kdc::SharedDump, EmbeddedKerberos) {
+        let profile = boot::profile(&temp.settings);
+        let store = krb5_kdc::shared_dump(
+            boot::open_store(&temp.settings, &profile, host.clone()).unwrap(),
+        );
+        let ready = Arc::new(AtomicBool::new(true));
+        let embedded = EmbeddedKerberos::new(store.clone(), &temp.settings, ready, host.clone());
+        (store, embedded)
+    }
+
+    fn open_bare(
+        connect: Reconnect,
+        users: &[&str],
+    ) -> (
+        Runtime,
+        TempRealm,
+        KerberosCommitterHandle,
+        DatabaseConnection,
+        Arc<SqlRealm>,
+        krb5_kdc::SharedDump,
+        EmbeddedKerberos,
+    ) {
+        let runtime = runtime();
+        let temp = TempRealm::new();
+        let (committer, pool) = committer_on(connect, &runtime);
+        for user in users {
+            add_user(&pool, &runtime, user);
+        }
+        let host = Arc::new(SqlRealm::new(committer.store()));
+        host.start_pass_committed();
+        let (store, embedded) = open_store_pair(&temp, &host);
+        (runtime, temp, committer, pool, host, store, embedded)
+    }
+
+    fn sql(pool: &DatabaseConnection, runtime: &Runtime, statement: &str) {
+        runtime
+            .block_on(pool.execute_unprepared(statement))
+            .unwrap();
+    }
+
+    fn add_user(pool: &DatabaseConnection, runtime: &Runtime, user: &str) {
+        sql(
+            pool,
+            runtime,
+            &format!(
+                "INSERT INTO users (user_id, email, lowercase_email, creation_date, uuid, \
+                 modified_date, password_modified_date) VALUES ('{user}', '{user}@ex.com', \
+                 '{user}@ex.com', '2026-01-01 00:00:00', 'uuid-{user}', \
+                 '2026-01-01 00:00:00', '2026-01-01 00:00:00')"
+            ),
+        );
+    }
+
+    fn et_salts(temp: &TempRealm) -> Vec<KeySalt> {
+        temp.settings
+            .supported_enctypes
+            .iter()
+            .map(|&e| e.into())
+            .collect()
+    }
+
+    fn kvno_of(store: &krb5_kdc::SharedDump, p: &PrincipalName) -> Option<u32> {
+        store.read().unwrap().get_name(p).and_then(|p| p.top_kvno())
+    }
+
+    fn key_bytes_of(store: &krb5_kdc::SharedDump, p: &PrincipalName) -> Vec<Vec<u8>> {
+        let g = store.read().unwrap();
+        g.get_name(p)
+            .map(|p| p.keys.iter().map(|k| k.key.as_bytes().to_vec()).collect())
+            .unwrap_or_default()
+    }
+
+    fn binds_ok(handler: &SqlBackendHandler, rt: &Runtime, user: &str, pw: &str) -> bool {
+        let req = BindRequest {
+            name: UserId::new(user),
+            password: pw.to_owned().into(),
+        };
+        rt.block_on(handler.bind(req)).is_ok()
+    }
+
+    fn own_edit(
+        store: &krb5_kdc::SharedDump,
+        host: &SqlRealm,
+        f: impl FnOnce(&mut PrincipalStore) -> Result<(), StoreError>,
+    ) {
+        store
+            .write()
+            .unwrap()
+            .change_committing(committing(host), f)
+            .unwrap()
+            .unwrap();
+    }
+
+    fn log_rows(guard: &LogGuard) -> Rows {
+        guard
+            .recorder()
+            .take_events()
+            .into_iter()
+            .filter(|e| e.kind != LogKind::Bind)
+            .map(|e| (e.kind, e.target, e.detail))
+            .collect()
+    }
+
+    fn denial_rows(guard: &LogGuard) -> Rows {
+        guard
+            .recorder()
+            .take_events()
+            .into_iter()
+            .filter(|e| e.kind == LogKind::AccessDenied)
+            .map(|e| (e.kind, e.target, e.detail))
+            .collect()
+    }
+
+    fn wait_until(secs: u64, mut cond: impl FnMut() -> bool) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(secs);
+        while !cond() && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    fn sync_and_set_pw(
+        rt: &Runtime,
+        handler: &SqlBackendHandler,
+        embedded: &Arc<EmbeddedKerberos>,
+        user: &str,
+        pw: &str,
+    ) {
+        set_kerberos_backend(embedded.clone());
+        let id = UserId::new(user);
+        rt.block_on(async {
+            handler.update_user(sync_request(user, 1)).await.unwrap();
+            change_password_everywhere(handler, &id, pw, PasswordSync::On, PASSWORD_MIN_LENGTH)
+                .await
+                .unwrap();
+        });
+    }
+
+    fn kadmin_err_code(res: Result<(), StoreError>) -> String {
+        match res {
+            Ok(()) => "written".to_owned(),
+            Err(StoreError::Host(KerberosStoreError::Denied(d))) => {
+                code_name(d.kadm5_code).to_owned()
+            }
+            Err(e) => e.to_string(),
+        }
+    }
+
+    fn kadmin_err_text(res: Result<(), StoreError>) -> String {
+        match res {
+            Ok(()) => "written".to_owned(),
+            Err(StoreError::Host(KerberosStoreError::Denied(d))) => {
+                format!("{}: {}", code_name(d.kadm5_code), d.text)
+            }
+            Err(e) => e.to_string(),
+        }
+    }
+
+    fn kadmin_cpw_bytes(
+        store: &krb5_kdc::SharedDump,
+        declared: bool,
+        caller: Caller,
+        target: &str,
+        pw: &'static [u8],
+        keepold: u32,
+        etypes: &[KeySalt],
+    ) -> Result<(), StoreError> {
+        let p = name(target);
+        let intent = intent_of(
+            Operation::ChangePassword,
+            caller,
+            &[target],
+            &with_bytes(pw, keepold),
+        );
+        kadmin_try(store, declared, intent, &p, &|s| {
+            s.set_password_etypes_keepold_n_in(&p, REALM, pw, keepold, ADMIN, etypes)
+        })
+    }
+
+    fn make_records(
+        handler: &SqlBackendHandler,
+        policies: Arc<dyn PolicyBackendHandler>,
+        rt: &Runtime,
+    ) -> Records {
+        Records {
+            handler: Arc::new(handler.clone()),
+            policies,
+            runtime: rt.handle().clone(),
+        }
+    }
+
+    fn answer(out: Result<Result<(), StoreError>, StoreError>) -> &'static str {
+        match out.and_then(|done| done) {
+            Ok(()) => "written",
+            Err(StoreError::Host(KerberosStoreError::Refused(_))) => "refused",
+            Err(StoreError::Host(KerberosStoreError::Denied(Denial {
+                kadm5_code: KADM5_PROTECT_PRINCIPAL,
+                ..
+            }))) => "denied",
+            Err(_) => "another error",
+        }
+    }
+
+    fn state(store: &krb5_kdc::SharedDump, user: &str) -> Option<(bool, bool)> {
+        let p = store.read().unwrap().get_name(&name(user)).cloned()?;
+        Some((p.host_owned(), p.locked()))
+    }
+
     #[test]
     fn test_only_the_bootstrap_comes_in_before_the_start_pass() {
         let change = |operation| HostChange {
@@ -1362,7 +1753,7 @@ mod tests {
             batch: RealmBatch::default(),
         };
         let realm = SqlRealm::new(Arc::new(Nothing));
-        for (label, operation, ok) in [
+        for (label, op, ok) in [
             ("a kadmin write while starting", Operation::Modify, false),
             (
                 "an undeclared write while starting",
@@ -1371,22 +1762,14 @@ mod tests {
             ),
             ("the bootstrap while starting", Operation::Bootstrap, true),
         ] {
-            assert_eq!(
-                realm.commit_change(change(operation)).is_ok(),
-                ok,
-                "{label}"
-            );
+            assert_eq!(realm.commit_change(change(op)).is_ok(), ok, "{label}");
         }
         realm.start_pass_committed();
-        for (label, operation, ok) in [
+        for (label, op, ok) in [
             ("a kadmin write after the pass", Operation::Modify, true),
             ("an own write at commit_change", Operation::Embedded, false),
         ] {
-            assert_eq!(
-                realm.commit_change(change(operation)).is_ok(),
-                ok,
-                "{label}"
-            );
+            assert_eq!(realm.commit_change(change(op)).is_ok(), ok, "{label}");
         }
     }
 
@@ -1395,14 +1778,13 @@ mod tests {
         let log = LogGuard::install_on_this_thread();
         let change = |operation, caller| {
             let mut intent = WriteIntent::new(operation, caller);
-            intent.requested = vec!["bob@EXAMPLE.COM".to_owned()];
+            intent.requested = vec![BOB_AT.to_owned()];
             intent.peer = Some(HostAddress::from_socket("192.0.2.7:749".parse().unwrap()));
-            let (rows, prepared, batch) = (vec![], None, RealmBatch::default());
             HostChange {
                 intent,
-                rows,
-                prepared,
-                batch,
+                rows: vec![],
+                prepared: None,
+                batch: RealmBatch::default(),
             }
         };
         let another = Caller::Kpasswd {
@@ -1410,59 +1792,55 @@ mod tests {
             initial: true,
             self_service: false,
         };
-        let realm = SqlRealm::new(Arc::new(Nothing)).serving("EXAMPLE.COM", &[], None);
+        let realm = SqlRealm::new(Arc::new(Nothing)).serving(REALM, &[], None);
         let _ = realm.commit_change(change(Operation::Modify, kadmin(false)));
         let _ = realm.commit_change(change(Operation::Embedded, Caller::Embedder));
         realm.start_pass_committed();
         let _ = realm.commit_change(change(Operation::Embedded, kadmin(false)));
         let mut asked = change(Operation::ChangePassword, kadmin(false)).intent;
         asked.password = Some(Zeroizing::new(b"Dora-Pass-12".to_vec()));
-        let id = "bob@EXAMPLE.COM".to_owned();
-        let _ = realm.prepare(
-            &asked,
-            Some(&TargetPeek {
-                id,
-                host_owned: true,
-            }),
-        );
+        let peek = TargetPeek {
+            id: BOB_AT.to_owned(),
+            host_owned: true,
+        };
+        let _ = realm.prepare(&asked, Some(&peek));
         let _ = realm.commit_change(change(Operation::ChangePassword, another));
-        let events = log.recorder().take_events().into_iter();
-        let rows: Vec<_> = events
+        let rows: Vec<_> = log
+            .recorder()
+            .take_events()
+            .into_iter()
             .map(|e| (e.kind, e.success, e.peer, e.detail))
             .collect();
         let peer = || Some("192.0.2.7".to_owned());
         let refused = |op: &str, why: &str| {
-            let detail = format!("kadmin {op} on bob@EXAMPLE.COM by {ADMIN}: refused: {why}");
-            (LogKind::KerberosSync, false, peer(), Some(detail))
+            let d = format!("kadmin {op} on {BOB_AT} by {ADMIN}: refused: {why}");
+            (LogKind::KerberosSync, false, peer(), Some(d))
         };
-        let own = refused("embedded", "an own write arrived as another's");
-        let unwired = refused(
-            "change_password",
-            "no password records are wired to this realm",
-        );
-        let denied = (LogKind::AccessDenied, false, peer());
-        let denial = rows[3..]
+        let denial: Vec<_> = rows[3..]
             .iter()
-            .map(|(kind, ok, peer, _)| (*kind, *ok, peer.clone()));
-        let starting = refused("modify", "starting");
+            .map(|(k, ok, p, _)| (*k, *ok, p.clone()))
+            .collect();
         assert_eq!(
             rows[..3].to_vec(),
-            vec![starting, own, unwired],
+            vec![
+                refused("modify", "starting"),
+                refused("embedded", "an own write arrived as another's"),
+                refused(
+                    "change_password",
+                    "no password records are wired to this realm"
+                ),
+            ],
             "none for the server's own"
         );
         assert_eq!(
-            denial.collect::<Vec<_>>(),
-            vec![denied],
+            denial,
+            vec![(LogKind::AccessDenied, false, peer())],
             "a denial has only its own row"
         );
     }
 
     fn conformance_on(connect: Connect) {
-        let runtime = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
-            .enable_all()
-            .build()
-            .unwrap();
+        let runtime = runtime();
         let committers: Mutex<Vec<KerberosCommitterHandle>> = Mutex::default();
         let made = AtomicUsize::new(0);
         let new_host = || -> (Arc<dyn KerberosStore>, conformance::OwnCommit) {
@@ -1494,124 +1872,27 @@ mod tests {
         assert_eq!((rows.len(), failed), (18, Vec::new()));
     }
 
-    fn runtime() -> Runtime {
-        tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
-            .enable_all()
-            .build()
-            .unwrap()
-    }
-
-    type Reconnect<'a> = &'a dyn Fn(&Runtime) -> DatabaseConnection;
-
-    fn committer_on(
-        connect: Reconnect,
-        runtime: &Runtime,
-    ) -> (KerberosCommitterHandle, DatabaseConnection) {
-        let pool = connect(runtime);
-        runtime.block_on(async {
-            init_table(&pool).await.unwrap();
-            (start_unregistered_committer(pool.clone()), pool)
-        })
-    }
-
-    /// The host as the server builds it for `temp`'s realm.
-    fn served(
-        committer: &KerberosCommitterHandle,
-        temp: &TempRealm,
-        records: Option<Records>,
-    ) -> Arc<SqlRealm> {
-        let settings = &temp.settings;
-        let host = SqlRealm::new(committer.store());
-        Arc::new(host.serving(&settings.realm, &settings.supported_enctypes, records))
-    }
-
-    fn sql(pool: &DatabaseConnection, runtime: &Runtime, statement: &str) {
-        runtime
-            .block_on(pool.execute_unprepared(statement))
-            .unwrap();
-    }
-
-    fn sqlite_one_connection(url: &str, runtime: &Runtime) -> DatabaseConnection {
-        let mut opts = ConnectOptions::new(url.to_owned());
-        opts.max_connections(1).sqlx_logging(false);
-        runtime.block_on(Database::connect(opts)).unwrap()
-    }
-
-    fn add_user(pool: &DatabaseConnection, runtime: &Runtime, user: &str) {
-        sql(
-            pool,
-            runtime,
-            &format!(
-                "INSERT INTO users (user_id, email, lowercase_email, creation_date, uuid, \
-                 modified_date, password_modified_date) VALUES ('{user}', '{user}@ex.com', \
-                 '{user}@ex.com', '2026-01-01 00:00:00', 'uuid-{user}', \
-                 '2026-01-01 00:00:00', '2026-01-01 00:00:00')"
-            ),
-        );
-    }
-
-    fn answer(out: Result<Result<(), StoreError>, StoreError>) -> &'static str {
-        match out.and_then(|done| done) {
-            Ok(()) => "written",
-            Err(StoreError::Host(KerberosStoreError::Refused(_))) => "refused",
-            Err(StoreError::Host(KerberosStoreError::Denied(Denial {
-                kadm5_code: KADM5_PROTECT_PRINCIPAL,
-                ..
-            }))) => "denied",
-            Err(_) => "another error",
-        }
-    }
-
-    fn state(store: &krb5_kdc::SharedDump, user: &str) -> Option<(bool, bool)> {
-        let name = PrincipalName::new(PrincipalName::NT_PRINCIPAL, [user]);
-        let guard = store.read().unwrap();
-        let principal = guard.get_name(&name)?;
-        Some((principal.host_owned(), principal.locked()))
-    }
-
-    // U0.bootstrap, mark-create, unspecified, mark-restart and the stragglers, on one database.
     fn owned_rows_on(connect: Reconnect) {
-        let runtime = runtime();
-        let temp = TempRealm::new();
-        let profile = boot::profile(&temp.settings);
-        let (committer, pool) = committer_on(connect, &runtime);
-        for user in ["bob", "gone", "carol", "dave"] {
-            add_user(&pool, &runtime, user);
-        }
-        let host = {
-            let host = Arc::new(SqlRealm::new(committer.store()));
-            host.start_pass_committed();
-            host
-        };
-        let opened = boot::open_store(&temp.settings, &profile, host.clone()).unwrap();
+        let (runtime, temp, committer, pool, host, store, embedded) =
+            open_bare(connect, &["bob", "gone", "carol", "dave"]);
         assert!(
             host.load().unwrap().realm.is_some(),
             "the bootstrap was written"
         );
-        let store = krb5_kdc::shared_dump(opened);
-        let ready = Arc::new(AtomicBool::new(true));
-        let embedded = EmbeddedKerberos::new(store.clone(), &temp.settings, ready, host.clone());
         for user in ["bob", "gone", "carol"] {
             runtime
                 .block_on(synced(&embedded, &UserId::new(user), "A-Password-1"))
                 .unwrap();
         }
         unmarked(&embedded, "dave", false);
-        let bob = PrincipalName::new(PrincipalName::NT_PRINCIPAL, ["bob"]);
+        let bob = name("bob");
         let held = host.load().unwrap();
-        let kadmin = Caller::Kadmind {
-            client: "admin/admin@EXAMPLE.COM".to_owned(),
-            initial: false,
-            changepw_service: false,
-            self_service: false,
-        };
         let undeclared = store
             .write()
             .unwrap()
             .change(|s| s.set_status(&bob, true, 0, "test"));
         let declared = store.write().unwrap().change_as(
-            WriteIntent::new(Operation::Modify, kadmin),
+            WriteIntent::new(Operation::Modify, kadmin(false)),
             None,
             |s| s.set_status(&bob, true, 0, "test"),
         );
@@ -1625,16 +1906,9 @@ mod tests {
         drop((embedded, store, host));
         runtime.block_on(committer.shutdown());
         let (committer, _pool) = committer_on(connect, &runtime);
-        let host = {
-            let host = Arc::new(SqlRealm::new(committer.store()));
-            host.start_pass_committed();
-            host
-        };
-        let store = krb5_kdc::shared_dump(
-            boot::open_store(&temp.settings, &profile, host.clone()).unwrap(),
-        );
-        let ready = Arc::new(AtomicBool::new(true));
-        let embedded = EmbeddedKerberos::new(store.clone(), &temp.settings, ready, host.clone());
+        let host = Arc::new(SqlRealm::new(committer.store()));
+        host.start_pass_committed();
+        let (store, embedded) = open_store_pair(&temp, &host);
         let users = vec![
             (UserId::new("bob"), true),
             (UserId::new("carol"), false),
@@ -1645,21 +1919,17 @@ mod tests {
             .unwrap();
         let after: Vec<_> = ["bob", "gone", "carol", "dave"]
             .into_iter()
-            .map(|user| (user, state(&store, user)))
+            .map(|u| (u, state(&store, u)))
             .collect();
+        assert_eq!((pass.marked, pass.removed, pass.disabled), (0, 1, 1));
         assert_eq!(
-            (pass.marked, pass.removed, pass.disabled, after),
-            (
-                0,
-                1,
-                1,
-                vec![
-                    ("bob", Some((true, false))),
-                    ("gone", None),
-                    ("carol", None),
-                    ("dave", Some((false, true))),
-                ]
-            )
+            after,
+            vec![
+                ("bob", Some((true, false))),
+                ("gone", None),
+                ("carol", None),
+                ("dave", Some((false, true))),
+            ]
         );
         let swept = host.load().unwrap();
         let again = runtime.block_on(embedded.start_pass(users)).unwrap();
@@ -1676,167 +1946,109 @@ mod tests {
     #[test]
     #[serial]
     fn test_owned_rows_on_sqlite() {
-        let dir = std::env::temp_dir().join(format!("klldap-owned-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let url = format!("sqlite://{}?mode=rwc", dir.join("u0.db").display());
-        owned_rows_on(&|runtime| sqlite_one_connection(&url, runtime));
-        let _ = std::fs::remove_dir_all(&dir);
+        on_temp_sqlite("owned", owned_rows_on);
     }
 
     #[test]
     #[serial]
     fn test_the_start_pass_reads_and_clears_the_delete_marks_through_the_committer_on_sqlite() {
-        let dir = std::env::temp_dir().join(format!("klldap-marks-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let url = format!("sqlite://{}?mode=rwc", dir.join("marks.db").display());
-        let runtime = runtime();
-        let temp = TempRealm::new();
-        let (committer, pool) =
-            committer_on(&|runtime| sqlite_one_connection(&url, runtime), &runtime);
-        add_user(&pool, &runtime, "markann");
-        let host = Arc::new(SqlRealm::new(committer.store()));
-        host.start_pass_committed();
-        let profile = boot::profile(&temp.settings);
-        let store = krb5_kdc::shared_dump(
-            boot::open_store(&temp.settings, &profile, host.clone()).unwrap(),
-        );
-        let ready = Arc::new(AtomicBool::new(true));
-        let embedded = EmbeddedKerberos::new(store.clone(), &temp.settings, ready, host.clone());
-        let ann = UserId::new("markann");
-        runtime
-            .block_on(synced(&embedded, &ann, "A-Password-1"))
-            .unwrap();
-        for name in ["markann", "marknone"] {
-            let insert = format!(
-                "INSERT INTO kerberos_delete_marks (principal_name, deleted_at) \
-                 VALUES ('{name}', 1700000000)"
+        on_temp_sqlite("marks", |connect| {
+            let (runtime, _temp, committer, pool, host, store, embedded) =
+                open_bare(connect, &["markann"]);
+            let ann = UserId::new("markann");
+            runtime
+                .block_on(synced(&embedded, &ann, "A-Password-1"))
+                .unwrap();
+            for n in ["markann", "marknone"] {
+                sql(
+                    &pool,
+                    &runtime,
+                    &format!(
+                        "INSERT INTO kerberos_delete_marks (principal_name, deleted_at) \
+                         VALUES ('{n}', 1700000000)"
+                    ),
+                );
+            }
+            let read = host.delete_marks().unwrap();
+            let pass = runtime
+                .block_on(embedded.start_pass(vec![(ann, true)]))
+                .unwrap();
+            assert_eq!(
+                (
+                    read,
+                    pass.removed,
+                    state(&store, "markann"),
+                    host.delete_marks().unwrap()
+                ),
+                (
+                    vec!["markann".to_owned(), "marknone".to_owned()],
+                    1,
+                    None,
+                    Vec::<String>::new()
+                ),
+                "the synced user's principal goes with its mark; a mark with no principal goes in a change of directory rows alone"
             );
-            sql(&pool, &runtime, &insert);
-        }
-        let read = host.delete_marks().unwrap();
-        let pass = runtime
-            .block_on(embedded.start_pass(vec![(ann, true)]))
-            .unwrap();
-        assert_eq!(
-            (
-                read,
-                pass.removed,
-                state(&store, "markann"),
-                host.delete_marks().unwrap()
-            ),
-            (
-                vec!["markann".to_owned(), "marknone".to_owned()],
-                1,
-                None,
-                Vec::<String>::new()
-            ),
-            "the synced user's principal goes with its mark; a mark with no principal goes in a \
-             change of directory rows alone"
-        );
-        drop((embedded, store, host));
-        runtime.block_on(committer.shutdown());
-        let _ = std::fs::remove_dir_all(&dir);
+            drop((embedded, store, host));
+            runtime.block_on(committer.shutdown());
+        });
     }
 
     #[test]
     #[serial]
     fn test_a_held_connection_fails_a_change_within_one_step_on_sqlite() {
-        use lldap_domain_handlers::kerberos::CommitError;
-        let dir = std::env::temp_dir().join(format!("klldap-stall-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let url = format!("sqlite://{}?mode=rwc", dir.join("stall.db").display());
-        let runtime = runtime();
-        let temp = TempRealm::new();
-        let (committer, pool) =
-            committer_on(&|runtime| sqlite_one_connection(&url, runtime), &runtime);
-        add_user(&pool, &runtime, "bob");
-        let host = Arc::new(SqlRealm::new(committer.store()));
-        host.start_pass_committed();
-        let profile = boot::profile(&temp.settings);
-        let store = krb5_kdc::shared_dump(
-            boot::open_store(&temp.settings, &profile, host.clone()).unwrap(),
-        );
-        let ready = Arc::new(AtomicBool::new(true));
-        let embedded = EmbeddedKerberos::new(store.clone(), &temp.settings, ready, host.clone());
-        let bob = UserId::new("bob");
-        let sync = |password| runtime.block_on(synced(&embedded, &bob, password));
-        let kvno = || {
-            let name = PrincipalName::new(PrincipalName::NT_PRINCIPAL, ["bob"]);
-            let guard = store.read().unwrap();
-            guard.get_name(&name)?.keys.iter().map(|k| k.kvno).max()
-        };
-        sync("A-Password-1").unwrap();
-        let (old_kvno, old_rows) = (kvno(), host.load().unwrap());
-        let (held_tx, held) = std::sync::mpsc::channel();
-        let holder = runtime.spawn({
-            let pool = pool.clone();
-            async move {
-                let txn = pool.begin().await.unwrap();
-                let statement = "UPDATE users SET display_name = 'held' WHERE user_id = 'bob'";
-                txn.execute_unprepared(statement).await.unwrap();
-                held_tx.send(()).unwrap();
-                tokio::time::sleep(Duration::from_secs(6)).await;
-                txn.rollback().await.unwrap();
-            }
+        on_temp_sqlite("stall", |connect| {
+            let (runtime, _temp, committer, pool, host, store, embedded) =
+                open_bare(connect, &["bob"]);
+            let (bob_id, bob) = (UserId::new("bob"), name("bob"));
+            let sync = |pw| runtime.block_on(synced(&embedded, &bob_id, pw));
+            sync("A-Password-1").unwrap();
+            let (old_kvno, old_rows) = (kvno_of(&store, &bob), host.load().unwrap());
+            let (held_tx, held) = std::sync::mpsc::channel();
+            let holder = runtime.spawn({
+                let pool = pool.clone();
+                async move {
+                    let txn = pool.begin().await.unwrap();
+                    txn.execute_unprepared(
+                        "UPDATE users SET display_name = 'held' WHERE user_id = 'bob'",
+                    )
+                    .await
+                    .unwrap();
+                    held_tx.send(()).unwrap();
+                    tokio::time::sleep(Duration::from_secs(6)).await;
+                    txn.rollback().await.unwrap();
+                }
+            });
+            held.recv().unwrap();
+            let stalled = match sync("A-Password-2") {
+                Err(CommitError::Failed(why)) => why,
+                other => panic!("{other:?}"),
+            };
+            runtime.block_on(holder).unwrap();
+            assert_eq!(
+                (
+                    stalled.ends_with("the database did not answer within 5s"),
+                    kvno_of(&store, &bob),
+                    host.load().unwrap() == old_rows,
+                ),
+                (true, old_kvno, true),
+                "{stalled}"
+            );
+            sync("A-Password-3").unwrap();
+            assert_eq!(
+                kvno_of(&store, &bob),
+                old_kvno.map(|k| k + 1),
+                "the next change is written"
+            );
+            drop((embedded, store, host));
+            runtime.block_on(committer.shutdown());
         });
-        held.recv().unwrap();
-        let stalled = match sync("A-Password-2") {
-            Err(CommitError::Failed(why)) => why,
-            other => panic!("{other:?}"),
-        };
-        runtime.block_on(holder).unwrap();
-        assert_eq!(
-            (
-                stalled.ends_with("the database did not answer within 5s"),
-                kvno(),
-                host.load().unwrap() == old_rows
-            ),
-            (true, old_kvno, true),
-            "{stalled}"
-        );
-        sync("A-Password-3").unwrap();
-        assert_eq!(
-            kvno(),
-            old_kvno.map(|k| k + 1),
-            "the next change is written"
-        );
-        drop((embedded, store, host));
-        runtime.block_on(committer.shutdown());
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     #[serial]
     #[ignore = "needs a scratch Postgres via KLLDAP_TEST_DATABASE_URL (gate postgres lane)"]
     fn test_owned_rows_on_postgres() {
-        let Ok(url) = std::env::var("KLLDAP_TEST_DATABASE_URL") else {
-            eprintln!("KLLDAP_TEST_DATABASE_URL not set; skipping");
-            return;
-        };
-        if !url.starts_with("postgres://") && !url.starts_with("postgresql://") {
-            eprintln!("KLLDAP_TEST_DATABASE_URL is not a postgres URL; skipping");
-            return;
-        }
-        let schema = format!("klldap_owned_{}", std::process::id());
-        let made = AtomicBool::new(false);
-        owned_rows_on(&|runtime| {
-            runtime.block_on(async {
-                if !made.swap(true, Ordering::Relaxed) {
-                    let admin = Database::connect(url.as_str()).await.unwrap();
-                    for sql in [
-                        format!("DROP SCHEMA IF EXISTS {schema} CASCADE"),
-                        format!("CREATE SCHEMA {schema}"),
-                    ] {
-                        admin.execute_unprepared(&sql).await.unwrap();
-                    }
-                }
-                let mut opts = ConnectOptions::new(url.clone());
-                opts.set_schema_search_path(schema.clone())
-                    .max_connections(2)
-                    .sqlx_logging(false);
-                Database::connect(opts).await.unwrap()
-            })
-        });
+        on_scratch_postgres("klldap_owned", owned_rows_on);
     }
 
     fn count(pool: &DatabaseConnection, runtime: &Runtime, query: &str) -> i64 {
@@ -1855,11 +2067,8 @@ mod tests {
         row.try_get::<Option<Vec<u8>>>("", "password_hash").unwrap()
     }
 
-    fn password_commit(
-        user: &str,
-        record: &[u8],
-    ) -> lldap_domain_handlers::kerberos::PasswordCommit {
-        lldap_domain_handlers::kerberos::PasswordCommit {
+    fn password_commit(user: &str, record: &[u8]) -> PasswordCommit {
+        PasswordCommit {
             user: UserId::new(user),
             kind: LogKind::PasswordChange,
             rows: vec![
@@ -1878,38 +2087,15 @@ mod tests {
         }
     }
 
-    fn top_kvno(store: &krb5_kdc::PrincipalStore, user: &str) -> Option<u32> {
-        let name = PrincipalName::new(PrincipalName::NT_PRINCIPAL, [user]);
-        store.get_name(&name).and_then(|p| p.top_kvno())
+    fn top_kvno(store: &PrincipalStore, user: &str) -> Option<u32> {
+        store.get_name(&name(user)).and_then(|p| p.top_kvno())
     }
 
     fn one_transaction_on(connect: Reconnect) {
-        use lldap_domain_handlers::kerberos::CommitError;
-        let runtime = runtime();
-        let temp = TempRealm::new();
+        let (runtime, temp, committer, pool, host, store, embedded) =
+            open_bare(connect, &["bob", "carol"]);
         let profile = boot::profile(&temp.settings);
-        let (committer, pool) = committer_on(connect, &runtime);
-        for user in ["bob", "carol"] {
-            sql(
-                &pool,
-                &runtime,
-                &format!(
-                    "INSERT INTO users (user_id, email, lowercase_email, creation_date, uuid, \
-                     modified_date, password_modified_date) VALUES ('{user}', '{user}@ex.com', \
-                     '{user}@ex.com', '2026-01-01 00:00:00', 'uuid-{user}', \
-                     '2026-01-01 00:00:00', '2026-01-01 00:00:00')"
-                ),
-            );
-        }
-        let host = Arc::new(SqlRealm::new(committer.store()));
-        host.start_pass_committed();
-        let store = krb5_kdc::shared_dump(
-            boot::open_store(&temp.settings, &profile, host.clone()).unwrap(),
-        );
-        let ready = Arc::new(AtomicBool::new(true));
-        let embedded = EmbeddedKerberos::new(store.clone(), &temp.settings, ready, host.clone());
-        let (change, kvno) = (password_commit, top_kvno);
-        let stored = |user: &str| record_of(&pool, &runtime, user);
+        let stored = |u: &str| record_of(&pool, &runtime, u);
         let logs = || {
             count(
                 &pool,
@@ -1918,25 +2104,28 @@ mod tests {
             )
         };
 
-        let done = runtime.block_on(embedded.commit_password(change("bob", b"r1"), "Bob-Pass-1"));
+        let done =
+            runtime.block_on(embedded.commit_password(password_commit("bob", b"r1"), "Bob-Pass-1"));
         let reopened = boot::open_store(&temp.settings, &profile, host.clone()).unwrap();
         assert_eq!(
             (
                 done,
                 stored("bob") == Some(b"r1".to_vec()),
                 logs(),
-                kvno(&reopened, "bob")
+                top_kvno(&reopened, "bob")
             ),
             (Ok(()), true, 1, Some(1)),
             "committed: both new, with its row"
         );
 
-        let carol = runtime.block_on(embedded.commit_password(change("carol", b"c1"), "Carol-1"));
+        let carol =
+            runtime.block_on(embedded.commit_password(password_commit("carol", b"c1"), "Carol-1"));
         assert_eq!(carol, Ok(()));
         sql(&pool, &runtime, "DELETE FROM users WHERE user_id = 'carol'");
-        let gone = runtime.block_on(embedded.commit_password(change("carol", b"c2"), "Carol-2"));
+        let gone =
+            runtime.block_on(embedded.commit_password(password_commit("carol", b"c2"), "Carol-2"));
         assert_eq!(
-            (gone, kvno(&store.read().unwrap(), "carol"), logs()),
+            (gone, top_kvno(&store.read().unwrap(), "carol"), logs()),
             (Err(CommitError::UserGone), Some(1), 2),
             "the user deleted in between: refused, the keys put back"
         );
@@ -1946,13 +2135,14 @@ mod tests {
             &runtime,
             "UPDATE kerberos_realm SET generation = generation + 1",
         );
-        let moved = runtime.block_on(embedded.commit_password(change("bob", b"r2"), "Bob-Pass-2"));
+        let moved =
+            runtime.block_on(embedded.commit_password(password_commit("bob", b"r2"), "Bob-Pass-2"));
         assert_eq!(
             (
                 matches!(moved, Err(CommitError::Failed(_))),
                 stored("bob") == Some(b"r1".to_vec()),
                 logs(),
-                kvno(&store.read().unwrap(), "bob")
+                top_kvno(&store.read().unwrap(), "bob"),
             ),
             (true, true, 2, Some(1)),
             "the generation moved: failed, both old"
@@ -1995,8 +2185,6 @@ mod tests {
     }
 
     fn lost_answer_on(connect: Reconnect) {
-        use lldap_domain_handlers::password::ANSWER_LOST;
-        use lldap_sql_backend_handler::start_committer_losing_an_answer;
         let warnings = Warnings::default();
         let seen = warnings.clone();
         let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -2017,12 +2205,8 @@ mod tests {
         add_user(&pool, &runtime, "bob");
         let host = Arc::new(SqlRealm::new(committer.store()));
         host.start_pass_committed();
-        let store = krb5_kdc::shared_dump(
-            boot::open_store(&temp.settings, &profile, host.clone()).unwrap(),
-        );
-        let ready = Arc::new(AtomicBool::new(true));
-        let embedded = EmbeddedKerberos::new(store.clone(), &temp.settings, ready, host.clone());
-        let stored = |record: &[u8]| record_of(&pool, &runtime, "bob") == Some(record.to_vec());
+        let (store, embedded) = open_store_pair(&temp, &host);
+        let stored = |r: &[u8]| record_of(&pool, &runtime, "bob") == Some(r.to_vec());
         let logs = || {
             count(
                 &pool,
@@ -2047,13 +2231,14 @@ mod tests {
             .cloned()
             .collect();
         assert_eq!(
-            (first, then, lines),
-            (
-                (Ok(()), true, 1, Some(1)),
-                (Ok(()), true, 2),
-                vec![format!("The commit for user bob: {ANSWER_LOST}")]
-            ),
-            "the answer lost after COMMIT: success, one row, the new record, one WARNING"
+            first,
+            (Ok(()), true, 1, Some(1)),
+            "lost answer after COMMIT: success"
+        );
+        assert_eq!(then, (Ok(()), true, 2), "next commit succeeds");
+        assert_eq!(
+            lines,
+            vec![format!("The commit for user bob: {ANSWER_LOST}")]
         );
         drop((embedded, store, host));
         runtime.block_on(committer.shutdown());
@@ -2062,106 +2247,39 @@ mod tests {
     #[test]
     #[serial]
     fn test_a_lost_answer_on_sqlite() {
-        let dir = std::env::temp_dir().join(format!("klldap-lost-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let url = format!("sqlite://{}?mode=rwc", dir.join("lost.db").display());
-        lost_answer_on(&|runtime| sqlite_one_connection(&url, runtime));
-        let _ = std::fs::remove_dir_all(&dir);
+        on_temp_sqlite("lost", lost_answer_on);
     }
 
     #[test]
     #[serial]
     #[ignore = "needs a scratch Postgres via KLLDAP_TEST_DATABASE_URL (gate postgres lane)"]
     fn test_a_lost_answer_on_postgres() {
-        let Ok(url) = std::env::var("KLLDAP_TEST_DATABASE_URL") else {
-            eprintln!("KLLDAP_TEST_DATABASE_URL not set; skipping");
-            return;
-        };
-        if !url.starts_with("postgres://") && !url.starts_with("postgresql://") {
-            eprintln!("KLLDAP_TEST_DATABASE_URL is not a postgres URL; skipping");
-            return;
-        }
-        let schema = format!("klldap_lost_{}", std::process::id());
-        lost_answer_on(&|runtime| {
-            runtime.block_on(async {
-                let admin = Database::connect(url.as_str()).await.unwrap();
-                for sql in [
-                    format!("DROP SCHEMA IF EXISTS {schema} CASCADE"),
-                    format!("CREATE SCHEMA {schema}"),
-                ] {
-                    admin.execute_unprepared(&sql).await.unwrap();
-                }
-                let mut opts = ConnectOptions::new(url.clone());
-                opts.set_schema_search_path(schema.clone())
-                    .max_connections(2)
-                    .sqlx_logging(false);
-                Database::connect(opts).await.unwrap()
-            })
-        });
+        on_scratch_postgres("klldap_lost", lost_answer_on);
     }
 
     #[test]
     #[serial]
     fn test_one_transaction_on_sqlite() {
-        let dir = std::env::temp_dir().join(format!("klldap-x1-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let url = format!("sqlite://{}?mode=rwc", dir.join("x1.db").display());
-        one_transaction_on(&|runtime| {
-            let mut opts = ConnectOptions::new(url.clone());
-            opts.max_connections(1).sqlx_logging(false);
-            runtime.block_on(Database::connect(opts)).unwrap()
-        });
-        let _ = std::fs::remove_dir_all(&dir);
+        on_temp_sqlite("x1", one_transaction_on);
     }
 
     #[test]
     #[serial]
     #[ignore = "needs a scratch Postgres via KLLDAP_TEST_DATABASE_URL (gate postgres lane)"]
     fn test_one_transaction_on_postgres() {
-        let Ok(url) = std::env::var("KLLDAP_TEST_DATABASE_URL") else {
-            eprintln!("KLLDAP_TEST_DATABASE_URL not set; skipping");
-            return;
-        };
-        if !url.starts_with("postgres://") && !url.starts_with("postgresql://") {
-            eprintln!("KLLDAP_TEST_DATABASE_URL is not a postgres URL; skipping");
-            return;
-        }
-        let schema = format!("klldap_x1_{}", std::process::id());
-        let made = AtomicBool::new(false);
-        one_transaction_on(&|runtime| {
-            runtime.block_on(async {
-                if !made.swap(true, Ordering::Relaxed) {
-                    let admin = Database::connect(url.as_str()).await.unwrap();
-                    for sql in [
-                        format!("DROP SCHEMA IF EXISTS {schema} CASCADE"),
-                        format!("CREATE SCHEMA {schema}"),
-                    ] {
-                        admin.execute_unprepared(&sql).await.unwrap();
-                    }
-                }
-                let mut opts = ConnectOptions::new(url.clone());
-                opts.set_schema_search_path(schema.clone())
-                    .max_connections(2)
-                    .sqlx_logging(false);
-                Database::connect(opts).await.unwrap()
-            })
-        });
+        on_scratch_postgres("klldap_x1", one_transaction_on);
     }
+
+    const DISABLED_GROUP: &str = "INSERT INTO groups (group_id, display_name, \
+         lowercase_display_name, creation_date, uuid, modified_date) VALUES (7, 'lldap_disabled', \
+         'lldap_disabled', '2026-01-01 00:00:00', 'uuid-disabled', '2026-01-01 00:00:00')";
 
     fn life_cycle_on(connect: Reconnect) {
         use crate::embedded::ADOPTED;
-        use crate::embedded::tests::kinit_code;
         use krb5_types::err::{C_PRINCIPAL_UNKNOWN, CLIENT_REVOKED};
-        use lldap_domain::requests::UpdateUserRequest;
-        use lldap_domain::types::Attribute;
-        use lldap_domain_handlers::kerberos::{CommitError, UserChange, UserStep};
-        let runtime = runtime();
-        let temp = TempRealm::new();
+        let (runtime, temp, committer, pool, host, store, embedded) =
+            open_bare(connect, &["bob", "carol", "dave", "erin"]);
         let profile = boot::profile(&temp.settings);
-        let (committer, pool) = committer_on(connect, &runtime);
-        for user in ["bob", "carol", "dave", "erin"] {
-            add_user(&pool, &runtime, user);
-        }
         sql(
             &pool,
             &runtime,
@@ -2170,17 +2288,12 @@ mod tests {
              '2026-01-01 00:00:00')",
         );
         for user in ["bob", "dave"] {
-            let statement =
-                format!("INSERT INTO memberships (user_id, group_id) VALUES ('{user}', 7)");
-            sql(&pool, &runtime, &statement);
+            sql(
+                &pool,
+                &runtime,
+                &format!("INSERT INTO memberships (user_id, group_id) VALUES ('{user}', 7)"),
+            );
         }
-        let host = Arc::new(SqlRealm::new(committer.store()));
-        host.start_pass_committed();
-        let store = krb5_kdc::shared_dump(
-            boot::open_store(&temp.settings, &profile, host.clone()).unwrap(),
-        );
-        let ready = Arc::new(AtomicBool::new(true));
-        let embedded = EmbeddedKerberos::new(store.clone(), &temp.settings, ready, host.clone());
         for user in ["bob", "carol", "dave"] {
             runtime
                 .block_on(synced(&embedded, &UserId::new(user), "A-Password-1"))
@@ -2198,63 +2311,62 @@ mod tests {
                     };
                     let request = UpdateUserRequest {
                         user_id: id.clone(),
-                        insert_attributes: match step {
-                            UserStep::SyncOn => vec![sync],
-                            _ => Vec::new(),
+                        insert_attributes: if matches!(step, UserStep::SyncOn) {
+                            vec![sync]
+                        } else {
+                            vec![]
                         },
-                        delete_attributes: match step {
-                            UserStep::SyncOn => Vec::new(),
-                            _ => vec!["kerberossync".into()],
+                        delete_attributes: if matches!(step, UserStep::SyncOn) {
+                            vec![]
+                        } else {
+                            vec!["kerberossync".into()]
                         },
                         ..Default::default()
                     };
                     (HostRow::UpdateUser(request), LogKind::UserUpdate)
                 }
             };
-            let log = logging::event(kind, Some(user), true, None);
             UserChange {
                 user: id,
                 step,
-                rows: vec![row, HostRow::Log(log)],
+                rows: vec![
+                    row,
+                    HostRow::Log(logging::event(kind, Some(user), true, None)),
+                ],
             }
         };
-        let n = |query: String| count(&pool, &runtime, &query);
-        let user_rows = |user: &str| {
+        let n = |q: String| count(&pool, &runtime, &q);
+        let user_rows = |u: &str| {
             n(format!(
-                "SELECT COUNT(*) AS n FROM users WHERE user_id = '{user}'"
+                "SELECT COUNT(*) AS n FROM users WHERE user_id = '{u}'"
             ))
         };
-        let synced = |user: &str| {
+        let synced_n = |u: &str| {
             n(format!(
-                "SELECT COUNT(*) AS n FROM user_attributes WHERE user_attribute_user_id = \
-                 '{user}' AND user_attribute_name = 'kerberossync'"
+                "SELECT COUNT(*) AS n FROM user_attributes WHERE user_attribute_user_id = '{u}' \
+                 AND user_attribute_name = 'kerberossync'"
             ))
         };
-        let joined = |user: &str| {
+        let joined = |u: &str| {
             n(format!(
-                "SELECT COUNT(*) AS n FROM memberships WHERE user_id = '{user}'"
+                "SELECT COUNT(*) AS n FROM memberships WHERE user_id = '{u}'"
             ))
         };
-        let logs = |kind: &str| {
-            n(format!(
-                "SELECT COUNT(*) AS n FROM logs WHERE kind = '{kind}'"
-            ))
-        };
-        let both = |user: &str| {
+        let logs = |k: &str| n(format!("SELECT COUNT(*) AS n FROM logs WHERE kind = '{k}'"));
+        let both = |u: &str| {
             let reopened = boot::open_store(&temp.settings, &profile, host.clone()).unwrap();
-            let name = PrincipalName::new(PrincipalName::NT_PRINCIPAL, [user]);
             let kept = reopened
-                .get_name(&name)
+                .get_name(&name(u))
                 .map(|p| (p.host_owned(), p.locked()));
-            (state(&store, user), kept)
+            (state(&store, u), kept)
         };
-        let commit = |user: &str, step| runtime.block_on(embedded.commit_user(change(user, step)));
+        let commit = |u: &str, step| runtime.block_on(embedded.commit_user(change(u, step)));
 
         let marked = commit("carol", UserStep::SyncOn);
         assert_eq!(
             (
                 marked,
-                synced("carol"),
+                synced_n("carol"),
                 both("carol"),
                 logs("kerberos_sync")
             ),
@@ -2267,8 +2379,11 @@ mod tests {
             let pool = pool.clone();
             async move {
                 let txn = pool.begin().await.unwrap();
-                let statement = "UPDATE users SET display_name = 'held' WHERE user_id = 'carol'";
-                txn.execute_unprepared(statement).await.unwrap();
+                txn.execute_unprepared(
+                    "UPDATE users SET display_name = 'held' WHERE user_id = 'carol'",
+                )
+                .await
+                .unwrap();
                 held_tx.send(()).unwrap();
                 tokio::time::sleep(Duration::from_secs(6)).await;
                 txn.rollback().await.unwrap();
@@ -2280,9 +2395,9 @@ mod tests {
         assert_eq!(
             (
                 matches!(stalled, Some(Err(CommitError::Failed(_)))),
-                synced("carol"),
+                synced_n("carol"),
                 both("carol"),
-                kinit_code(&store, "carol", "A-Password-1")
+                kinit_code(&store, "carol", "A-Password-1"),
             ),
             (
                 true,
@@ -2297,7 +2412,7 @@ mod tests {
         assert_eq!(
             (
                 off,
-                synced("carol"),
+                synced_n("carol"),
                 both("carol"),
                 kinit_code(&store, "carol", "A-Password-1"),
                 logs("user_update")
@@ -2313,7 +2428,7 @@ mod tests {
         assert_eq!(
             (
                 adopted,
-                synced("erin"),
+                synced_n("erin"),
                 both("erin"),
                 adoption_rows,
                 kinit_code(&store, "erin", "Erin-Pass-1")
@@ -2368,7 +2483,7 @@ mod tests {
                 joined("bob"),
                 (state(&store, "bob"), principal_rows),
                 kinit_code(&store, "bob", "A-Password-1"),
-                logs("user_delete")
+                logs("user_delete"),
             ),
             (true, 1, 1, (Some((true, false)), 1), 0, 1),
             "a delete whose closure fails: the user stays, with a working kinit"
@@ -2378,66 +2493,51 @@ mod tests {
     }
 
     fn sync_races_on(connect: Reconnect) {
-        use lldap_domain::requests::UpdateUserRequest;
-        use lldap_domain::types::Attribute;
-        use lldap_domain_handlers::kerberos::{CommitError, SYNC_CHANGED, UserChange, UserStep};
-        let runtime = runtime();
-        let temp = TempRealm::new();
+        let (runtime, temp, committer, pool, host, store, embedded) =
+            open_bare(connect, &["bob", "carl"]);
         let profile = boot::profile(&temp.settings);
-        let (committer, pool) = committer_on(connect, &runtime);
-        for user in ["bob", "carl"] {
-            add_user(&pool, &runtime, user);
-        }
-        let host = Arc::new(SqlRealm::new(committer.store()));
-        host.start_pass_committed();
-        let store = krb5_kdc::shared_dump(
-            boot::open_store(&temp.settings, &profile, host.clone()).unwrap(),
-        );
-        let ready = Arc::new(AtomicBool::new(true));
-        let embedded = EmbeddedKerberos::new(store.clone(), &temp.settings, ready, host.clone());
         let sync_rows = |user: &str, was: bool, on: Option<bool>| {
             let id = UserId::new(user);
-            let attribute = Attribute {
+            let attr = Attribute {
                 name: "kerberossync".into(),
                 value: 1i64.into(),
             };
-            let (insert_attributes, delete_attributes, kind) = match on {
-                Some(true) => (vec![attribute], Vec::new(), LogKind::UserUpdate),
-                Some(false) => (Vec::new(), vec!["kerberossync".into()], LogKind::UserUpdate),
-                None => (Vec::new(), Vec::new(), LogKind::UserDelete),
+            let (ins, del, kind) = match on {
+                Some(true) => (vec![attr], vec![], LogKind::UserUpdate),
+                Some(false) => (vec![], vec!["kerberossync".into()], LogKind::UserUpdate),
+                None => (vec![], vec![], LogKind::UserDelete),
             };
             let row = match on {
                 Some(_) => HostRow::UpdateUser(UpdateUserRequest {
                     user_id: id.clone(),
-                    insert_attributes,
-                    delete_attributes,
+                    insert_attributes: ins,
+                    delete_attributes: del,
                     ..Default::default()
                 }),
                 None => HostRow::DeleteUser(id.clone()),
             };
-            let log = logging::event(kind, Some(user), true, None);
-            vec![HostRow::SyncIs(id, was), row, HostRow::Log(log)]
+            vec![
+                HostRow::SyncIs(id, was),
+                row,
+                HostRow::Log(logging::event(kind, Some(user), true, None)),
+            ]
         };
-        let life = |user: &str, step, rows| {
-            let change = UserChange {
-                user: UserId::new(user),
+        let life = |u: &str, step, rows| {
+            runtime.block_on(embedded.commit_user(UserChange {
+                user: UserId::new(u),
                 step,
                 rows,
-            };
-            runtime.block_on(embedded.commit_user(change))
+            }))
         };
-        let password = |user: &str, record: &[u8], text: &str| {
-            let mut change = password_commit(user, record);
-            change
-                .rows
-                .insert(1, HostRow::SyncIs(UserId::new(user), true));
+        let password = |u: &str, rec: &[u8], text: &str| {
+            let mut change = password_commit(u, rec);
+            change.rows.insert(1, HostRow::SyncIs(UserId::new(u), true));
             runtime.block_on(embedded.commit_password(change, text))
         };
-        let n = |query: &str| count(&pool, &runtime, query);
-        let both = |user: &str| {
+        let n = |q: &str| count(&pool, &runtime, q);
+        let both = |u: &str| {
             let reopened = boot::open_store(&temp.settings, &profile, host.clone()).unwrap();
-            let name = PrincipalName::new(PrincipalName::NT_PRINCIPAL, [user]);
-            (state(&store, user), reopened.get_name(&name).is_some())
+            (state(&store, u), reopened.get_name(&name(u)).is_some())
         };
         let changed = || Some(Err(CommitError::Refused(SYNC_CHANGED.to_owned())));
 
@@ -2472,24 +2572,22 @@ mod tests {
             "the change read sync on before the sync off: refused, no principal, the record kept"
         );
 
-        let synced_attribute = || {
+        let synced_attr = || {
             n(
-                "SELECT COUNT(*) AS n FROM user_attributes WHERE user_attribute_user_id = 'bob' \
-               AND user_attribute_name = 'kerberossync'",
+                "SELECT COUNT(*) AS n FROM user_attributes WHERE user_attribute_user_id = 'bob' AND user_attribute_name = 'kerberossync'",
             )
         };
-        let stale = [
+        for (step, rows) in [
             (UserStep::SyncUnchanged, sync_rows("bob", true, Some(true))),
             (UserStep::SyncOff, sync_rows("bob", true, Some(false))),
             (UserStep::Delete, sync_rows("bob", true, None)),
-        ];
-        for (step, rows) in stale {
+        ] {
             let got = life("bob", step, rows);
             let users = n("SELECT COUNT(*) AS n FROM users WHERE user_id = 'bob'");
             assert_eq!(
-                (got, synced_attribute(), users),
+                (got, synced_attr(), users),
                 (changed(), 0, 1),
-                "{step:?} read sync on before the sync off: refused, nothing written"
+                "{step:?} stale sync"
             );
         }
 
@@ -2515,83 +2613,29 @@ mod tests {
     #[test]
     #[serial]
     fn test_sync_races_on_sqlite() {
-        let dir = std::env::temp_dir().join(format!("klldap-races-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let url = format!("sqlite://{}?mode=rwc", dir.join("races.db").display());
-        sync_races_on(&|runtime| sqlite_one_connection(&url, runtime));
-        let _ = std::fs::remove_dir_all(&dir);
+        on_temp_sqlite("races", sync_races_on);
     }
 
     #[test]
     #[serial]
     fn test_the_life_cycle_on_sqlite() {
-        let dir = std::env::temp_dir().join(format!("klldap-life-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let url = format!("sqlite://{}?mode=rwc", dir.join("life.db").display());
-        life_cycle_on(&|runtime| sqlite_one_connection(&url, runtime));
-        let _ = std::fs::remove_dir_all(&dir);
+        on_temp_sqlite("life", life_cycle_on);
     }
 
     #[test]
     #[serial]
     #[ignore = "needs a scratch Postgres via KLLDAP_TEST_DATABASE_URL (gate postgres lane)"]
     fn test_the_life_cycle_on_postgres() {
-        let Ok(url) = std::env::var("KLLDAP_TEST_DATABASE_URL") else {
-            eprintln!("KLLDAP_TEST_DATABASE_URL not set; skipping");
-            return;
-        };
-        if !url.starts_with("postgres://") && !url.starts_with("postgresql://") {
-            eprintln!("KLLDAP_TEST_DATABASE_URL is not a postgres URL; skipping");
-            return;
-        }
-        let schema = format!("klldap_life_{}", std::process::id());
-        let made = AtomicBool::new(false);
-        life_cycle_on(&|runtime| {
-            runtime.block_on(async {
-                if !made.swap(true, Ordering::Relaxed) {
-                    let admin = Database::connect(url.as_str()).await.unwrap();
-                    for sql in [
-                        format!("DROP SCHEMA IF EXISTS {schema} CASCADE"),
-                        format!("CREATE SCHEMA {schema}"),
-                    ] {
-                        admin.execute_unprepared(&sql).await.unwrap();
-                    }
-                }
-                let mut opts = ConnectOptions::new(url.clone());
-                opts.set_schema_search_path(schema.clone())
-                    .max_connections(2)
-                    .sqlx_logging(false);
-                Database::connect(opts).await.unwrap()
-            })
-        });
+        on_scratch_postgres("klldap_life", life_cycle_on);
     }
 
-    // The principal takes lldap_disabled as read once the change holds the write lock.
     fn status_rows_on(connect: Reconnect) {
-        let runtime = runtime();
-        let temp = TempRealm::new();
+        let (runtime, temp, committer, pool, host, store, embedded) =
+            open_bare(connect, &["bob", "carol", "dora"]);
         let profile = boot::profile(&temp.settings);
-        let (committer, pool) = committer_on(connect, &runtime);
-        for user in ["bob", "carol", "dora"] {
-            add_user(&pool, &runtime, user);
-        }
-        sql(
-            &pool,
-            &runtime,
-            "INSERT INTO groups (group_id, display_name, lowercase_display_name, creation_date, \
-             uuid, modified_date) VALUES (7, 'lldap_disabled', 'lldap_disabled', \
-             '2026-01-01 00:00:00', 'uuid-disabled', '2026-01-01 00:00:00')",
-        );
-        let disable = |user: &str| {
-            format!("INSERT INTO memberships (user_id, group_id) VALUES ('{user}', 7)")
-        };
-        let host = Arc::new(SqlRealm::new(committer.store()));
-        host.start_pass_committed();
-        let store = krb5_kdc::shared_dump(
-            boot::open_store(&temp.settings, &profile, host.clone()).unwrap(),
-        );
-        let ready = Arc::new(AtomicBool::new(true));
-        let embedded = EmbeddedKerberos::new(store.clone(), &temp.settings, ready, host.clone());
+        sql(&pool, &runtime, DISABLED_GROUP);
+        let disable =
+            |u: &str| format!("INSERT INTO memberships (user_id, group_id) VALUES ('{u}', 7)");
         let (bob, carol) = (UserId::new("bob"), UserId::new("carol"));
         for user in [&bob, &carol] {
             runtime
@@ -2610,9 +2654,9 @@ mod tests {
 
         let held = runtime.block_on(embedded.hold_writes());
         let meanwhile = {
-            let (pool, statement) = (pool.clone(), disable("dora"));
+            let (pool, stmt) = (pool.clone(), disable("dora"));
             async move {
-                pool.execute_unprepared(&statement).await.unwrap();
+                pool.execute_unprepared(&stmt).await.unwrap();
                 drop(held);
             }
         };
@@ -2625,26 +2669,25 @@ mod tests {
         let reopened = boot::open_store(&temp.settings, &profile, host.clone()).unwrap();
         let after: Vec<_> = ["bob", "carol", "dora"]
             .into_iter()
-            .map(|user| {
-                let name = PrincipalName::new(PrincipalName::NT_PRINCIPAL, [user]);
-                let kept = reopened
-                    .get_name(&name)
-                    .map(|p| (p.host_owned(), p.locked()));
-                (user, state(&store, user), kept)
+            .map(|u| {
+                (
+                    u,
+                    state(&store, u),
+                    reopened
+                        .get_name(&name(u))
+                        .map(|p| (p.host_owned(), p.locked())),
+                )
             })
             .collect();
-        let done = || Ok(());
+        assert_eq!(before, (Some((true, true)), Some((true, false))));
+        assert_eq!((enabled, disabled, late), (Ok(()), Ok(()), Ok(())));
         assert_eq!(
-            (before, (enabled, disabled, late), after),
-            (
-                (Some((true, true)), Some((true, false))),
-                (done(), done(), done()),
-                vec![
-                    ("bob", Some((true, false)), Some((true, false))),
-                    ("carol", Some((true, true)), Some((true, true))),
-                    ("dora", Some((true, true)), Some((true, true))),
-                ]
-            ),
+            after,
+            vec![
+                ("bob", Some((true, false)), Some((true, false))),
+                ("carol", Some((true, true)), Some((true, true))),
+                ("dora", Some((true, true)), Some((true, true))),
+            ],
             "bob enabled, carol disabled, dora disabled after the change started"
         );
         drop((embedded, store, host));
@@ -2654,46 +2697,18 @@ mod tests {
     #[test]
     #[serial]
     fn test_the_principal_follows_lldap_disabled_on_sqlite() {
-        let dir = std::env::temp_dir().join(format!("klldap-x1-status-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let url = format!("sqlite://{}?mode=rwc", dir.join("status.db").display());
-        status_rows_on(&|runtime| sqlite_one_connection(&url, runtime));
-        let _ = std::fs::remove_dir_all(&dir);
+        on_temp_sqlite("x1-status", status_rows_on);
     }
 
     fn membership_rows_on(connect: Reconnect) {
-        use crate::embedded::tests::kinit_code;
         use krb5_types::err::CLIENT_REVOKED;
-        use lldap_domain::types::GroupId;
-        use lldap_domain_handlers::handler::UserBackendHandler;
-        use lldap_domain_handlers::kerberos::{NoopKerberos, set_kerberos_backend};
-        use lldap_domain_handlers::password::{PasswordSync, change_password_everywhere};
-        use lldap_test_utils::recording_log::LogGuard;
         let (runtime, temp, committer, pool, handler, host, store, embedded) =
             wired_realm(connect, &["kim"]);
-        sql(
-            &pool,
-            &runtime,
-            "INSERT INTO groups (group_id, display_name, lowercase_display_name, creation_date, \
-             uuid, modified_date) VALUES (7, 'lldap_disabled', 'lldap_disabled', \
-             '2026-01-01 00:00:00', 'uuid-disabled', '2026-01-01 00:00:00')",
-        );
-        set_kerberos_backend(embedded.clone());
+        sql(&pool, &runtime, DISABLED_GROUP);
+        sync_and_set_pw(&runtime, &handler, &embedded, "kim", "Kim-Pass-1");
         let (kim, group) = (UserId::new("kim"), GroupId(7));
-        runtime.block_on(async {
-            handler.update_user(sync_request("kim", 1)).await.unwrap();
-            change_password_everywhere(
-                &handler,
-                &kim,
-                "Kim-Pass-1",
-                PasswordSync::On,
-                PASSWORD_MIN_LENGTH,
-            )
-            .await
-            .unwrap();
-        });
         let log = LogGuard::install_on_this_thread();
-        let n = |query: &str| count(&pool, &runtime, query);
+        let n = |q: &str| count(&pool, &runtime, q);
         let seen = || {
             (
                 n("SELECT COUNT(*) AS n FROM memberships WHERE user_id = 'kim'"),
@@ -2702,15 +2717,16 @@ mod tests {
                 kinit_code(&store, "kim", "Kim-Pass-1"),
             )
         };
-        let rows = |kind: &str| {
+        let rows = |k: &str| {
             n(&format!(
-                "SELECT COUNT(*) AS n FROM logs WHERE kind = '{kind}'"
+                "SELECT COUNT(*) AS n FROM logs WHERE kind = '{k}'"
             ))
         };
         let failures = || {
-            let events = log.recorder().take_events().into_iter();
-            let failed = events.filter(|e| !e.success);
-            failed
+            log.recorder()
+                .take_events()
+                .into_iter()
+                .filter(|e| !e.success)
                 .map(|e| (e.kind, e.detail.unwrap_or_default()))
                 .collect::<Vec<_>>()
         };
@@ -2743,11 +2759,10 @@ mod tests {
                     tokio::time::sleep(Duration::from_millis(300)).await;
                     drop(held);
                 };
-                let (removed, added, ()) = tokio::join!(remove, add, release);
-                (removed, added)
+                let (r, a, ()) = tokio::join!(remove, add, release);
+                (r, a)
             });
-            let after = (removed.is_ok(), added.is_ok(), seen(), failures().len());
-            interleaved.push(after);
+            interleaved.push((removed.is_ok(), added.is_ok(), seen(), failures().len()));
         }
         sql(
             &pool,
@@ -2757,31 +2772,24 @@ mod tests {
         let refused = runtime.block_on(handler.add_user_to_group(&kim, group));
         let refusals: Vec<_> = failures()
             .into_iter()
-            .map(|(kind, detail)| (kind, detail.starts_with("the disable of user kim failed: ")))
+            .map(|(k, d)| (k, d.starts_with("the disable of user kim failed: ")))
             .collect();
         let after_refusal = (refused.is_err(), seen(), rows("membership_add"), refusals);
         set_kerberos_backend(Arc::new(NoopKerberos::default()));
         assert_eq!(
-            (after_add, after_remove),
-            (
-                (
-                    true,
-                    (1, Some((true, true)), 1, CLIENT_REVOKED),
-                    1,
-                    Vec::new()
-                ),
-                (true, (0, Some((true, false)), 0, 0), 1, Vec::new())
-            ),
-            "the membership, its row and the principal's status commit together"
+            after_add,
+            (true, (1, Some((true, true)), 1, CLIENT_REVOKED), 1, vec![])
+        );
+        assert_eq!(
+            after_remove,
+            (true, (0, Some((true, false)), 0, 0), 1, vec![])
         );
         assert_eq!(
             interleaved,
             vec![
                 (true, true, (1, Some((true, true)), 1, CLIENT_REVOKED), 0),
                 (true, false, (0, Some((true, false)), 0, 0), 1),
-            ],
-            "a remove and an add queued behind each other, in both orders: the status is the \
-             group's as each change commits"
+            ]
         );
         assert_eq!(
             after_refusal,
@@ -2790,59 +2798,41 @@ mod tests {
                 (0, Some((true, false)), 0, 0),
                 3,
                 vec![(LogKind::MembershipAdd, true)]
-            ),
-            "a change whose commit fails leaves both as they were, with one failure row"
+            )
         );
         drop((embedded, store, host, temp, handler, log));
         runtime.block_on(committer.shutdown());
     }
 
     fn sync_window_on(connect: Reconnect) {
-        use crate::embedded::tests::kinit_code;
         use krb5_types::err::CLIENT_REVOKED;
-        use lldap_domain::types::GroupId;
-        use lldap_domain_handlers::handler::UserBackendHandler;
-        use lldap_domain_handlers::kerberos::{NoopKerberos, set_kerberos_backend};
-        use lldap_domain_handlers::password::{PasswordSync, change_password_everywhere};
         let (runtime, temp, committer, pool, handler, host, store, embedded) =
             wired_realm(connect, &["lee"]);
         sql(&pool, &runtime, DISABLED_GROUP);
-        set_kerberos_backend(embedded.clone());
+        sync_and_set_pw(&runtime, &handler, &embedded, "lee", "Lee-Pass-1");
         let lee = UserId::new("lee");
-        runtime.block_on(async {
-            handler.update_user(sync_request("lee", 1)).await.unwrap();
-            change_password_everywhere(
-                &handler,
-                &lee,
-                "Lee-Pass-1",
-                PasswordSync::On,
-                PASSWORD_MIN_LENGTH,
-            )
-            .await
-            .unwrap();
-        });
-        let attribute = "FROM user_attributes WHERE user_attribute_user_id = 'lee' AND \
-                         user_attribute_name = 'kerberossync'";
+        let attr = "FROM user_attributes WHERE user_attribute_user_id = 'lee' AND user_attribute_name = 'kerberossync'";
         sql(
             &pool,
             &runtime,
-            &format!("CREATE TABLE saved_sync AS SELECT * {attribute}"),
+            &format!("CREATE TABLE saved_sync AS SELECT * {attr}"),
         );
-        sql(&pool, &runtime, &format!("DELETE {attribute}"));
+        sql(&pool, &runtime, &format!("DELETE {attr}"));
         let before = state(&store, "lee");
         let held = runtime.block_on(embedded.hold_writes());
         let window = {
             let pool = pool.clone();
             async move {
                 tokio::time::sleep(Duration::from_millis(200)).await;
-                let statement = "INSERT INTO user_attributes SELECT * FROM saved_sync";
-                pool.execute_unprepared(statement).await.unwrap();
+                pool.execute_unprepared("INSERT INTO user_attributes SELECT * FROM saved_sync")
+                    .await
+                    .unwrap();
                 drop(held);
             }
         };
         let (added, ()) = runtime
             .block_on(async { tokio::join!(handler.add_user_to_group(&lee, GroupId(7)), window) });
-        let n = |query: &str| count(&pool, &runtime, query);
+        let n = |q: &str| count(&pool, &runtime, q);
         let after = (
             added.is_ok(),
             n("SELECT COUNT(*) AS n FROM memberships WHERE user_id = 'lee'"),
@@ -2852,15 +2842,8 @@ mod tests {
             n("SELECT COUNT(*) AS n FROM logs WHERE kind = 'membership_add'"),
         );
         set_kerberos_backend(Arc::new(NoopKerberos::default()));
-        assert_eq!(
-            (before, after),
-            (
-                Some((true, false)),
-                (true, 1, Some((true, true)), 1, CLIENT_REVOKED, 1)
-            ),
-            "the door read the user without sync; sync turned on while it waited for the lock: \
-             the sync read under the lock disables the principal with the membership"
-        );
+        assert_eq!(before, Some((true, false)));
+        assert_eq!(after, (true, 1, Some((true, true)), 1, CLIENT_REVOKED, 1));
         drop((embedded, store, host, temp, handler));
         runtime.block_on(committer.shutdown());
     }
@@ -2868,60 +2851,30 @@ mod tests {
     #[test]
     #[serial]
     fn test_a_sync_turned_on_while_a_disable_waits_disables_the_principal_on_sqlite() {
-        let dir = std::env::temp_dir().join(format!("klldap-window-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let url = format!("sqlite://{}?mode=rwc", dir.join("window.db").display());
-        sync_window_on(&|runtime| sqlite_one_connection(&url, runtime));
-        let _ = std::fs::remove_dir_all(&dir);
+        on_temp_sqlite("window", sync_window_on);
     }
-
-    const DISABLED_GROUP: &str = "INSERT INTO groups (group_id, display_name, \
-         lowercase_display_name, creation_date, uuid, modified_date) VALUES (7, 'lldap_disabled', \
-         'lldap_disabled', '2026-01-01 00:00:00', 'uuid-disabled', '2026-01-01 00:00:00')";
 
     fn taken_over_rows_on(connect: Reconnect) {
         use crate::embedded::DISABLED_AT_OPEN;
-        use crate::embedded::tests::ask;
         use krb5_types::err::CLIENT_REVOKED;
-        use lldap_domain_handlers::handler::UserBackendHandler;
-        use lldap_domain_handlers::kerberos::{NoopKerberos, set_kerberos_backend};
-        use lldap_domain_handlers::password::{PasswordSync, change_password_everywhere};
-        use lldap_sql_backend_handler::start_committer_watching_for;
         let (runtime, temp, committer, pool, handler, host, store, embedded) =
             wired_realm(connect, &["kim"]);
-        set_kerberos_backend(embedded.clone());
-        let kim = UserId::new("kim");
-        runtime.block_on(async {
-            handler.update_user(sync_request("kim", 1)).await.unwrap();
-            change_password_everywhere(
-                &handler,
-                &kim,
-                "Kim-Pass-1",
-                PasswordSync::On,
-                PASSWORD_MIN_LENGTH,
-            )
-            .await
-            .unwrap();
-        });
+        sync_and_set_pw(&runtime, &handler, &embedded, "kim", "Kim-Pass-1");
         set_kerberos_backend(Arc::new(NoopKerberos::default()));
         drop((embedded, store, host));
         runtime.block_on(committer.shutdown());
-        for statement in [
+        for s in [
             "UPDATE kerberos_realm SET open = true",
             DISABLED_GROUP,
             "INSERT INTO memberships (user_id, group_id) VALUES ('kim', 7)",
         ] {
-            sql(&pool, &runtime, statement);
+            sql(&pool, &runtime, s);
         }
         let earlier = sync_details(&pool, &runtime, "kim").len();
         let watch = Duration::from_millis(500);
         let watching =
             runtime.block_on(async { start_committer_watching_for(pool.clone(), watch) });
-        let records = Records {
-            handler: Arc::new(handler.clone()),
-            policies: Arc::new(handler.clone()),
-            runtime: runtime.handle().clone(),
-        };
+        let records = make_records(&handler, Arc::new(handler.clone()), &runtime);
         let started = std::time::Instant::now();
         let (embedded, opened) =
             EmbeddedKerberos::open(&temp.settings, watching.store(), records).unwrap();
@@ -2955,34 +2908,14 @@ mod tests {
     #[test]
     #[serial]
     fn test_a_server_that_takes_the_realm_over_sets_each_status_before_it_serves_on_sqlite() {
-        let dir = std::env::temp_dir().join(format!("klldap-taken-over-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let url = format!("sqlite://{}?mode=rwc", dir.join("taken-over.db").display());
-        taken_over_rows_on(&|runtime| sqlite_one_connection(&url, runtime));
-        let _ = std::fs::remove_dir_all(&dir);
+        on_temp_sqlite("taken-over", taken_over_rows_on);
     }
 
     fn turn_rows_on(connect: Reconnect) {
         use crate::embedded::{DISABLED_AT_TURN, ENABLED_AT_TURN};
-        use lldap_domain_handlers::handler::UserBackendHandler;
-        use lldap_domain_handlers::kerberos::{NoopKerberos, set_kerberos_backend};
-        use lldap_domain_handlers::password::{PasswordSync, change_password_everywhere};
         let (runtime, temp, committer, pool, handler, host, store, embedded) =
             wired_realm(connect, &["hal"]);
-        set_kerberos_backend(embedded.clone());
-        let hal = UserId::new("hal");
-        runtime.block_on(async {
-            handler.update_user(sync_request("hal", 1)).await.unwrap();
-            change_password_everywhere(
-                &handler,
-                &hal,
-                "Hal-Pass-1",
-                PasswordSync::On,
-                PASSWORD_MIN_LENGTH,
-            )
-            .await
-            .unwrap();
-        });
+        sync_and_set_pw(&runtime, &handler, &embedded, "hal", "Hal-Pass-1");
         set_kerberos_backend(Arc::new(NoopKerberos::default()));
         sql(&pool, &runtime, DISABLED_GROUP);
         let earlier = sync_details(&pool, &runtime, "hal").len();
@@ -2991,15 +2924,12 @@ mod tests {
             embedded.follow_every(Duration::from_millis(200))
         };
         let followed = |locked: bool| {
-            let deadline = std::time::Instant::now() + Duration::from_secs(5);
-            while state(&store, "hal") != Some((true, locked))
-                && std::time::Instant::now() < deadline
-            {
-                std::thread::sleep(Duration::from_millis(20));
-            }
+            wait_until(5, || state(&store, "hal") == Some((true, locked)));
             std::thread::sleep(Duration::from_millis(600));
-            let rows = sync_details(&pool, &runtime, "hal").split_off(earlier);
-            (rows, state(&store, "hal"))
+            (
+                sync_details(&pool, &runtime, "hal").split_off(earlier),
+                state(&store, "hal"),
+            )
         };
         sql(
             &pool,
@@ -3014,52 +2944,33 @@ mod tests {
         );
         let enabled = followed(false);
         turns.abort();
-        let (disabled_row, enabled_row) = (DISABLED_AT_TURN.to_owned(), ENABLED_AT_TURN.to_owned());
-        assert_eq!(
-            (disabled, enabled),
-            (
-                (vec![disabled_row.clone()], Some((true, true))),
-                (vec![disabled_row, enabled_row], Some((true, false)))
-            ),
-            "a membership changed in the database reaches the principal at the next turn, once, \
-             with its row in the same transaction"
-        );
+        let (d_row, e_row) = (DISABLED_AT_TURN.to_owned(), ENABLED_AT_TURN.to_owned());
+        assert_eq!(disabled, (vec![d_row.clone()], Some((true, true))));
+        assert_eq!(enabled, (vec![d_row, e_row], Some((true, false))));
         drop((embedded, store, host, temp, handler));
         runtime.block_on(committer.shutdown());
     }
 
     fn leftover_rows_on(connect: Reconnect) {
         use crate::embedded::REMOVED_AT_TURN;
-        use crate::embedded::tests::kinit_code;
         use krb5_types::err::C_PRINCIPAL_UNKNOWN;
-        use lldap_domain_handlers::handler::UserBackendHandler;
-        use lldap_domain_handlers::kerberos::{NoopKerberos, set_kerberos_backend};
-        use lldap_domain_handlers::password::{PasswordSync, change_password_everywhere};
         let (runtime, temp, committer, pool, handler, host, store, embedded) =
             wired_realm(connect, &["gus", "ida"]);
-        set_kerberos_backend(embedded.clone());
-        runtime.block_on(async {
-            for user in ["gus", "ida"] {
-                handler.update_user(sync_request(user, 1)).await.unwrap();
-                let password = format!("{user}-Pass-1");
-                let id = UserId::new(user);
-                change_password_everywhere(
-                    &handler,
-                    &id,
-                    &password,
-                    PasswordSync::On,
-                    PASSWORD_MIN_LENGTH,
-                )
-                .await
-                .unwrap();
-            }
-        });
+        for user in ["gus", "ida"] {
+            sync_and_set_pw(
+                &runtime,
+                &handler,
+                &embedded,
+                user,
+                &format!("{user}-Pass-1"),
+            );
+        }
         set_kerberos_backend(Arc::new(NoopKerberos::default()));
-        for statement in [
+        for s in [
             "DELETE FROM user_attributes WHERE user_attribute_user_id IN ('gus', 'ida')",
             "DELETE FROM users WHERE user_id = 'gus'",
         ] {
-            sql(&pool, &runtime, statement);
+            sql(&pool, &runtime, s);
         }
         let tickets = || {
             (
@@ -3072,12 +2983,9 @@ mod tests {
             let _entered = runtime.enter();
             embedded.follow_every(Duration::from_millis(200))
         };
-        let deadline = std::time::Instant::now() + Duration::from_secs(5);
-        while (state(&store, "gus").is_some() || state(&store, "ida").is_some())
-            && std::time::Instant::now() < deadline
-        {
-            std::thread::sleep(Duration::from_millis(20));
-        }
+        wait_until(5, || {
+            state(&store, "gus").is_none() && state(&store, "ida").is_none()
+        });
         std::thread::sleep(Duration::from_millis(600));
         turns.abort();
         let principals = count(
@@ -3090,18 +2998,15 @@ mod tests {
             sync_details(&pool, &runtime, "ida"),
         );
         assert_eq!(
-            (before, tickets(), principals, rows),
+            (before, tickets(), principals),
+            ((0, 0), (C_PRINCIPAL_UNKNOWN, C_PRINCIPAL_UNKNOWN), 0)
+        );
+        assert_eq!(
+            rows,
             (
-                (0, 0),
-                (C_PRINCIPAL_UNKNOWN, C_PRINCIPAL_UNKNOWN),
-                0,
-                (
-                    vec![format!("{REMOVED_AT_TURN}: user gone")],
-                    vec![format!("{REMOVED_AT_TURN}: no sync")]
-                )
-            ),
-            "a user deleted, and a sync turned off, where the realm could not follow: the \
-             holder's next turn removes the principal, once, with its row"
+                vec![format!("{REMOVED_AT_TURN}: user gone")],
+                vec![format!("{REMOVED_AT_TURN}: no sync")]
+            )
         );
         drop((embedded, store, host, temp, handler));
         runtime.block_on(committer.shutdown());
@@ -3110,100 +3015,81 @@ mod tests {
     #[test]
     #[serial]
     fn test_the_holder_removes_a_principal_left_behind_at_its_turn_on_sqlite() {
-        let dir = std::env::temp_dir().join(format!("klldap-leftover-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let url = format!("sqlite://{}?mode=rwc", dir.join("leftover.db").display());
-        leftover_rows_on(&|runtime| sqlite_one_connection(&url, runtime));
-        let _ = std::fs::remove_dir_all(&dir);
+        on_temp_sqlite("leftover", leftover_rows_on);
     }
 
     #[test]
     #[serial]
     fn test_the_holder_follows_lldap_disabled_at_each_turn_on_sqlite() {
-        let dir = std::env::temp_dir().join(format!("klldap-turns-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let url = format!("sqlite://{}?mode=rwc", dir.join("turns.db").display());
-        turn_rows_on(&|runtime| sqlite_one_connection(&url, runtime));
-        let _ = std::fs::remove_dir_all(&dir);
+        on_temp_sqlite("turns", turn_rows_on);
     }
 
     #[test]
     #[serial]
     fn test_lldap_disabled_and_the_principal_commit_together_on_sqlite() {
-        let dir = std::env::temp_dir().join(format!("klldap-disabled-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let url = format!("sqlite://{}?mode=rwc", dir.join("disabled.db").display());
-        membership_rows_on(&|runtime| sqlite_one_connection(&url, runtime));
-        let _ = std::fs::remove_dir_all(&dir);
+        on_temp_sqlite("disabled", membership_rows_on);
     }
 
     #[test]
     #[serial]
     fn test_every_committed_user_write_reaches_the_cache_on_sqlite() {
-        let dir = std::env::temp_dir().join(format!("klldap-e0-cache-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let url = format!("sqlite://{}?mode=rwc", dir.join("cache.db").display());
-        cache_rows_on(&|runtime| sqlite_one_connection(&url, runtime));
-        let _ = std::fs::remove_dir_all(&dir);
+        on_temp_sqlite("e0-cache", cache_rows_on);
     }
 
     fn cache_rows_on(connect: Reconnect) {
         use crate::admission::tests::{kinit, with_verdict};
-        use lldap_domain::requests::{CreateUserRequest, UpdateUserRequest};
-        use lldap_domain::types::Attribute;
-        use lldap_domain_handlers::enforcement::{CacheFollower, policy_cache};
-        use lldap_domain_handlers::handler::UserBackendHandler;
-        use lldap_domain_handlers::kerberos::set_thread_kerberos_backend;
-        use lldap_domain_handlers::password::create_synced_user;
         use lldap_test_utils::enforcement::EnforcementGuard;
         const PASSWORD: &str = "E0-Ldap-Add-1";
         let (ldap_add, synced_create, plain) = ("e0ldapadd", "e0gqlsync", "e0plain");
         let (runtime, _temp, committer, _pool, handler, host, store, embedded) =
             wired_realm(connect, &[]);
-        let follower = CacheFollower::new(handler.clone(), policy_cache());
-        embedded.follow_commits(Arc::new(follower));
+        embedded.follow_commits(Arc::new(CacheFollower::new(
+            handler.clone(),
+            policy_cache(),
+        )));
         with_verdict(&store);
-        let decides = |value: &str| value != "always";
         let _guard =
-            EnforcementGuard::deciding(&[ldap_add, synced_create, plain], "enable-mfa", decides);
+            EnforcementGuard::deciding(&[ldap_add, synced_create, plain], "enable-mfa", |v| {
+                v != "always"
+            });
         set_thread_kerberos_backend(Some(embedded.clone()));
-        let ou = |value: &str| Attribute {
+        let ou = |v: &str| Attribute {
             name: "ou".into(),
-            value: value.to_owned().into(),
+            value: v.to_owned().into(),
         };
         let sync = || Attribute {
             name: "kerberossync".into(),
             value: 1_i64.into(),
         };
-        let create = |user: &str, attributes: Vec<Attribute>| CreateUserRequest {
-            user_id: UserId::new(user),
-            email: format!("{user}@example.com").into(),
+        let create = |u: &str, attributes: Vec<Attribute>| CreateUserRequest {
+            user_id: UserId::new(u),
+            email: format!("{u}@example.com").into(),
             attributes,
             ..Default::default()
         };
-        let cached = |user: &str| {
-            let entries = policy_cache().get();
-            entries.ou_of(&UserId::new(user)).map(str::to_owned)
+        let cached = |u: &str| {
+            policy_cache()
+                .get()
+                .ou_of(&UserId::new(u))
+                .map(str::to_owned)
         };
-        let labs = || Some("people\\labs".to_owned());
-        let people = || Some("people".to_owned());
         let rows = [
             (
                 "an LDAP Add with a password, synced: realm commit",
                 ldap_add,
-                labs(),
+                Some("people\\labs"),
             ),
             (
                 "a GraphQL create, synced: realm commit",
                 synced_create,
-                people(),
+                Some("people"),
             ),
-            ("a plain create", plain, people()),
-            ("an OU move: plain", plain, labs()),
+            ("a plain create", plain, Some("people")),
+            ("an OU move: plain", plain, Some("people\\labs")),
             (
                 "an OU move with sync off: realm commit",
                 synced_create,
-                labs(),
+                Some("people\\labs"),
             ),
             ("a delete: realm commit", synced_create, None),
         ];
@@ -3211,53 +3097,48 @@ mod tests {
             let done = runtime.block_on(async {
                 match row {
                     "an LDAP Add with a password, synced: realm commit" => {
-                        let request = create(user, vec![ou("people\\labs"), sync()]);
-                        create_synced_user(&handler, request, PASSWORD, PASSWORD_MIN_LENGTH)
+                        let req = create(user, vec![ou("people\\labs"), sync()]);
+                        create_synced_user(&handler, req, PASSWORD, PASSWORD_MIN_LENGTH)
                             .await
                             .map_err(|e| e.to_string())
                     }
-                    "a GraphQL create, synced: realm commit" => {
-                        let request = create(user, vec![ou("people"), sync()]);
-                        handler
-                            .create_user(request)
-                            .await
-                            .map_err(|e| e.to_string())
-                    }
-                    "a plain create" => {
-                        let request = create(user, vec![ou("people")]);
-                        handler
-                            .create_user(request)
-                            .await
-                            .map_err(|e| e.to_string())
-                    }
-                    "a delete: realm commit" => {
-                        let deleted = handler.delete_user(&UserId::new(user)).await;
-                        deleted.map_err(|e| e.to_string())
-                    }
+                    "a GraphQL create, synced: realm commit" => handler
+                        .create_user(create(user, vec![ou("people"), sync()]))
+                        .await
+                        .map_err(|e| e.to_string()),
+                    "a plain create" => handler
+                        .create_user(create(user, vec![ou("people")]))
+                        .await
+                        .map_err(|e| e.to_string()),
+                    "a delete: realm commit" => handler
+                        .delete_user(&UserId::new(user))
+                        .await
+                        .map_err(|e| e.to_string()),
                     _ => {
-                        let sync_off = user == synced_create;
-                        let request = UpdateUserRequest {
+                        let del = (user == synced_create)
+                            .then(|| "kerberossync".into())
+                            .into_iter()
+                            .collect();
+                        let req = UpdateUserRequest {
                             user_id: UserId::new(user),
                             insert_attributes: vec![ou("people\\labs")],
-                            delete_attributes: sync_off
-                                .then(|| "kerberossync".into())
-                                .into_iter()
-                                .collect(),
+                            delete_attributes: del,
                             ..Default::default()
                         };
-                        handler
-                            .update_user(request)
-                            .await
-                            .map_err(|e| e.to_string())
+                        handler.update_user(req).await.map_err(|e| e.to_string())
                     }
                 }
             });
-            assert_eq!((done, cached(user)), (Ok(()), expected), "{row}");
+            assert_eq!(
+                (done, cached(user)),
+                (Ok(()), expected.map(str::to_owned)),
+                "{row}"
+            );
             if row.starts_with("an LDAP Add") {
-                let first = kinit(&store, user, Some(PASSWORD)).0;
                 assert_eq!(
-                    first, 0,
-                    "the user an LDAP Add made is found by the next kinit"
+                    kinit(&store, user, Some(PASSWORD)).0,
+                    0,
+                    "LDAP Add user found by kinit"
                 );
             }
         }
@@ -3271,7 +3152,7 @@ mod tests {
         TempRealm,
         KerberosCommitterHandle,
         DatabaseConnection,
-        lldap_sql_backend_handler::SqlBackendHandler,
+        SqlBackendHandler,
         Arc<SqlRealm>,
         krb5_kdc::SharedDump,
         Arc<EmbeddedKerberos>,
@@ -3284,39 +3165,28 @@ mod tests {
     fn wired_realm_with(
         connect: Reconnect,
         users: &[&str],
-        cache: Option<&'static lldap_domain_handlers::enforcement::PolicyCache>,
+        cache: Option<&'static PolicyCache>,
         policies: Option<Arc<dyn PolicyBackendHandler>>,
     ) -> Realm {
-        use lldap_auth::opaque::server::generate_random_private_key;
-        use lldap_sql_backend_handler::SqlBackendHandler;
         let runtime = runtime();
         let temp = TempRealm::new();
-        let profile = boot::profile(&temp.settings);
         let (committer, pool) = committer_on(connect, &runtime);
         for user in users {
             add_user(&pool, &runtime, user);
         }
         let handler = SqlBackendHandler::new(generate_random_private_key(), pool.clone());
         let handler = match cache {
-            Some(cache) => handler.with_policy_cache(cache),
+            Some(c) => handler.with_policy_cache(c),
             None => handler,
         };
-        let policies: Arc<dyn PolicyBackendHandler> = match policies {
-            Some(policies) => policies,
-            None => Arc::new(handler.clone()),
-        };
-        let records = Records {
-            handler: Arc::new(handler.clone()),
-            policies,
-            runtime: runtime.handle().clone(),
-        };
-        let host = served(&committer, &temp, Some(records));
-        host.start_pass_committed();
-        let store = krb5_kdc::shared_dump(
-            boot::open_store(&temp.settings, &profile, host.clone()).unwrap(),
+        let policies = policies.unwrap_or_else(|| Arc::new(handler.clone()));
+        let host = served(
+            &committer,
+            &temp,
+            Some(make_records(&handler, policies, &runtime)),
         );
-        let ready = Arc::new(AtomicBool::new(true));
-        let embedded = EmbeddedKerberos::new(store.clone(), &temp.settings, ready, host.clone());
+        host.start_pass_committed();
+        let (store, embedded) = open_store_pair(&temp, &host);
         (
             runtime,
             temp,
@@ -3329,10 +3199,10 @@ mod tests {
         )
     }
 
-    fn sync_request(user: &str, on: i64) -> lldap_domain::requests::UpdateUserRequest {
-        lldap_domain::requests::UpdateUserRequest {
+    fn sync_request(user: &str, on: i64) -> UpdateUserRequest {
+        UpdateUserRequest {
             user_id: UserId::new(user),
-            insert_attributes: vec![lldap_domain::types::Attribute {
+            insert_attributes: vec![Attribute {
                 name: "kerberossync".into(),
                 value: on.into(),
             }],
@@ -3342,47 +3212,18 @@ mod tests {
 
     fn adopted_cpw_on(connect: Reconnect) {
         use crate::embedded::ENABLED_AFTER_CPW;
-        use crate::embedded::tests::kinit_code;
         use krb5_types::err::CLIENT_REVOKED;
-        use lldap_domain_handlers::handler::{BindRequest, LoginHandler};
-        use lldap_domain_handlers::kerberos::{UserChange, UserStep};
-        use lldap_test_utils::recording_log::LogGuard;
         const OLD: &str = "Dora-Old-Pass-1";
         const CPW: &str = "Dora-Cpw-Pass-2";
         let log = LogGuard::install();
         let (runtime, temp, committer, pool, handler, host, store, embedded) =
             wired_realm(connect, &["dora"]);
-        sql(
-            &pool,
-            &runtime,
-            "INSERT INTO groups (group_id, display_name, lowercase_display_name, creation_date, \
-             uuid, modified_date) VALUES (7, 'lldap_disabled', 'lldap_disabled', \
-             '2026-01-01 00:00:00', 'uuid-disabled', '2026-01-01 00:00:00')",
-        );
-        let dora = name("dora");
-        let etypes: Vec<krb5_crypto::KeySalt> = temp
-            .settings
-            .supported_enctypes
-            .iter()
-            .map(|&e| e.into())
-            .collect();
+        sql(&pool, &runtime, DISABLED_GROUP);
+        let (dora, etypes) = (name("dora"), et_salts(&temp));
         unmarked(&embedded, "dora", false);
-        store
-            .write()
-            .unwrap()
-            .change_committing(committing(&*host), |s| {
-                let password = OLD.as_bytes();
-                s.set_password_etypes_keepold_n_in(
-                    &dora,
-                    "EXAMPLE.COM",
-                    password,
-                    0,
-                    "test",
-                    &etypes,
-                )
-            })
-            .unwrap()
-            .unwrap();
+        own_edit(&store, &host, |s| {
+            s.set_password_etypes_keepold_n_in(&dora, REALM, OLD.as_bytes(), 0, "test", &etypes)
+        });
         let adopt = UserChange {
             user: UserId::new("dora"),
             step: UserStep::SyncOn,
@@ -3391,56 +3232,52 @@ mod tests {
         let adopted = runtime.block_on(embedded.commit_user(adopt));
         let while_adopted = (state(&store, "dora"), kinit_code(&store, "dora", OLD));
         log.recorder().take_events();
-        let fill = with_password(CPW, 0);
-        let intent = intent_of(Operation::ChangePassword, kadmin(false), &["dora"], &fill);
-        let edit = |s: &mut krb5_kdc::PrincipalStore| {
-            let password = CPW.as_bytes();
-            s.set_password_etypes_keepold_n_in(&dora, "EXAMPLE.COM", password, 0, ADMIN, &etypes)
-        };
-        let cpw = kadmin_write(&store, true, intent, &dora, &edit);
-        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let cpw = kadmin_err_code(kadmin_cpw_bytes(
+            &store,
+            true,
+            kadmin(false),
+            "dora",
+            CPW.as_bytes(),
+            0,
+            &etypes,
+        ));
         let mut followed = Vec::new();
-        while followed.is_empty() && std::time::Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(20));
-            let events = log.recorder().take_events().into_iter();
+        wait_until(10, || {
             followed.extend(
-                events
+                log.recorder()
+                    .take_events()
+                    .into_iter()
                     .filter(|e| e.kind == LogKind::KerberosSync)
                     .map(|e| (e.protocol, e.actor, e.target, e.success, e.detail)),
             );
-        }
-        let binds = |password: &str| {
-            let request = BindRequest {
-                name: UserId::new("dora"),
-                password: password.to_owned().into(),
-            };
-            runtime.block_on(handler.bind(request)).is_ok()
-        };
+            !followed.is_empty()
+        });
+        assert_eq!(adopted, Some(Ok(())));
+        assert_eq!(while_adopted, (Some((true, true)), CLIENT_REVOKED));
         assert_eq!(
             (
-                adopted,
-                while_adopted,
-                cpw,
+                cpw.as_str(),
                 state(&store, "dora"),
-                kinit_code(&store, "dora", CPW),
-                (binds(CPW), binds(OLD)),
-                followed
+                kinit_code(&store, "dora", CPW)
             ),
+            ("written", Some((true, false)), 0)
+        );
+        assert_eq!(
             (
-                Some(Ok(())),
-                (Some((true, true)), CLIENT_REVOKED),
-                "written".to_owned(),
-                Some((true, false)),
-                0,
-                (true, false),
-                vec![(
-                    logging::Protocol::Kadmin,
-                    Some(ADMIN.to_owned()),
-                    Some("dora".to_owned()),
-                    true,
-                    Some(ENABLED_AFTER_CPW.to_owned())
-                )]
+                binds_ok(&handler, &runtime, "dora", CPW),
+                binds_ok(&handler, &runtime, "dora", OLD)
             ),
+            (true, false)
+        );
+        assert_eq!(
+            followed,
+            vec![(
+                logging::Protocol::Kadmin,
+                Some(ADMIN.to_owned()),
+                Some("dora".to_owned()),
+                true,
+                Some(ENABLED_AFTER_CPW.to_owned()),
+            )],
             "adopt, kadmin cpw, then enabled with both forms"
         );
         drop((embedded, store, host, temp));
@@ -3450,11 +3287,7 @@ mod tests {
     #[test]
     #[serial]
     fn test_kadmin_cpw_on_an_adopted_principal_enables_it_on_sqlite() {
-        let dir = std::env::temp_dir().join(format!("klldap-cpw-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let url = format!("sqlite://{}?mode=rwc", dir.join("cpw.db").display());
-        adopted_cpw_on(&|runtime| sqlite_one_connection(&url, runtime));
-        let _ = std::fs::remove_dir_all(&dir);
+        on_temp_sqlite("cpw", adopted_cpw_on);
     }
 
     fn minimums(
@@ -3470,54 +3303,43 @@ mod tests {
                 None => Err(sea_orm::DbErr::Custom("the policy store is down".to_owned()).into()),
             }
         });
-        let policies: Arc<dyn PolicyBackendHandler> = Arc::new(mock);
-        (policies, asked)
+        (Arc::new(mock), asked)
     }
 
     type HeldCpw = ((String, Option<String>), Rows, bool, usize);
 
     fn held_cpw(
-        guard: &lldap_test_utils::recording_log::LogGuard,
+        guard: &LogGuard,
         declared: bool,
         password: &'static str,
         answers: &'static [Option<usize>],
     ) -> HeldCpw {
         let (policies, count) = minimums(answers);
-        let memory = |runtime: &Runtime| sqlite_one_connection("sqlite::memory:", runtime);
         let (runtime, temp, committer, pool, _handler, host, store, embedded) =
-            wired_realm_with(&memory, &["dora"], None, Some(policies));
+            wired_realm_with(&mem_sqlite, &["dora"], None, Some(policies));
         runtime
             .block_on(synced(&embedded, &UserId::new("dora"), "Dora-Password-0"))
             .unwrap();
-        let etypes: Vec<krb5_crypto::KeySalt> = temp
-            .settings
-            .supported_enctypes
-            .iter()
-            .map(|&e| e.into())
-            .collect();
-        let dora = name("dora");
+        let etypes = et_salts(&temp);
         let before = record_of(&pool, &runtime, "dora");
         guard.recorder().take_events();
-        let fill = with_password(password, 0);
-        let intent = intent_of(Operation::ChangePassword, kadmin(false), &["dora"], &fill);
-        let edit = |s: &mut krb5_kdc::PrincipalStore| {
-            let bytes = password.as_bytes();
-            s.set_password_etypes_keepold_n_in(&dora, "EXAMPLE.COM", bytes, 0, ADMIN, &etypes)
-        };
-        let answered = match kadmin_try(&store, declared, intent, &dora, &edit) {
+        let res = kadmin_cpw_bytes(
+            &store,
+            declared,
+            kadmin(false),
+            "dora",
+            password.as_bytes(),
+            0,
+            &etypes,
+        );
+        let answered = match res {
             Ok(()) => ("written".to_owned(), None),
-            Err(StoreError::Host(KerberosStoreError::Denied(denial))) => {
-                (code_name(denial.kadm5_code).to_owned(), Some(denial.text))
+            Err(StoreError::Host(KerberosStoreError::Denied(d))) => {
+                (code_name(d.kadm5_code).to_owned(), Some(d.text))
             }
             Err(e) => (e.to_string(), None),
         };
-        let denials: Rows = guard
-            .recorder()
-            .take_events()
-            .into_iter()
-            .filter(|e| e.kind == LogKind::AccessDenied)
-            .map(|e| (e.kind, e.target, e.detail))
-            .collect();
+        let denials = denial_rows(guard);
         let moved = record_of(&pool, &runtime, "dora") != before;
         drop((embedded, store, host, temp));
         runtime.block_on(committer.shutdown());
@@ -3526,19 +3348,33 @@ mod tests {
 
     fn held_cpw_wanted(answer: (&str, Option<&str>), asked: usize, code: &str) -> HeldCpw {
         let written = answer.0 == "written";
-        let logged = match written {
-            true => Vec::new(),
-            false => denial("dora@EXAMPLE.COM", "change_password", code),
+        let logged = if written {
+            vec![]
+        } else {
+            denial("dora@EXAMPLE.COM", "change_password", code)
         };
-        let answer = (answer.0.to_owned(), answer.1.map(str::to_owned));
-        (answer, logged, written, asked)
+        (
+            (answer.0.to_owned(), answer.1.map(str::to_owned)),
+            logged,
+            written,
+            asked,
+        )
     }
 
     #[test]
     #[serial]
     fn test_a_kadmin_cpw_is_held_to_the_users_minimum_read_once_at_prepare() {
-        use lldap_test_utils::recording_log::LogGuard;
-        const SHORT_12: &str = "the password is shorter than 12 characters";
+        const S8: &str = "the password is shorter than 8 characters";
+        const S12: &str = "the password is shorter than 12 characters";
+        const DOWN_T: &str = "the password policy could not be read; try again";
+        const DOWN_L: &str = "PASS_Q_GENERIC: the password policy could not be read";
+        const NO_P_T: &str = "the change could not be prepared; try again";
+        const NO_P_L: &str = "PASS_Q_GENERIC: the change could not be prepared";
+        const TS: &str = "PASS_Q_TOOSHORT";
+        const GN: &str = "PASS_Q_GENERIC";
+        const M12: &[Option<usize>] = &[Some(12)];
+        const M12_20: &[Option<usize>] = &[Some(12), Some(20)];
+        const DOWN: &[Option<usize>] = &[None];
         type Row = (
             &'static str,
             &'static str,
@@ -3549,44 +3385,41 @@ mod tests {
         );
         let rows: [Row; 6] = [
             (
-                "7 characters: the floor, before any read",
+                "7 chars: floor before any read",
                 "Short-7",
-                &[Some(12)],
-                (
-                    "PASS_Q_TOOSHORT",
-                    Some("the password is shorter than 8 characters"),
-                ),
+                M12,
+                (TS, Some(S8)),
                 0,
-                "PASS_Q_TOOSHORT",
+                TS,
             ),
             (
-                "11 characters, minimum 12",
+                "11 chars, minimum 12",
                 "Dora-Pass-1",
-                &[Some(12)],
-                ("PASS_Q_TOOSHORT", Some(SHORT_12)),
+                M12,
+                (TS, Some(S12)),
                 1,
-                "PASS_Q_TOOSHORT",
+                TS,
             ),
             (
-                "11 characters in 13 bytes, minimum 12",
+                "11 chars in 13 bytes, min 12",
                 "Dörä-Pass-1",
-                &[Some(12)],
-                ("PASS_Q_TOOSHORT", Some(SHORT_12)),
+                M12,
+                (TS, Some(S12)),
                 1,
-                "PASS_Q_TOOSHORT",
+                TS,
             ),
             (
-                "12 characters, minimum 12, and 20 if asked again",
+                "12 chars, min 12 then 20",
                 "Dora-Pass-12",
-                &[Some(12), Some(20)],
+                M12_20,
                 ("written", None),
                 1,
                 "",
             ),
             (
-                "12 characters in 14 bytes, minimum 12",
+                "12 chars in 14 bytes, min 12",
                 "Dörä-Pass-12",
-                &[Some(12)],
+                M12,
                 ("written", None),
                 1,
                 "",
@@ -3594,84 +3427,45 @@ mod tests {
             (
                 "the policy not read",
                 "Dora-Pass-12",
-                &[None],
-                (
-                    "PASS_Q_GENERIC",
-                    Some("the password policy could not be read; try again"),
-                ),
+                DOWN,
+                (GN, Some(DOWN_T)),
                 1,
-                "PASS_Q_GENERIC: the password policy could not be read",
+                DOWN_L,
             ),
         ];
         assert_eq!(
-            rows.map(|(_, password, ..)| (password.chars().count(), password.len())),
+            rows.map(|(_, pw, ..)| (pw.chars().count(), pw.len())),
             [(7, 7), (11, 11), (11, 13), (12, 12), (12, 14), (12, 12)]
         );
         let guard = LogGuard::install();
-        let (mut got, mut want) = (Vec::new(), Vec::new());
-        for (label, password, answers, answer, asked, code) in rows {
-            got.push((label, held_cpw(&guard, true, password, answers)));
-            want.push((label, held_cpw_wanted(answer, asked, code)));
-        }
-        assert_eq!(
-            got, want,
-            "a kadmin cpw is held to the user's minimum, read once, at prepare"
-        );
-    }
-
-    #[test]
-    #[serial]
-    fn test_a_cpw_kadmind_did_not_prepare_is_refused_without_a_read() {
-        use lldap_test_utils::recording_log::LogGuard;
-        type Row = (&'static str, &'static str, &'static [Option<usize>]);
-        let guard = LogGuard::install();
-        let rows: [Row; 3] = [
-            ("11 characters, minimum 12", "Dora-Pass-1", &[Some(12)]),
-            ("12 characters, minimum 12", "Dora-Pass-12", &[Some(12)]),
-            (
-                "12 characters, the policy store down",
-                "Dora-Pass-12",
-                &[None],
-            ),
-        ];
-        let refused = held_cpw_wanted(
-            (
-                "PASS_Q_GENERIC",
-                Some("the change could not be prepared; try again"),
-            ),
-            0,
-            "PASS_Q_GENERIC: the change could not be prepared",
-        );
-        for (label, password, answers) in rows {
-            let got = held_cpw(&guard, false, password, answers);
+        for (label, pw, ans, want_ans, asked, code) in rows {
             assert_eq!(
-                got, refused,
-                "no prepare, {label}: no read, the record unchanged"
+                held_cpw(&guard, true, pw, ans),
+                held_cpw_wanted(want_ans, asked, code),
+                "{label}"
             );
+        }
+        let unprepared = held_cpw_wanted((GN, Some(NO_P_T)), 0, NO_P_L);
+        for (label, pw, ans) in [
+            ("unprepared cpw: 11 chars, min 12", "Dora-Pass-1", M12),
+            ("unprepared cpw: 12 chars, min 12", "Dora-Pass-12", M12),
+            ("unprepared cpw: policy store down", "Dora-Pass-12", DOWN),
+        ] {
+            assert_eq!(held_cpw(&guard, false, pw, ans), unprepared, "{label}");
         }
     }
 
     #[test]
     #[serial]
     fn test_a_held_database_never_holds_a_kadmin_cpw_past_the_minimums_bound() {
-        use lldap_domain_handlers::enforcement::PolicyCache;
-        use lldap_test_utils::recording_log::LogGuard;
-        const PASSWORD: &str = "Dora-Pass-12";
         let guard = LogGuard::install();
-        let memory = |runtime: &Runtime| sqlite_one_connection("sqlite::memory:", runtime);
         let cache: &'static PolicyCache = Box::leak(Box::new(PolicyCache::new()));
         let (runtime, temp, committer, pool, _handler, host, store, embedded) =
-            wired_realm_with(&memory, &["dora"], Some(cache), None);
+            wired_realm_with(&mem_sqlite, &["dora"], Some(cache), None);
         runtime
             .block_on(synced(&embedded, &UserId::new("dora"), "Dora-Password-0"))
             .unwrap();
-        let etypes: Vec<krb5_crypto::KeySalt> = temp
-            .settings
-            .supported_enctypes
-            .iter()
-            .map(|&e| e.into())
-            .collect();
-        let dora = name("dora");
+        let etypes = et_salts(&temp);
         let before = record_of(&pool, &runtime, "dora");
         guard.recorder().take_events();
         let (held_tx, held) = std::sync::mpsc::channel();
@@ -3686,33 +3480,32 @@ mod tests {
             }
         });
         held.recv().unwrap();
-        let fill = with_password(PASSWORD, 0);
-        let intent = intent_of(Operation::ChangePassword, kadmin(false), &["dora"], &fill);
-        let edit = |s: &mut krb5_kdc::PrincipalStore| {
-            let bytes = PASSWORD.as_bytes();
-            s.set_password_etypes_keepold_n_in(&dora, "EXAMPLE.COM", bytes, 0, ADMIN, &etypes)
-        };
         let started = std::time::Instant::now();
-        let answered = match kadmin_try(&store, true, intent, &dora, &edit) {
+        let res = kadmin_cpw_bytes(
+            &store,
+            true,
+            kadmin(false),
+            "dora",
+            b"Dora-Pass-12",
+            0,
+            &etypes,
+        );
+        let answered = match res {
             Ok(()) => ("written".to_owned(), String::new()),
-            Err(StoreError::Host(KerberosStoreError::Denied(denial))) => {
-                (code_name(denial.kadm5_code).to_owned(), denial.text)
+            Err(StoreError::Host(KerberosStoreError::Denied(d))) => {
+                (code_name(d.kadm5_code).to_owned(), d.text)
             }
             Err(e) => ("another answer".to_owned(), e.to_string()),
         };
         let (took, still_held) = (started.elapsed(), !holder.is_finished());
         let _ = release.send(());
         runtime.block_on(holder).unwrap();
-        let denials: Rows = guard
-            .recorder()
-            .take_events()
-            .into_iter()
-            .filter(|e| e.kind == LogKind::AccessDenied)
-            .map(|e| (e.kind, e.target, e.detail))
-            .collect();
-        let unchanged = record_of(&pool, &runtime, "dora") == before;
         assert_eq!(
-            (answered, denials, unchanged),
+            (
+                answered,
+                denial_rows(&guard),
+                record_of(&pool, &runtime, "dora") == before
+            ),
             (
                 (
                     "PASS_Q_GENERIC".to_owned(),
@@ -3723,15 +3516,14 @@ mod tests {
                     "change_password",
                     "PASS_Q_GENERIC: the password policy could not be read"
                 ),
-                true
-            ),
-            "the minimum not read within its bound: the generic refusal, the record unchanged"
+                true,
+            )
         );
         assert!(
             still_held
                 && took >= POLICY_READ_WAIT
                 && took < POLICY_READ_WAIT + Duration::from_secs(3),
-            "the cpw was answered after {took:?}, the database still held: {still_held}"
+            "cpw answered after {took:?}, database still held: {still_held}"
         );
         drop((embedded, store, host, temp));
         runtime.block_on(committer.shutdown());
@@ -3740,7 +3532,6 @@ mod tests {
     #[test]
     #[serial]
     fn test_kadminds_wait_for_the_minimum_ends_at_its_bound_on_a_runtime_that_never_runs_it() {
-        type Answer = ((String, String), usize, bool);
         const PASSWORD: &[u8] = b"Dora-Pass-12";
         let idle = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -3758,29 +3549,29 @@ mod tests {
             let _ = released.recv_timeout(Duration::from_secs(20));
         });
         blocked.recv().unwrap();
-        let named = Named::of("dora@EXAMPLE.COM", "EXAMPLE.COM");
+        let named = Named::of("dora@EXAMPLE.COM", REALM);
         let mut intent = WriteIntent::new(Operation::ChangePassword, Caller::Embedder);
         intent.password = Some(Zeroizing::new(PASSWORD.to_vec()));
         intent.keepold = Some(0);
-        let held = |runtime: &tokio::runtime::Handle| -> Answer {
+        let held = |rt: &tokio::runtime::Handle| {
             let (policies, asked) = minimums(&[Some(8)]);
             let records = Records {
                 handler: Arc::new(lldap_test_utils::MockTestBackendHandler::new()),
                 policies,
-                runtime: runtime.clone(),
+                runtime: rt.clone(),
             };
             let started = std::time::Instant::now();
             let answer = match records.hold(&intent, &named, &UserId::new("dora"), PASSWORD) {
                 Ok(min) => (format!("held to {min}"), String::new()),
-                Err(KerberosStoreError::Denied(denial)) => {
-                    (code_name(denial.kadm5_code).to_owned(), denial.text)
-                }
+                Err(KerberosStoreError::Denied(d)) => (code_name(d.kadm5_code).to_owned(), d.text),
                 Err(e) => ("another answer".to_owned(), e.to_string()),
             };
             let took = started.elapsed();
-            let bounded =
-                took >= POLICY_READ_WAIT && took < POLICY_READ_WAIT + Duration::from_secs(3);
-            (answer, asked.load(Ordering::SeqCst), bounded)
+            (
+                answer,
+                asked.load(Ordering::SeqCst),
+                took >= POLICY_READ_WAIT && took < POLICY_READ_WAIT + Duration::from_secs(3),
+            )
         };
         let got = [
             ("current_thread, never driven", held(idle.handle())),
@@ -3799,9 +3590,8 @@ mod tests {
             got,
             [
                 ("current_thread, never driven", refused.clone()),
-                ("one worker, blocked", refused),
-            ],
-            "the unreadable refusal at the bound, the read never run"
+                ("one worker, blocked", refused)
+            ]
         );
         let short = Duration::from_millis(200);
         let started = std::time::Instant::now();
@@ -3822,128 +3612,58 @@ mod tests {
     #[test]
     #[serial]
     fn test_a_kadmin_cpw_is_held_to_the_minimum_of_the_users_ou() {
-        use lldap_domain_handlers::enforcement::PolicyCache;
-        use lldap_domain_handlers::password::PASSWORD_MIN_LENGTH_ITEM;
-        use lldap_domain_handlers::policies::CreatePolicyRequest;
         const SHORT_12: &str = "PASS_Q_TOOSHORT: the password is shorter than 12 characters";
-        let memory = |runtime: &Runtime| sqlite_one_connection("sqlite::memory:", runtime);
-        let cache: &'static PolicyCache = Box::leak(Box::new(PolicyCache::new()));
-        let (runtime, temp, committer, _pool, handler, host, store, embedded) =
-            wired_realm_with(&memory, &["dora"], Some(cache), None);
-        runtime
-            .block_on(synced(&embedded, &UserId::new("dora"), "Dora-Password-0"))
-            .unwrap();
-        let etypes: Vec<krb5_crypto::KeySalt> = temp
-            .settings
-            .supported_enctypes
-            .iter()
-            .map(|&e| e.into())
-            .collect();
-        let dora = name("dora");
-        let cpw = |password: &'static str| {
-            let fill = with_password(password, 0);
-            let intent = intent_of(Operation::ChangePassword, kadmin(false), &["dora"], &fill);
-            let edit = |s: &mut krb5_kdc::PrincipalStore| {
-                let bytes = password.as_bytes();
-                s.set_password_etypes_keepold_n_in(&dora, "EXAMPLE.COM", bytes, 0, ADMIN, &etypes)
-            };
-            match kadmin_try(&store, true, intent, &dora, &edit) {
-                Ok(()) => "written".to_owned(),
-                Err(StoreError::Host(KerberosStoreError::Denied(denial))) => {
-                    format!("{}: {}", code_name(denial.kadm5_code), denial.text)
-                }
-                Err(e) => e.to_string(),
-            }
-        };
-        let without = cpw("Dora-Pw8");
-        let request = CreatePolicyRequest {
-            name: "min 12".to_owned(),
-            description: String::new(),
-            items: std::collections::BTreeMap::from([(
-                PASSWORD_MIN_LENGTH_ITEM.to_owned(),
-                "12".to_owned(),
-            )]),
-        };
-        runtime.block_on(async {
-            let id = handler.create_policy(request).await.unwrap();
-            handler.set_ou_policy("people", id).await.unwrap();
-        });
-        let with = [cpw("Dora-Pass-1"), cpw("Dora-Pass-12"), cpw("Dora-Pw8")];
-        assert_eq!(
-            (without, with),
-            (
-                "written".to_owned(),
-                [
-                    SHORT_12.to_owned(),
-                    "written".to_owned(),
-                    SHORT_12.to_owned()
-                ]
-            ),
-            "no policy: the default 8; the OU people at 12: 11 refused, 12 written, 8 refused"
-        );
-        drop((embedded, store, host, temp));
-        runtime.block_on(committer.shutdown());
-    }
-
-    #[test]
-    #[serial]
-    fn test_a_kadmin_cpw_reads_a_raised_minimum_though_the_cache_holds_the_old_one() {
-        use lldap_domain_handlers::enforcement::{PolicyCache, fill_policy_cache};
-        use lldap_domain_handlers::password::PASSWORD_MIN_LENGTH_ITEM;
-        use lldap_domain_handlers::policies::{CreatePolicyRequest, UpdatePolicyRequest};
+        const SHORT_16: &str = "PASS_Q_TOOSHORT: the password is shorter than 16 characters";
         const FIFTEEN: &str = "Dora-Pass-15chr";
         const SIXTEEN: &str = "Dora-Pass-16char";
-        let memory = |runtime: &Runtime| sqlite_one_connection("sqlite::memory:", runtime);
         let cache: &'static PolicyCache = Box::leak(Box::new(PolicyCache::new()));
         let (runtime, temp, committer, _pool, handler, host, store, embedded) =
-            wired_realm_with(&memory, &["dora"], Some(cache), None);
+            wired_realm_with(&mem_sqlite, &["dora"], Some(cache), None);
         runtime
             .block_on(synced(&embedded, &UserId::new("dora"), "Dora-Password-0"))
             .unwrap();
-        let etypes: Vec<krb5_crypto::KeySalt> = temp
-            .settings
-            .supported_enctypes
-            .iter()
-            .map(|&e| e.into())
-            .collect();
-        let dora = name("dora");
-        let cpw = |password: &'static str| {
-            let fill = with_password(password, 0);
-            let intent = intent_of(Operation::ChangePassword, kadmin(false), &["dora"], &fill);
-            let edit = |s: &mut krb5_kdc::PrincipalStore| {
-                let bytes = password.as_bytes();
-                s.set_password_etypes_keepold_n_in(&dora, "EXAMPLE.COM", bytes, 0, ADMIN, &etypes)
-            };
-            match kadmin_try(&store, true, intent, &dora, &edit) {
-                Ok(()) => "written".to_owned(),
-                Err(StoreError::Host(KerberosStoreError::Denied(denial))) => {
-                    format!("{}: {}", code_name(denial.kadm5_code), denial.text)
-                }
-                Err(e) => e.to_string(),
-            }
+        let etypes = et_salts(&temp);
+        let cpw = |pw: &'static str| {
+            kadmin_err_text(kadmin_cpw_bytes(
+                &store,
+                true,
+                kadmin(false),
+                "dora",
+                pw.as_bytes(),
+                0,
+                &etypes,
+            ))
         };
-        let min = |value: &str| {
-            let key = PASSWORD_MIN_LENGTH_ITEM.to_owned();
-            std::collections::BTreeMap::from([(key, value.to_owned())])
+        let min = |v: &str| {
+            std::collections::BTreeMap::from([(PASSWORD_MIN_LENGTH_ITEM.to_owned(), v.to_owned())])
         };
-        let held = || -> Option<String> {
-            let entries = cache.get();
-            let items = entries.items_of(&UserId::new("dora"))?;
-            let item = items
+        let cached_min = || {
+            cache
+                .get()
+                .items_of(&UserId::new("dora"))?
                 .iter()
-                .find(|item| item.key == PASSWORD_MIN_LENGTH_ITEM)?;
-            Some(item.value.clone())
+                .find(|i| i.key == PASSWORD_MIN_LENGTH_ITEM)
+                .map(|i| i.value.clone())
         };
-        let filled = runtime.block_on(async {
-            let request = CreatePolicyRequest {
+        assert_eq!(cpw("Dora-Pw8"), "written", "no policy: default 8");
+        let id = runtime.block_on(async {
+            let req = CreatePolicyRequest {
                 name: "min 12".to_owned(),
                 description: String::new(),
                 items: min("12"),
             };
-            let id = handler.create_policy(request).await.unwrap();
+            let id = handler.create_policy(req).await.unwrap();
             handler.set_ou_policy("people", id).await.unwrap();
+            id
+        });
+        assert_eq!(
+            [cpw("Dora-Pass-1"), cpw("Dora-Pass-12"), cpw("Dora-Pw8")],
+            [SHORT_12, "written", SHORT_12],
+            "OU people at 12: 11 refused, 12 written, 8 refused"
+        );
+        let filled = runtime.block_on(async {
             fill_policy_cache(&handler, cache).await.unwrap();
-            let filled = held();
+            let filled = cached_min();
             let raise = UpdatePolicyRequest {
                 id,
                 name: None,
@@ -3953,23 +3673,15 @@ mod tests {
             handler.update_policy(raise).await.unwrap();
             filled
         });
-        let before = held();
-        let answers = [cpw(FIFTEEN), cpw(SIXTEEN)];
+        assert_eq!((FIFTEEN.chars().count(), SIXTEEN.chars().count()), (15, 16));
         assert_eq!(
-            (
-                (FIFTEEN.chars().count(), SIXTEEN.chars().count()),
-                (filled, before),
-                answers
-            ),
-            (
-                (15, 16),
-                (Some("12".to_owned()), Some("12".to_owned())),
-                [
-                    "PASS_Q_TOOSHORT: the password is shorter than 16 characters".to_owned(),
-                    "written".to_owned()
-                ]
-            ),
-            "the cache holds 12 and no fill follows the raise; kadmind's prepare reads 16"
+            (filled, cached_min()),
+            (Some("12".to_owned()), Some("12".to_owned()))
+        );
+        assert_eq!(
+            [cpw(FIFTEEN), cpw(SIXTEEN)],
+            [SHORT_16, "written"],
+            "raised OU minimum bypasses stale PolicyCache"
         );
         drop((embedded, store, host, temp));
         runtime.block_on(committer.shutdown());
@@ -3978,112 +3690,76 @@ mod tests {
     #[test]
     #[serial]
     fn test_the_commit_judges_the_minimum_its_prepare_read() {
-        use lldap_test_utils::recording_log::LogGuard;
         let guard = LogGuard::install();
-        let realm = SqlRealm::new(Arc::new(Nothing)).serving("EXAMPLE.COM", &[], None);
+        let realm = SqlRealm::new(Arc::new(Nothing)).serving(REALM, &[], None);
         realm.start_pass_committed();
-        let dora = krb5_kdc::PrincipalBuilder::new(name("dora"), "EXAMPLE.COM").build();
-        let change = |password: &'static str, min: usize| {
-            let prepared: HostPrepared = Box::new(PreparedRecord {
+        let dora = krb5_kdc::PrincipalBuilder::new(name("dora"), REALM).build();
+        let change = |pw: &'static str, min: usize| HostChange {
+            intent: intent_of(
+                Operation::ChangePassword,
+                kadmin(false),
+                &["dora"],
+                &with_password(pw, 0),
+            ),
+            rows: vec![RowChange {
+                id: "dora@EXAMPLE.COM".to_owned(),
+                before: Some(dora.clone()),
+                after: Some(dora.clone()),
+                mask: 0,
+                host_owned: true,
+            }],
+            prepared: Some(Box::new(PreparedRecord {
                 user: UserId::new("dora"),
-                record: Vec::new(),
+                record: vec![],
                 min,
-            });
-            let fill = with_password(password, 0);
-            HostChange {
-                intent: intent_of(Operation::ChangePassword, kadmin(false), &["dora"], &fill),
-                rows: vec![RowChange {
-                    id: "dora@EXAMPLE.COM".to_owned(),
-                    before: Some(dora.clone()),
-                    after: Some(dora.clone()),
-                    mask: 0,
-                    host_owned: true,
-                }],
-                prepared: Some(prepared),
-                batch: RealmBatch::default(),
-            }
+            })),
+            batch: RealmBatch::default(),
         };
         let too_short = |n: usize| {
-            let text = format!("the password is shorter than {n} characters");
-            let row = denial("dora@EXAMPLE.COM", "change_password", "PASS_Q_TOOSHORT");
-            (("PASS_Q_TOOSHORT".to_owned(), text), row)
+            (
+                (
+                    "PASS_Q_TOOSHORT".to_owned(),
+                    format!("the password is shorter than {n} characters"),
+                ),
+                denial("dora@EXAMPLE.COM", "change_password", "PASS_Q_TOOSHORT"),
+            )
         };
         let written = (
             (
                 "refused".to_owned(),
                 "this Kerberos store writes no directory rows".to_owned(),
             ),
-            Vec::new(),
+            vec![],
         );
-        let rows = [
+        for (label, pw, min, expected) in [
+            ("11 chars, 12 at prepare", "Dora-Pass-1", 12, too_short(12)),
+            ("12 chars, 20 at prepare", "Dora-Pass-12", 20, too_short(20)),
             (
-                "11 characters, 12 at prepare",
-                "Dora-Pass-1",
-                12,
-                too_short(12),
-            ),
-            (
-                "12 characters, 20 at prepare",
-                "Dora-Pass-12",
-                20,
-                too_short(20),
-            ),
-            (
-                "12 characters, 12 at prepare: on to the write",
+                "12 chars, 12 at prepare: on to write",
                 "Dora-Pass-12",
                 12,
                 written,
             ),
-        ];
-        for (label, password, min, expected) in rows {
-            let got = match realm.commit_change(change(password, min)) {
-                Err(KerberosStoreError::Denied(denial)) => {
-                    (code_name(denial.kadm5_code).to_owned(), denial.text)
-                }
+        ] {
+            let got = match realm.commit_change(change(pw, min)) {
+                Err(KerberosStoreError::Denied(d)) => (code_name(d.kadm5_code).to_owned(), d.text),
                 Err(KerberosStoreError::Refused(why)) => ("refused".to_owned(), why),
                 other => ("another answer".to_owned(), format!("{other:?}")),
             };
-            let denials: Rows = guard
-                .recorder()
-                .take_events()
-                .into_iter()
-                .filter(|e| e.kind == LogKind::AccessDenied)
-                .map(|e| (e.kind, e.target, e.detail))
-                .collect();
-            assert_eq!((got, denials), expected, "{label}");
+            assert_eq!((got, denial_rows(&guard)), expected, "{label}");
         }
     }
 
     fn door_races_on(connect: Reconnect) {
-        use crate::embedded::tests::kinit_code;
-        use lldap_domain_handlers::handler::{BindRequest, LoginHandler, UserBackendHandler};
-        use lldap_domain_handlers::kerberos::{NoopKerberos, set_kerberos_backend};
-        use lldap_domain_handlers::password::{
-            PasswordChangeError, PasswordSync, change_password_everywhere, finish_plain, pause,
-        };
         let (runtime, temp, committer, _pool, handler, host, store, embedded) =
             wired_realm(connect, &["carl", "dave", "erin"]);
-        set_kerberos_backend(embedded.clone());
-        let (carl, dave) = (UserId::new("carl"), UserId::new("dave"));
-        runtime.block_on(async {
-            handler.update_user(sync_request("dave", 1)).await.unwrap();
-            change_password_everywhere(
-                &handler,
-                &dave,
-                "Dave-Pass-1",
-                PasswordSync::On,
-                PASSWORD_MIN_LENGTH,
-            )
-            .await
-            .unwrap();
-        });
-        let binds = |user: &str, password: &str| {
-            let request = BindRequest {
-                name: UserId::new(user),
-                password: password.to_owned().into(),
-            };
-            runtime.block_on(handler.bind(request)).is_ok()
-        };
+        sync_and_set_pw(&runtime, &handler, &embedded, "dave", "Dave-Pass-1");
+        let (carl, dave, erin) = (
+            UserId::new("carl"),
+            UserId::new("dave"),
+            UserId::new("erin"),
+        );
+        let binds = |u: &str, pw: &str| binds_ok(&handler, &runtime, u, pw);
 
         let pause::Paused { reached, resume } = pause::arm(&carl);
         let (plain, ()) = runtime.block_on(async {
@@ -4098,12 +3774,11 @@ mod tests {
                 async {
                     reached.await.unwrap();
                     handler.update_user(sync_request("carl", 1)).await.unwrap();
-                    let synced = PasswordSync::On;
                     change_password_everywhere(
                         &handler,
                         &carl,
                         "Carl-Synced-1",
-                        synced,
+                        PasswordSync::On,
                         PASSWORD_MIN_LENGTH,
                     )
                     .await
@@ -4123,7 +3798,7 @@ mod tests {
         );
 
         let pause::Paused { reached, resume } = pause::arm(&dave);
-        let (synced, ()) = runtime.block_on(async {
+        let (synced_r, ()) = runtime.block_on(async {
             tokio::join!(
                 change_password_everywhere(
                     &handler,
@@ -4140,26 +3815,24 @@ mod tests {
             )
         });
         let dave_after = (
-            synced,
+            synced_r,
             (binds("dave", "Dave-Pass-1"), binds("dave", "Dave-Pass-2")),
             state(&store, "dave"),
         );
 
-        use lldap_domain_handlers::password::prepare_registration;
-        let erin = UserId::new("erin");
-        let upload = prepare_registration(&handler, erin.clone(), b"Erin-Web-1");
-        let (_, upload) = runtime.block_on(upload).unwrap();
+        let (_, upload) = runtime
+            .block_on(prepare_registration(&handler, erin.clone(), b"Erin-Web-1"))
+            .unwrap();
         let pause::Paused { reached, resume } = pause::arm(&erin);
         let (web, ()) = runtime.block_on(async {
             tokio::join!(finish_plain(&handler, &erin, upload), async {
                 reached.await.unwrap();
                 handler.update_user(sync_request("erin", 1)).await.unwrap();
-                let synced = PasswordSync::On;
                 change_password_everywhere(
                     &handler,
                     &erin,
                     "Erin-Synced-1",
-                    synced,
+                    PasswordSync::On,
                     PASSWORD_MIN_LENGTH,
                 )
                 .await
@@ -4176,18 +3849,13 @@ mod tests {
         set_kerberos_backend(Arc::new(NoopKerberos::default()));
         let changed = || Err(PasswordChangeError::SyncChanged);
         assert_eq!(
-            (carl_after, dave_after),
-            (
-                (changed(), (true, false), 0, Some((true, false))),
-                (changed(), (true, false), None)
-            ),
-            "plain read first: refused, one password in both stores; synced read first: \
-             refused, the directory keeps its password and no principal is made"
+            carl_after,
+            (changed(), (true, false), 0, Some((true, false)))
         );
+        assert_eq!(dave_after, (changed(), (true, false), None));
         assert_eq!(
             erin_after,
-            (changed(), (true, false), 0, Some((true, false))),
-            "the web finish's upload, held: refused once the switch is on, nothing stored"
+            (changed(), (true, false), 0, Some((true, false)))
         );
         drop((embedded, store, host, temp));
         runtime.block_on(committer.shutdown());
@@ -4195,33 +3863,11 @@ mod tests {
 
     fn reload_follows_on(connect: Reconnect) {
         use crate::embedded::DISABLED_AT_OPEN;
-        use lldap_domain_handlers::handler::UserBackendHandler;
-        use lldap_domain_handlers::kerberos::{NoopKerberos, set_kerberos_backend};
-        use lldap_domain_handlers::password::{PasswordSync, change_password_everywhere};
         let (runtime, temp, committer, pool, handler, host, store, embedded) =
             wired_realm(connect, &["hal"]);
-        set_kerberos_backend(embedded.clone());
-        let hal = UserId::new("hal");
-        runtime.block_on(async {
-            handler.update_user(sync_request("hal", 1)).await.unwrap();
-            change_password_everywhere(
-                &handler,
-                &hal,
-                "Hal-Pass-1",
-                PasswordSync::On,
-                PASSWORD_MIN_LENGTH,
-            )
-            .await
-            .unwrap();
-        });
+        sync_and_set_pw(&runtime, &handler, &embedded, "hal", "Hal-Pass-1");
         set_kerberos_backend(Arc::new(NoopKerberos::default()));
-        sql(
-            &pool,
-            &runtime,
-            "INSERT INTO groups (group_id, display_name, lowercase_display_name, creation_date, \
-             uuid, modified_date) VALUES (7, 'lldap_disabled', 'lldap_disabled', \
-             '2026-01-01 00:00:00', 'uuid-disabled', '2026-01-01 00:00:00')",
-        );
+        sql(&pool, &runtime, DISABLED_GROUP);
         sql(
             &pool,
             &runtime,
@@ -4230,10 +3876,7 @@ mod tests {
         let before = state(&store, "hal");
         let earlier = sync_details(&pool, &runtime, "hal").len();
         let settled = || {
-            let deadline = std::time::Instant::now() + Duration::from_secs(10);
-            while host.following.load(Ordering::Acquire) && std::time::Instant::now() < deadline {
-                std::thread::sleep(Duration::from_millis(20));
-            }
+            wait_until(10, || !host.following.load(Ordering::Acquire));
             sync_details(&pool, &runtime, "hal").split_off(earlier)
         };
         assert!(host.load().is_ok());
@@ -4248,7 +3891,7 @@ mod tests {
                 Some((true, true)),
                 vec![DISABLED_AT_OPEN.to_owned()],
                 vec![DISABLED_AT_OPEN.to_owned()],
-                Some((true, true))
+                Some((true, true)),
             ),
             "a reload is an opening: the marked principal follows lldap_disabled, once"
         );
@@ -4259,34 +3902,21 @@ mod tests {
     #[test]
     #[serial]
     fn test_a_reload_sets_each_marked_principals_status_on_sqlite() {
-        let dir = std::env::temp_dir().join(format!("klldap-reload-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let url = format!("sqlite://{}?mode=rwc", dir.join("reload.db").display());
-        reload_follows_on(&|runtime| sqlite_one_connection(&url, runtime));
-        let _ = std::fs::remove_dir_all(&dir);
+        on_temp_sqlite("reload", reload_follows_on);
     }
 
     fn only_the_holder_on(connect: Reconnect) {
-        use lldap_domain_handlers::handler::{BindRequest, LoginHandler, UserBackendHandler};
-        use lldap_domain_handlers::kerberos::{
-            DegradedKerberos, NoopKerberos, set_kerberos_backend,
-        };
-        use lldap_domain_handlers::password::{
-            PasswordChangeError, PasswordSync, change_password_everywhere, realm_not_ready,
-        };
-        use lldap_test_utils::recording_log::LogGuard;
         const DEGRADED: &str = "the Kerberos realm EXAMPLE.COM did not open: test";
         let log = LogGuard::install();
         let (runtime, temp, committer, pool, handler, host, store, embedded) =
             wired_realm(connect, &["ivy", "jon"]);
         let ivy = UserId::new("ivy");
-        let change = |password: &str| {
-            let plain = PasswordSync::Off;
+        let change = |pw: &str| {
             runtime.block_on(change_password_everywhere(
                 &handler,
                 &ivy,
-                password,
-                plain,
+                pw,
+                PasswordSync::Off,
                 PASSWORD_MIN_LENGTH,
             ))
         };
@@ -4301,8 +3931,10 @@ mod tests {
         set_kerberos_backend(embedded.clone());
         let holder = (change("Ivy-Holder-1"), refusals());
 
-        let degraded = DegradedKerberos::new("EXAMPLE.COM".to_owned(), DEGRADED.to_owned());
-        set_kerberos_backend(Arc::new(degraded));
+        set_kerberos_backend(Arc::new(DegradedKerberos::new(
+            REALM.to_owned(),
+            DEGRADED.to_owned(),
+        )));
         let degraded = (change("Ivy-Degraded-1"), refusals());
 
         set_kerberos_backend(embedded.clone());
@@ -4312,46 +3944,28 @@ mod tests {
             "UPDATE kerberos_realm SET generation = generation + 1",
         );
         let taken = runtime.block_on(handler.update_user(sync_request("jon", 1)));
-        let deadline = std::time::Instant::now() + Duration::from_secs(5);
-        while embedded.ready() && std::time::Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(10));
-        }
+        wait_until(5, || !embedded.ready());
         let lost = (change("Ivy-Lost-1"), refusals());
         set_kerberos_backend(Arc::new(NoopKerberos::default()));
-        let binds = |password: &str| {
-            let request = BindRequest {
-                name: ivy.clone(),
-                password: password.to_owned().into(),
-            };
-            runtime.block_on(handler.bind(request)).is_ok()
-        };
         let lost_cause = match &lost.0 {
             Err(PasswordChangeError::Unavailable(text)) => text.clone(),
             other => panic!("not refused as unavailable: {other:?}"),
         };
         let refused = realm_not_ready(DEGRADED);
+        assert_eq!(holder, (Ok(()), vec![]));
+        assert_eq!(degraded, (Err(refused.clone()), vec![refused.to_string()]));
+        assert!(taken.is_err());
+        assert!(
+            lost_cause.starts_with("the Kerberos realm was lost: the realm's generation moved")
+        );
+        assert_eq!(lost.1.len(), 1);
         assert_eq!(
             (
-                holder,
-                degraded,
-                taken.is_err(),
-                lost_cause.starts_with("the Kerberos realm was lost: the realm's generation moved"),
-                lost.1.len(),
-                (
-                    binds("Ivy-Holder-1"),
-                    binds("Ivy-Degraded-1"),
-                    binds("Ivy-Lost-1")
-                )
+                binds_ok(&handler, &runtime, "ivy", "Ivy-Holder-1"),
+                binds_ok(&handler, &runtime, "ivy", "Ivy-Degraded-1"),
+                binds_ok(&handler, &runtime, "ivy", "Ivy-Lost-1"),
             ),
-            (
-                (Ok(()), Vec::new()),
-                (Err(refused.clone()), vec![refused.to_string()]),
-                true,
-                true,
-                1,
-                (true, false, false)
-            ),
-            "the holder changes it; a degraded server and one that lost the realm write nothing"
+            (true, false, false)
         );
         drop((embedded, store, host, temp));
         runtime.block_on(committer.shutdown());
@@ -4360,52 +3974,13 @@ mod tests {
     #[test]
     #[serial]
     fn test_only_the_server_holding_the_realm_changes_a_password_on_sqlite() {
-        let dir = std::env::temp_dir().join(format!("klldap-holder-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let url = format!("sqlite://{}?mode=rwc", dir.join("holder.db").display());
-        only_the_holder_on(&|runtime| sqlite_one_connection(&url, runtime));
-        let _ = std::fs::remove_dir_all(&dir);
+        on_temp_sqlite("holder", only_the_holder_on);
     }
 
     #[test]
     #[serial]
     fn test_a_door_and_a_sync_change_race_in_both_orders_on_sqlite() {
-        let dir = std::env::temp_dir().join(format!("klldap-doors-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let url = format!("sqlite://{}?mode=rwc", dir.join("doors.db").display());
-        door_races_on(&|runtime| sqlite_one_connection(&url, runtime));
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    fn on_scratch_postgres(prefix: &str, rows: fn(Reconnect)) {
-        let Ok(url) = std::env::var("KLLDAP_TEST_DATABASE_URL") else {
-            eprintln!("KLLDAP_TEST_DATABASE_URL not set; skipping");
-            return;
-        };
-        if !url.starts_with("postgres://") && !url.starts_with("postgresql://") {
-            eprintln!("KLLDAP_TEST_DATABASE_URL is not a postgres URL; skipping");
-            return;
-        }
-        let schema = format!("{prefix}_{}", std::process::id());
-        let made = AtomicBool::new(false);
-        rows(&|runtime| {
-            runtime.block_on(async {
-                if !made.swap(true, Ordering::Relaxed) {
-                    let admin = Database::connect(url.as_str()).await.unwrap();
-                    for sql in [
-                        format!("DROP SCHEMA IF EXISTS {schema} CASCADE"),
-                        format!("CREATE SCHEMA {schema}"),
-                    ] {
-                        admin.execute_unprepared(&sql).await.unwrap();
-                    }
-                }
-                let mut opts = ConnectOptions::new(url.clone());
-                opts.set_schema_search_path(schema.clone())
-                    .max_connections(2)
-                    .sqlx_logging(false);
-                Database::connect(opts).await.unwrap()
-            })
-        });
+        on_temp_sqlite("doors", door_races_on);
     }
 
     #[test]
@@ -4436,7 +4011,7 @@ mod tests {
     fn modify_of(mask: u32, tl_data: &[(i32, usize)], attributes: Option<u32>) -> ModifyPrincipal {
         ModifyPrincipal {
             mask,
-            fields: krb5_kdc::AdminFields {
+            fields: AdminFields {
                 attributes,
                 ..Default::default()
             },
@@ -4453,28 +4028,14 @@ mod tests {
     }
 
     type Fill = Box<dyn Fn(&mut WriteIntent)>;
-    type Edit<'a> = Box<dyn Fn(&mut krb5_kdc::PrincipalStore) -> Result<(), StoreError> + 'a>;
-    type Case<'a> = (
-        &'static str,
-        Operation,
-        &'static [&'static str],
-        Fill,
-        Edit<'a>,
-        &'static str,
-    );
 
     fn name(text: &str) -> PrincipalName {
         PrincipalName::new(PrincipalName::NT_PRINCIPAL, text.split('/'))
     }
 
     fn kadmin(self_service: bool) -> Caller {
-        let client = if self_service {
-            "bob@EXAMPLE.COM"
-        } else {
-            ADMIN
-        };
         Caller::Kadmind {
-            client: client.to_owned(),
+            client: if self_service { BOB_AT } else { ADMIN }.to_owned(),
             initial: self_service,
             changepw_service: false,
             self_service,
@@ -4482,11 +4043,11 @@ mod tests {
     }
 
     fn nothing() -> Fill {
-        Box::new(|_: &mut WriteIntent| {})
+        Box::new(|_| {})
     }
 
     fn mask(bits: u32) -> Fill {
-        Box::new(move |intent: &mut WriteIntent| intent.client_mask = Some(bits))
+        Box::new(move |i| i.client_mask = Some(bits))
     }
 
     fn with_password(text: &'static str, keepold: u32) -> Fill {
@@ -4494,18 +4055,17 @@ mod tests {
     }
 
     fn with_bytes(password: &'static [u8], keepold: u32) -> Fill {
-        Box::new(move |intent: &mut WriteIntent| {
-            intent.password = Some(Zeroizing::new(password.to_vec()));
-            intent.keepold = Some(keepold);
+        Box::new(move |i| {
+            i.password = Some(Zeroizing::new(password.to_vec()));
+            i.keepold = Some(keepold);
         })
     }
 
-    /// As `with_password`, with a key/salt list the client sent (`-e`).
     fn with_list(text: &'static str) -> Fill {
-        Box::new(move |intent: &mut WriteIntent| {
-            intent.password = Some(Zeroizing::new(text.as_bytes().to_vec()));
-            intent.keepold = Some(0);
-            intent.keysalts = vec![EncryptionType::Aes128CtsHmacSha196.into()];
+        Box::new(move |i| {
+            i.password = Some(Zeroizing::new(text.as_bytes().to_vec()));
+            i.keepold = Some(0);
+            i.keysalts = vec![EncryptionType::Aes128CtsHmacSha196.into()];
         })
     }
 
@@ -4518,10 +4078,7 @@ mod tests {
         fill: &dyn Fn(&mut WriteIntent),
     ) -> WriteIntent {
         let mut intent = WriteIntent::new(operation, caller);
-        intent.requested = requested
-            .iter()
-            .map(|name| format!("{name}@EXAMPLE.COM"))
-            .collect();
+        intent.requested = requested.iter().map(|n| format!("{n}@{REALM}")).collect();
         fill(&mut intent);
         intent
     }
@@ -4531,57 +4088,53 @@ mod tests {
         declared: bool,
         intent: WriteIntent,
         peek: &PrincipalName,
-        edit: &dyn Fn(&mut krb5_kdc::PrincipalStore) -> Result<(), StoreError>,
+        edit: &dyn Fn(&mut PrincipalStore) -> Result<(), StoreError>,
     ) -> Result<(), StoreError> {
         let (intent, prepared) = if declared {
-            krb5_kdc::declare_shared(store, Some((peek, "EXAMPLE.COM")), |_| intent)?
+            krb5_kdc::declare_shared(store, Some((peek, REALM)), |_| intent)?
         } else {
             (intent, None)
         };
-        store
-            .write()
-            .unwrap()
-            .change_as(intent, prepared, |s| edit(s))?
+        store.write().unwrap().change_as(intent, prepared, edit)?
     }
 
-    /// kadmind's write below the RPC: the peek and `prepare` when `declared`, then the commit.
     fn kadmin_write(
         store: &krb5_kdc::SharedDump,
         declared: bool,
         intent: WriteIntent,
         peek: &PrincipalName,
-        edit: &dyn Fn(&mut krb5_kdc::PrincipalStore) -> Result<(), StoreError>,
+        edit: &dyn Fn(&mut PrincipalStore) -> Result<(), StoreError>,
     ) -> String {
         match kadmin_try(store, declared, intent, peek, edit) {
             Ok(()) => "written".to_owned(),
-            Err(StoreError::Host(KerberosStoreError::Denied(denial))) => {
-                code_name(denial.kadm5_code).to_owned()
+            Err(StoreError::Host(KerberosStoreError::Denied(d))) => {
+                code_name(d.kadm5_code).to_owned()
             }
             Err(e) => e.to_string(),
         }
     }
 
     fn sync_details(pool: &DatabaseConnection, runtime: &Runtime, user: &str) -> Vec<String> {
-        let query = format!(
+        let q = format!(
             "SELECT detail FROM logs WHERE kind = 'kerberos_sync' AND target = '{user}' ORDER BY id"
         );
-        let statement = sea_orm::Statement::from_string(pool.get_database_backend(), query);
+        let stmt = sea_orm::Statement::from_string(pool.get_database_backend(), q);
         runtime
-            .block_on(pool.query_all(statement))
+            .block_on(pool.query_all(stmt))
             .unwrap()
             .iter()
-            .map(|row| row.try_get::<String>("", "detail").unwrap())
+            .map(|r| r.try_get::<String>("", "detail").unwrap())
             .collect()
     }
 
     fn details(pool: &DatabaseConnection, runtime: &Runtime, kind: &str) -> Vec<String> {
-        let query = format!("SELECT detail FROM logs WHERE kind = '{kind}' ORDER BY id");
-        let statement = sea_orm::Statement::from_string(pool.get_database_backend(), query);
+        let q = format!("SELECT detail FROM logs WHERE kind = '{kind}' ORDER BY id");
+        let stmt = sea_orm::Statement::from_string(pool.get_database_backend(), q);
         runtime
-            .block_on(pool.query_all(statement))
+            .block_on(pool.query_all(stmt))
             .unwrap()
             .iter()
-            .map(|row| row.try_get::<String>("", "detail").unwrap())
+            .map(|r| r.try_get::<String>("", "detail").unwrap())
             .collect()
     }
 
@@ -4590,23 +4143,20 @@ mod tests {
         runtime: &Runtime,
         kind: &str,
     ) -> Vec<(String, Option<String>)> {
-        let query = format!("SELECT protocol, actor FROM logs WHERE kind = '{kind}' ORDER BY id");
-        let statement = sea_orm::Statement::from_string(pool.get_database_backend(), query);
+        let q = format!("SELECT protocol, actor FROM logs WHERE kind = '{kind}' ORDER BY id");
+        let stmt = sea_orm::Statement::from_string(pool.get_database_backend(), q);
         runtime
-            .block_on(pool.query_all(statement))
+            .block_on(pool.query_all(stmt))
             .unwrap()
             .iter()
-            .map(|row| {
-                let protocol = row.try_get::<String>("", "protocol").unwrap();
+            .map(|r| {
                 (
-                    protocol,
-                    row.try_get::<Option<String>>("", "actor").unwrap(),
+                    r.try_get::<String>("", "protocol").unwrap(),
+                    r.try_get::<Option<String>>("", "actor").unwrap(),
                 )
             })
             .collect()
     }
-
-    type Rows = Vec<(LogKind, Option<String>, Option<String>)>;
 
     fn denial(principal: &str, operation: &str, code: &str) -> Rows {
         denial_as(principal, operation, code, "")
@@ -4621,662 +4171,443 @@ mod tests {
         )]
     }
 
-    // K1: kadmind's declared writes on a directory user's principal and names, on one database.
+    #[derive(Clone, Copy)]
+    enum KEdit {
+        Rand,
+        SetKey,
+        Purge,
+        ModLife,
+        ModPol,
+        ClrPol,
+        Unlock,
+        SetStr(&'static str, &'static str),
+        Del,
+        Create(&'static str),
+        Ren(&'static str, &'static str),
+        Cpw(&'static [u8], u32, bool),
+        Alias(&'static str, &'static str),
+    }
+
     fn kadmin_rows_on(connect: Reconnect) {
-        use krb5_kdc::{AdminFields, KeyEntry, PrincipalStore};
-        use lldap_auth::opaque::server::generate_random_private_key;
-        use lldap_domain_handlers::handler::{BindRequest, LoginHandler};
+        use krb5_kdc::host::Operation as Op;
         use lldap_domain_handlers::kdc_code::{CODE_KEY, CODE_OFFER};
-        use lldap_sql_backend_handler::SqlBackendHandler;
-        use lldap_test_utils::recording_log::LogGuard;
+        const SVC: &str = "HTTP/web.example.com";
+        const MOVED: &str = "HTTP/new.example.com";
+        const P_PROTECT: &str = "PROTECT_PRINCIPAL";
+        const P_ADD: &str = "AUTH_ADD";
 
         let guard = LogGuard::install();
-        let runtime = runtime();
-        let temp = TempRealm::new();
-        let profile = boot::profile(&temp.settings);
-        let (committer, pool) = committer_on(connect, &runtime);
-        for user in ["bob", "alice", "carol"] {
-            add_user(&pool, &runtime, user);
-        }
-        let handler = SqlBackendHandler::new(generate_random_private_key(), pool.clone());
-        let records = Records {
-            handler: Arc::new(handler.clone()),
-            policies: Arc::new(handler.clone()),
-            runtime: runtime.handle().clone(),
-        };
-        let host = served(&committer, &temp, Some(records));
-        host.start_pass_committed();
-        let store = krb5_kdc::shared_dump(
-            boot::open_store(&temp.settings, &profile, host.clone()).unwrap(),
-        );
-        let ready = Arc::new(AtomicBool::new(true));
-        let embedded = EmbeddedKerberos::new(store.clone(), &temp.settings, ready, host.clone());
+        let (runtime, temp, committer, pool, handler, host, store, embedded) =
+            wired_realm(connect, &["bob", "alice", "carol"]);
         runtime
             .block_on(synced(&embedded, &UserId::new("bob"), "Bob-Password-1"))
             .unwrap();
-        let (bob, svc, robert) = (name("bob"), name("HTTP/web.example.com"), name("robert"));
-        let (alice, twin, web, moved) = (
-            name("alice"),
-            name("Alice"),
-            name("web"),
-            name("HTTP/new.example.com"),
-        );
-        store
-            .write()
-            .unwrap()
-            .change_committing(committing(&*host), |s| {
-                s.insert_new_randkey(&svc, "EXAMPLE.COM", &[], "test")
-            })
-            .unwrap()
-            .unwrap();
-        let etypes: Vec<krb5_crypto::KeySalt> = temp
-            .settings
-            .supported_enctypes
-            .iter()
-            .map(|&e| e.into())
-            .collect();
+        let (bob, svc) = (name("bob"), name(SVC));
+        own_edit(&store, &host, |s| {
+            s.insert_new_randkey(&svc, REALM, &[], "test")
+        });
+        let etypes = et_salts(&temp);
         let other = [KeySalt::from(EncryptionType::Aes128CtsHmacSha196)];
-        let keys = || {
-            let etype = krb5_crypto::EncryptionType::Aes256CtsHmacSha196;
-            let key = krb5_kdc::random_key(etype).unwrap();
-            vec![KeyEntry {
-                etype,
-                key,
-                kvno: 0,
-                salt_type: None,
-                kdb_salt: None,
-            }]
-        };
-        let fields = || AdminFields {
-            max_life: Some(3600),
-            ..Default::default()
+        let apply = |target: &str, kind: KEdit, s: &mut PrincipalStore| -> Result<(), StoreError> {
+            let p = name(target);
+            match kind {
+                KEdit::Rand => s
+                    .chrand_etypes_keepold_in(&p, REALM, &etypes, 0, ADMIN)
+                    .map(drop),
+                KEdit::SetKey => {
+                    let et = EncryptionType::Aes256CtsHmacSha196;
+                    let k = KeyEntry {
+                        etype: et,
+                        key: krb5_kdc::random_key(et).unwrap(),
+                        kvno: 0,
+                        salt_type: None,
+                        kdb_salt: None,
+                    };
+                    s.set_keys_in(&p, REALM, vec![k], 0, ADMIN)
+                }
+                KEdit::Purge => s.purgekeys_in(&p, REALM, 0, ADMIN),
+                KEdit::ModLife => s.apply_admin_fields_in(
+                    &p,
+                    REALM,
+                    AdminFields {
+                        max_life: Some(3600),
+                        ..Default::default()
+                    },
+                    ADMIN,
+                ),
+                KEdit::ModPol => s.apply_admin_fields_in(
+                    &p,
+                    REALM,
+                    AdminFields {
+                        policy: Some("min12".into()),
+                        ..Default::default()
+                    },
+                    ADMIN,
+                ),
+                KEdit::ClrPol => s.apply_admin_fields_in(
+                    &p,
+                    REALM,
+                    AdminFields {
+                        clear_policy: true,
+                        ..Default::default()
+                    },
+                    ADMIN,
+                ),
+                KEdit::Unlock => s.clear_fail_auth_count_in(&p, REALM, ADMIN),
+                KEdit::SetStr(k, v) => s.set_string_in(&p, REALM, k, Some(v), ADMIN),
+                KEdit::Del => s.remove_in(&p, REALM),
+                KEdit::Create(n) => s.insert_new_randkey(&name(n), REALM, &[], ADMIN),
+                KEdit::Ren(a, b) => s.rename_unchecked(&name(a), REALM, &name(b), REALM, ADMIN),
+                KEdit::Cpw(pw, ko, alt) => {
+                    let list = if alt { &other[..] } else { &etypes[..] };
+                    s.set_password_etypes_keepold_n_in(&p, REALM, pw, ko, ADMIN, list)
+                }
+                KEdit::Alias(a, b) => s.create_alias_in(&name(a), REALM, &name(b), REALM, ADMIN),
+            }
         };
         let record = || record_of(&pool, &runtime, "bob");
-        let kvno = |n: &PrincipalName| store.read().unwrap().get_name(n).and_then(|p| p.top_kvno());
-        let key_bytes = |n: &PrincipalName| -> Vec<Vec<u8>> {
-            let guard = store.read().unwrap();
-            let keys = guard
-                .get_name(n)
-                .map(|p| p.keys.clone())
-                .unwrap_or_default();
-            keys.iter().map(|k| k.key.as_bytes().to_vec()).collect()
-        };
-        let binds = |password: &str| {
-            let request = BindRequest {
-                name: UserId::new("bob"),
-                password: password.to_owned().into(),
-            };
-            runtime.block_on(handler.bind(request)).is_ok()
-        };
-        let rows = || -> Rows {
-            let events = guard.recorder().take_events().into_iter();
-            events
-                .filter(|e| e.kind != LogKind::Bind)
-                .map(|e| (e.kind, e.target, e.detail))
-                .collect()
-        };
+        let kvno = |n: &PrincipalName| kvno_of(&store, n);
+        let key_bytes = |n: &PrincipalName| key_bytes_of(&store, n);
+        let binds = |pw: &str| binds_ok(&handler, &runtime, "bob", pw);
+        let rows = || log_rows(&guard);
         rows();
 
         let held = (host.load().unwrap(), record());
-        let on_bob: [Case; 17] = [
+        let (no, ml, fl) = (nothing, kadm5_mask::MAX_LIFE, kadm5_mask::FAIL_AUTH_COUNT);
+        let (pl, pc) = (kadm5_mask::POLICY, kadm5_mask::POLICY_CLR);
+        let op_str = |op: Op| match op {
+            Op::Randkey => "randkey",
+            Op::SetKey => "set_key",
+            Op::PurgeKeys => "purge_keys",
+            Op::Modify => "modify",
+            Op::SetString => "set_string",
+            Op::Delete => "delete",
+            Op::Rename => "rename",
+            Op::ChangePassword => "change_password",
+            Op::CreateAlias => "create_alias",
+            Op::Create => "create",
+            _ => unreachable!(),
+        };
+        let (pp, ts, gn, bk) = (
+            P_PROTECT,
+            "PASS_Q_TOOSHORT",
+            "PASS_Q_GENERIC",
+            "BAD_KEYSALTS",
+        );
+        use KEdit as E;
+        use Op::{
+            ChangePassword as Cpw, Create as Cr, CreateAlias as Ca, Delete as Dl, Modify as Md,
+            PurgeKeys as Pk, Randkey as Rk, Rename as Rn, SetKey as Sk, SetString as Ss,
+        };
+        let on_bob: [(&str, Op, Fill, E, &str); 17] = [
+            ("randkey", Rk, no(), E::Rand, pp),
+            ("setkey", Sk, no(), E::SetKey, pp),
+            ("purgekeys", Pk, no(), E::Purge, pp),
+            ("modify", Md, mask(ml), E::ModLife, pp),
+            ("unlock+field", Md, mask(fl | ml), E::ModLife, pp),
+            ("modify -policy", Md, mask(pl), E::ModPol, pp),
+            ("modify -clearpolicy", Md, mask(pc), E::ClrPol, pp),
+            ("setstring", Ss, no(), E::SetStr("note", "kadmin"), pp),
             (
-                "randkey",
-                Operation::Randkey,
-                &["bob"],
-                nothing(),
-                Box::new(|s: &mut PrincipalStore| {
-                    s.chrand_etypes_keepold_in(&bob, "EXAMPLE.COM", &etypes, 0, ADMIN)
-                        .map(drop)
-                }),
-                "randkey: PROTECT_PRINCIPAL",
+                "setstring otp",
+                Ss,
+                no(),
+                E::SetStr(CODE_KEY, CODE_OFFER),
+                pp,
             ),
-            (
-                "setkey",
-                Operation::SetKey,
-                &["bob"],
-                nothing(),
-                Box::new(|s: &mut PrincipalStore| {
-                    s.set_keys_in(&bob, "EXAMPLE.COM", keys(), 0, ADMIN)
-                }),
-                "set_key: PROTECT_PRINCIPAL",
-            ),
-            (
-                "purgekeys",
-                Operation::PurgeKeys,
-                &["bob"],
-                nothing(),
-                Box::new(|s: &mut PrincipalStore| s.purgekeys_in(&bob, "EXAMPLE.COM", 0, ADMIN)),
-                "purge_keys: PROTECT_PRINCIPAL",
-            ),
-            (
-                "modify",
-                Operation::Modify,
-                &["bob"],
-                mask(kadm5_mask::MAX_LIFE),
-                Box::new(|s: &mut PrincipalStore| {
-                    s.apply_admin_fields_in(&bob, "EXAMPLE.COM", fields(), ADMIN)
-                }),
-                "modify: PROTECT_PRINCIPAL",
-            ),
-            (
-                "unlock with another field",
-                Operation::Modify,
-                &["bob"],
-                mask(kadm5_mask::FAIL_AUTH_COUNT | kadm5_mask::MAX_LIFE),
-                Box::new(|s: &mut PrincipalStore| {
-                    s.apply_admin_fields_in(&bob, "EXAMPLE.COM", fields(), ADMIN)
-                }),
-                "modify: PROTECT_PRINCIPAL",
-            ),
-            (
-                "modify -policy",
-                Operation::Modify,
-                &["bob"],
-                mask(kadm5_mask::POLICY),
-                Box::new(|s: &mut PrincipalStore| {
-                    let set = AdminFields {
-                        policy: Some("min12".to_owned()),
-                        ..Default::default()
-                    };
-                    s.apply_admin_fields_in(&bob, "EXAMPLE.COM", set, ADMIN)
-                }),
-                "modify: PROTECT_PRINCIPAL",
-            ),
-            (
-                "modify -clearpolicy",
-                Operation::Modify,
-                &["bob"],
-                mask(kadm5_mask::POLICY_CLR),
-                Box::new(|s: &mut PrincipalStore| {
-                    let clear = AdminFields {
-                        clear_policy: true,
-                        ..Default::default()
-                    };
-                    s.apply_admin_fields_in(&bob, "EXAMPLE.COM", clear, ADMIN)
-                }),
-                "modify: PROTECT_PRINCIPAL",
-            ),
-            (
-                "setstring",
-                Operation::SetString,
-                &["bob"],
-                nothing(),
-                Box::new(|s: &mut PrincipalStore| {
-                    s.set_string_in(&bob, "EXAMPLE.COM", "note", Some("kadmin"), ADMIN)
-                }),
-                "set_string: PROTECT_PRINCIPAL",
-            ),
-            (
-                "setstring otp, the code's offer",
-                Operation::SetString,
-                &["bob"],
-                nothing(),
-                Box::new(|s: &mut PrincipalStore| {
-                    s.set_string_in(&bob, "EXAMPLE.COM", CODE_KEY, Some(CODE_OFFER), ADMIN)
-                }),
-                "set_string: PROTECT_PRINCIPAL",
-            ),
-            (
-                "delete",
-                Operation::Delete,
-                &["bob"],
-                nothing(),
-                Box::new(|s: &mut PrincipalStore| s.remove_in(&bob, "EXAMPLE.COM")),
-                "delete: PROTECT_PRINCIPAL",
-            ),
-            (
-                "rename away",
-                Operation::Rename,
-                &["bob", "robert"],
-                nothing(),
-                Box::new(|s: &mut PrincipalStore| {
-                    s.rename_unchecked(&bob, "EXAMPLE.COM", &robert, "EXAMPLE.COM", ADMIN)
-                }),
-                "rename: PROTECT_PRINCIPAL",
-            ),
+            ("delete", Dl, no(), E::Del, pp),
+            ("rename away", Rn, no(), E::Ren("bob", "robert"), pp),
             (
                 "cpw -keepold",
-                Operation::ChangePassword,
-                &["bob"],
+                Cpw,
                 with_password("Bob-Password-9", 1),
-                Box::new(|s: &mut PrincipalStore| {
-                    let password = b"Bob-Password-9";
-                    s.set_password_etypes_keepold_n_in(
-                        &bob,
-                        "EXAMPLE.COM",
-                        password,
-                        1,
-                        ADMIN,
-                        &etypes,
-                    )
-                }),
-                "change_password: PROTECT_PRINCIPAL",
+                E::Cpw(b"Bob-Password-9", 1, false),
+                pp,
             ),
             (
-                "cpw of 7 characters",
-                Operation::ChangePassword,
-                &["bob"],
+                "cpw 7 chars",
+                Cpw,
                 with_password("Short-7", 0),
-                Box::new(|s: &mut PrincipalStore| {
-                    let password = b"Short-7";
-                    s.set_password_etypes_keepold_n_in(
-                        &bob,
-                        "EXAMPLE.COM",
-                        password,
-                        0,
-                        ADMIN,
-                        &etypes,
-                    )
-                }),
-                "change_password: PASS_Q_TOOSHORT",
+                E::Cpw(b"Short-7", 0, false),
+                ts,
             ),
             (
                 "cpw not UTF-8",
-                Operation::ChangePassword,
-                &["bob"],
+                Cpw,
                 with_bytes(NOT_UTF8, 0),
-                Box::new(|s: &mut PrincipalStore| {
-                    s.set_password_etypes_keepold_n_in(
-                        &bob,
-                        "EXAMPLE.COM",
-                        NOT_UTF8,
-                        0,
-                        ADMIN,
-                        &etypes,
-                    )
-                }),
-                "change_password: PASS_Q_GENERIC",
+                E::Cpw(NOT_UTF8, 0, false),
+                gn,
             ),
             (
-                "cpw with a NUL, 9 characters",
-                Operation::ChangePassword,
-                &["bob"],
+                "cpw NUL 9 chars",
+                Cpw,
                 with_password("a\0aaaaaaa", 0),
-                Box::new(|s: &mut PrincipalStore| {
-                    s.set_password_etypes_keepold_n_in(
-                        &bob,
-                        "EXAMPLE.COM",
-                        b"a\0aaaaaaa",
-                        0,
-                        ADMIN,
-                        &etypes,
-                    )
-                }),
-                "change_password: PASS_Q_GENERIC",
+                E::Cpw(b"a\0aaaaaaa", 0, false),
+                gn,
             ),
             (
                 "cpw -e",
-                Operation::ChangePassword,
-                &["bob"],
+                Cpw,
                 with_list("Bob-Password-9"),
-                Box::new(|s: &mut PrincipalStore| {
-                    let password = b"Bob-Password-9";
-                    s.set_password_etypes_keepold_n_in(
-                        &bob,
-                        "EXAMPLE.COM",
-                        password,
-                        0,
-                        ADMIN,
-                        &other,
-                    )
-                }),
-                "change_password: BAD_KEYSALTS",
+                E::Cpw(b"Bob-Password-9", 0, true),
+                bk,
             ),
-            (
-                "alias onto bob",
-                Operation::CreateAlias,
-                &["robert", "bob"],
-                nothing(),
-                Box::new(|s: &mut PrincipalStore| {
-                    s.create_alias_in(&robert, "EXAMPLE.COM", &bob, "EXAMPLE.COM", ADMIN)
-                }),
-                "create_alias: PROTECT_PRINCIPAL",
-            ),
+            ("alias onto bob", Ca, no(), E::Alias("robert", "bob"), pp),
         ];
-        let (mut got, mut want) = (Vec::new(), Vec::new());
-        for (label, operation, requested, fill, edit, row) in &on_bob {
-            let (op, code) = row.split_once(": ").unwrap();
+        for (label, op, fill, kind, code) in &on_bob {
+            let req: &[&str] = match kind {
+                E::Ren(a, b) | E::Alias(a, b) => &[a, b],
+                _ => &["bob"],
+            };
             for declared in [true, false] {
-                let intent = intent_of(*operation, kadmin(false), requested, fill);
-                let answer = kadmin_write(&store, declared, intent, &bob, &**edit);
-                let unchanged = (host.load().unwrap(), record()) == held;
-                got.push((*label, declared, answer, unchanged, rows()));
-                let logged = denial("bob@EXAMPLE.COM", op, code);
-                want.push((*label, declared, code.to_owned(), true, logged));
+                let intent = intent_of(*op, kadmin(false), req, fill);
+                let ans = kadmin_write(&store, declared, intent, &bob, &|s| apply("bob", *kind, s));
+                assert_eq!(ans, *code, "{label} ({declared})");
+                assert_eq!(
+                    (host.load().unwrap(), record()),
+                    held,
+                    "{label} ({declared})"
+                );
+                assert_eq!(
+                    rows(),
+                    denial(BOB_AT, op_str(*op), code),
+                    "{label} ({declared})"
+                );
             }
         }
-        assert_eq!(got, want, "refused on a directory user's principal");
 
-        let (bobby, robby, carl, carol) =
-            (name("bobby"), name("robby"), name("carl"), name("carol"));
+        let (bobby, robby, carol, cary) =
+            (name("bobby"), name("robby"), name("carol"), name("cary"));
         for alias in [&bobby, &robby] {
-            store
-                .write()
-                .unwrap()
-                .change_committing(committing(&*host), |s| {
-                    s.create_alias_in(alias, "EXAMPLE.COM", &bob, "EXAMPLE.COM", "test")
-                })
-                .unwrap()
-                .unwrap();
+            own_edit(&store, &host, |s| {
+                s.create_alias_in(alias, REALM, &bob, REALM, "test")
+            });
         }
         unmarked(&embedded, "carol", false);
-        let cary = name("cary");
-        store
-            .write()
-            .unwrap()
-            .change_committing(committing(&*host), |s| {
-                s.create_alias_in(&cary, "EXAMPLE.COM", &carol, "EXAMPLE.COM", "test")
-            })
-            .unwrap()
-            .unwrap();
+        own_edit(&store, &host, |s| {
+            s.create_alias_in(&cary, REALM, &carol, REALM, "test")
+        });
         let held = (host.load().unwrap(), record());
         let through_bobby = " (requested as bobby@EXAMPLE.COM)";
-        let names: [(Case, &PrincipalName, &str, &str, &str); 10] = [
+        let (a_at, t_at, c_at) = (ALICE_AT, "Alice@EXAMPLE.COM", "carol@EXAMPLE.COM");
+        let names: [(&str, Op, E, &str, &str, &str, &str); 10] = [
+            ("create", Cr, E::Create("alice"), "alice", a_at, P_ADD, ""),
             (
-                (
-                    "create",
-                    Operation::Create,
-                    &["alice"],
-                    nothing(),
-                    Box::new(|s: &mut PrincipalStore| {
-                        s.insert_new_randkey(&alice, "EXAMPLE.COM", &[], ADMIN)
-                    }),
-                    "create",
-                ),
-                &alice,
-                "alice@EXAMPLE.COM",
-                "AUTH_ADD",
+                "create twin",
+                Cr,
+                E::Create("Alice"),
+                "Alice",
+                t_at,
+                P_ADD,
                 "",
             ),
             (
-                (
-                    "create a case twin",
-                    Operation::Create,
-                    &["Alice"],
-                    nothing(),
-                    Box::new(|s: &mut PrincipalStore| {
-                        s.insert_new_randkey(&twin, "EXAMPLE.COM", &[], ADMIN)
-                    }),
-                    "create",
-                ),
-                &twin,
-                "Alice@EXAMPLE.COM",
-                "AUTH_ADD",
+                "rename onto",
+                Rn,
+                E::Ren(SVC, "alice"),
+                SVC,
+                a_at,
+                P_ADD,
                 "",
             ),
             (
-                (
-                    "rename onto",
-                    Operation::Rename,
-                    &["HTTP/web.example.com", "alice"],
-                    nothing(),
-                    Box::new(|s: &mut PrincipalStore| {
-                        s.rename_unchecked(&svc, "EXAMPLE.COM", &alice, "EXAMPLE.COM", ADMIN)
-                    }),
-                    "rename",
-                ),
-                &svc,
-                "alice@EXAMPLE.COM",
-                "AUTH_ADD",
+                "rename twin",
+                Rn,
+                E::Ren(SVC, "Alice"),
+                SVC,
+                t_at,
+                P_ADD,
                 "",
             ),
             (
-                (
-                    "rename onto a case twin",
-                    Operation::Rename,
-                    &["HTTP/web.example.com", "Alice"],
-                    nothing(),
-                    Box::new(|s: &mut PrincipalStore| {
-                        s.rename_unchecked(&svc, "EXAMPLE.COM", &twin, "EXAMPLE.COM", ADMIN)
-                    }),
-                    "rename",
-                ),
-                &svc,
-                "Alice@EXAMPLE.COM",
-                "AUTH_ADD",
+                "alias as user",
+                Ca,
+                E::Alias("alice", SVC),
+                SVC,
+                a_at,
+                P_ADD,
                 "",
             ),
             (
-                (
-                    "alias named as the user",
-                    Operation::CreateAlias,
-                    &["alice", "HTTP/web.example.com"],
-                    nothing(),
-                    Box::new(|s: &mut PrincipalStore| {
-                        s.create_alias_in(&alice, "EXAMPLE.COM", &svc, "EXAMPLE.COM", ADMIN)
-                    }),
-                    "create_alias",
-                ),
-                &svc,
-                "alice@EXAMPLE.COM",
-                "AUTH_ADD",
+                "alias as twin",
+                Ca,
+                E::Alias("Alice", SVC),
+                SVC,
+                t_at,
+                P_ADD,
                 "",
             ),
             (
-                (
-                    "alias named as a case twin",
-                    Operation::CreateAlias,
-                    &["Alice", "HTTP/web.example.com"],
-                    nothing(),
-                    Box::new(|s: &mut PrincipalStore| {
-                        s.create_alias_in(&twin, "EXAMPLE.COM", &svc, "EXAMPLE.COM", ADMIN)
-                    }),
-                    "create_alias",
-                ),
-                &svc,
-                "Alice@EXAMPLE.COM",
-                "AUTH_ADD",
+                "alias unmade",
+                Ca,
+                E::Alias("carl", "alice"),
+                "alice",
+                a_at,
+                pp,
                 "",
             ),
             (
-                (
-                    "alias onto a user with no principal",
-                    Operation::CreateAlias,
-                    &["carl", "alice"],
-                    nothing(),
-                    Box::new(|s: &mut PrincipalStore| {
-                        s.create_alias_in(&carl, "EXAMPLE.COM", &alice, "EXAMPLE.COM", ADMIN)
-                    }),
-                    "create_alias",
-                ),
-                &alice,
-                "alice@EXAMPLE.COM",
-                "PROTECT_PRINCIPAL",
+                "alias twin",
+                Ca,
+                E::Alias("carl", "Alice"),
+                "Alice",
+                t_at,
+                pp,
                 "",
             ),
             (
-                (
-                    "alias onto a case twin of a user",
-                    Operation::CreateAlias,
-                    &["carl", "Alice"],
-                    nothing(),
-                    Box::new(|s: &mut PrincipalStore| {
-                        s.create_alias_in(&carl, "EXAMPLE.COM", &twin, "EXAMPLE.COM", ADMIN)
-                    }),
-                    "create_alias",
-                ),
-                &twin,
-                "Alice@EXAMPLE.COM",
-                "PROTECT_PRINCIPAL",
+                "alias unmarked",
+                Ca,
+                E::Alias("carl", "carol"),
+                "carol",
+                c_at,
+                pp,
                 "",
             ),
             (
-                (
-                    "alias onto a user's unmarked principal",
-                    Operation::CreateAlias,
-                    &["carl", "carol"],
-                    nothing(),
-                    Box::new(|s: &mut PrincipalStore| {
-                        s.create_alias_in(&carl, "EXAMPLE.COM", &carol, "EXAMPLE.COM", ADMIN)
-                    }),
-                    "create_alias",
-                ),
-                &carol,
-                "carol@EXAMPLE.COM",
-                "PROTECT_PRINCIPAL",
-                "",
-            ),
-            (
-                (
-                    "alias onto an alias of a user's principal",
-                    Operation::CreateAlias,
-                    &["carl", "bobby"],
-                    nothing(),
-                    Box::new(|s: &mut PrincipalStore| {
-                        s.create_alias_in(&carl, "EXAMPLE.COM", &bobby, "EXAMPLE.COM", ADMIN)
-                    }),
-                    "create_alias",
-                ),
-                &bobby,
-                "bob@EXAMPLE.COM",
-                "PROTECT_PRINCIPAL",
+                "alias on alias",
+                Ca,
+                E::Alias("carl", "bobby"),
+                "bobby",
+                BOB_AT,
+                pp,
                 through_bobby,
             ),
         ];
-        let (mut got, mut want) = (Vec::new(), Vec::new());
-        for ((label, operation, requested, fill, edit, op), peek, principal, code, sent) in &names {
+        let empty = no();
+        for (label, op, kind, peek, princ, code, sent) in &names {
+            let req: &[&str] = match kind {
+                E::Create(a) => &[a],
+                E::Ren(a, b) | E::Alias(a, b) => &[a, b],
+                _ => unreachable!(),
+            };
+            let peek_n = name(peek);
             for declared in [true, false] {
-                let intent = intent_of(*operation, kadmin(false), requested, fill);
-                let answer = kadmin_write(&store, declared, intent, peek, &**edit);
-                let unchanged = (host.load().unwrap(), record()) == held;
-                got.push((*label, declared, answer, unchanged, rows()));
-                let logged = denial_as(principal, op, code, sent);
-                want.push((*label, declared, (*code).to_owned(), true, logged));
+                let intent = intent_of(*op, kadmin(false), req, &empty);
+                let ans = kadmin_write(&store, declared, intent, &peek_n, &|s| {
+                    apply(peek, *kind, s)
+                });
+                assert_eq!(ans, *code, "{label} ({declared})");
+                assert_eq!(
+                    (host.load().unwrap(), record()),
+                    held,
+                    "{label} ({declared})"
+                );
+                assert_eq!(
+                    rows(),
+                    denial_as(princ, op_str(*op), code, sent),
+                    "{label} ({declared})"
+                );
             }
         }
-        assert_eq!(
-            got, want,
-            "a directory user's name, created or aliased onto"
-        );
 
         let (bobbie, caryn) = (name("bobbie"), name("caryn"));
-        let renames = [
-            (
-                ["bobby", "bobbie"],
-                &bobby,
-                &bobbie,
-                &bob,
-                "bob@EXAMPLE.COM",
-            ),
-            (
-                ["cary", "caryn"],
-                &cary,
-                &caryn,
-                &carol,
-                "carol@EXAMPLE.COM",
-            ),
-        ];
         let unsupported = StoreError::AliasUnsupported.to_string();
-        let (mut got, mut want) = (Vec::new(), Vec::new());
-        for (requested, alias, renamed, target, principal) in renames {
-            let rename = |s: &mut PrincipalStore| {
-                s.rename_unchecked(alias, "EXAMPLE.COM", renamed, "EXAMPLE.COM", ADMIN)
-            };
+        for (req, alias, renamed, target, princ) in [
+            (["bobby", "bobbie"], &bobby, &bobbie, &bob, BOB_AT),
+            (["cary", "caryn"], &cary, &caryn, &carol, c_at),
+        ] {
+            let rename =
+                |s: &mut PrincipalStore| s.rename_unchecked(alias, REALM, renamed, REALM, ADMIN);
             let its_rows = |s: &mut PrincipalStore| -> Result<(), StoreError> {
-                s.remove_in(alias, "EXAMPLE.COM")?;
-                s.create_alias_in(renamed, "EXAMPLE.COM", target, "EXAMPLE.COM", ADMIN)
+                s.remove_in(alias, REALM)?;
+                s.create_alias_in(renamed, REALM, target, REALM, ADMIN)
             };
-            let sent = format!(" (requested as {}@EXAMPLE.COM)", requested[0]);
-            let protect = denial_as(principal, "rename", "PROTECT_PRINCIPAL", &sent);
+            let sent = format!(" (requested as {}@{REALM})", req[0]);
+            let protect = denial_as(princ, "rename", pp, &sent);
             type Write<'a> = &'a dyn Fn(&mut PrincipalStore) -> Result<(), StoreError>;
             let runs: [(bool, Write, &str, Rows); 3] = [
-                (true, &rename, "PROTECT_PRINCIPAL", protect.clone()),
-                (false, &rename, &unsupported, Vec::new()),
-                (false, &its_rows, "PROTECT_PRINCIPAL", protect),
+                (true, &rename, pp, protect.clone()),
+                (false, &rename, &unsupported, vec![]),
+                (false, &its_rows, pp, protect),
             ];
-            for (declared, edit, answer, logged) in runs {
-                let intent = intent_of(Operation::Rename, kadmin(false), &requested, &nothing());
-                let answered = kadmin_write(&store, declared, intent, alias, edit);
-                let unchanged = (host.load().unwrap(), record()) == held;
-                got.push((requested[0], declared, answered, unchanged, rows()));
-                want.push((requested[0], declared, answer.to_owned(), true, logged));
+            for (declared, edit, want_ans, want_log) in runs {
+                let intent = intent_of(Rn, kadmin(false), &req, &empty);
+                let ans = kadmin_write(&store, declared, intent, alias, edit);
+                assert_eq!(
+                    (ans.as_str(), (host.load().unwrap(), record()) == held),
+                    (want_ans, true)
+                );
+                assert_eq!(rows(), want_log);
             }
         }
-        assert_eq!(
-            got, want,
-            "renaming an alias of a directory user's principal: with prepare, without, and its rows"
-        );
 
-        let dup = intent_of(Operation::Create, kadmin(false), &["bob"], &nothing());
+        let dup = intent_of(Cr, kadmin(false), &["bob"], &empty);
         let peek = TargetPeek {
-            id: "bob@EXAMPLE.COM".to_owned(),
+            id: BOB_AT.to_owned(),
             host_owned: true,
         };
-        let answered = host
-            .prepare(&dup, Some(&peek))
-            .map(|prepared| prepared.is_none());
-        let declared = krb5_kdc::declare_shared(&store, Some((&bob, "EXAMPLE.COM")), |_| dup);
+        let answered = host.prepare(&dup, Some(&peek)).map(|p| p.is_none());
+        let declared = krb5_kdc::declare_shared(&store, Some((&bob, REALM)), |_| dup);
         assert_eq!(
             (answered, matches!(declared, Ok((_, None))), rows()),
-            (Ok(true), true, Vec::new()),
-            "a create of an existing name is left to kadmind's DUP"
+            (Ok(true), true, vec![])
         );
 
         let cpw = |caller: Caller, text: &'static str, declared: bool| {
-            let fill = with_password(text, 0);
-            let intent = intent_of(Operation::ChangePassword, caller, &["bob"], &fill);
-            let edit = |s: &mut PrincipalStore| {
-                let password = text.as_bytes();
-                s.set_password_etypes_keepold_n_in(&bob, "EXAMPLE.COM", password, 0, ADMIN, &etypes)
-            };
-            kadmin_write(&store, declared, intent, &bob, &edit)
+            kadmin_err_code(kadmin_cpw_bytes(
+                &store,
+                declared,
+                caller,
+                "bob",
+                text.as_bytes(),
+                0,
+                &etypes,
+            ))
         };
-        let carried = [
+        let mut got = Vec::new();
+        for (label, caller, text, declared) in [
             ("an admin's cpw", kadmin(false), "Bob-Password-2", true),
             ("a self-service cpw", kadmin(true), "Bob-Password-3", true),
-            (
-                "a cpw kadmind did not prepare",
-                kadmin(false),
-                "Bob-Password-4",
-                false,
-            ),
-        ];
-        let mut got = Vec::new();
-        for (label, caller, text, declared) in carried {
+            ("unprepared cpw", kadmin(false), "Bob-Password-4", false),
+        ] {
             let (before, stored) = (kvno(&bob), record());
-            let answer = cpw(caller, text, declared);
-            let both = (kvno(&bob) == before.map(|k| k + 1), record() != stored);
-            got.push((label, answer, both, binds(text), rows()));
+            let ans = cpw(caller, text, declared);
+            let mv = (kvno(&bob) == before.map(|k| k + 1), record() != stored);
+            got.push((label, ans, mv, binds(text), rows()));
         }
-        let by_admin = format!("kadmin change_password by {ADMIN}");
-        let by_bob = "kadmin change_password by bob@EXAMPLE.COM (self-service)".to_owned();
-        let done = |label| (label, "written".to_owned(), (true, true), true, Vec::new());
-        let kadmin_from = |client: &str| ("kadmin".to_owned(), Some(client.to_owned()));
-        let not_prepared = denial(
-            "bob@EXAMPLE.COM",
+        let done = |l| (l, "written".to_owned(), (true, true), true, vec![]);
+        let not_prep = denial(
+            BOB_AT,
             "change_password",
             "PASS_Q_GENERIC: the change could not be prepared",
         );
         assert_eq!(
-            (
-                got,
-                details(&pool, &runtime, "password_change"),
-                sources(&pool, &runtime, "password_change")
-            ),
-            (
-                vec![
-                    done("an admin's cpw"),
-                    done("a self-service cpw"),
-                    (
-                        "a cpw kadmind did not prepare",
-                        "PASS_Q_GENERIC".to_owned(),
-                        (false, false),
-                        false,
-                        not_prepared
-                    ),
-                ],
-                vec![by_admin, by_bob],
-                vec![kadmin_from(ADMIN), kadmin_from("bob@EXAMPLE.COM")],
-            ),
-            "carried out: the keys, the record and one row; a cpw kadmind did not prepare: refused"
+            got,
+            vec![
+                done("an admin's cpw"),
+                done("a self-service cpw"),
+                (
+                    "unprepared cpw",
+                    gn.to_owned(),
+                    (false, false),
+                    false,
+                    not_prep
+                ),
+            ]
+        );
+        assert_eq!(
+            details(&pool, &runtime, "password_change"),
+            [
+                format!("kadmin change_password by {ADMIN}"),
+                format!("kadmin change_password by {BOB_AT} (self-service)")
+            ]
+        );
+        assert_eq!(
+            sources(&pool, &runtime, "password_change"),
+            [
+                ("kadmin".to_owned(), Some(ADMIN.to_owned())),
+                ("kadmin".to_owned(), Some(BOB_AT.to_owned()))
+            ]
         );
 
         let own_purge = |declared: bool| {
-            let intent = intent_of(Operation::PurgeKeys, kadmin(true), &["bob"], &nothing());
-            let edit = |s: &mut PrincipalStore| s.purgekeys_in(&bob, "EXAMPLE.COM", 0, ADMIN);
-            kadmin_write(&store, declared, intent, &bob, &edit)
+            let intent = intent_of(Pk, kadmin(true), &["bob"], &empty);
+            kadmin_write(&store, declared, intent, &bob, &|s| {
+                s.purgekeys_in(&bob, REALM, 0, ADMIN)
+            })
         };
-        let answers = [own_purge(true), own_purge(false)];
+        assert_eq!([own_purge(true), own_purge(false)], [pp, pp]);
         let keyed: Vec<_> = guard
             .recorder()
             .take_events()
@@ -5284,226 +4615,181 @@ mod tests {
             .filter(|e| e.kind == LogKind::AccessDenied)
             .map(|e| (e.protocol, e.actor, e.target))
             .collect();
-        let bob_at = Some("bob@EXAMPLE.COM".to_owned());
-        let refused = "PROTECT_PRINCIPAL".to_owned();
+        let bob_s = Some(BOB_AT.to_owned());
         assert_eq!(
-            (answers, keyed),
-            (
-                [refused.clone(), refused],
-                vec![(logging::Protocol::Kadmin, bob_at.clone(), bob_at); 2]
-            ),
-            "a user's own refusal: actor and target are one string, the coalescer's key"
+            keyed,
+            vec![(logging::Protocol::Kadmin, bob_s.clone(), bob_s); 2]
         );
 
-        let cpw_through = |text: &'static str, keepold: u32, declared: bool| {
-            let fill = with_password(text, keepold);
-            let intent = intent_of(Operation::ChangePassword, kadmin(false), &["bobby"], &fill);
-            let edit = |s: &mut PrincipalStore| {
-                let password = text.as_bytes();
-                s.set_password_etypes_keepold_n_in(
-                    &bobby,
-                    "EXAMPLE.COM",
-                    password,
-                    keepold,
-                    ADMIN,
-                    &etypes,
-                )
-            };
-            kadmin_write(&store, declared, intent, &bobby, &edit)
+        let cpw_through = |text: &'static str, ko: u32, declared: bool| {
+            kadmin_err_code(kadmin_cpw_bytes(
+                &store,
+                declared,
+                kadmin(false),
+                "bobby",
+                text.as_bytes(),
+                ko,
+                &etypes,
+            ))
         };
         let (before, stored) = (kvno(&bob), record());
         let changed = cpw_through("Bob-Password-6", 0, true);
-        let both = (kvno(&bob) == before.map(|k| k + 1), record() != stored);
-        let carried = (changed, both, binds("Bob-Password-6"), rows());
-        let refused: Vec<_> = [true, false]
-            .into_iter()
-            .map(|declared| (cpw_through("Bob-Password-8", 1, declared), rows()))
-            .collect();
-        let keepold = denial_as(
-            "bob@EXAMPLE.COM",
-            "change_password",
-            "PROTECT_PRINCIPAL",
-            through_bobby,
-        );
-        let protect = ("PROTECT_PRINCIPAL".to_owned(), keepold);
         assert_eq!(
             (
-                carried,
-                refused,
-                details(&pool, &runtime, "password_change").last().cloned()
+                changed.as_str(),
+                kvno(&bob) == before.map(|k| k + 1),
+                record() != stored
             ),
-            (
-                ("written".to_owned(), (true, true), true, Vec::new()),
-                vec![protect.clone(), protect],
-                Some(format!("kadmin change_password by {ADMIN}{through_bobby}"))
-            ),
-            "a cpw through an alias, carried out and refused: both names"
+            ("written", true, true)
         );
-
-        let deleted: Vec<_> = [(&robby, "robby", true), (&bobby, "bobby", false)]
-            .into_iter()
-            .map(|(alias, text, declared)| {
-                let intent = intent_of(Operation::Delete, kadmin(false), &[text], &nothing());
-                let edit = |s: &mut PrincipalStore| s.remove_in(alias, "EXAMPLE.COM");
-                let (keys, stored) = (key_bytes(&bob), record());
-                let got = kadmin_write(&store, declared, intent, alias, &edit);
-                let raw = format!("{text}@EXAMPLE.COM");
-                let gone = store.read().unwrap().get_raw(&raw).is_none();
-                let kept = key_bytes(&bob) == keys && record() == stored;
-                (got, gone, kept, rows())
-            })
-            .collect();
+        assert_eq!((binds("Bob-Password-6"), rows()), (true, vec![]));
+        let keepold_log = denial_as(BOB_AT, "change_password", pp, through_bobby);
+        for declared in [true, false] {
+            assert_eq!(
+                (cpw_through("Bob-Password-8", 1, declared).as_str(), rows()),
+                (pp, keepold_log.clone())
+            );
+        }
         assert_eq!(
-            deleted,
-            vec![("written".to_owned(), true, true, Vec::new()); 2],
-            "an alias of a directory user's principal is deleted, with and without prepare"
+            details(&pool, &runtime, "password_change").last().cloned(),
+            Some(format!("kadmin change_password by {ADMIN}{through_bobby}"))
         );
 
-        let unlock = intent_of(
-            Operation::Modify,
-            kadmin(false),
-            &["bob"],
-            &mask(kadm5_mask::FAIL_AUTH_COUNT),
-        );
-        let edit = |s: &mut PrincipalStore| s.clear_fail_auth_count_in(&bob, "EXAMPLE.COM", ADMIN);
-        let (keys_unlocked, stored) = (key_bytes(&bob), record());
-        let unlocked = kadmin_write(&store, true, unlock, &bob, &edit);
+        for (alias, text, declared) in [(&robby, "robby", true), (&bobby, "bobby", false)] {
+            let intent = intent_of(Dl, kadmin(false), &[text], &empty);
+            let (keys, stored) = (key_bytes(&bob), record());
+            let got = kadmin_write(&store, declared, intent, alias, &|s| {
+                s.remove_in(alias, REALM)
+            });
+            let gone = store
+                .read()
+                .unwrap()
+                .get_raw(&format!("{text}@{REALM}"))
+                .is_none();
+            assert_eq!(
+                (
+                    got.as_str(),
+                    gone,
+                    key_bytes(&bob) == keys && record() == stored
+                ),
+                ("written", true, true)
+            );
+            assert_eq!(rows(), vec![]);
+        }
+
+        let unlock = intent_of(Md, kadmin(false), &["bob"], &mask(fl));
+        let (keys_u, stored) = (key_bytes(&bob), record());
+        let unlocked = kadmin_write(&store, true, unlock, &bob, &|s| {
+            s.clear_fail_auth_count_in(&bob, REALM, ADMIN)
+        });
         let unlock_row = format!("kadmin unlock by {ADMIN}");
         assert_eq!(
             (
-                unlocked,
-                rows(),
-                key_bytes(&bob) == keys_unlocked,
+                unlocked.as_str(),
+                key_bytes(&bob) == keys_u,
                 record() == stored
             ),
-            (
-                "written".to_owned(),
-                vec![(
-                    LogKind::KerberosSync,
-                    Some("bob@EXAMPLE.COM".to_owned()),
-                    Some(unlock_row)
-                )],
-                true,
-                true
-            ),
-            "unlocked: the keys and the record unchanged"
+            ("written", true, true)
+        );
+        assert_eq!(
+            rows(),
+            vec![(
+                LogKind::KerberosSync,
+                Some(BOB_AT.to_owned()),
+                Some(unlock_row.clone())
+            )]
         );
 
-        let one_bit = kadm5_mask::FAIL_AUTH_COUNT;
-        let mit = one_bit | kadm5_mask::TL_DATA;
-        let with_attribute = mit | kadm5_mask::ATTRIBUTES;
-        let flipped = store.read().unwrap().get_name(&bob).map(|p| p.attributes);
-        let flipped = flipped.map(|a| a ^ krb5_kdc::KDB_DISALLOW_POSTDATED);
+        let mit = fl | kadm5_mask::TL_DATA;
+        let wa = mit | kadm5_mask::ATTRIBUTES;
+        let flp = store
+            .read()
+            .unwrap()
+            .get_name(&bob)
+            .map(|p| p.attributes ^ krb5_kdc::KDB_DISALLOW_POSTDATED);
+        let u2 = &[UNLOCKED, (0x0701, 4)];
+        let uo = &[(0x0701, 4)];
         let unlocks: [(&str, u32, ModifyPrincipal, bool); 6] = [
             ("MIT's unlock", mit, modify_of(mit, &[UNLOCKED], None), true),
+            ("one-bit unlock", fl, modify_of(fl, &[], None), true),
+            ("second TL entry", mit, modify_of(mit, u2, None), false),
+            ("other TL type", mit, modify_of(mit, uo, None), false),
+            ("with attribute", wa, modify_of(wa, &[UNLOCKED], flp), false),
             (
-                "the one-bit unlock",
-                one_bit,
-                modify_of(one_bit, &[], None),
-                true,
-            ),
-            (
-                "an unlock with a second TL entry",
+                "hidden attribute",
                 mit,
-                modify_of(mit, &[UNLOCKED, (0x0701, 4)], None),
-                false,
-            ),
-            (
-                "an unlock with one TL entry of another type",
-                mit,
-                modify_of(mit, &[(0x0701, 4)], None),
-                false,
-            ),
-            (
-                "an unlock with an attribute",
-                with_attribute,
-                modify_of(with_attribute, &[UNLOCKED], flipped),
-                false,
-            ),
-            (
-                "an unlock whose mask hides an attribute",
-                mit,
-                modify_of(with_attribute, &[UNLOCKED], flipped),
+                modify_of(wa, &[UNLOCKED], flp),
                 false,
             ),
         ];
         let in_memory = || {
-            let read = store.read().unwrap();
-            let p = read.get_name(&bob).unwrap();
+            let r = store.read().unwrap();
+            let p = r.get_name(&bob).unwrap();
             (p.tl_data.clone(), p.attributes, p.fail_auth_count)
         };
         let kadmin_rows = || -> KadminRows {
-            let events = guard.recorder().take_events().into_iter();
-            events
+            guard
+                .recorder()
+                .take_events()
+                .into_iter()
                 .filter(|e| e.kind != LogKind::Bind)
                 .map(|e| (e.kind, e.protocol, e.actor, e.target, e.detail))
                 .collect()
         };
-        let kadmin_row = |kind: LogKind, detail: &str| {
-            let target = Some("bob@EXAMPLE.COM".to_owned());
-            let admin = Some(ADMIN.to_owned());
-            let protocol = logging::Protocol::Kadmin;
-            (kind, protocol, admin, target, Some(detail.to_owned()))
+        let krow = |k: LogKind, d: &str| {
+            (
+                k,
+                logging::Protocol::Kadmin,
+                Some(ADMIN.to_owned()),
+                Some(BOB_AT.to_owned()),
+                Some(d.to_owned()),
+            )
         };
-        let unlocked_row = format!("kadmin unlock by {ADMIN}");
-        let refused_row = format!("kadmin modify on bob@EXAMPLE.COM by {ADMIN}: PROTECT_PRINCIPAL");
-        let (mut got, mut want) = (Vec::new(), Vec::new());
-        for (label, client_mask, modify, carried) in &unlocks {
+        let refused_row = format!("kadmin modify on {BOB_AT} by {ADMIN}: {pp}");
+        for (label, cmask, modify, carried) in &unlocks {
             for declared in [true, false] {
-                let intent = intent_of(
-                    Operation::Modify,
-                    kadmin(false),
-                    &["bob"],
-                    &mask(*client_mask),
-                );
-                let edit = |s: &mut PrincipalStore| {
-                    s.modify_principal_in(&bob, "EXAMPLE.COM", modify.clone(), ADMIN)
-                };
+                let intent = intent_of(Md, kadmin(false), &["bob"], &mask(*cmask));
                 let held = (host.load().unwrap(), record(), in_memory());
                 let (keys, stored) = (key_bytes(&bob), record());
-                let answer = kadmin_write(&store, declared, intent, &bob, &edit);
-                let (tl_data, _, fail_auth_count) = in_memory();
+                let ans = kadmin_write(&store, declared, intent, &bob, &|s| {
+                    s.modify_principal_in(&bob, REALM, modify.clone(), ADMIN)
+                });
+                let (tl_data, _, fail_count) = in_memory();
                 let entries: Vec<usize> = tl_data
                     .iter()
                     .filter(|tl| tl.ty == TL_LAST_ADMIN_UNLOCK)
                     .map(|tl| tl.contents.len())
                     .collect();
-                let kept = (key_bytes(&bob) == keys, record() == stored);
-                let unchanged = (host.load().unwrap(), record(), in_memory()) == held;
-                let unchanged = (!carried).then_some(unchanged);
-                let outcome = (kept, unchanged, fail_auth_count, entries);
-                got.push((*label, declared, answer, outcome, kadmin_rows()));
-                let (answer, row) = if *carried {
-                    ("written", kadmin_row(LogKind::KerberosSync, &unlocked_row))
+                let unchanged =
+                    (!carried).then_some((host.load().unwrap(), record(), in_memory()) == held);
+                let (want_a, want_r) = if *carried {
+                    ("written", krow(LogKind::KerberosSync, &unlock_row))
                 } else {
-                    (
-                        "PROTECT_PRINCIPAL",
-                        kadmin_row(LogKind::AccessDenied, &refused_row),
-                    )
+                    (pp, krow(LogKind::AccessDenied, &refused_row))
                 };
-                let outcome = ((true, true), (!carried).then_some(true), 0, vec![4]);
-                want.push((*label, declared, answer.to_owned(), outcome, vec![row]));
+                assert_eq!(
+                    (ans.as_str(), key_bytes(&bob) == keys, record() == stored),
+                    (want_a, true, true),
+                    "{label}"
+                );
+                assert_eq!(
+                    (unchanged, fail_count, entries, kadmin_rows()),
+                    ((!carried).then_some(true), 0, vec![4], vec![want_r]),
+                    "{label}"
+                );
             }
         }
-        assert_eq!(
-            got, want,
-            "unlocks: MIT's and the one-bit form are carried out, any other change is refused"
-        );
 
-        let mark = |owned: bool| {
-            store
-                .write()
-                .unwrap()
-                .change_committing(committing(&*host), |s| {
-                    s.set_host_owned_in(&bob, "EXAMPLE.COM", owned)
-                })
-                .unwrap()
-                .unwrap();
-        };
-        let fill = with_password("Bob-Password-7", 0);
-        let intent = intent_of(Operation::ChangePassword, kadmin(false), &["bob"], &fill);
+        let mark =
+            |owned: bool| own_edit(&store, &host, |s| s.set_host_owned_in(&bob, REALM, owned));
+        let intent = intent_of(
+            Cpw,
+            kadmin(false),
+            &["bob"],
+            &with_password("Bob-Password-7", 0),
+        );
         let (intent, prepared) =
-            krb5_kdc::declare_shared(&store, Some((&bob, "EXAMPLE.COM")), |_| intent).unwrap();
+            krb5_kdc::declare_shared(&store, Some((&bob, REALM)), |_| intent).unwrap();
         let was_prepared = prepared.is_some();
         mark(false);
         let (before, stored, logged) = (
@@ -5512,240 +4798,101 @@ mod tests {
             details(&pool, &runtime, "password_change"),
         );
         let cleared = answer(store.write().unwrap().change_as(intent, prepared, |s| {
-            let password = b"Bob-Password-7";
-            s.set_password_etypes_keepold_n_in(&bob, "EXAMPLE.COM", password, 0, ADMIN, &etypes)
+            s.set_password_etypes_keepold_n_in(&bob, REALM, b"Bob-Password-7", 0, ADMIN, &etypes)
         }));
-        let after_cleared = (
-            was_prepared,
-            cleared,
-            kvno(&bob) == before.map(|k| k + 1),
-            record() == stored,
-            details(&pool, &runtime, "password_change") == logged,
-            rows(),
+        assert_eq!(
+            (was_prepared, cleared, kvno(&bob) == before.map(|k| k + 1)),
+            (true, "written", true)
         );
-        let intent = intent_of(Operation::Randkey, kadmin(false), &["bob"], &nothing());
+        assert_eq!(
+            (
+                record() == stored,
+                details(&pool, &runtime, "password_change") == logged,
+                rows()
+            ),
+            (true, true, vec![])
+        );
+        let intent = intent_of(Rk, kadmin(false), &["bob"], &empty);
         let (intent, prepared) =
-            krb5_kdc::declare_shared(&store, Some((&bob, "EXAMPLE.COM")), |_| intent).unwrap();
+            krb5_kdc::declare_shared(&store, Some((&bob, REALM)), |_| intent).unwrap();
         let passed = prepared.is_none() && rows().is_empty();
         mark(true);
         let (keys_before, stored) = (key_bytes(&bob), record());
         let set = answer(store.write().unwrap().change_as(intent, prepared, |s| {
-            s.chrand_etypes_keepold_in(&bob, "EXAMPLE.COM", &etypes, 0, ADMIN)
+            s.chrand_etypes_keepold_in(&bob, REALM, &etypes, 0, ADMIN)
                 .map(drop)
         }));
-        let after_set = (
-            passed,
-            set,
-            key_bytes(&bob) == keys_before && record() == stored,
-            rows(),
-        );
         assert_eq!(
-            (after_cleared, after_set),
             (
-                (true, "written", true, true, true, Vec::new()),
-                (
-                    true,
-                    "denied",
-                    true,
-                    denial("bob@EXAMPLE.COM", "randkey", "PROTECT_PRINCIPAL")
-                )
+                passed,
+                set,
+                key_bytes(&bob) == keys_before && record() == stored
             ),
-            "the mark changed between prepare and the commit: the commit's answer stands"
+            (true, "denied", true)
         );
+        assert_eq!(rows(), denial(BOB_AT, "randkey", pp));
 
         let stored = record();
-        let control: [(Case, &PrincipalName); 11] = [
+        let control: [(&str, Op, Fill, E, &str); 11] = [
+            ("randkey", Rk, no(), E::Rand, SVC),
+            ("setkey", Sk, no(), E::SetKey, SVC),
+            ("purgekeys", Pk, no(), E::Purge, SVC),
+            ("modify", Md, mask(ml), E::ModLife, SVC),
+            ("unlock", Md, mask(fl), E::Unlock, SVC),
+            ("setstring", Ss, no(), E::SetStr("note", "kadmin"), SVC),
             (
-                (
-                    "randkey",
-                    Operation::Randkey,
-                    &["HTTP/web.example.com"],
-                    nothing(),
-                    Box::new(|s: &mut PrincipalStore| {
-                        s.chrand_etypes_keepold_in(&svc, "EXAMPLE.COM", &etypes, 0, ADMIN)
-                            .map(drop)
-                    }),
-                    "",
-                ),
-                &svc,
+                "cpw 7 chars",
+                Cpw,
+                with_password("Short-7", 0),
+                E::Cpw(b"Short-7", 0, false),
+                SVC,
             ),
             (
-                (
-                    "setkey",
-                    Operation::SetKey,
-                    &["HTTP/web.example.com"],
-                    nothing(),
-                    Box::new(|s: &mut PrincipalStore| {
-                        s.set_keys_in(&svc, "EXAMPLE.COM", keys(), 0, ADMIN)
-                    }),
-                    "",
-                ),
-                &svc,
+                "cpw -keepold",
+                Cpw,
+                with_password("Svc-Password-1", 1),
+                E::Cpw(b"Svc-Password-1", 1, false),
+                SVC,
             ),
-            (
-                (
-                    "purgekeys",
-                    Operation::PurgeKeys,
-                    &["HTTP/web.example.com"],
-                    nothing(),
-                    Box::new(|s: &mut PrincipalStore| {
-                        s.purgekeys_in(&svc, "EXAMPLE.COM", 0, ADMIN)
-                    }),
-                    "",
-                ),
-                &svc,
-            ),
-            (
-                (
-                    "modify",
-                    Operation::Modify,
-                    &["HTTP/web.example.com"],
-                    mask(kadm5_mask::MAX_LIFE),
-                    Box::new(|s: &mut PrincipalStore| {
-                        s.apply_admin_fields_in(&svc, "EXAMPLE.COM", fields(), ADMIN)
-                    }),
-                    "",
-                ),
-                &svc,
-            ),
-            (
-                (
-                    "unlock",
-                    Operation::Modify,
-                    &["HTTP/web.example.com"],
-                    mask(kadm5_mask::FAIL_AUTH_COUNT),
-                    Box::new(|s: &mut PrincipalStore| {
-                        s.clear_fail_auth_count_in(&svc, "EXAMPLE.COM", ADMIN)
-                    }),
-                    "",
-                ),
-                &svc,
-            ),
-            (
-                (
-                    "setstring",
-                    Operation::SetString,
-                    &["HTTP/web.example.com"],
-                    nothing(),
-                    Box::new(|s: &mut PrincipalStore| {
-                        s.set_string_in(&svc, "EXAMPLE.COM", "note", Some("kadmin"), ADMIN)
-                    }),
-                    "",
-                ),
-                &svc,
-            ),
-            (
-                (
-                    "cpw of 7 characters",
-                    Operation::ChangePassword,
-                    &["HTTP/web.example.com"],
-                    with_password("Short-7", 0),
-                    Box::new(|s: &mut PrincipalStore| {
-                        let password = b"Short-7";
-                        s.set_password_etypes_keepold_n_in(
-                            &svc,
-                            "EXAMPLE.COM",
-                            password,
-                            0,
-                            ADMIN,
-                            &etypes,
-                        )
-                    }),
-                    "",
-                ),
-                &svc,
-            ),
-            (
-                (
-                    "cpw -keepold",
-                    Operation::ChangePassword,
-                    &["HTTP/web.example.com"],
-                    with_password("Svc-Password-1", 1),
-                    Box::new(|s: &mut PrincipalStore| {
-                        let password = b"Svc-Password-1";
-                        s.set_password_etypes_keepold_n_in(
-                            &svc,
-                            "EXAMPLE.COM",
-                            password,
-                            1,
-                            ADMIN,
-                            &etypes,
-                        )
-                    }),
-                    "",
-                ),
-                &svc,
-            ),
-            (
-                (
-                    "alias",
-                    Operation::CreateAlias,
-                    &["web", "HTTP/web.example.com"],
-                    nothing(),
-                    Box::new(|s: &mut PrincipalStore| {
-                        s.create_alias_in(&web, "EXAMPLE.COM", &svc, "EXAMPLE.COM", ADMIN)
-                    }),
-                    "",
-                ),
-                &svc,
-            ),
-            (
-                (
-                    "rename",
-                    Operation::Rename,
-                    &["HTTP/web.example.com", "HTTP/new.example.com"],
-                    nothing(),
-                    Box::new(|s: &mut PrincipalStore| {
-                        s.rename_unchecked(&svc, "EXAMPLE.COM", &moved, "EXAMPLE.COM", ADMIN)
-                    }),
-                    "",
-                ),
-                &svc,
-            ),
-            (
-                (
-                    "delete",
-                    Operation::Delete,
-                    &["HTTP/new.example.com"],
-                    nothing(),
-                    Box::new(|s: &mut PrincipalStore| s.remove_in(&moved, "EXAMPLE.COM")),
-                    "",
-                ),
-                &moved,
-            ),
+            ("alias", Ca, no(), E::Alias("web", SVC), SVC),
+            ("rename", Rn, no(), E::Ren(SVC, MOVED), SVC),
+            ("delete", Dl, no(), E::Del, MOVED),
         ];
         let device_kinds = ["computer_create", "keytab_rotate", "computer_delete"];
-        let device_rows = || device_kinds.map(|kind| details(&pool, &runtime, kind));
+        let device_rows = || device_kinds.map(|k| details(&pool, &runtime, k));
         let before = device_rows();
-        let (mut got, mut want) = (Vec::new(), Vec::new());
-        for ((label, operation, requested, fill, edit, _), peek) in &control {
-            let intent = intent_of(*operation, kadmin(false), requested, fill);
-            let answer = kadmin_write(&store, true, intent, peek, &**edit);
-            got.push((*label, answer, rows()));
-            want.push((*label, "written".to_owned(), Vec::new()));
+        for (label, op, fill, kind, target) in &control {
+            let req: &[&str] = match kind {
+                E::Ren(a, b) | E::Alias(a, b) => &[a, b],
+                _ => &[target],
+            };
+            let intent = intent_of(*op, kadmin(false), req, fill);
+            let peek_n = name(target);
+            let ans = kadmin_write(&store, true, intent, &peek_n, &|s| apply(target, *kind, s));
+            assert_eq!(
+                (ans.as_str(), rows()),
+                ("written", vec![]),
+                "control {label}"
+            );
         }
-        assert_eq!(
-            (got, record() == stored),
-            (want, true),
-            "a service principal: MIT's"
+        assert!(
+            record() == stored,
+            "service principal writes leave bob unchanged"
         );
-        let (device, admin_name) = (name("host/dev.example.com"), name("carl/admin"));
-        for (requested, made) in [
-            ("host/dev.example.com", &device),
-            ("carl/admin", &admin_name),
-        ] {
-            let fill = |_: &mut WriteIntent| {};
-            let intent = intent_of(Operation::Create, kadmin(false), &[requested], &fill);
-            let edit =
-                |s: &mut PrincipalStore| s.insert_new_randkey(made, "EXAMPLE.COM", &[], ADMIN);
-            assert_eq!(kadmin_write(&store, true, intent, made, &edit), "written");
+        for requested in ["host/dev.example.com", "carl/admin"] {
+            let made = name(requested);
+            let intent = intent_of(Cr, kadmin(false), &[requested], &empty);
+            let ans = kadmin_write(&store, true, intent, &made, &|s| {
+                s.insert_new_randkey(&made, REALM, &[], ADMIN)
+            });
+            assert_eq!(ans, "written");
         }
         let by = |op: &str| format!("kadmin {op} by {ADMIN}");
-        let added = device_rows()
+        let added: Vec<_> = device_rows()
             .iter()
             .zip(&before)
             .map(|(now, was)| now[was.len()..].to_vec())
-            .collect::<Vec<_>>();
+            .collect();
         assert_eq!(
             added,
             [
@@ -5757,9 +4904,7 @@ mod tests {
                     by("change_password")
                 ],
                 vec![by("delete")],
-            ],
-            "a device's create, re-keys and delete leave the page's rows; an x/admin name, a \
-             purge, a modify, a string, an alias and a rename leave none"
+            ]
         );
 
         sql(
@@ -5770,16 +4915,17 @@ mod tests {
         let (before, stored) = (kvno(&bob), record());
         let lost = cpw(kadmin(false), "Bob-Password-5", true);
         assert_eq!(
+            (lost == "written", kvno(&bob) == before, record() == stored),
+            (false, true, true),
+            "{lost}"
+        );
+        assert_eq!(
             (
-                lost == "written",
-                kvno(&bob) == before,
-                record() == stored,
                 binds("Bob-Password-6"),
                 details(&pool, &runtime, "password_change").len(),
                 rows()
             ),
-            (false, true, true, true, 3, Vec::new()),
-            "the realm was lost before the commit: nothing written, {lost}"
+            (true, 3, vec![])
         );
         drop((embedded, store, host));
         runtime.block_on(committer.shutdown());
@@ -5788,16 +4934,10 @@ mod tests {
     #[test]
     #[serial]
     fn test_kadmin_writes_on_sqlite() {
-        let dir = std::env::temp_dir().join(format!("klldap-k1-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let url = format!("sqlite://{}?mode=rwc", dir.join("k1.db").display());
-        kadmin_rows_on(&|runtime| sqlite_one_connection(&url, runtime));
-        let _ = std::fs::remove_dir_all(&dir);
+        on_temp_sqlite("k1", kadmin_rows_on);
     }
 
-    /// `Records`' deriver, counting each registration it starts.
     fn counting_deriver(calls: Arc<AtomicUsize>) -> Arc<dyn OpaqueHandler> {
-        use lldap_auth::opaque::server::{generate_random_private_key, registration};
         let setup = generate_random_private_key();
         let mut deriver = lldap_test_utils::MockTestBackendHandler::new();
         deriver
@@ -5820,13 +4960,9 @@ mod tests {
     }
 
     fn unprepared_rows_on(connect: Reconnect) {
-        use krb5_kdc::PrincipalStore;
-        use lldap_test_utils::recording_log::LogGuard;
-
         let guard = LogGuard::install();
         let runtime = runtime();
         let temp = TempRealm::new();
-        let profile = boot::profile(&temp.settings);
         let (committer, pool) = committer_on(connect, &runtime);
         for user in ["bob", "alice"] {
             add_user(&pool, &runtime, user);
@@ -5840,59 +4976,40 @@ mod tests {
         };
         let host = served(&committer, &temp, Some(records));
         host.start_pass_committed();
-        let store = krb5_kdc::shared_dump(
-            boot::open_store(&temp.settings, &profile, host.clone()).unwrap(),
-        );
-        let ready = Arc::new(AtomicBool::new(true));
-        let embedded = EmbeddedKerberos::new(store.clone(), &temp.settings, ready, host.clone());
+        let (store, embedded) = open_store_pair(&temp, &host);
         runtime
             .block_on(synced(&embedded, &UserId::new("bob"), "Bob-Password-1"))
             .unwrap();
-        let bob = name("bob");
-        let etypes: Vec<krb5_crypto::KeySalt> = temp
-            .settings
-            .supported_enctypes
-            .iter()
-            .map(|&e| e.into())
-            .collect();
-        let kvno = || {
-            store
-                .read()
-                .unwrap()
-                .get_name(&bob)
-                .and_then(|p| p.top_kvno())
-        };
-        let keys = || -> Vec<Vec<u8>> {
-            let read = store.read().unwrap();
-            let keys = &read.get_name(&bob).unwrap().keys;
-            keys.iter().map(|k| k.key.as_bytes().to_vec()).collect()
-        };
+        let (bob, etypes) = (name("bob"), et_salts(&temp));
         let rows = || -> Rows {
-            let events = guard.recorder().take_events().into_iter();
-            events.map(|e| (e.kind, e.target, e.detail)).collect()
+            guard
+                .recorder()
+                .take_events()
+                .into_iter()
+                .map(|e| (e.kind, e.target, e.detail))
+                .collect()
         };
         rows();
 
         type Token<'a> = &'a dyn Fn(WriteIntent) -> (WriteIntent, Option<HostPrepared>);
-        let none = |intent: WriteIntent| (intent, None::<HostPrepared>);
-        let another_type = |intent: WriteIntent| (intent, Some(Box::new(7_u32) as HostPrepared));
-        let alices = |intent: WriteIntent| {
-            let alice = PreparedRecord {
+        let none = |i: WriteIntent| (i, None::<HostPrepared>);
+        let other_ty = |i: WriteIntent| (i, Some(Box::new(7_u32) as HostPrepared));
+        let alices = |i: WriteIntent| {
+            let p = PreparedRecord {
                 user: UserId::new("alice"),
                 record: b"alice's record".to_vec(),
                 min: PASSWORD_MIN_LENGTH,
             };
-            (intent, Some(Box::new(alice) as HostPrepared))
+            (i, Some(Box::new(p) as HostPrepared))
         };
-        let declared = |intent: WriteIntent| {
-            krb5_kdc::declare_shared(&store, Some((&bob, "EXAMPLE.COM")), |_| intent).unwrap()
-        };
-        let runs: [(&'static str, &'static str, Token); 4] = [
+        let declared =
+            |i: WriteIntent| krb5_kdc::declare_shared(&store, Some((&bob, REALM)), |_| i).unwrap();
+        let runs: [(&str, &str, Token); 4] = [
             ("no prepared change", "Bob-Password-2", &none),
             (
                 "a prepared change of another type",
                 "Bob-Password-3",
-                &another_type,
+                &other_ty,
             ),
             ("another user's prepared change", "Bob-Password-4", &alices),
             ("its own prepared change", "Bob-Password-5", &declared),
@@ -5900,33 +5017,39 @@ mod tests {
         let warnings = Warnings::default();
         let mut got = Vec::new();
         for (label, text, token) in runs {
-            let fill = with_password(text, 0);
-            let intent = intent_of(Operation::ChangePassword, kadmin(false), &["bob"], &fill);
+            let intent = intent_of(
+                Operation::ChangePassword,
+                kadmin(false),
+                &["bob"],
+                &with_password(text, 0),
+            );
             let (intent, prepared) = token(intent);
-            let held = keys();
-            let edit = |s: &mut PrincipalStore| {
-                let password = text.as_bytes();
-                s.set_password_etypes_keepold_n_in(&bob, "EXAMPLE.COM", password, 0, ADMIN, &etypes)
-            };
+            let held = key_bytes_of(&store, &bob);
             let done = tracing::subscriber::with_default(warnings.clone(), || {
-                store.write().unwrap().change_as(intent, prepared, edit)
+                store.write().unwrap().change_as(intent, prepared, |s| {
+                    s.set_password_etypes_keepold_n_in(
+                        &bob,
+                        REALM,
+                        text.as_bytes(),
+                        0,
+                        ADMIN,
+                        &etypes,
+                    )
+                })
             });
-            let answer = match done.and_then(|done| done) {
-                Ok(()) => "written".to_owned(),
-                Err(StoreError::Host(KerberosStoreError::Denied(d))) => {
-                    format!("{}: {}", code_name(d.kadm5_code), d.text)
-                }
-                Err(e) => e.to_string(),
-            };
+            let ans = kadmin_err_text(done.and_then(|d| d));
             let warned: Vec<String> = std::mem::take(&mut *warnings.0.lock().unwrap())
                 .into_iter()
-                .filter(|line| line.starts_with("kadmin "))
+                .filter(|l| l.starts_with("kadmin "))
                 .collect();
-            let record = record_of(&pool, &runtime, "bob").is_some();
-            let state = (kvno(), keys() == held, record);
+            let state = (
+                kvno_of(&store, &bob),
+                key_bytes_of(&store, &bob) == held,
+                record_of(&pool, &runtime, "bob").is_some(),
+            );
             got.push((
                 label,
-                answer,
+                ans,
                 calls.load(Ordering::SeqCst),
                 state,
                 rows(),
@@ -5939,15 +5062,11 @@ mod tests {
                 "PASS_Q_GENERIC: the change could not be prepared; try again".to_owned(),
                 0,
                 (Some(1), true, false),
-                vec![(
-                    LogKind::AccessDenied,
-                    Some("bob@EXAMPLE.COM".to_owned()),
-                    Some(
-                        "kadmin change_password on bob@EXAMPLE.COM by admin/admin@EXAMPLE.COM: \
-                         PASS_Q_GENERIC: the change could not be prepared"
-                            .to_owned(),
-                    ),
-                )],
+                denial(
+                    BOB_AT,
+                    "change_password",
+                    "PASS_Q_GENERIC: the change could not be prepared",
+                ),
                 vec![
                     "kadmin change_password for bob: kadmind's commit came without its \
                      prepared change and is refused, so nothing is derived under the store's lock"
@@ -5956,24 +5075,24 @@ mod tests {
             )
         };
         assert_eq!(
-            (got, details(&pool, &runtime, "password_change")),
-            (
-                vec![
-                    refused("no prepared change"),
-                    refused("a prepared change of another type"),
-                    refused("another user's prepared change"),
-                    (
-                        "its own prepared change",
-                        "written".to_owned(),
-                        1,
-                        (Some(2), false, true),
-                        Vec::new(),
-                        Vec::new()
-                    ),
-                ],
-                vec!["kadmin change_password by admin/admin@EXAMPLE.COM".to_owned()],
-            ),
-            "a cpw commit without its own prepared change: refused, nothing derived or written"
+            got,
+            vec![
+                refused("no prepared change"),
+                refused("a prepared change of another type"),
+                refused("another user's prepared change"),
+                (
+                    "its own prepared change",
+                    "written".to_owned(),
+                    1,
+                    (Some(2), false, true),
+                    vec![],
+                    vec![]
+                ),
+            ]
+        );
+        assert_eq!(
+            details(&pool, &runtime, "password_change"),
+            vec![format!("kadmin change_password by {ADMIN}")]
         );
         drop((embedded, store, host));
         runtime.block_on(committer.shutdown());
@@ -5982,11 +5101,7 @@ mod tests {
     #[test]
     #[serial]
     fn test_a_cpw_kadmind_did_not_prepare_is_refused_before_anything_is_derived_on_sqlite() {
-        let dir = std::env::temp_dir().join(format!("klldap-unprepared-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let url = format!("sqlite://{}?mode=rwc", dir.join("k1.db").display());
-        unprepared_rows_on(&|runtime| sqlite_one_connection(&url, runtime));
-        let _ = std::fs::remove_dir_all(&dir);
+        on_temp_sqlite("unprepared", unprepared_rows_on);
     }
 
     const OTHER_REALM_CHILD: &str = "seam::tests::child_kadmind_answers_for_the_served_realm";
@@ -6050,26 +5165,29 @@ mod tests {
             .unwrap();
         let mut mark = [0; 4];
         stream.read_exact(&mut mark).unwrap();
-        let length = u32::from_be_bytes(mark) & 0x7fff_ffff;
-        let mut reply = vec![0; usize::try_from(length).unwrap()];
+        let len = u32::from_be_bytes(mark) & 0x7fff_ffff;
+        let mut reply = vec![0; usize::try_from(len).unwrap()];
         stream.read_exact(&mut reply).unwrap();
         reply
     }
 
-    /// The name goes on the wire as written: "bob" carries no realm.
     fn kadm5_args(proc: u32, name: &str, password: &str) -> Vec<u8> {
         let fields = match proc {
             CREATE_PRINCIPAL => vec![
                 0, 0, 0, 3600, 1, 0, 0, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 1,
             ],
             CHPASS_PRINCIPAL3 => vec![1, 0],
-            _ => Vec::new(),
+            _ => vec![],
         };
-        let head = [xdr(&[KADM5_API_V2]), c_string(name), xdr(&fields)].concat();
-        [head, c_string(password)].concat()
+        [
+            xdr(&[KADM5_API_V2]),
+            c_string(name),
+            xdr(&fields),
+            c_string(password),
+        ]
+        .concat()
     }
 
-    /// A kadmin session over kadmind's TCP socket: RPCSEC_GSS with integrity, kadm5 API v2.
     struct Kadm5Wire {
         stream: std::net::TcpStream,
         gss: krb5_gss::GssContext,
@@ -6084,15 +5202,14 @@ mod tests {
             client: &PrincipalName,
             key: &krb5_crypto::ProtocolKey,
         ) -> Self {
-            let etypes = vec![krb5_crypto::EncryptionType::Aes256CtsHmacSha196.to_iana()];
+            let etypes = vec![EncryptionType::Aes256CtsHmacSha196.to_iana()];
             let padata = vec![krb5_protocol::pa_enc_timestamp(key).unwrap()];
-            let service = krb5_kdc::principals::kadmin_admin();
             let request = krb5_protocol::as_req_sname(
                 client.clone(),
-                "EXAMPLE.COM",
+                REALM,
                 7,
                 Some(padata),
-                service,
+                krb5_kdc::principals::kadmin_admin(),
                 etypes,
             )
             .unwrap();
@@ -6106,7 +5223,7 @@ mod tests {
             let (mut gss, token) = krb5_gss::GssContext::init_sec_context(
                 issued.rep.0.ticket.clone(),
                 &issued.session_key,
-                &krb5_types::ascii("EXAMPLE.COM"),
+                &krb5_types::ascii(REALM),
                 client,
                 krb5_gss::GSS_C_MUTUAL | krb5_gss::GSS_C_SEQUENCE,
                 None,
@@ -6147,8 +5264,10 @@ mod tests {
             let verf = self.gss.get_mic(&header).unwrap();
             let checksum = self.gss.get_mic(&body).unwrap();
             let signed = [opaque(&verf), opaque(&body), opaque(&checksum)].concat();
-            let call = [header, xdr(&[FLAVOR_GSS]), signed].concat();
-            let reply = exchange(&mut self.stream, &call);
+            let reply = exchange(
+                &mut self.stream,
+                &[header, xdr(&[FLAVOR_GSS]), signed].concat(),
+            );
             let mut r = Words(&reply);
             assert_eq!(
                 [r.u32(), r.u32(), r.u32(), r.u32()],
@@ -6168,19 +5287,18 @@ mod tests {
     type PasswordRow = (Option<String>, String, Option<String>, String);
 
     fn password_rows(pool: &DatabaseConnection, runtime: &Runtime) -> Vec<PasswordRow> {
-        let query = "SELECT target, protocol, actor, detail FROM logs \
-                     WHERE kind = 'password_change' ORDER BY id";
-        let statement = sea_orm::Statement::from_string(pool.get_database_backend(), query);
+        let q = "SELECT target, protocol, actor, detail FROM logs WHERE kind = 'password_change' ORDER BY id";
+        let stmt = sea_orm::Statement::from_string(pool.get_database_backend(), q);
         runtime
-            .block_on(pool.query_all(statement))
+            .block_on(pool.query_all(stmt))
             .unwrap()
             .iter()
-            .map(|row| {
+            .map(|r| {
                 (
-                    row.try_get::<Option<String>>("", "target").unwrap(),
-                    row.try_get::<String>("", "protocol").unwrap(),
-                    row.try_get::<Option<String>>("", "actor").unwrap(),
-                    row.try_get::<String>("", "detail").unwrap(),
+                    r.try_get::<Option<String>>("", "target").unwrap(),
+                    r.try_get::<String>("", "protocol").unwrap(),
+                    r.try_get::<Option<String>>("", "actor").unwrap(),
+                    r.try_get::<String>("", "detail").unwrap(),
                 )
             })
             .collect()
@@ -6190,206 +5308,175 @@ mod tests {
     #[serial]
     #[ignore = "a child process of test_kadmin_writes_land_in_the_served_realm_whatever_krb5_conf_names"]
     fn child_kadmind_answers_for_the_served_realm() {
-        use lldap_auth::opaque::server::generate_random_private_key;
-        use lldap_domain_handlers::handler::{BindRequest, LoginHandler};
-        use lldap_sql_backend_handler::SqlBackendHandler;
-        use lldap_test_utils::recording_log::LogGuard;
-
         let named = krb5_config::load_krb5_conf().and_then(|conf| conf.default_realm);
         if named.as_deref() != Some("OTHER.TEST") {
             eprintln!("KRB5_CONFIG names {named:?}, not OTHER.TEST: only the parent row runs this");
             return;
         }
-        let guard = LogGuard::install();
-        let runtime = runtime();
-        let temp = TempRealm::new();
-        assert_eq!(
-            boot::profile(&temp.settings).krb5.default_realm.as_deref(),
-            Some("EXAMPLE.COM"),
-            "the composed profile names the served realm, the process's krb5.conf another"
-        );
-        let dir = std::env::temp_dir().join(format!("klldap-other-realm-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let url = format!("sqlite://{}?mode=rwc", dir.join("other-realm.db").display());
-        let connect = |runtime: &Runtime| sqlite_one_connection(&url, runtime);
-        let (committer, pool) = committer_on(&connect, &runtime);
-        for user in ["bob", "alice"] {
-            add_user(&pool, &runtime, user);
-        }
-        let handler = SqlBackendHandler::new(generate_random_private_key(), pool.clone());
-        let records = Records {
-            handler: Arc::new(handler.clone()),
-            policies: Arc::new(handler.clone()),
-            runtime: runtime.handle().clone(),
-        };
-        let host = served(&committer, &temp, Some(records));
-        let (embedded, opened) = EmbeddedKerberos::open_on(&temp.settings, host.clone()).unwrap();
-        host.start_pass_committed();
-        runtime
-            .block_on(synced(&embedded, &UserId::new("bob"), "Bob-Password-1"))
-            .unwrap();
-        let (store, kadmind) = (opened.store(), opened.kadmin());
-        let threads = opened.serve().unwrap();
-        let (admin, bob, alice) = (boot::admin_principal(), name("bob"), name("alice"));
-        let admin_key = {
-            let realm = store.read().unwrap();
-            realm
+        on_temp_sqlite("other-realm", |connect| {
+            let guard = LogGuard::install();
+            let runtime = runtime();
+            let temp = TempRealm::new();
+            assert_eq!(
+                boot::profile(&temp.settings).krb5.default_realm.as_deref(),
+                Some(REALM)
+            );
+            let (committer, pool) = committer_on(connect, &runtime);
+            for user in ["bob", "alice"] {
+                add_user(&pool, &runtime, user);
+            }
+            let handler = SqlBackendHandler::new(generate_random_private_key(), pool.clone());
+            let host = served(
+                &committer,
+                &temp,
+                Some(make_records(&handler, Arc::new(handler.clone()), &runtime)),
+            );
+            let (embedded, opened) =
+                EmbeddedKerberos::open_on(&temp.settings, host.clone()).unwrap();
+            host.start_pass_committed();
+            runtime
+                .block_on(synced(&embedded, &UserId::new("bob"), "Bob-Password-1"))
+                .unwrap();
+            let (store, kadmind) = (opened.store(), opened.kadmin());
+            let threads = opened.serve().unwrap();
+            let (admin, bob, alice) = (boot::admin_principal(), name("bob"), name("alice"));
+            let admin_key = store
+                .read()
+                .unwrap()
                 .get_name(&admin)
                 .unwrap()
                 .best_key()
                 .unwrap()
                 .key
-                .clone()
-        };
-        let bob_key = krb5_crypto::string_to_key(
-            krb5_crypto::EncryptionType::Aes256CtsHmacSha196,
-            "Bob-Password-1",
-            bob.default_salt("EXAMPLE.COM"),
-            None,
-        )
-        .unwrap();
-        let mut by_admin = Kadm5Wire::open(kadmind, &store, &admin, &admin_key);
-        let mut by_bob = Kadm5Wire::open(kadmind, &store, &bob, &bob_key);
-        let record = || record_of(&pool, &runtime, "bob");
-        let kvno = || {
-            store
-                .read()
-                .unwrap()
-                .get_name(&bob)
-                .and_then(|p| p.top_kvno())
-        };
-        let no_alice = || store.read().unwrap().get_name(&alice).is_none();
-        let binds = |user: &str, password: &str| {
-            let request = BindRequest {
-                name: UserId::new(user),
-                password: password.to_owned().into(),
-            };
-            runtime.block_on(handler.bind(request)).is_ok()
-        };
-        let rows = || -> Rows {
-            let events = guard.recorder().take_events().into_iter();
-            events
-                .filter(|e| e.kind != LogKind::Bind)
-                .map(|e| (e.kind, e.target, e.detail))
-                .collect()
-        };
-        rows();
-        let earlier = password_rows(&pool, &runtime).len();
+                .clone();
+            let bob_key = krb5_crypto::string_to_key(
+                EncryptionType::Aes256CtsHmacSha196,
+                "Bob-Password-1",
+                bob.default_salt(REALM),
+                None,
+            )
+            .unwrap();
+            let mut by_admin = Kadm5Wire::open(kadmind, &store, &admin, &admin_key);
+            let mut by_bob = Kadm5Wire::open(kadmind, &store, &bob, &bob_key);
+            log_rows(&guard);
+            let earlier = password_rows(&pool, &runtime).len();
 
-        const BOB: &str = "bob@EXAMPLE.COM";
-        const ALICE: &str = "alice@EXAMPLE.COM";
-        type Wire = (&'static str, bool, u32, &'static str, &'static str);
-        let cases: [Wire; 8] = [
-            (
-                "an admin's cpw",
-                false,
-                CHPASS_PRINCIPAL,
-                BOB,
-                "Bob-Password-2",
-            ),
-            (
-                "a self-service cpw",
-                true,
-                CHPASS_PRINCIPAL,
-                BOB,
-                "Bob-Password-3",
-            ),
-            (
-                "an admin's cpw, bare",
-                false,
-                CHPASS_PRINCIPAL,
-                "bob",
-                "Bob-Password-4",
-            ),
-            (
-                "a self-service cpw, bare",
-                true,
-                CHPASS_PRINCIPAL,
-                "bob",
-                "Bob-Password-5",
-            ),
-            (
-                "cpw -keepold",
-                false,
-                CHPASS_PRINCIPAL3,
-                BOB,
-                "Bob-Password-6",
-            ),
-            (
-                "cpw -keepold, bare",
-                false,
-                CHPASS_PRINCIPAL3,
-                "bob",
-                "Bob-Password-7",
-            ),
-            (
-                "addprinc",
-                false,
-                CREATE_PRINCIPAL,
-                ALICE,
-                "Alice-Password-1",
-            ),
-            (
-                "addprinc, bare",
-                false,
-                CREATE_PRINCIPAL,
-                "alice",
-                "Alice-Password-2",
-            ),
-        ];
-        let mut got = Vec::new();
-        for (label, own, proc, sent, password) in cases {
-            let (before, stored) = (kvno(), record());
-            let client = if own { &mut by_bob } else { &mut by_admin };
-            let answer = match client.call(proc, &kadm5_args(proc, sent, password)) {
-                0 => "written",
-                code => code_name(code),
+            let cases = [
+                (
+                    "an admin's cpw",
+                    false,
+                    CHPASS_PRINCIPAL,
+                    BOB_AT,
+                    "Bob-Password-2",
+                ),
+                (
+                    "a self-service cpw",
+                    true,
+                    CHPASS_PRINCIPAL,
+                    BOB_AT,
+                    "Bob-Password-3",
+                ),
+                (
+                    "an admin's cpw, bare",
+                    false,
+                    CHPASS_PRINCIPAL,
+                    "bob",
+                    "Bob-Password-4",
+                ),
+                (
+                    "a self-service cpw, bare",
+                    true,
+                    CHPASS_PRINCIPAL,
+                    "bob",
+                    "Bob-Password-5",
+                ),
+                (
+                    "cpw -keepold",
+                    false,
+                    CHPASS_PRINCIPAL3,
+                    BOB_AT,
+                    "Bob-Password-6",
+                ),
+                (
+                    "cpw -keepold, bare",
+                    false,
+                    CHPASS_PRINCIPAL3,
+                    "bob",
+                    "Bob-Password-7",
+                ),
+                (
+                    "addprinc",
+                    false,
+                    CREATE_PRINCIPAL,
+                    ALICE_AT,
+                    "Alice-Password-1",
+                ),
+                (
+                    "addprinc, bare",
+                    false,
+                    CREATE_PRINCIPAL,
+                    "alice",
+                    "Alice-Password-2",
+                ),
+            ];
+            let mut got = Vec::new();
+            for (label, own, proc, sent, password) in cases {
+                let (before, stored) = (kvno_of(&store, &bob), record_of(&pool, &runtime, "bob"));
+                let client = if own { &mut by_bob } else { &mut by_admin };
+                let ans = match client.call(proc, &kadm5_args(proc, sent, password)) {
+                    0 => "written",
+                    code => code_name(code),
+                };
+                let moved = (
+                    kvno_of(&store, &bob) == before.map(|k| k + 1),
+                    record_of(&pool, &runtime, "bob") != stored,
+                );
+                let user = sent.split('@').next().unwrap();
+                let doors = (
+                    binds_ok(&handler, &runtime, user, password),
+                    store.read().unwrap().get_name(&alice).is_none(),
+                );
+                got.push((label, ans, moved, doors, log_rows(&guard)));
+            }
+            let ok = |l| (l, "written", (true, true), (true, true), vec![]);
+            let no = |l, c, r| (l, c, (false, false), (false, true), r);
+            let keepold = denial(BOB_AT, "change_password", "PROTECT_PRINCIPAL");
+            let add = denial(ALICE_AT, "create", "AUTH_ADD");
+            let cpw_row = |actor: &str, detail: String| {
+                (
+                    Some(BOB_AT.to_owned()),
+                    "kadmin".to_owned(),
+                    Some(actor.to_owned()),
+                    detail,
+                )
             };
-            let moved = (kvno() == before.map(|k| k + 1), record() != stored);
-            let user = sent.split('@').next().unwrap();
-            let doors = (binds(user, password), no_alice());
-            got.push((label, answer, moved, doors, rows()));
-        }
-        let written = |label| (label, "written", (true, true), (true, true), Vec::new());
-        let refused = |label, code, rows| (label, code, (false, false), (false, true), rows);
-        let keepold = denial(BOB, "change_password", "PROTECT_PRINCIPAL");
-        let add = denial(ALICE, "create", "AUTH_ADD");
-        let cpw = |actor: &str, detail: String| {
-            let kadmin = "kadmin".to_owned();
-            (Some(BOB.to_owned()), kadmin, Some(actor.to_owned()), detail)
-        };
-        let by_admin_row = cpw(ADMIN, format!("kadmin change_password by {ADMIN}"));
-        let by_bob_row = cpw(
-            BOB,
-            format!("kadmin change_password by {BOB} (self-service)"),
-        );
-        assert_eq!(
-            (got, password_rows(&pool, &runtime).split_off(earlier)),
-            (
+            let a_row = cpw_row(ADMIN, format!("kadmin change_password by {ADMIN}"));
+            let b_row = cpw_row(
+                BOB_AT,
+                format!("kadmin change_password by {BOB_AT} (self-service)"),
+            );
+            assert_eq!(
+                got,
                 vec![
-                    written("an admin's cpw"),
-                    written("a self-service cpw"),
-                    written("an admin's cpw, bare"),
-                    written("a self-service cpw, bare"),
-                    refused("cpw -keepold", "PROTECT_PRINCIPAL", keepold.clone()),
-                    refused("cpw -keepold, bare", "PROTECT_PRINCIPAL", keepold),
-                    refused("addprinc", "AUTH_ADD", add.clone()),
-                    refused("addprinc, bare", "AUTH_ADD", add),
-                ],
-                vec![
-                    by_admin_row.clone(),
-                    by_bob_row.clone(),
-                    by_admin_row,
-                    by_bob_row
-                ],
-            ),
-            "krb5.conf names OTHER.TEST: each kadm5 request, qualified or bare, is on EXAMPLE.COM"
-        );
-        drop((by_admin, by_bob));
-        threads.stop();
-        drop((embedded, store, host, temp));
-        runtime.block_on(committer.shutdown());
-        let _ = std::fs::remove_dir_all(&dir);
+                    ok("an admin's cpw"),
+                    ok("a self-service cpw"),
+                    ok("an admin's cpw, bare"),
+                    ok("a self-service cpw, bare"),
+                    no("cpw -keepold", "PROTECT_PRINCIPAL", keepold.clone()),
+                    no("cpw -keepold, bare", "PROTECT_PRINCIPAL", keepold),
+                    no("addprinc", "AUTH_ADD", add.clone()),
+                    no("addprinc, bare", "AUTH_ADD", add),
+                ]
+            );
+            assert_eq!(
+                password_rows(&pool, &runtime).split_off(earlier),
+                vec![a_row.clone(), b_row.clone(), a_row, b_row]
+            );
+            drop((by_admin, by_bob));
+            threads.stop();
+            drop((embedded, store, host, temp));
+            runtime.block_on(committer.shutdown());
+        });
         println!("{OTHER_REALM_DONE}");
     }
 
@@ -6425,44 +5512,20 @@ mod tests {
     #[test]
     #[serial]
     fn test_a_kadmin_unlock_is_the_directorys_at_the_servers_clock_whatever_time_it_carries() {
-        use krb5_kdc::PrincipalStore;
-        use lldap_auth::opaque::server::generate_random_private_key;
-        use lldap_domain_handlers::lockout::LockStore;
-        use lldap_sql_backend_handler::SqlBackendHandler;
-
-        let runtime = runtime();
-        let temp = TempRealm::new();
-        let profile = boot::profile(&temp.settings);
-        let memory = |runtime: &Runtime| sqlite_one_connection("sqlite::memory:", runtime);
-        let (committer, pool) = committer_on(&memory, &runtime);
-        add_user(&pool, &runtime, "e1kadmin");
-        let handler = SqlBackendHandler::new(generate_random_private_key(), pool.clone());
-        let records = Records {
-            handler: Arc::new(handler.clone()),
-            policies: Arc::new(handler.clone()),
-            runtime: runtime.handle().clone(),
-        };
-        let host = served(&committer, &temp, Some(records));
-        host.start_pass_committed();
-        let store = krb5_kdc::shared_dump(
-            boot::open_store(&temp.settings, &profile, host.clone()).unwrap(),
-        );
-        let ready = Arc::new(AtomicBool::new(true));
-        let embedded = EmbeddedKerberos::new(store.clone(), &temp.settings, ready, host.clone());
-        let user = UserId::new("e1kadmin");
+        let (runtime, _temp, committer, pool, handler, host, store, embedded) =
+            wired_realm(&mem_sqlite, &["e1kadmin"]);
+        let (user, principal) = (UserId::new("e1kadmin"), name("e1kadmin"));
         runtime
             .block_on(synced(&embedded, &user, "E1-Kadmin-Pass-1"))
             .unwrap();
-        let principal = name("e1kadmin");
         let fail = || {
             let stored = runtime.block_on(handler.read_lock(&user)).unwrap();
-            let row = stored.unwrap_or_default().failed(lock_clock());
             let rows = [LockWrite {
                 user: user.clone(),
                 uuid: None,
-                row: Some(row),
+                row: Some(stored.unwrap_or_default().failed(lock_clock())),
                 split: None,
-                sources: Vec::new(),
+                sources: vec![],
             }];
             runtime.block_on(handler.write_locks("0", &rows)).unwrap();
         };
@@ -6474,15 +5537,14 @@ mod tests {
             let mut unlock = modify_of(mit, &[UNLOCKED], None);
             unlock.tl_data[0].contents = carried.to_le_bytes().to_vec();
             let intent = intent_of(Operation::Modify, kadmin(false), &["e1kadmin"], &mask(mit));
-            let edit = |s: &mut PrincipalStore| {
-                s.modify_principal_in(&principal, "EXAMPLE.COM", unlock.clone(), ADMIN)
-            };
             let before = lock_clock();
-            let answer = kadmin_write(&store, true, intent, &principal, &edit);
+            let ans = kadmin_write(&store, true, intent, &principal, &|s| {
+                s.modify_principal_in(&principal, REALM, unlock.clone(), ADMIN)
+            });
             let after = lock_clock();
             let row = count();
             let at = row.last_admin_unlock.unwrap();
-            assert_eq!((answer.as_str(), row.fail_count), ("written", 0), "{label}");
+            assert_eq!((ans.as_str(), row.fail_count), ("written", 0), "{label}");
             assert!(
                 before <= at && at <= after,
                 "{label}: {before} {at} {after}"
@@ -6494,26 +5556,31 @@ mod tests {
                 "{label}: the next failure counts from 1"
             );
         }
-        let unlocks = details(&pool, &runtime, "account_unlock");
-        let by = sources(&pool, &runtime, "account_unlock");
-        assert_eq!(unlocks, vec![UNLOCKED_BY_KADMIN.to_owned(); 2]);
-        assert_eq!(by, vec![("kadmin".to_owned(), Some(ADMIN.to_owned())); 2]);
+        assert_eq!(
+            details(&pool, &runtime, "account_unlock"),
+            vec![UNLOCKED_BY_KADMIN.to_owned(); 2]
+        );
+        assert_eq!(
+            sources(&pool, &runtime, "account_unlock"),
+            vec![("kadmin".to_owned(), Some(ADMIN.to_owned())); 2]
+        );
         lockout().forget(&user);
         drop((embedded, store, host));
         runtime.block_on(committer.shutdown());
     }
 
     fn alias_targets(pool: &DatabaseConnection, runtime: &Runtime) -> Vec<(String, String)> {
-        let query = "SELECT name, alias_target FROM kerberos_principals \
-                     WHERE alias_target IS NOT NULL";
-        let statement = sea_orm::Statement::from_string(pool.get_database_backend(), query);
-        let mut found: Vec<(String, String)> = runtime
-            .block_on(pool.query_all(statement))
+        let q = "SELECT name, alias_target FROM kerberos_principals WHERE alias_target IS NOT NULL";
+        let stmt = sea_orm::Statement::from_string(pool.get_database_backend(), q);
+        let mut found: Vec<_> = runtime
+            .block_on(pool.query_all(stmt))
             .unwrap()
             .iter()
-            .map(|row| {
-                let name = row.try_get::<String>("", "name").unwrap();
-                (name, row.try_get::<String>("", "alias_target").unwrap())
+            .map(|r| {
+                (
+                    r.try_get::<String>("", "name").unwrap(),
+                    r.try_get::<String>("", "alias_target").unwrap(),
+                )
             })
             .collect();
         found.sort();
@@ -6521,31 +5588,18 @@ mod tests {
     }
 
     fn alias_column_on(connect: Reconnect) {
-        use lldap_test_utils::recording_log::LogGuard;
-
         let guard = LogGuard::install();
         let runtime = runtime();
         let temp = TempRealm::new();
-        let profile = boot::profile(&temp.settings);
         let (committer, pool) = committer_on(connect, &runtime);
         add_user(&pool, &runtime, "bob");
         let host = served(&committer, &temp, None);
         host.start_pass_committed();
-        let store = krb5_kdc::shared_dump(
-            boot::open_store(&temp.settings, &profile, host.clone()).unwrap(),
-        );
-        let own = |edit: &dyn Fn(&mut krb5_kdc::PrincipalStore) -> Result<(), StoreError>| {
-            store
-                .write()
-                .unwrap()
-                .change_committing(committing(&*host), |s| edit(s))
-                .unwrap()
-                .unwrap();
-        };
+        let (store, embedded) = open_store_pair(&temp, &host);
         let alias = |from: &str, onto: &str| {
-            let (from, onto) = (name(from), name(onto));
-            own(&|s: &mut krb5_kdc::PrincipalStore| {
-                s.create_alias_in(&from, "EXAMPLE.COM", &onto, "EXAMPLE.COM", "test")
+            let (f, o) = (name(from), name(onto));
+            own_edit(&store, &host, |s| {
+                s.create_alias_in(&f, REALM, &o, REALM, "test")
             });
         };
         let kadmin_alias = |from: &str, onto: &str, declared: bool| {
@@ -6555,49 +5609,36 @@ mod tests {
                 &[from, onto],
                 &nothing(),
             );
-            let (from, onto) = (name(from), name(onto));
-            let edit = |s: &mut krb5_kdc::PrincipalStore| {
-                s.create_alias_in(&from, "EXAMPLE.COM", &onto, "EXAMPLE.COM", ADMIN)
-            };
-            kadmin_write(&store, declared, intent, &onto, &edit)
+            let (f, o) = (name(from), name(onto));
+            kadmin_write(&store, declared, intent, &o, &|s| {
+                s.create_alias_in(&f, REALM, &o, REALM, ADMIN)
+            })
         };
-        let rows = || -> Rows {
-            let events = guard.recorder().take_events().into_iter();
-            events
-                .filter(|e| e.kind != LogKind::Bind)
-                .map(|e| (e.kind, e.target, e.detail))
-                .collect()
-        };
+        let rows = || log_rows(&guard);
         let svc = name("HTTP/web.example.com");
-        own(&|s: &mut krb5_kdc::PrincipalStore| {
-            s.insert_new_randkey(&svc, "EXAMPLE.COM", &[], "test")
+        own_edit(&store, &host, |s| {
+            s.insert_new_randkey(&svc, REALM, &[], "test")
         });
         alias("y", "bob");
         alias("x", "y");
         rows();
 
         let held = host.load().unwrap();
-        let through_x: Vec<_> = [false, true]
-            .into_iter()
-            .map(|declared| {
-                let answer = kadmin_alias("z", "x", declared);
-                (declared, answer, host.load().unwrap() == held, rows())
-            })
-            .collect();
-        let protect = |principal: &str, sent: &str| {
-            let sent = format!(" (requested as {sent}@EXAMPLE.COM)");
-            let logged = denial_as(principal, "create_alias", "PROTECT_PRINCIPAL", &sent);
-            ("PROTECT_PRINCIPAL".to_owned(), true, logged)
+        let protect = |princ: &str, sent: &str| {
+            let s = format!(" (requested as {sent}@{REALM})");
+            (
+                "PROTECT_PRINCIPAL".to_owned(),
+                denial_as(princ, "create_alias", "PROTECT_PRINCIPAL", &s),
+            )
         };
-        let (answer, unchanged, logged) = protect("bob@EXAMPLE.COM", "x");
-        assert_eq!(
-            through_x,
-            vec![
-                (false, answer.clone(), unchanged, logged.clone()),
-                (true, answer, unchanged, logged)
-            ],
-            "z onto x, x onto y, y onto bob: refused at the commit, and at prepare"
-        );
+        let (p_ans, p_log) = protect(BOB_AT, "x");
+        for declared in [false, true] {
+            let ans = kadmin_alias("z", "x", declared);
+            assert_eq!(
+                (ans, host.load().unwrap() == held, rows()),
+                (p_ans.clone(), true, p_log.clone())
+            );
+        }
 
         for hop in 0..=10 {
             alias(&format!("a{hop}"), &format!("a{}", hop + 1));
@@ -6605,26 +5646,29 @@ mod tests {
         let reach: Vec<String> = host
             .targets(&["a0@EXAMPLE.COM".to_owned()])
             .into_iter()
-            .map(|named| named.principal)
+            .map(|n| n.principal)
             .collect();
         add_user(&pool, &runtime, "a11");
         let past = (kadmin_alias("d", "a0", false), rows());
         add_user(&pool, &runtime, "a10");
         let at = (kadmin_alias("e", "a0", false), rows());
-        let (answer, _, logged) = protect("a10@EXAMPLE.COM", "a0");
         assert_eq!(
-            (reach, past, at),
+            reach,
+            (0..=10)
+                .map(|h| format!("a{h}@{REALM}"))
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(
+            (past, at),
             (
-                (0..=10).map(|hop| format!("a{hop}@EXAMPLE.COM")).collect(),
-                ("written".to_owned(), Vec::new()),
-                (answer, logged)
-            ),
-            "a chain is followed 10 hops, as kerber-rust resolves it, and no further"
+                ("written".to_owned(), vec![]),
+                protect("a10@EXAMPLE.COM", "a0")
+            )
         );
 
         let web = kadmin_alias("web", "HTTP/web.example.com", true);
-        let mut written: Vec<(String, String)> = (0..=10)
-            .map(|hop| (format!("a{hop}"), format!("a{}", hop + 1)))
+        let mut written: Vec<_> = (0..=10)
+            .map(|h| (format!("a{h}"), format!("a{}", h + 1)))
             .collect();
         written.extend(
             [
@@ -6633,26 +5677,23 @@ mod tests {
                 ("x", "y"),
                 ("y", "bob"),
             ]
-            .map(|(row, target)| (row.to_owned(), target.to_owned())),
+            .map(|(a, b)| (a.to_owned(), b.to_owned())),
         );
         written.sort();
         let filled = alias_targets(&pool, &runtime);
         let delete = intent_of(Operation::Delete, kadmin(false), &["web"], &nothing());
-        let edit = |s: &mut krb5_kdc::PrincipalStore| s.remove_in(&name("web"), "EXAMPLE.COM");
-        let deleted = kadmin_write(&store, true, delete, &name("web"), &edit);
-        let kept = alias_targets(&pool, &runtime);
+        let deleted = kadmin_write(&store, true, delete, &name("web"), &|s| {
+            s.remove_in(&name("web"), REALM)
+        });
         let mut without_web = written.clone();
-        without_web.retain(|(row, _)| row != "web");
+        without_web.retain(|(r, _)| r != "web");
         assert_eq!(
-            (web, filled, deleted, kept, rows()),
-            (
-                "written".to_owned(),
-                written,
-                "written".to_owned(),
-                without_web.clone(),
-                Vec::new()
-            ),
-            "each alias row carries its target's row name; a delete takes the row with it"
+            (web.as_str(), deleted.as_str(), rows()),
+            ("written", "written", vec![])
+        );
+        assert_eq!(
+            (filled, alias_targets(&pool, &runtime)),
+            (written, without_web.clone())
         );
 
         let held = host.load().unwrap();
@@ -6662,36 +5703,30 @@ mod tests {
             "UPDATE kerberos_principals SET alias_target = NULL",
         );
         let emptied = alias_targets(&pool, &runtime).len();
-        let ready = Arc::new(AtomicBool::new(true));
-        let embedded = EmbeddedKerberos::new(store.clone(), &temp.settings, ready, host.clone());
-        let pass = runtime.block_on(embedded.start_pass(Vec::new())).unwrap();
+        let pass = runtime.block_on(embedded.start_pass(vec![])).unwrap();
         let refilled = alias_targets(&pool, &runtime);
-        let again = runtime.block_on(embedded.start_pass(Vec::new())).unwrap();
-        let after_again = alias_targets(&pool, &runtime);
+        let again = runtime.block_on(embedded.start_pass(vec![])).unwrap();
         let once_more = host.fill_alias_targets(&[("x".to_owned(), "y@EXAMPLE.COM".to_owned())]);
         let refused = kadmin_alias("f", "x", false);
         assert_eq!(
             (
                 emptied,
                 (pass.marked, pass.removed, pass.disabled),
-                refilled,
-                host.load().unwrap() == held,
-                (again.marked, again.removed, again.disabled),
-                after_again,
-                once_more.map_err(|e| e.to_string()),
-                refused
+                host.load().unwrap() == held
             ),
+            (0, (0, 0, 0), true)
+        );
+        assert_eq!(
             (
-                0,
-                (0, 0, 0),
-                without_web.clone(),
-                true,
-                (0, 0, 0),
-                without_web,
-                Ok(0),
-                "PROTECT_PRINCIPAL".to_owned()
+                (again.marked, again.removed, again.disabled),
+                once_more.map_err(|e| e.to_string()),
+                refused.as_str()
             ),
-            "alias rows written before the column: the start pass fills it, records unchanged"
+            ((0, 0, 0), Ok(0), "PROTECT_PRINCIPAL")
+        );
+        assert_eq!(
+            (refilled, alias_targets(&pool, &runtime)),
+            (without_web.clone(), without_web)
         );
         drop((embedded, store, host));
         runtime.block_on(committer.shutdown());
@@ -6700,79 +5735,21 @@ mod tests {
     #[test]
     #[serial]
     fn test_the_alias_target_column_on_sqlite() {
-        let dir = std::env::temp_dir().join(format!("klldap-aliases-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let url = format!("sqlite://{}?mode=rwc", dir.join("aliases.db").display());
-        alias_column_on(&|runtime| sqlite_one_connection(&url, runtime));
-        let _ = std::fs::remove_dir_all(&dir);
+        on_temp_sqlite("aliases", alias_column_on);
     }
 
     #[test]
     #[serial]
     #[ignore = "needs a scratch Postgres via KLLDAP_TEST_DATABASE_URL (gate postgres lane)"]
     fn test_the_alias_target_column_on_postgres() {
-        let Ok(url) = std::env::var("KLLDAP_TEST_DATABASE_URL") else {
-            eprintln!("KLLDAP_TEST_DATABASE_URL not set; skipping");
-            return;
-        };
-        if !url.starts_with("postgres://") && !url.starts_with("postgresql://") {
-            eprintln!("KLLDAP_TEST_DATABASE_URL is not a postgres URL; skipping");
-            return;
-        }
-        let schema = format!("klldap_aliases_{}", std::process::id());
-        alias_column_on(&|runtime| {
-            runtime.block_on(async {
-                let admin = Database::connect(url.as_str()).await.unwrap();
-                for sql in [
-                    format!("DROP SCHEMA IF EXISTS {schema} CASCADE"),
-                    format!("CREATE SCHEMA {schema}"),
-                ] {
-                    admin.execute_unprepared(&sql).await.unwrap();
-                }
-                let mut opts = ConnectOptions::new(url.clone());
-                opts.set_schema_search_path(schema.clone())
-                    .max_connections(2)
-                    .sqlx_logging(false);
-                Database::connect(opts).await.unwrap()
-            })
-        });
+        on_scratch_postgres("klldap_aliases", alias_column_on);
     }
 
     #[test]
     #[serial]
     #[ignore = "needs a scratch MySQL via KLLDAP_TEST_DATABASE_URL (mysql lane)"]
     fn test_the_alias_target_column_on_mysql() {
-        let Ok(url) = std::env::var("KLLDAP_TEST_DATABASE_URL") else {
-            eprintln!("KLLDAP_TEST_DATABASE_URL not set; skipping");
-            return;
-        };
-        if !url.starts_with("mysql://") {
-            eprintln!("KLLDAP_TEST_DATABASE_URL is not a mysql URL; skipping");
-            return;
-        }
-        let db = format!("klldap_aliases_{}", std::process::id());
-        let server = url
-            .split('?')
-            .next()
-            .unwrap_or(&url)
-            .rsplit_once('/')
-            .unwrap()
-            .0
-            .to_owned();
-        alias_column_on(&|runtime| {
-            runtime.block_on(async {
-                let admin = Database::connect(format!("{server}/mysql")).await.unwrap();
-                for sql in [
-                    format!("DROP DATABASE IF EXISTS `{db}`"),
-                    format!("CREATE DATABASE `{db}`"),
-                ] {
-                    admin.execute_unprepared(&sql).await.unwrap();
-                }
-                let mut opts = ConnectOptions::new(format!("{server}/{db}"));
-                opts.max_connections(2).sqlx_logging(false);
-                Database::connect(opts).await.unwrap()
-            })
-        });
+        on_scratch_mysql("klldap_aliases", alias_column_on);
     }
 
     #[test]
@@ -6808,9 +5785,10 @@ mod tests {
         fn listed(dir: &std::path::Path, at: &str, out: &mut Vec<String>) {
             for entry in std::fs::read_dir(dir).unwrap().map(Result::unwrap) {
                 let name = format!("{at}{}", entry.file_name().to_string_lossy());
-                match entry.file_type().unwrap().is_dir() {
-                    true => listed(&entry.path(), &format!("{name}/"), out),
-                    false => out.push(name),
+                if entry.file_type().unwrap().is_dir() {
+                    listed(&entry.path(), &format!("{name}/"), out);
+                } else {
+                    out.push(name);
                 }
             }
         }
@@ -6830,102 +5808,71 @@ mod tests {
             .flat_map(|(file, text)| {
                 banned
                     .iter()
-                    .filter(|name| text.contains(**name))
-                    .map(move |name| (*file, *name))
+                    .filter(|n| text.contains(**n))
+                    .map(move |n| (*file, *n))
             })
             .collect();
         assert_eq!(
             (on_disk, found),
-            (scanned, Vec::new()),
+            (scanned, vec![]),
             "every source file is scanned, and none takes the realm's key, opens a record or reads the stash"
         );
     }
 
+    fn set_pw(intent: &mut WriteIntent, bytes: &[u8], keepold: u32) {
+        intent.password = Some(Zeroizing::new(bytes.to_vec()));
+        intent.keepold = Some(keepold);
+    }
+
     #[test]
     fn test_the_verdict_on_each_intent() {
-        type Row = (Operation, bool, fn(&mut WriteIntent), &'static str);
-        fn password(intent: &mut WriteIntent, text: &str, keepold: u32) {
-            intent.password = Some(Zeroizing::new(text.as_bytes().to_vec()));
-            intent.keepold = Some(keepold);
-        }
-        let rows: [Row; 17] = [
-            (Operation::Unspecified, false, |_| {}, "written"),
-            (Operation::Modify, false, |_| {}, "written"),
-            (Operation::Embedded, false, |_| {}, "refused"),
-            (Operation::Bootstrap, true, |_| {}, "written"),
-            (Operation::Unspecified, true, |_| {}, "refused"),
-            (Operation::Modify, true, |_| {}, "PROTECT_PRINCIPAL"),
-            (Operation::ChangePassword, true, |_| {}, "PROTECT_PRINCIPAL"),
-            (Operation::Embedded, true, |_| {}, "refused"),
-            (
-                Operation::Modify,
-                true,
-                |i| i.client_mask = Some(kadm5_mask::FAIL_AUTH_COUNT),
-                "unlock bob@EXAMPLE.COM",
-            ),
-            (
-                Operation::Modify,
-                true,
-                |i| i.client_mask = Some(kadm5_mask::FAIL_AUTH_COUNT | kadm5_mask::TL_DATA),
-                "unlock bob@EXAMPLE.COM",
-            ),
-            (
-                Operation::Modify,
-                true,
-                |i| i.client_mask = Some(kadm5_mask::FAIL_AUTH_COUNT | kadm5_mask::MAX_LIFE),
-                "PROTECT_PRINCIPAL",
-            ),
-            (
-                Operation::ChangePassword,
-                true,
-                |i| password(i, "Bob-Pass-9", 0),
-                "password bob@EXAMPLE.COM",
-            ),
-            (
-                Operation::ChangePassword,
-                true,
-                |i| password(i, "Bob-Pass-9", 1),
-                "PROTECT_PRINCIPAL",
-            ),
-            (
-                Operation::ChangePassword,
-                true,
-                |i| password(i, "pässwör", 0),
-                "PASS_Q_TOOSHORT",
-            ),
-            (
-                Operation::ChangePassword,
-                true,
-                |i| password(i, "a\0aaaaaaa", 0),
-                "PASS_Q_GENERIC",
-            ),
-            (
-                Operation::ChangePassword,
-                true,
-                |i| {
-                    i.password = Some(Zeroizing::new(NOT_UTF8.to_vec()));
-                    i.keepold = Some(0);
-                },
-                "PASS_Q_GENERIC",
-            ),
-            (
-                Operation::ChangePassword,
-                false,
-                |i| {
-                    password(i, "Bob-Pass-9", 0);
-                    i.keysalts = vec![EncryptionType::Aes128CtsHmacSha196.into()];
-                },
-                "written",
-            ),
+        use krb5_kdc::host::Operation as Op;
+        const P: &str = "PROTECT_PRINCIPAL";
+        const U: &str = "unlock bob@EXAMPLE.COM";
+        const PW: &str = "password bob@EXAMPLE.COM";
+        let f_none: fn(&mut WriteIntent) = |_| {};
+        let f_u1: fn(&mut WriteIntent) = |i| i.client_mask = Some(kadm5_mask::FAIL_AUTH_COUNT);
+        let f_u2: fn(&mut WriteIntent) =
+            |i| i.client_mask = Some(kadm5_mask::FAIL_AUTH_COUNT | kadm5_mask::TL_DATA);
+        let f_um: fn(&mut WriteIntent) =
+            |i| i.client_mask = Some(kadm5_mask::FAIL_AUTH_COUNT | kadm5_mask::MAX_LIFE);
+        let f_ok: fn(&mut WriteIntent) = |i| set_pw(i, b"Bob-Pass-9", 0);
+        let f_ko: fn(&mut WriteIntent) = |i| set_pw(i, b"Bob-Pass-9", 1);
+        let f_sh: fn(&mut WriteIntent) = |i| set_pw(i, "pässwör".as_bytes(), 0);
+        let f_nu: fn(&mut WriteIntent) = |i| set_pw(i, b"a\0aaaaaaa", 0);
+        let f_nb: fn(&mut WriteIntent) = |i| set_pw(i, NOT_UTF8, 0);
+        let f_ks: fn(&mut WriteIntent) = |i| {
+            set_pw(i, b"Bob-Pass-9", 0);
+            i.keysalts = vec![EncryptionType::Aes128CtsHmacSha196.into()];
+        };
+        type VerdictRow = (Op, bool, fn(&mut WriteIntent), &'static str);
+        let rows: [VerdictRow; 17] = [
+            (Op::Unspecified, false, f_none, "written"),
+            (Op::Modify, false, f_none, "written"),
+            (Op::Embedded, false, f_none, "refused"),
+            (Op::Bootstrap, true, f_none, "written"),
+            (Op::Unspecified, true, f_none, "refused"),
+            (Op::Modify, true, f_none, P),
+            (Op::ChangePassword, true, f_none, P),
+            (Op::Embedded, true, f_none, "refused"),
+            (Op::Modify, true, f_u1, U),
+            (Op::Modify, true, f_u2, U),
+            (Op::Modify, true, f_um, P),
+            (Op::ChangePassword, true, f_ok, PW),
+            (Op::ChangePassword, true, f_ko, P),
+            (Op::ChangePassword, true, f_sh, "PASS_Q_TOOSHORT"),
+            (Op::ChangePassword, true, f_nu, "PASS_Q_GENERIC"),
+            (Op::ChangePassword, true, f_nb, "PASS_Q_GENERIC"),
+            (Op::ChangePassword, false, f_ks, "written"),
         ];
-        let bob = krb5_kdc::PrincipalBuilder::new(name("bob"), "EXAMPLE.COM").build();
-        for (operation, owned, fill, expected) in rows {
-            let mut intent = WriteIntent::new(operation, Caller::Embedder);
+        let bob = krb5_kdc::PrincipalBuilder::new(name("bob"), REALM).build();
+        for (op, owned, fill, expected) in rows {
+            let mut intent = WriteIntent::new(op, Caller::Embedder);
             fill(&mut intent);
             let change = HostChange {
                 intent,
                 rows: vec![RowChange {
-                    id: "bob@EXAMPLE.COM".to_owned(),
+                    id: BOB_AT.to_owned(),
                     before: Some(bob.clone()),
                     after: Some(bob.clone()),
                     mask: 0,
@@ -6937,25 +5884,25 @@ mod tests {
                     ..RealmBatch::default()
                 },
             };
-            let got = match verdict(&change, "EXAMPLE.COM") {
+            let got = match verdict(&change, REALM) {
                 Ok(Verdict::Write { new, onto }) if new.is_empty() && onto.is_empty() => {
                     "written".to_owned()
                 }
-                Ok(Verdict::Unlock(named)) => format!("unlock {}", named.principal),
-                Ok(Verdict::Password(named)) => format!("password {}", named.principal),
+                Ok(Verdict::Unlock(n)) => format!("unlock {}", n.principal),
+                Ok(Verdict::Password(n)) => format!("password {}", n.principal),
                 Ok(Verdict::Deny { code, .. }) => code_name(code).to_owned(),
                 Err(KerberosStoreError::Refused(_)) => "refused".to_owned(),
                 other => format!("{other:?}"),
             };
-            assert_eq!(got, expected, "{operation:?}, owned {owned}");
+            assert_eq!(got, expected, "{op:?}, owned {owned}");
         }
-        let mut alias = krb5_kdc::PrincipalBuilder::new(name("carl"), "EXAMPLE.COM").build();
-        alias.tl_data.push(krb5_kdc::TlData {
+        let mut alias = krb5_kdc::PrincipalBuilder::new(name("carl"), REALM).build();
+        alias.tl_data.push(TlData {
             ty: krb5_kdc::TL_ALIAS_TARGET,
             contents: b"bobby@EXAMPLE.COM\0".to_vec(),
         });
         let change = HostChange {
-            intent: WriteIntent::new(Operation::CreateAlias, Caller::Embedder),
+            intent: WriteIntent::new(Op::CreateAlias, Caller::Embedder),
             rows: vec![RowChange {
                 id: "carl@EXAMPLE.COM".to_owned(),
                 before: None,
@@ -6967,9 +5914,8 @@ mod tests {
             batch: RealmBatch::default(),
         };
         assert_eq!(
-            verdict(&change, "EXAMPLE.COM").map(shown),
-            Ok("ask carl@EXAMPLE.COM as carl, onto bobby@EXAMPLE.COM".to_owned()),
-            "an alias row: its target is asked of the directory, and followed in its rows"
+            verdict(&change, REALM).map(shown),
+            Ok("ask carl@EXAMPLE.COM as carl, onto bobby@EXAMPLE.COM".to_owned())
         );
     }
 
@@ -6978,79 +5924,41 @@ mod tests {
     fn test_kadmin_counts_a_new_password_as_password_length() {
         use lldap_auth::password_length;
         const MEETS: &str = "meets the minimum";
-        type Row = (
-            &'static str,
-            usize,
-            (usize, usize),
-            &'static str,
-            &'static str,
-        );
-        let rows: [Row; 5] = [
-            (
-                "ääääääää",
-                12,
-                (8, 16),
-                "password bob@EXAMPLE.COM",
-                "the password is shorter than 12 characters",
-            ),
-            (
-                "ääää",
-                8,
-                (4, 8),
-                "PASS_Q_TOOSHORT",
-                "the password is shorter than 8 characters",
-            ),
-            (
-                "e\u{301}e\u{301}e\u{301}e\u{301}",
-                8,
-                (8, 12),
-                "password bob@EXAMPLE.COM",
-                MEETS,
-            ),
-            (
-                "",
-                8,
-                (0, 0),
-                "PASS_Q_TOOSHORT",
-                "the password is shorter than 8 characters",
-            ),
-            (
-                "a\0aaaaaaa",
-                8,
-                (9, 9),
-                "PASS_Q_GENERIC",
-                "the password must be valid UTF-8 without a NUL character (U+0000)",
-            ),
+        const PW: &str = "password bob@EXAMPLE.COM";
+        const S12: &str = "the password is shorter than 12 characters";
+        const S8: &str = "the password is shorter than 8 characters";
+        const NUL: &str = "the password must be valid UTF-8 without a NUL character (U+0000)";
+        let rows = [
+            ("ääääääää", 12, (8, 16), PW, S12),
+            ("ääää", 8, (4, 8), "PASS_Q_TOOSHORT", S8),
+            ("e\u{301}e\u{301}e\u{301}e\u{301}", 8, (8, 12), PW, MEETS),
+            ("", 8, (0, 0), "PASS_Q_TOOSHORT", S8),
+            ("a\0aaaaaaa", 8, (9, 9), "PASS_Q_GENERIC", NUL),
         ];
-        let named = || Named::of("bob@EXAMPLE.COM", "EXAMPLE.COM");
-        let judged = |text: &'static str, min: usize| {
+        let named = || Named::of(BOB_AT, REALM);
+        for (text, min, counts, want_v, want_h) in rows {
             let mut intent = WriteIntent::new(Operation::ChangePassword, Caller::Embedder);
-            intent.password = Some(Zeroizing::new(text.as_bytes().to_vec()));
-            intent.keepold = Some(0);
-            let verdict = match password_verdict(&intent, named()) {
+            set_pw(&mut intent, text.as_bytes(), 0);
+            let v = match password_verdict(&intent, named()) {
                 Verdict::Password(to) => format!("password {}", to.principal),
                 Verdict::Deny { code, .. } => code_name(code).to_owned(),
                 other => format!("{other:?}"),
             };
-            let held = match held_to(&intent, &named(), text.as_bytes(), min) {
+            let h = match held_to(&intent, &named(), text.as_bytes(), min) {
                 Ok(()) => MEETS.to_owned(),
-                Err(KerberosStoreError::Denied(denial)) => denial.text,
+                Err(KerberosStoreError::Denied(d)) => d.text,
                 Err(e) => e.to_string(),
             };
-            let counted = (password_length(text), text.len());
-            (text, min, counted, verdict, held)
-        };
-        let got = rows.map(|(text, min, ..)| judged(text, min));
-        let want = rows.map(|(text, min, counts, verdict, held)| {
-            (text, min, counts, verdict.to_owned(), held.to_owned())
-        });
-        assert_eq!(got, want);
-        for (text, min, _, verdict, held) in rows.into_iter().filter(|row| !row.0.contains('\0')) {
             assert_eq!(
-                (verdict == "PASS_Q_TOOSHORT", held != MEETS),
-                (password_length(text) < 8, password_length(text) < min),
-                "{text:?}: the verdict holds the floor and the commit the minimum, as counted"
+                ((password_length(text), text.len()), v.as_str(), h.as_str()),
+                (counts, want_v, want_h)
             );
+            if !text.contains('\0') {
+                assert_eq!(
+                    (v == "PASS_Q_TOOSHORT", h != MEETS),
+                    (password_length(text) < 8, password_length(text) < min)
+                );
+            }
         }
     }
 
@@ -7064,267 +5972,140 @@ mod tests {
             fn(&mut HostChange),
             &'static str,
         );
-        fn tl(ty: i32, contents: &[u8]) -> TlData {
+        fn tl(ty: i32, c: &[u8]) -> TlData {
             TlData {
                 ty,
-                contents: contents.to_vec(),
+                contents: c.to_vec(),
             }
         }
-        fn unlocked(p: &mut Principal) {
+        fn unl(p: &mut Principal) {
             p.fail_auth_count = 0;
             p.tl_data.retain(|t| t.ty != TL_MOD_PRINC);
             p.tl_data
                 .push(tl(TL_MOD_PRINC, b"\x02\0\0\0admin/admin@EXAMPLE.COM\0"));
         }
-        fn mit_unlocked(p: &mut Principal) {
-            unlocked(p);
+        fn mit_u(p: &mut Principal) {
+            unl(p);
             p.tl_data.push(tl(TL_LAST_ADMIN_UNLOCK, &[2, 0, 0, 0]));
         }
-        let (unlock, tl_bit) = (kadm5_mask::FAIL_AUTH_COUNT, kadm5_mask::TL_DATA);
-        let stamp = kadm5_mask::MOD_TIME | kadm5_mask::MOD_NAME;
-        let (mit, rows) = (unlock | tl_bit, tl_bit | stamp);
-        let same: fn(&mut HostChange) = |_| {};
-        let pass = "unlock bob@EXAMPLE.COM";
-        let deny = "PROTECT_PRINCIPAL bob@EXAMPLE.COM";
+        let (u, t) = (kadm5_mask::FAIL_AUTH_COUNT, kadm5_mask::TL_DATA);
+        let st = kadm5_mask::MOD_TIME | kadm5_mask::MOD_NAME;
+        let (m, r) = (u | t, t | st);
+        let (kv, kd, at) = (
+            kadm5_mask::KVNO,
+            kadm5_mask::KEY_DATA,
+            kadm5_mask::ATTRIBUTES,
+        );
+        let no: fn(&mut HostChange) = |_| {};
+        let (ok, dn) = (
+            "unlock bob@EXAMPLE.COM",
+            "PROTECT_PRINCIPAL bob@EXAMPLE.COM",
+        );
+        let rm_tl: fn(&mut Principal) = |p| {
+            mit_u(p);
+            p.tl_data.retain(|x| x.ty != krb5_kdc::TL_LAST_PWD_CHANGE);
+        };
+        let mv_pw: fn(&mut Principal) = |p| {
+            mit_u(p);
+            p.tl_data
+                .iter_mut()
+                .filter(|x| x.ty == krb5_kdc::TL_LAST_PWD_CHANGE)
+                .for_each(|x| x.contents = vec![9, 0, 0, 0]);
+        };
+        let l_fail: fn(&mut Principal) = |p| {
+            mit_u(p);
+            p.last_failed = 7;
+        };
+        let tl2: fn(&mut Principal) = |p| {
+            mit_u(p);
+            p.tl_data.push(tl(0x0701, &[1, 2, 3, 4]));
+        };
+        let tl_oth: fn(&mut Principal) = |p| {
+            unl(p);
+            p.tl_data.push(tl(0x0701, &[1, 2, 3, 4]));
+        };
+        let tl_8: fn(&mut Principal) = |p| {
+            unl(p);
+            p.tl_data.push(tl(TL_LAST_ADMIN_UNLOCK, &[0; 8]));
+        };
+        let tl_2u: fn(&mut Principal) = |p| {
+            mit_u(p);
+            p.tl_data.push(tl(TL_LAST_ADMIN_UNLOCK, &[3, 0, 0, 0]));
+        };
+        let tl_2s: fn(&mut Principal) = |p| {
+            mit_u(p);
+            p.tl_data.push(tl(TL_MOD_PRINC, b"x\0"));
+        };
+        let attr: fn(&mut Principal) = |p| {
+            mit_u(p);
+            p.attributes ^= krb5_kdc::KDB_DISALLOW_POSTDATED;
+        };
+        let sattr: fn(&mut Principal) = |p| {
+            mit_u(p);
+            p.string_attrs.push(("note".into(), "x".into()));
+        };
+        let fail5: fn(&mut Principal) = |p| {
+            mit_u(p);
+            p.fail_auth_count = 5;
+        };
+        let c_rec2: fn(&mut HostChange) = |c| {
+            let o = RowChange {
+                id: "carol@EXAMPLE.COM".into(),
+                host_owned: false,
+                ..c.rows[0].clone()
+            };
+            c.rows.push(o);
+        };
+        let c_rlm: fn(&mut HostChange) = |c| {
+            c.batch.realm = Some(RealmState {
+                realm: REALM.into(),
+                state: vec![1],
+            })
+        };
+        let c_nb: fn(&mut HostChange) = |c| c.rows[0].before = None;
+        let c_clr: fn(&mut HostChange) = |c| c.batch.upsert_principals.clear();
+        let c_dup: fn(&mut HostChange) = |c| c.batch.upsert_principals.push(row(1, None));
+        let c_oth: fn(&mut HostChange) = |c| {
+            c.batch.upsert_principals.push(PrincipalRow {
+                name: ALICE_AT.into(),
+                ..row(1, None)
+            })
+        };
+        let c_del: fn(&mut HostChange) = |c| c.batch.delete_principals.push(ALICE_AT.into());
         let cases: [Case; 24] = [
-            ("MIT's unlock", mit, rows, mit_unlocked, same, pass),
-            (
-                "an existing TL entry removed",
-                mit,
-                rows,
-                |p| {
-                    mit_unlocked(p);
-                    p.tl_data.retain(|t| t.ty != krb5_kdc::TL_LAST_PWD_CHANGE);
-                },
-                same,
-                deny,
-            ),
-            (
-                "the last password change moved",
-                mit,
-                rows,
-                |p| {
-                    mit_unlocked(p);
-                    for t in &mut p.tl_data {
-                        if t.ty == krb5_kdc::TL_LAST_PWD_CHANGE {
-                            t.contents = vec![9, 0, 0, 0];
-                        }
-                    }
-                },
-                same,
-                deny,
-            ),
-            (
-                "the KVNO, by the mask",
-                mit,
-                rows | kadm5_mask::KVNO,
-                mit_unlocked,
-                same,
-                deny,
-            ),
-            (
-                "the last failure time",
-                mit,
-                rows,
-                |p| {
-                    mit_unlocked(p);
-                    p.last_failed = 7;
-                },
-                same,
-                deny,
-            ),
-            ("the one-bit unlock", unlock, stamp, unlocked, same, pass),
-            (
-                "a second TL entry",
-                mit,
-                rows,
-                |p| {
-                    mit_unlocked(p);
-                    p.tl_data.push(tl(0x0701, &[1, 2, 3, 4]));
-                },
-                same,
-                deny,
-            ),
-            (
-                "one TL entry of another type",
-                mit,
-                rows,
-                |p| {
-                    unlocked(p);
-                    p.tl_data.push(tl(0x0701, &[1, 2, 3, 4]));
-                },
-                same,
-                deny,
-            ),
-            (
-                "an unlock entry of 8 bytes",
-                mit,
-                rows,
-                |p| {
-                    unlocked(p);
-                    p.tl_data.push(tl(TL_LAST_ADMIN_UNLOCK, &[0; 8]));
-                },
-                same,
-                deny,
-            ),
-            (
-                "two unlock entries",
-                mit,
-                rows,
-                |p| {
-                    mit_unlocked(p);
-                    p.tl_data.push(tl(TL_LAST_ADMIN_UNLOCK, &[3, 0, 0, 0]));
-                },
-                same,
-                deny,
-            ),
-            (
-                "two stamps",
-                mit,
-                rows,
-                |p| {
-                    mit_unlocked(p);
-                    p.tl_data.push(tl(TL_MOD_PRINC, b"x\0"));
-                },
-                same,
-                deny,
-            ),
-            (
-                "an attribute the mask does not show",
-                mit,
-                rows,
-                |p| {
-                    mit_unlocked(p);
-                    p.attributes ^= krb5_kdc::KDB_DISALLOW_POSTDATED;
-                },
-                same,
-                deny,
-            ),
-            (
-                "a string attribute",
-                mit,
-                rows,
-                |p| {
-                    mit_unlocked(p);
-                    p.string_attrs.push(("note".to_owned(), "x".to_owned()));
-                },
-                same,
-                deny,
-            ),
-            (
-                "keys, by the mask",
-                mit,
-                rows | kadm5_mask::KEY_DATA,
-                mit_unlocked,
-                same,
-                deny,
-            ),
-            (
-                "the fail count kept",
-                mit,
-                rows,
-                |p| {
-                    mit_unlocked(p);
-                    p.fail_auth_count = 5;
-                },
-                same,
-                deny,
-            ),
+            ("MIT's unlock", m, r, mit_u, no, ok),
+            ("an existing TL entry removed", m, r, rm_tl, no, dn),
+            ("the last password change moved", m, r, mv_pw, no, dn),
+            ("the KVNO, by the mask", m, r | kv, mit_u, no, dn),
+            ("the last failure time", m, r, l_fail, no, dn),
+            ("the one-bit unlock", u, st, unl, no, ok),
+            ("a second TL entry", m, r, tl2, no, dn),
+            ("one TL entry of another type", m, r, tl_oth, no, dn),
+            ("an unlock entry of 8 bytes", m, r, tl_8, no, dn),
+            ("two unlock entries", m, r, tl_2u, no, dn),
+            ("two stamps", m, r, tl_2s, no, dn),
+            ("an attribute the mask does not show", m, r, attr, no, dn),
+            ("a string attribute", m, r, sattr, no, dn),
+            ("keys, by the mask", m, r | kd, mit_u, no, dn),
+            ("the fail count kept", m, r, fail5, no, dn),
             (
                 "the client asked for an attribute",
-                mit | kadm5_mask::ATTRIBUTES,
-                rows,
-                mit_unlocked,
-                same,
-                deny,
+                m | at,
+                r,
+                mit_u,
+                no,
+                dn,
             ),
-            (
-                "a second record",
-                mit,
-                rows,
-                mit_unlocked,
-                |c| {
-                    let other = RowChange {
-                        id: "carol@EXAMPLE.COM".to_owned(),
-                        host_owned: false,
-                        ..c.rows[0].clone()
-                    };
-                    c.rows.push(other);
-                },
-                deny,
-            ),
-            (
-                "the realm's state",
-                mit,
-                rows,
-                mit_unlocked,
-                |c| {
-                    c.batch.realm = Some(RealmState {
-                        realm: "EXAMPLE.COM".to_owned(),
-                        state: vec![1],
-                    });
-                },
-                deny,
-            ),
-            (
-                "no record before",
-                mit,
-                rows,
-                mit_unlocked,
-                |c| c.rows[0].before = None,
-                deny,
-            ),
-            (
-                "the batch upserts the judged row",
-                mit,
-                rows,
-                mit_unlocked,
-                same,
-                pass,
-            ),
-            (
-                "the batch upserts nothing",
-                mit,
-                rows,
-                mit_unlocked,
-                |c| c.batch.upsert_principals.clear(),
-                deny,
-            ),
-            (
-                "the batch upserts the judged row twice",
-                mit,
-                rows,
-                mit_unlocked,
-                |c| c.batch.upsert_principals.push(row(1, None)),
-                deny,
-            ),
-            (
-                "the batch upserts another row too",
-                mit,
-                rows,
-                mit_unlocked,
-                |c| {
-                    c.batch.upsert_principals.push(PrincipalRow {
-                        name: "alice@EXAMPLE.COM".to_owned(),
-                        ..row(1, None)
-                    })
-                },
-                deny,
-            ),
-            (
-                "the batch deletes a principal",
-                mit,
-                rows,
-                mit_unlocked,
-                |c| {
-                    c.batch
-                        .delete_principals
-                        .push("alice@EXAMPLE.COM".to_owned())
-                },
-                deny,
-            ),
+            ("a second record", m, r, mit_u, c_rec2, dn),
+            ("the realm's state", m, r, mit_u, c_rlm, dn),
+            ("no record before", m, r, mit_u, c_nb, dn),
+            ("the batch upserts the judged row", m, r, mit_u, no, ok),
+            ("the batch upserts nothing", m, r, mit_u, c_clr, dn),
+            ("batch upserts judged row twice", m, r, mit_u, c_dup, dn),
+            ("the batch upserts another row too", m, r, mit_u, c_oth, dn),
+            ("the batch deletes a principal", m, r, mit_u, c_del, dn),
         ];
-        let mut before = krb5_kdc::PrincipalBuilder::new(name("bob"), "EXAMPLE.COM").build();
+        let mut before = krb5_kdc::PrincipalBuilder::new(name("bob"), REALM).build();
         before.fail_auth_count = 5;
         before
             .tl_data
@@ -7332,7 +6113,6 @@ mod tests {
         before
             .tl_data
             .push(tl(TL_MOD_PRINC, b"\x01\0\0\0db_creation@EXAMPLE.COM\0"));
-        let (mut got, mut want) = (Vec::new(), Vec::new());
         for (label, client_mask, mask, edit, around, expected) in cases {
             let mut after = before.clone();
             edit(&mut after);
@@ -7341,7 +6121,7 @@ mod tests {
             let mut change = HostChange {
                 intent,
                 rows: vec![RowChange {
-                    id: "bob@EXAMPLE.COM".to_owned(),
+                    id: BOB_AT.to_owned(),
                     before: Some(before.clone()),
                     after: Some(after),
                     mask,
@@ -7354,11 +6134,12 @@ mod tests {
                 },
             };
             around(&mut change);
-            let answer = verdict(&change, "EXAMPLE.COM").map(shown);
-            got.push((label, answer));
-            want.push((label, Ok::<_, KerberosStoreError>(expected.to_owned())));
+            assert_eq!(
+                verdict(&change, REALM).map(shown),
+                Ok(expected.to_owned()),
+                "{label}"
+            );
         }
-        assert_eq!(got, want);
     }
 
     fn shown(verdict: Verdict) -> String {
@@ -7378,10 +6159,8 @@ mod tests {
                     .collect();
                 format!("ask {}", names.join(", "))
             }
-            Verdict::Unlock(named) => format!("unlock {}{}", named.principal, named.requested_as()),
-            Verdict::Password(named) => {
-                format!("password {}{}", named.principal, named.requested_as())
-            }
+            Verdict::Unlock(n) => format!("unlock {}{}", n.principal, n.requested_as()),
+            Verdict::Password(n) => format!("password {}{}", n.principal, n.requested_as()),
             Verdict::Deny { code, named } => format!(
                 "{} {}{}",
                 code_name(code),
@@ -7393,351 +6172,116 @@ mod tests {
 
     #[test]
     fn test_prepare_answers_from_the_peek() {
+        use krb5_kdc::host::Operation::{
+            self as Op, ChangePassword as Cpw, Create as Cr, CreateAlias as Ca, Delete as Dl,
+            Modify as Md, PurgeKeys as Pk, Randkey as Rk, Rename as Rn, SetKey as Sk,
+            SetString as Ss,
+        };
         type Row = (
             &'static str,
-            Operation,
+            Op,
             Option<(&'static str, bool)>,
             [&'static str; 2],
             fn(&mut WriteIntent),
             &'static str,
         );
-        fn password(intent: &mut WriteIntent, text: &str, keepold: u32) {
-            intent.password = Some(Zeroizing::new(text.as_bytes().to_vec()));
-            intent.keepold = Some(keepold);
+        fn ks(i: &mut WriteIntent) {
+            i.keysalts = vec![EncryptionType::Aes128CtsHmacSha196.into()];
         }
-        fn listed(intent: &mut WriteIntent) {
-            intent.keysalts = vec![EncryptionType::Aes128CtsHmacSha196.into()];
-        }
-        let (bob, svc) = (
-            Some(("bob@EXAMPLE.COM", true)),
-            Some(("svc@EXAMPLE.COM", false)),
-        );
+        let no: fn(&mut WriteIntent) = |_| {};
+        let ok: fn(&mut WriteIntent) = |i| set_pw(i, b"Bob-Password-2", 0);
+        let nb: fn(&mut WriteIntent) = |i| set_pw(i, NOT_UTF8, 0);
+        let p7: fn(&mut WriteIntent) = |i| set_pw(i, "pässwör".as_bytes(), 0);
+        let nu: fn(&mut WriteIntent) = |i| set_pw(i, b"a\0aaaaaaa", 0);
+        let p8: fn(&mut WriteIntent) = |i| set_pw(i, "pässwörd".as_bytes(), 0);
+        let ko: fn(&mut WriteIntent) = |i| set_pw(i, b"Bob-Password-2", 1);
+        let sh: fn(&mut WriteIntent) = |i| set_pw(i, b"short", 1);
+        let ke: fn(&mut WriteIntent) = |i| {
+            set_pw(i, b"Bob-Password-2", 0);
+            ks(i);
+        };
+        let e7: fn(&mut WriteIntent) = |i| {
+            set_pw(i, "pässwör".as_bytes(), 0);
+            ks(i);
+        };
+        let ek: fn(&mut WriteIntent) = |i| {
+            set_pw(i, b"Bob-Password-2", 1);
+            ks(i);
+        };
+        let u1: fn(&mut WriteIntent) = |i| i.client_mask = Some(kadm5_mask::FAIL_AUTH_COUNT);
+        let u2: fn(&mut WriteIntent) =
+            |i| i.client_mask = Some(kadm5_mask::FAIL_AUTH_COUNT | kadm5_mask::TL_DATA);
+        let um: fn(&mut WriteIntent) =
+            |i| i.client_mask = Some(kadm5_mask::FAIL_AUTH_COUNT | kadm5_mask::MAX_LIFE);
+        const B: &str = BOB_AT;
+        const A: &str = ALICE_AT;
+        const AT: &str = "Alice@EXAMPLE.COM";
+        const S: &str = "svc@EXAMPLE.COM";
+        const BY: &str = "bobby@EXAMPLE.COM";
+        const C: &str = "carl@EXAMPLE.COM";
+        const RB: &str = "robert@EXAMPLE.COM";
+        const BB: &str = "bobbie@EXAMPLE.COM";
+        const AA: &str = "alice/admin@EXAMPLE.COM";
+        const AO: &str = "alice@OTHER.ORG";
+        const PP: &str = "PROTECT_PRINCIPAL bob@EXAMPLE.COM";
+        const PPB: &str = "PROTECT_PRINCIPAL bob@EXAMPLE.COM (requested as bobby@EXAMPLE.COM)";
+        const PWB: &str = "password bob@EXAMPLE.COM";
+        const PWBY: &str = "password bob@EXAMPLE.COM (requested as bobby@EXAMPLE.COM)";
+        const BKS: &str = "BAD_KEYSALTS bob@EXAMPLE.COM";
+        const ULK: &str = "unlock bob@EXAMPLE.COM";
+        const PG: &str = "PASS_Q_GENERIC bob@EXAMPLE.COM";
+        const PT: &str = "PASS_Q_TOOSHORT bob@EXAMPLE.COM";
+        const AKA: &str = "ask alice@EXAMPLE.COM as alice";
+        const AKAT: &str = "ask Alice@EXAMPLE.COM as alice";
+        const AKCA: &str = "ask carl@EXAMPLE.COM as carl, onto alice@EXAMPLE.COM";
+        const AKAS: &str = "ask alice@EXAMPLE.COM as alice, onto svc@EXAMPLE.COM";
+        const AKATS: &str = "ask Alice@EXAMPLE.COM as alice, onto svc@EXAMPLE.COM";
+        let (bob, svc) = (Some((B, true)), Some((S, false)));
         let rows: [Row; 38] = [
-            (
-                "create, no record",
-                Operation::Create,
-                None,
-                ["alice@EXAMPLE.COM", ""],
-                |_| {},
-                "ask alice@EXAMPLE.COM as alice",
-            ),
-            (
-                "create, a case twin",
-                Operation::Create,
-                None,
-                ["Alice@EXAMPLE.COM", ""],
-                |_| {},
-                "ask Alice@EXAMPLE.COM as alice",
-            ),
-            (
-                "create, a record exists: DUP under the lock",
-                Operation::Create,
-                bob,
-                ["bob@EXAMPLE.COM", ""],
-                |_| {},
-                "pass",
-            ),
-            (
-                "create, two components",
-                Operation::Create,
-                None,
-                ["alice/admin@EXAMPLE.COM", ""],
-                |_| {},
-                "pass",
-            ),
-            (
-                "create, another realm",
-                Operation::Create,
-                None,
-                ["alice@OTHER.ORG", ""],
-                |_| {},
-                "pass",
-            ),
-            (
-                "rename away",
-                Operation::Rename,
-                bob,
-                ["bob@EXAMPLE.COM", "robert@EXAMPLE.COM"],
-                |_| {},
-                "PROTECT_PRINCIPAL bob@EXAMPLE.COM",
-            ),
-            (
-                "rename onto a user",
-                Operation::Rename,
-                svc,
-                ["svc@EXAMPLE.COM", "Alice@EXAMPLE.COM"],
-                |_| {},
-                "ask Alice@EXAMPLE.COM as alice",
-            ),
-            (
-                "rename of an alias of an owned record",
-                Operation::Rename,
-                bob,
-                ["bobby@EXAMPLE.COM", "bobbie@EXAMPLE.COM"],
-                |_| {},
-                "PROTECT_PRINCIPAL bob@EXAMPLE.COM (requested as bobby@EXAMPLE.COM)",
-            ),
-            (
-                "rename of no record",
-                Operation::Rename,
-                None,
-                ["svc@EXAMPLE.COM", "alice@EXAMPLE.COM"],
-                |_| {},
-                "pass",
-            ),
-            (
-                "alias onto an owned record",
-                Operation::CreateAlias,
-                bob,
-                ["robert@EXAMPLE.COM", "bob@EXAMPLE.COM"],
-                |_| {},
-                "PROTECT_PRINCIPAL bob@EXAMPLE.COM",
-            ),
-            (
-                "alias onto an owned record through an alias",
-                Operation::CreateAlias,
-                bob,
-                ["carl@EXAMPLE.COM", "bobby@EXAMPLE.COM"],
-                |_| {},
-                "PROTECT_PRINCIPAL bob@EXAMPLE.COM (requested as bobby@EXAMPLE.COM)",
-            ),
-            (
-                "alias onto a user's name, no record",
-                Operation::CreateAlias,
-                None,
-                ["carl@EXAMPLE.COM", "alice@EXAMPLE.COM"],
-                |_| {},
-                "ask carl@EXAMPLE.COM as carl, onto alice@EXAMPLE.COM",
-            ),
-            (
-                "alias named as a user",
-                Operation::CreateAlias,
-                svc,
-                ["alice@EXAMPLE.COM", "svc@EXAMPLE.COM"],
-                |_| {},
-                "ask alice@EXAMPLE.COM as alice, onto svc@EXAMPLE.COM",
-            ),
-            (
-                "alias named as a case twin, no target",
-                Operation::CreateAlias,
-                None,
-                ["Alice@EXAMPLE.COM", "svc@EXAMPLE.COM"],
-                |_| {},
-                "ask Alice@EXAMPLE.COM as alice, onto svc@EXAMPLE.COM",
-            ),
-            (
-                "cpw",
-                Operation::ChangePassword,
-                bob,
-                ["bob@EXAMPLE.COM", ""],
-                |i| password(i, "Bob-Password-2", 0),
-                "password bob@EXAMPLE.COM",
-            ),
-            (
-                "cpw through an alias",
-                Operation::ChangePassword,
-                bob,
-                ["bobby@EXAMPLE.COM", ""],
-                |i| password(i, "Bob-Password-2", 0),
-                "password bob@EXAMPLE.COM (requested as bobby@EXAMPLE.COM)",
-            ),
-            (
-                "cpw not UTF-8",
-                Operation::ChangePassword,
-                bob,
-                ["bob@EXAMPLE.COM", ""],
-                |i| {
-                    i.password = Some(Zeroizing::new(NOT_UTF8.to_vec()));
-                    i.keepold = Some(0);
-                },
-                "PASS_Q_GENERIC bob@EXAMPLE.COM",
-            ),
-            (
-                "cpw of 7 characters in 9 bytes",
-                Operation::ChangePassword,
-                bob,
-                ["bob@EXAMPLE.COM", ""],
-                |i| password(i, "pässwör", 0),
-                "PASS_Q_TOOSHORT bob@EXAMPLE.COM",
-            ),
-            (
-                "cpw with a NUL, 9 characters",
-                Operation::ChangePassword,
-                bob,
-                ["bob@EXAMPLE.COM", ""],
-                |i| password(i, "a\0aaaaaaa", 0),
-                "PASS_Q_GENERIC bob@EXAMPLE.COM",
-            ),
-            (
-                "cpw of 8 characters",
-                Operation::ChangePassword,
-                bob,
-                ["bob@EXAMPLE.COM", ""],
-                |i| password(i, "pässwörd", 0),
-                "password bob@EXAMPLE.COM",
-            ),
-            (
-                "cpw -keepold",
-                Operation::ChangePassword,
-                bob,
-                ["bob@EXAMPLE.COM", ""],
-                |i| password(i, "Bob-Password-2", 1),
-                "PROTECT_PRINCIPAL bob@EXAMPLE.COM",
-            ),
-            (
-                "cpw of an unowned record",
-                Operation::ChangePassword,
-                svc,
-                ["svc@EXAMPLE.COM", ""],
-                |i| password(i, "short", 1),
-                "pass",
-            ),
-            (
-                "cpw -e",
-                Operation::ChangePassword,
-                bob,
-                ["bob@EXAMPLE.COM", ""],
-                |i| {
-                    password(i, "Bob-Password-2", 0);
-                    listed(i);
-                },
-                "BAD_KEYSALTS bob@EXAMPLE.COM",
-            ),
-            (
-                "cpw -e of 7 characters: the list is judged first",
-                Operation::ChangePassword,
-                bob,
-                ["bob@EXAMPLE.COM", ""],
-                |i| {
-                    password(i, "pässwör", 0);
-                    listed(i);
-                },
-                "BAD_KEYSALTS bob@EXAMPLE.COM",
-            ),
-            (
-                "cpw -e -keepold",
-                Operation::ChangePassword,
-                bob,
-                ["bob@EXAMPLE.COM", ""],
-                |i| {
-                    password(i, "Bob-Password-2", 1);
-                    listed(i);
-                },
-                "PROTECT_PRINCIPAL bob@EXAMPLE.COM",
-            ),
-            (
-                "cpw -e of an unowned record",
-                Operation::ChangePassword,
-                svc,
-                ["svc@EXAMPLE.COM", ""],
-                |i| {
-                    password(i, "Bob-Password-2", 0);
-                    listed(i);
-                },
-                "pass",
-            ),
-            (
-                "cpw -randkey -e",
-                Operation::Randkey,
-                bob,
-                ["bob@EXAMPLE.COM", ""],
-                listed,
-                "PROTECT_PRINCIPAL bob@EXAMPLE.COM",
-            ),
-            (
-                "ank -e, a user's name",
-                Operation::Create,
-                None,
-                ["alice@EXAMPLE.COM", ""],
-                listed,
-                "ask alice@EXAMPLE.COM as alice",
-            ),
-            (
-                "unlock",
-                Operation::Modify,
-                bob,
-                ["bob@EXAMPLE.COM", ""],
-                |i| i.client_mask = Some(kadm5_mask::FAIL_AUTH_COUNT),
-                "unlock bob@EXAMPLE.COM",
-            ),
-            (
-                "MIT's unlock: the count and one TL entry",
-                Operation::Modify,
-                bob,
-                ["bob@EXAMPLE.COM", ""],
-                |i| i.client_mask = Some(kadm5_mask::FAIL_AUTH_COUNT | kadm5_mask::TL_DATA),
-                "unlock bob@EXAMPLE.COM",
-            ),
-            (
-                "unlock and more",
-                Operation::Modify,
-                bob,
-                ["bob@EXAMPLE.COM", ""],
-                |i| i.client_mask = Some(kadm5_mask::FAIL_AUTH_COUNT | kadm5_mask::MAX_LIFE),
-                "PROTECT_PRINCIPAL bob@EXAMPLE.COM",
-            ),
-            (
-                "randkey",
-                Operation::Randkey,
-                bob,
-                ["bob@EXAMPLE.COM", ""],
-                |_| {},
-                "PROTECT_PRINCIPAL bob@EXAMPLE.COM",
-            ),
-            (
-                "setkey",
-                Operation::SetKey,
-                bob,
-                ["bob@EXAMPLE.COM", ""],
-                |_| {},
-                "PROTECT_PRINCIPAL bob@EXAMPLE.COM",
-            ),
-            (
-                "purgekeys",
-                Operation::PurgeKeys,
-                bob,
-                ["bob@EXAMPLE.COM", ""],
-                |_| {},
-                "PROTECT_PRINCIPAL bob@EXAMPLE.COM",
-            ),
-            (
-                "setstring",
-                Operation::SetString,
-                bob,
-                ["bob@EXAMPLE.COM", ""],
-                |_| {},
-                "PROTECT_PRINCIPAL bob@EXAMPLE.COM",
-            ),
-            (
-                "delete",
-                Operation::Delete,
-                bob,
-                ["bob@EXAMPLE.COM", ""],
-                |_| {},
-                "PROTECT_PRINCIPAL bob@EXAMPLE.COM",
-            ),
-            (
-                "delete through an alias",
-                Operation::Delete,
-                bob,
-                ["bobby@EXAMPLE.COM", ""],
-                |_| {},
-                "pass",
-            ),
-            (
-                "randkey of an unowned record",
-                Operation::Randkey,
-                svc,
-                ["svc@EXAMPLE.COM", ""],
-                |_| {},
-                "pass",
-            ),
+            ("create, no record", Cr, None, [A, ""], no, AKA),
+            ("create, a case twin", Cr, None, [AT, ""], no, AKAT),
+            ("create, exists: DUP", Cr, bob, [B, ""], no, "pass"),
+            ("create, two components", Cr, None, [AA, ""], no, "pass"),
+            ("create, another realm", Cr, None, [AO, ""], no, "pass"),
+            ("rename away", Rn, bob, [B, RB], no, PP),
+            ("rename onto a user", Rn, svc, [S, AT], no, AKAT),
+            ("rename alias of owned", Rn, bob, [BY, BB], no, PPB),
+            ("rename of no record", Rn, None, [S, A], no, "pass"),
+            ("alias onto owned", Ca, bob, [RB, B], no, PP),
+            ("alias onto owned via alias", Ca, bob, [C, BY], no, PPB),
+            ("alias onto user, no rec", Ca, None, [C, A], no, AKCA),
+            ("alias named as user", Ca, svc, [A, S], no, AKAS),
+            ("alias case twin, no tgt", Ca, None, [AT, S], no, AKATS),
+            ("cpw", Cpw, bob, [B, ""], ok, PWB),
+            ("cpw through an alias", Cpw, bob, [BY, ""], ok, PWBY),
+            ("cpw not UTF-8", Cpw, bob, [B, ""], nb, PG),
+            ("cpw 7 chars in 9 bytes", Cpw, bob, [B, ""], p7, PT),
+            ("cpw with NUL, 9 chars", Cpw, bob, [B, ""], nu, PG),
+            ("cpw of 8 characters", Cpw, bob, [B, ""], p8, PWB),
+            ("cpw -keepold", Cpw, bob, [B, ""], ko, PP),
+            ("cpw of unowned record", Cpw, svc, [S, ""], sh, "pass"),
+            ("cpw -e", Cpw, bob, [B, ""], ke, BKS),
+            ("cpw -e of 7 chars", Cpw, bob, [B, ""], e7, BKS),
+            ("cpw -e -keepold", Cpw, bob, [B, ""], ek, PP),
+            ("cpw -e of unowned", Cpw, svc, [S, ""], ke, "pass"),
+            ("cpw -randkey -e", Rk, bob, [B, ""], ks, PP),
+            ("ank -e, a user's name", Cr, None, [A, ""], ks, AKA),
+            ("unlock", Md, bob, [B, ""], u1, ULK),
+            ("MIT's unlock", Md, bob, [B, ""], u2, ULK),
+            ("unlock and more", Md, bob, [B, ""], um, PP),
+            ("randkey", Rk, bob, [B, ""], no, PP),
+            ("setkey", Sk, bob, [B, ""], no, PP),
+            ("purgekeys", Pk, bob, [B, ""], no, PP),
+            ("setstring", Ss, bob, [B, ""], no, PP),
+            ("delete", Dl, bob, [B, ""], no, PP),
+            ("delete through an alias", Dl, bob, [BY, ""], no, "pass"),
+            ("randkey of unowned", Rk, svc, [S, ""], no, "pass"),
         ];
-        for (label, operation, peek, requested, fill, expected) in rows {
-            let mut intent = WriteIntent::new(operation, Caller::Embedder);
+        for (label, op, peek, requested, fill, expected) in rows {
+            let mut intent = WriteIntent::new(op, Caller::Embedder);
             intent.requested = requested
                 .into_iter()
-                .filter(|name| !name.is_empty())
+                .filter(|n| !n.is_empty())
                 .map(str::to_owned)
                 .collect();
             fill(&mut intent);
@@ -7745,8 +6289,11 @@ mod tests {
                 id: id.to_owned(),
                 host_owned,
             });
-            let got = shown(early(&intent, peek.as_ref(), "EXAMPLE.COM"));
-            assert_eq!(got, expected, "{label}");
+            assert_eq!(
+                shown(early(&intent, peek.as_ref(), REALM)),
+                expected,
+                "{label}"
+            );
         }
         let kp = |self_service, host_owned| {
             let caller = Caller::Kpasswd {
@@ -7754,111 +6301,41 @@ mod tests {
                 initial: true,
                 self_service,
             };
-            let mut intent = WriteIntent::new(Operation::ChangePassword, caller);
-            password(&mut intent, "Bob-Pass-9", 0);
-            let id = "bob@EXAMPLE.COM".to_owned();
-            let peek = TargetPeek { id, host_owned };
-            shown(early(&intent, Some(&peek), "EXAMPLE.COM"))
+            let mut intent = WriteIntent::new(Cpw, caller);
+            set_pw(&mut intent, b"Bob-Pass-9", 0);
+            let peek = TargetPeek {
+                id: B.to_owned(),
+                host_owned,
+            };
+            shown(early(&intent, Some(&peek), REALM))
         };
-        let got = [kp(true, true), kp(true, false), kp(false, true)];
         let refused = "AUTH_CHANGEPW bob@EXAMPLE.COM";
-        assert_eq!(got, ["password bob@EXAMPLE.COM", refused, refused]);
+        assert_eq!(
+            [kp(true, true), kp(true, false), kp(false, true)],
+            [PWB, refused, refused]
+        );
     }
 
     #[test]
     fn test_kerber_rust_conformance_on_sqlite() {
-        let dir = std::env::temp_dir().join(format!("klldap-conformance-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let file = dir.clone();
-        conformance_on(&move |n, runtime| {
-            let url = format!(
-                "sqlite://{}?mode=rwc",
-                file.join(format!("{n}.db")).display()
-            );
-            sqlite_one_connection(&url, runtime)
-        });
-        let _ = std::fs::remove_dir_all(&dir);
+        on_temp_sqlite_n("conformance", conformance_on);
     }
 
     #[test]
     #[ignore = "needs a scratch Postgres via KLLDAP_TEST_DATABASE_URL (gate postgres lane)"]
     fn test_kerber_rust_conformance_on_postgres() {
-        let Ok(url) = std::env::var("KLLDAP_TEST_DATABASE_URL") else {
-            eprintln!("KLLDAP_TEST_DATABASE_URL not set; skipping");
-            return;
-        };
-        if !url.starts_with("postgres://") && !url.starts_with("postgresql://") {
-            eprintln!("KLLDAP_TEST_DATABASE_URL is not a postgres URL; skipping");
-            return;
-        }
-        conformance_on(&move |n, runtime| {
-            let schema = format!("klldap_conformance_{}_{n}", std::process::id());
-            runtime.block_on(async {
-                let admin = Database::connect(url.as_str()).await.unwrap();
-                for sql in [
-                    format!("DROP SCHEMA IF EXISTS {schema} CASCADE"),
-                    format!("CREATE SCHEMA {schema}"),
-                ] {
-                    admin.execute_unprepared(&sql).await.unwrap();
-                }
-                let mut opts = ConnectOptions::new(url.clone());
-                opts.set_schema_search_path(schema)
-                    .max_connections(2)
-                    .sqlx_logging(false);
-                Database::connect(opts).await.unwrap()
-            })
-        });
+        on_scratch_postgres_n("klldap_conformance", conformance_on);
     }
 
     #[test]
     #[ignore = "needs a scratch MySQL via KLLDAP_TEST_DATABASE_URL (mysql lane)"]
     fn test_kerber_rust_conformance_on_mysql() {
-        let Ok(url) = std::env::var("KLLDAP_TEST_DATABASE_URL") else {
-            eprintln!("KLLDAP_TEST_DATABASE_URL not set; skipping");
-            return;
-        };
-        if !url.starts_with("mysql://") {
-            eprintln!("KLLDAP_TEST_DATABASE_URL is not a mysql URL; skipping");
-            return;
-        }
-        conformance_on(&move |n, runtime| {
-            let db = format!("klldap_conf_{}_{n}", std::process::id());
-            runtime.block_on(async {
-                let admin_url = format!(
-                    "{}/mysql",
-                    url.split('?')
-                        .next()
-                        .unwrap_or(&url)
-                        .rsplit_once('/')
-                        .unwrap()
-                        .0
-                );
-                let admin = Database::connect(admin_url.as_str()).await.unwrap();
-                for sql in [
-                    format!("DROP DATABASE IF EXISTS `{db}`"),
-                    format!("CREATE DATABASE `{db}`"),
-                ] {
-                    admin.execute_unprepared(&sql).await.unwrap();
-                }
-                let db_url = format!(
-                    "{}/{db}",
-                    url.split('?')
-                        .next()
-                        .unwrap_or(&url)
-                        .rsplit_once('/')
-                        .unwrap()
-                        .0
-                );
-                let mut opts = ConnectOptions::new(db_url);
-                opts.max_connections(2).sqlx_logging(false);
-                Database::connect(opts).await.unwrap()
-            })
-        });
+        on_scratch_mysql_n("klldap_conf", conformance_on);
     }
 
     fn row(kvno: u32, expiration: Option<u32>) -> PrincipalRow {
         PrincipalRow {
-            name: "bob@EXAMPLE.COM".to_owned(),
+            name: BOB_AT.to_owned(),
             record: vec![1, 2],
             has_keys: true,
             disabled: false,
@@ -7875,14 +6352,9 @@ mod tests {
     #[test]
     fn test_principal_rows_convert() {
         let when = |s| Timestamp::from_second(s).unwrap();
-        let converted = principal_row(row(3, Some(1_798_761_600))).unwrap();
+        let c = principal_row(row(3, Some(1_798_761_600))).unwrap();
         assert_eq!(
-            (
-                converted.kvno,
-                converted.expiration,
-                converted.modified_date,
-                converted.policy
-            ),
+            (c.kvno, c.expiration, c.modified_date, c.policy),
             (
                 3,
                 Some(when(1_798_761_600)),
@@ -7902,7 +6374,6 @@ mod tests {
 
     type Race = Box<dyn FnOnce() + Send>;
 
-    /// A host after whose `prepare` another change lands, before the caller takes its lock.
     struct Raced {
         inner: Arc<SqlRealm>,
         race: Mutex<Option<Race>>,
@@ -7923,8 +6394,7 @@ mod tests {
             target: Option<&TargetPeek>,
         ) -> Result<Option<HostPrepared>, KerberosStoreError> {
             let prepared = self.inner.prepare(intent, target);
-            let race = self.race.lock().unwrap().take();
-            if let Some(race) = race {
+            if let Some(race) = self.race.lock().unwrap().take() {
                 race();
             }
             prepared
@@ -7934,14 +6404,11 @@ mod tests {
     #[test]
     #[serial]
     fn test_a_cpw_that_meets_another_change_is_written_from_its_one_prepared_change() {
-        use lldap_test_utils::recording_log::LogGuard;
-
         let guard = LogGuard::install();
         let runtime = runtime();
         let temp = TempRealm::new();
         let profile = boot::profile(&temp.settings);
-        let memory = |runtime: &Runtime| sqlite_one_connection("sqlite::memory:", runtime);
-        let (committer, pool) = committer_on(&memory, &runtime);
+        let (committer, pool) = committer_on(&mem_sqlite, &runtime);
         add_user(&pool, &runtime, "bob");
         let derived = Arc::new(AtomicUsize::new(0));
         let (policies, minimum_reads) = minimums(&[Some(PASSWORD_MIN_LENGTH)]);
@@ -7959,72 +6426,69 @@ mod tests {
         let store = krb5_kdc::shared_dump(
             boot::open_store(&temp.settings, &profile, raced.clone()).unwrap(),
         );
-        let ready = Arc::new(AtomicBool::new(true));
-        let embedded = EmbeddedKerberos::new(store.clone(), &temp.settings, ready, host.clone());
+        let embedded = EmbeddedKerberos::new(
+            store.clone(),
+            &temp.settings,
+            Arc::new(AtomicBool::new(true)),
+            host.clone(),
+        );
         runtime
             .block_on(synced(&embedded, &UserId::new("bob"), "Bob-Password-1"))
             .unwrap();
         let bob = name("bob");
-        let another = {
+        *raced.race.lock().unwrap() = Some(Box::new({
             let (store, host, bob) = (store.clone(), host.clone(), bob.clone());
             move || {
-                let note = |s: &mut krb5_kdc::PrincipalStore| {
-                    s.set_string_in(&bob, "EXAMPLE.COM", "note", Some("raced"), "test")
-                };
-                let mut write = store.write().unwrap();
-                let noted = write.change_committing(committing(&*host), note);
-                noted.unwrap().unwrap();
+                own_edit(&store, &host, |s| {
+                    s.set_string_in(&bob, REALM, "note", Some("raced"), "test")
+                })
             }
-        };
-        *raced.race.lock().unwrap() = Some(Box::new(another));
+        }));
         guard.recorder().take_events();
 
         let text = "Bob-Password-2";
-        let fill = with_password(text, 0);
-        let intent = intent_of(Operation::ChangePassword, kadmin(false), &["bob"], &fill);
-        let changed = krb5_kdc::change_password_shared_as(
+        let intent = intent_of(
+            Operation::ChangePassword,
+            kadmin(false),
+            &["bob"],
+            &with_password(text, 0),
+        );
+        let ans = kadmin_err_text(krb5_kdc::change_password_shared_as(
             &store,
             intent,
-            (&bob, "EXAMPLE.COM"),
+            (&bob, REALM),
             text.as_bytes(),
             0,
             ADMIN,
             &[],
             |_| Ok(()),
-        );
-        let answer = match changed {
-            Ok(()) => "written".to_owned(),
-            Err(StoreError::Host(KerberosStoreError::Denied(denial))) => {
-                format!("{}: {}", code_name(denial.kadm5_code), denial.text)
-            }
-            Err(e) => e.to_string(),
-        };
-        let events = guard.recorder().take_events().into_iter();
-        let rows: Rows = events.map(|e| (e.kind, e.target, e.detail)).collect();
+        ));
+        let rows: Rows = guard
+            .recorder()
+            .take_events()
+            .into_iter()
+            .map(|e| (e.kind, e.target, e.detail))
+            .collect();
         let (kvno, noted) = {
-            let read = store.read().unwrap();
-            let bob = read.get_name(&bob).unwrap();
-            let note = ("note".to_owned(), "raced".to_owned());
-            (bob.top_kvno(), bob.string_attrs.contains(&note))
+            let r = store.read().unwrap();
+            let b = r.get_name(&bob).unwrap();
+            (
+                b.top_kvno(),
+                b.string_attrs.contains(&("note".into(), "raced".into())),
+            )
         };
         let counted = (
             derived.load(Ordering::SeqCst),
             minimum_reads.load(Ordering::SeqCst),
         );
-        let stored = record_of(&pool, &runtime, "bob").is_some();
+        assert_eq!((ans.as_str(), noted, counted), ("written", true, (1, 1)));
         assert_eq!(
-            (
-                (answer, noted, counted),
-                (kvno, stored, rows),
-                details(&pool, &runtime, "password_change"),
-            ),
-            (
-                ("written".to_owned(), true, (1, 1)),
-                (Some(2), true, Vec::new()),
-                vec![format!("kadmin change_password by {ADMIN}")],
-            ),
-            "the record changed between the cpw's prepare and its lock: the change runs again \
-             under the lock and is written with the record prepared once"
+            (kvno, record_of(&pool, &runtime, "bob").is_some(), rows),
+            (Some(2), true, vec![])
+        );
+        assert_eq!(
+            details(&pool, &runtime, "password_change"),
+            vec![format!("kadmin change_password by {ADMIN}")]
         );
         drop((embedded, store, raced, host, temp));
         runtime.block_on(committer.shutdown());
@@ -8033,42 +6497,42 @@ mod tests {
     #[test]
     #[serial]
     fn test_a_kadmin_change_leaves_no_policy_name_and_no_key_outside_the_realms_list() {
-        use lldap_test_utils::recording_log::LogGuard;
         const OURS: EncryptionType = EncryptionType::Aes256CtsHmacSha196;
         const OTHER: EncryptionType = EncryptionType::Aes128CtsHmacSha196;
-        const BOB: &str = "bob@EXAMPLE.COM";
         const WRITTEN: &str = "this Kerberos store writes no directory rows";
         const OUTSIDE: &str = "BAD_KEYSALTS: a key type outside supported_enctypes";
         const NAMED: &str = "PROTECT_PRINCIPAL: a Kerberos policy is named on the principal";
 
         let guard = LogGuard::install();
-        let realm = SqlRealm::new(Arc::new(Nothing)).serving("EXAMPLE.COM", &[OURS], None);
+        let realm = SqlRealm::new(Arc::new(Nothing)).serving(REALM, &[OURS], None);
         realm.start_pass_committed();
-        let keyed = |etype: EncryptionType, kvno: u32| {
-            let key = KeyEntry::new(etype, krb5_kdc::random_key(etype).unwrap(), kvno);
-            let bob = krb5_kdc::PrincipalBuilder::new(name("bob"), "EXAMPLE.COM");
-            bob.keys(vec![key]).build()
+        let keyed = |et: EncryptionType, kvno: u32| {
+            let k = KeyEntry::new(et, krb5_kdc::random_key(et).unwrap(), kvno);
+            krb5_kdc::PrincipalBuilder::new(name("bob"), REALM)
+                .keys(vec![k])
+                .build()
         };
-        let bobs_row = |before: Principal, after: Principal, bits: u32| RowChange {
-            id: BOB.to_owned(),
+        let bobs_row = |before, after, mask| RowChange {
+            id: BOB_AT.to_owned(),
             before: Some(before),
             after: Some(after),
-            mask: bits,
+            mask,
             host_owned: true,
         };
-        let cpw = |after: Principal, bits: u32| {
-            let prepared: HostPrepared = Box::new(PreparedRecord {
+        let cpw = |after, bits| HostChange {
+            intent: intent_of(
+                Operation::ChangePassword,
+                kadmin(false),
+                &["bob"],
+                &with_password("Bob-Password-9", 0),
+            ),
+            rows: vec![bobs_row(keyed(OURS, 1), after, bits)],
+            prepared: Some(Box::new(PreparedRecord {
                 user: UserId::new("bob"),
-                record: Vec::new(),
+                record: vec![],
                 min: PASSWORD_MIN_LENGTH,
-            });
-            let fill = with_password("Bob-Password-9", 0);
-            HostChange {
-                intent: intent_of(Operation::ChangePassword, kadmin(false), &["bob"], &fill),
-                rows: vec![bobs_row(keyed(OURS, 1), after, bits)],
-                prepared: Some(prepared),
-                batch: RealmBatch::default(),
-            }
+            })),
+            batch: RealmBatch::default(),
         };
         let unlock = |policy: Option<&str>| {
             let mut before = keyed(OURS, 1);
@@ -8080,9 +6544,13 @@ mod tests {
                 ty: TL_LAST_ADMIN_UNLOCK,
                 contents: vec![2, 0, 0, 0],
             });
-            let fill = mask(kadm5_mask::FAIL_AUTH_COUNT);
             HostChange {
-                intent: intent_of(Operation::Modify, kadmin(false), &["bob"], &fill),
+                intent: intent_of(
+                    Operation::Modify,
+                    kadmin(false),
+                    &["bob"],
+                    &mask(kadm5_mask::FAIL_AUTH_COUNT),
+                ),
                 rows: vec![bobs_row(before, after, kadm5_mask::TL_DATA)],
                 prepared: None,
                 batch: RealmBatch {
@@ -8096,13 +6564,13 @@ mod tests {
         salted.keys[0].salt_type = Some(4);
         let mut bound = keyed(OURS, 2);
         bound.pw_policy = Some("strict".to_owned());
-        let cpw_row = |code| denial(BOB, "change_password", code);
-        let rows = [
+        let cpw_row = |code| denial(BOB_AT, "change_password", code);
+        for (label, change, expected, logged) in [
             (
-                "a cpw storing the realm's key type",
+                "cpw storing realm key type",
                 cpw(keyed(OURS, 2), stored),
                 WRITTEN,
-                Rows::new(),
+                vec![],
             ),
             (
                 "another key type",
@@ -8111,43 +6579,41 @@ mod tests {
                 cpw_row(OUTSIDE),
             ),
             (
-                "the realm's key type with another salt",
+                "realm key type + other salt",
                 cpw(salted, stored),
                 "BAD_KEYSALTS",
                 cpw_row(OUTSIDE),
             ),
             (
-                "another key type the change did not store",
+                "another key type not stored",
                 cpw(keyed(OTHER, 1), 0),
                 WRITTEN,
-                Rows::new(),
+                vec![],
             ),
             (
-                "a cpw, a policy name",
+                "cpw, a policy name",
                 cpw(bound, stored),
                 "PROTECT_PRINCIPAL",
                 cpw_row(NAMED),
             ),
-            ("an unlock", unlock(None), WRITTEN, Rows::new()),
+            ("an unlock", unlock(None), WRITTEN, vec![]),
             (
                 "an unlock, a policy name",
                 unlock(Some("strict")),
                 "PROTECT_PRINCIPAL",
-                denial(BOB, "modify", NAMED),
+                denial(BOB_AT, "modify", NAMED),
             ),
-        ];
-        for (label, change, expected, logged) in rows {
-            let answer = match realm.commit_change(change) {
-                Err(KerberosStoreError::Denied(denial)) => code_name(denial.kadm5_code).to_owned(),
+        ] {
+            let ans = match realm.commit_change(change) {
+                Err(KerberosStoreError::Denied(d)) => code_name(d.kadm5_code).to_owned(),
                 Err(KerberosStoreError::Refused(why)) => why,
                 other => format!("{other:?}"),
             };
-            let events = guard.recorder().take_events().into_iter();
-            let denials: Rows = events
-                .filter(|e| e.kind == LogKind::AccessDenied)
-                .map(|e| (e.kind, e.target, e.detail))
-                .collect();
-            assert_eq!((answer, denials), (expected.to_owned(), logged), "{label}");
+            assert_eq!(
+                (ans.as_str(), denial_rows(&guard)),
+                (expected, logged),
+                "{label}"
+            );
         }
     }
 }

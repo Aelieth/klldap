@@ -901,7 +901,18 @@ mod tests {
                 let nothing = take(&mut seen, handler.policy_changes());
                 handler.delete_policy(id).await.unwrap();
                 let deleted = take(&mut seen, handler.policy_changes());
-                (created, described, updated, set, blocked, blocked_again, cleared, removed, nothing, deleted)
+                (
+                    created,
+                    described,
+                    updated,
+                    set,
+                    blocked,
+                    blocked_again,
+                    cleared,
+                    removed,
+                    nothing,
+                    deleted,
+                )
             },
         )
         .await;
@@ -1045,7 +1056,11 @@ mod tests {
                 long_rows,
                 doors::bind(&h, "e3change", "Twelve-12chr").await
             ),
-            (Ok(()), vec![(LogKind::PasswordChange, target(), None)], true),
+            (
+                Ok(()),
+                vec![(LogKind::PasswordChange, target(), None)],
+                true
+            ),
             "a 12-character one is stored and binds"
         );
     }

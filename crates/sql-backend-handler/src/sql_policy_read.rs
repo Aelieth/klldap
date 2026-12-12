@@ -402,11 +402,12 @@ pub(crate) mod tests {
         let pool = get_initialized_db().await;
         let handler = signing_in(&pool, &["k2lite", "e3lite"]).await;
         let _guard = EnforcementGuard::allowing(&["k2lite"], "login-hours");
-        let (held, holding) = tokio::sync::oneshot::channel();
+        let (held, holding) = tokio::sync::oneshot::channel::<()>();
+        let (release, released) = tokio::sync::oneshot::channel::<()>();
         let holder = tokio::spawn(async move {
             let txn = pool.begin().await.unwrap();
             held.send(()).unwrap();
-            tokio::time::sleep(Duration::from_secs(5)).await;
+            let _ = released.await;
             txn.rollback().await.unwrap();
         });
         holding.await.unwrap();
@@ -439,8 +440,15 @@ pub(crate) mod tests {
         let written: Vec<_> = events
             .iter()
             .filter(|e| e.kind == LogKind::PasswordChange || e.kind == LogKind::UserCreate)
-            .map(|e| (e.kind, e.target.clone().or(e.actor.clone()), e.detail.clone()))
+            .map(|e| {
+                (
+                    e.kind,
+                    e.target.clone().or(e.actor.clone()),
+                    e.detail.clone(),
+                )
+            })
             .collect();
+        release.send(()).unwrap();
         holder.await.unwrap();
         let next = Instant::now();
         let read = handler.get_user_details(&bound).await.map(|u| u.user_id);

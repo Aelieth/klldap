@@ -1,4 +1,5 @@
-// Admin rights tab through the gate's headless browser. Renders /kerberos/admin-rights.
+// The Kerberos page's Access tab (kadmin rights) through the gate's headless browser. Renders
+// /kerberos/admin-rights.
 
 import { spawn } from "node:child_process";
 import { readdirSync } from "node:fs";
@@ -207,10 +208,12 @@ async function tab() {
   // The page opens on Explained. The text area exists only on the Text tab.
   await waitFor(`document.body.innerText.includes("built-in line")`, "built-in line");
   const text = await evalValue(`document.body.innerText`);
-  const hasTab = text.includes("Admin rights");
+  const hasTab = await evalValue(
+    `[...document.querySelectorAll(".nav-tabs .nav-link.active")].some((a) => a.textContent.trim() === "Access")`,
+  );
   const hasBuiltIn = text.includes("built-in line");
   if (hasTab && hasBuiltIn) {
-    row("tab", "PASS", "Admin rights tab and the built-in line");
+    row("tab", "PASS", "Access tab and the built-in line");
   } else {
     row("tab", "FAIL", clip(text).slice(0, 240));
   }

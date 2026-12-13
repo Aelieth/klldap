@@ -2,7 +2,8 @@ use crate::infra::attributes::AttributeDescription;
 use lldap_validation::attributes::{ALLOWED_CHARACTERS_DESCRIPTION, validate_attribute_name};
 use yew::{Html, html};
 
-fn get_friendly_name(name: &str) -> String {
+/// An attribute's name as the schema tables show it.
+pub fn friendly_name(name: &str) -> String {
     match name {
         "uidnumber" => "uidnumber - POSIX UID".to_string(),
         "gidnumber" => "gidnumber - POSIX GID".to_string(),
@@ -48,7 +49,7 @@ pub fn render_attribute_name(
     hardcoded: bool,
     attribute_description: &AttributeDescription,
 ) -> Html {
-    let friendly = get_friendly_name(attribute_description.attribute_name);
+    let friendly = friendly_name(attribute_description.attribute_name);
     html! {
       <>
       {friendly}

@@ -1,4 +1,5 @@
-// Policies workbench through the gate's headless browser. Phase 94's driver is the model.
+// The Policies page (Policy Tree and Policy Editor) through the gate's headless browser. Phase
+// 94's driver is the model.
 
 import { spawn } from "node:child_process";
 import { readdirSync } from "node:fs";
@@ -33,13 +34,15 @@ const unenforcedKeys = (process.env.BROWSER_UNENFORCED || "")
   .map((key) => key.trim())
   .filter((key) => key.length > 0);
 
+// key, the page's label, the value set, the value as the page shows it, the control's kind.
+// "seconds" is a number with a unit beside it: the unit is set to seconds first.
 const ITEMS = [
-  ["enable-mfa", "Enable MFA", "always", "always", "select"],
-  ["lockout-threshold", "Failed logins before lockout", "3", "3 tries", "number"],
-  ["lockout-duration-seconds", "Lockout duration (seconds)", "120", "120 s", "number"],
+  ["enable-mfa", "Require MFA", "always", "Everyone", "select"],
+  ["lockout-threshold", "Lock after", "3", "3 tries", "number"],
+  ["lockout-duration-seconds", "Lockout lasts", "120", "2 min", "seconds"],
   ["login-hours", "Login hours", "Mon-Fri 09:00-17:00", "Mon-Fri 09:00-17:00", "text"],
   ["allowed-networks", "Allowed networks", "10.0.0.0/8", "10.0.0.0/8", "text"],
-  ["inactivity-days", "Inactivity limit (days)", "30", "30 days", "number"],
+  ["inactivity-days", "Disable after idle", "30", "30 days", "number"],
 ];
 
 const consoleLines = [];
@@ -210,6 +213,48 @@ async function clickWithin(root, label) {
   if (!clicked) throw fail(selector);
 }
 
+// A button under `root` whose whole label is `label`: "Edit" is not "Policy Editor".
+async function clickNamed(root, label) {
+  const selector = `${root} button "${label}"`;
+  const find = `(() => {
+    const box = document.querySelector(${JSON.stringify(root)});
+    return box && [...box.querySelectorAll("button")].find((b) =>
+      b.textContent.trim() === ${JSON.stringify(label)} && !b.disabled);
+  })()`;
+  await waitFor(`!!${find}`, selector);
+  const clicked = await evalValue(`(() => {
+    const btn = ${find};
+    if (!btn) return false;
+    btn.click();
+    return true;
+  })()`);
+  if (!clicked) throw fail(selector);
+}
+
+// One of the page's two tabs: "Policy Tree" or "Policy Editor".
+async function openTab(label) {
+  const selector = `tab ${label}`;
+  const tab = `[...document.querySelectorAll(".nav-tabs .nav-link")].find((t) => t.textContent.trim() === ${JSON.stringify(label)})`;
+  await waitFor(`!!${tab}`, selector);
+  await evalValue(`(() => {
+    const tab = ${tab};
+    if (!tab.classList.contains("active")) tab.click();
+    return true;
+  })()`);
+  await waitFor(`(${tab})?.classList.contains("active")`, selector);
+}
+
+// The directory drop-down on Users: it holds Create OU.
+async function openOuMenu() {
+  const button = 'button[aria-label^="Organizational unit"]';
+  await waitFor(`!!document.querySelector(${JSON.stringify(button)})`, button);
+  await evalValue(`(() => {
+    if (!document.querySelector(".ou-menu")) document.querySelector(${JSON.stringify(button)}).click();
+    return true;
+  })()`);
+  await waitFor(`!!document.querySelector(".ou-menu")`, ".ou-menu");
+}
+
 async function goto(path) {
   await send("Page.navigate", { url: `${base}${path}` });
   await waitFor(`location.pathname === ${JSON.stringify(path)}`, `path ${path}`);
@@ -257,26 +302,24 @@ async function dismissStatus(needle) {
   await waitFor(`!document.querySelector(".bg-success h5")`, "status dismissed");
 }
 
+// A row of the Policy Tree, by the name it shows. The Delete OU dialog holds a tree too: #pt-tree
+// is the page's own.
 async function selectOu(title) {
+  await openTab("Policy Tree");
   const selector = `tree ${title}`;
-  const has = `(() => [...document.querySelectorAll(".wb-tree-row")].some((r) =>
-    [...r.querySelectorAll("span[title]")].some((s) => s.title === ${JSON.stringify(title)})))()`;
-  await waitFor(has, selector);
+  const row = `[...document.querySelectorAll("#pt-tree .ou-row")].find((r) =>
+    r.querySelector("button.ou-pick")?.title === ${JSON.stringify(title)})`;
+  await waitFor(`!!${row}`, selector);
   await evalValue(`(() => {
-    const row = [...document.querySelectorAll(".wb-tree-row")].find((r) =>
-      [...r.querySelectorAll("span[title]")].some((s) => s.title === ${JSON.stringify(title)}));
-    row.click();
+    (${row}).querySelector("button.ou-pick").click();
     return true;
   })()`);
-  await waitFor(
-    `(() => [...document.querySelectorAll(".wb-tree-row.wb-selected")].some((r) =>
-      [...r.querySelectorAll("span[title]")].some((s) => s.title === ${JSON.stringify(title)})))()`,
-    selector,
-  );
+  await waitFor(`(${row})?.classList.contains("ou-on")`, selector);
 }
 
+// A rule's control stands in its row only while the rule is ticked.
 async function controlOf(key) {
-  return `document.querySelector(${JSON.stringify(`#wb-rule-${key}`)}).closest("div.border").querySelector("select, input.form-control")`;
+  return `document.querySelector(${JSON.stringify(`#wb-rule-${key}`)}).closest(".wb-rule").querySelector("select, input.form-control")`;
 }
 
 async function enableRule(key) {
@@ -289,6 +332,18 @@ async function enableRule(key) {
 
 async function setRule(key, kind, value) {
   await enableRule(key);
+  if (kind === "seconds") {
+    const unit = `document.querySelector(${JSON.stringify(`#wb-rule-${key}`)}).closest(".wb-rule").querySelector("select.pe-unit")`;
+    const set = await evalValue(`(() => {
+      const el = ${unit};
+      const desc = Object.getOwnPropertyDescriptor(window.HTMLSelectElement.prototype, "value");
+      desc.set.call(el, "s");
+      el.dispatchEvent(new Event("change", { bubbles: true }));
+      return el.value === "s";
+    })()`);
+    if (!set) throw fail(`#wb-rule-${key}`, "unit");
+    await waitFor(`(${unit}).value === "s"`, `#wb-rule-${key} unit`);
+  }
   const control = await controlOf(key);
   const proto =
     kind === "select"
@@ -308,21 +363,19 @@ async function setRule(key, kind, value) {
   if (!ok) throw fail(`#wb-rule-${key}`, value);
 }
 
+// The value the Policy Tree's Effective rules table shows for a rule, by the rule's label.
 async function panelValue(label) {
   return evalValue(`(() => {
-    const row = [...document.querySelectorAll("div.d-flex")].find((r) => {
-      const span = [...r.children].find((el) => el.matches("span.text-truncate"));
-      return span && span.textContent.trim() === ${JSON.stringify(label)};
-    });
-    const value = row && [...row.children].find((el) => el.tagName === "B");
-    return value ? value.textContent.trim() : "";
+    const row = [...document.querySelectorAll("#pt-rules tbody tr")].find((r) =>
+      r.children[0] && r.children[0].textContent.trim() === ${JSON.stringify(label)});
+    return row && row.children[1] ? row.children[1].textContent.trim() : "";
   })()`);
 }
 
 async function waitPanel() {
   await waitFor(
-    `[...document.querySelectorAll("span.text-truncate")].some((s) => s.textContent.trim() === "Enable MFA")`,
-    "Enable MFA",
+    `[...document.querySelectorAll("#pt-rules tbody tr")].some((r) => r.children[0] && r.children[0].textContent.trim() === "Require MFA")`,
+    "Require MFA",
   );
 }
 
@@ -337,9 +390,34 @@ async function pageValues() {
   return parts.join("; ");
 }
 
+// The dialog that picks an OU's policy lists every policy: this one is taken by its name.
+async function usePolicy(name) {
+  const selector = `#pickPolicyModal ${name} Use`;
+  const button = `(() => {
+    const item = [...document.querySelectorAll("#pickPolicyModal .list-group-item")].find((i) =>
+      i.querySelector(".fw-bold")?.textContent.trim() === ${JSON.stringify(name)});
+    const btn = item && item.querySelector("button");
+    return btn && !btn.disabled ? btn : null;
+  })()`;
+  await waitFor(`!!${button}`, selector);
+  await evalValue(`(() => {
+    (${button}).click();
+    return true;
+  })()`);
+}
+
+// The policy set on the selected OU stands in a bar of its own, named.
+async function waitOwnPolicy(name) {
+  await waitFor(
+    `document.querySelector("#wb-own-policy")?.textContent.includes(${JSON.stringify(name)})`,
+    name,
+  );
+}
+
 async function createPrimary() {
   await goto("/users");
-  await clickButton("Create OU");
+  await openOuMenu();
+  await clickWithin(".ou-menu", "Create OU");
   await waitFor(
     `document.querySelector("#createOuModal")?.classList.contains("show")`,
     "#createOuModal",
@@ -353,7 +431,8 @@ async function createPrimary() {
 }
 
 async function createChild() {
-  await clickButton("Create OU");
+  await openOuMenu();
+  await clickWithin(".ou-menu", "Create OU");
   await waitFor(
     `document.querySelector("#createOuModal")?.classList.contains("show")`,
     "#createOuModal",
@@ -382,19 +461,12 @@ async function openEditorAttached() {
   await openEditorOn(CHILD);
 }
 
+// Attach a policy, then New policy in the dialog: the Policy Editor opens on a policy that will
+// go on this OU.
 async function openEditorOn(ou) {
   await selectOu(ou);
-  await clickButton("Attach a policy");
-  await waitFor(
-    `[...document.querySelectorAll("[role=button]")].some((el) => el.textContent.includes("Make a new policy and attach it here"))`,
-    "Make a new policy and attach it here",
-  );
-  await evalValue(`(() => {
-    const el = [...document.querySelectorAll("[role=button]")].find((node) =>
-      node.textContent.includes("Make a new policy and attach it here"));
-    el.click();
-    return true;
-  })()`);
+  await clickNamed("#pt-rules", "Attach a policy");
+  await clickNamed("#pickPolicyModal", "New policy");
   await waitFor(
     `!!document.querySelector('input[placeholder="e.g. Front Desk"]')`,
     "policy name",
@@ -404,17 +476,11 @@ async function openEditorOn(ou) {
 async function saveNamed(name, description) {
   await fill('input[placeholder="e.g. Front Desk"]', name);
   if (description !== undefined) {
-    await fill('input[placeholder="What is this policy for?"]', description);
+    await fill('#pe-main input[placeholder="Optional"]', description);
   }
   for (const item of ITEMS) await setRule(item[0], item[4], item[2]);
-  await clickButton("Save");
-  await waitFor(
-    `(() => {
-      const card = document.querySelector(".pol-card");
-      return !!card && card.textContent.includes(${JSON.stringify(name)}) && card.textContent.includes("on this OU");
-    })()`,
-    name,
-  );
+  await clickNamed("#pe-main", "Save");
+  await waitOwnPolicy(name);
 }
 
 async function adminLogin() {
@@ -432,8 +498,8 @@ async function openPolicies() {
   await goto("/policies");
   try {
     await waitFor(
-      `[...document.querySelectorAll("h5")].some((h) => h.textContent.trim() === "Policies")`,
-      "h5 Policies",
+      `[...document.querySelectorAll("h3")].some((h) => h.textContent.trim() === "Policies") && !!document.querySelector("#pt-tree")`,
+      "h3 Policies",
     );
   } catch (err) {
     let body = "";
@@ -484,8 +550,10 @@ async function noteText(selector) {
   return evalValue(`document.querySelector(${JSON.stringify(selector)}).textContent.trim()`);
 }
 
+// The two notes stand beside their rules once the rules are ticked.
 async function zoneNote() {
   await openEditorAttached();
+  await enableRule("login-hours");
   const want = `judged in ${zone}`;
   const text = await noteText("#wb-note-login-hours");
   row("zone-note", text === want ? "PASS" : "FAIL", text === want ? text : `${text} (want ${want})`);
@@ -493,12 +561,13 @@ async function zoneNote() {
 
 async function addressNote() {
   try {
+    await enableRule("allowed-networks");
     const text = await noteText("#wb-note-allowed-networks");
     const seen = await clientAddress();
     const want = `The server sees you as ${seen ?? "unknown"}`;
     row("address-note", text === want ? "PASS" : "FAIL", text === want ? text : `${text} (want ${want})`);
   } finally {
-    await clickButton("Cancel");
+    await clickNamed("#pe-main", "Cancel");
   }
 }
 
@@ -536,7 +605,7 @@ async function saveWarning() {
   const seen = await clientAddress();
   await fill('input[placeholder="e.g. Front Desk"]', warnPolicy);
   await setRule("allowed-networks", "text", "192.0.2.0/24");
-  await clickButton("Save");
+  await clickNamed("#pe-main", "Save");
   const saved = `Policy ${warnPolicy} set on ${warnOu}`;
   const warned = "allowed-networks: the list that now applies to you does not contain the address " +
     `the server sees you as (${seen ?? "unknown"}). The way back, on the host: lldap policy-unlink ` +
@@ -569,8 +638,8 @@ async function saveWarning() {
 async function reloadPage() {
   await send("Page.reload", { ignoreCache: true });
   await waitFor(
-    `location.pathname === "/policies" && [...document.querySelectorAll("h5")].some((h) => h.textContent.trim() === "Policies")`,
-    "h5 Policies",
+    `location.pathname === "/policies" && [...document.querySelectorAll("h3")].some((h) => h.textContent.trim() === "Policies") && !!document.querySelector("#pt-tree")`,
+    "h3 Policies",
   );
   await selectOu(CHILD);
   const detail = await pageValues();
@@ -595,40 +664,30 @@ async function graphqlMatch() {
 }
 
 async function editPolicy() {
-  await clickButton("Edit");
+  await clickNamed("#pt-rules", "Edit");
   await fill('input[placeholder="e.g. Front Desk"]', editedName);
-  await fill('input[placeholder="What is this policy for?"]', "desk hours edited");
-  await clickButton("Save");
-  await waitFor(
-    `(() => {
-      const card = document.querySelector(".pol-card");
-      return !!card && card.textContent.includes(${JSON.stringify(editedName)});
-    })()`,
-    editedName,
-  );
+  await fill('#pe-main input[placeholder="Optional"]', "desk hours edited");
+  await clickNamed("#pe-main", "Save");
+  await waitOwnPolicy(editedName);
   await checkNoWarning("edit-policy");
   row("edit-policy", "PASS", editedName);
 }
 
+// A second policy is made on the Policy Editor, then put on the OU in place of the first.
 async function swapPolicy() {
-  await clickButton("New policy");
+  await openTab("Policy Editor");
+  await clickNamed("#pe-list", "New policy");
   await fill('input[placeholder="e.g. Front Desk"]', otherName);
   await setRule("enable-mfa", "select", "off");
-  await clickButton("Save");
+  await clickNamed("#pe-main", "Save");
   await waitFor(
     `document.querySelector(".alert-success")?.textContent.includes(${JSON.stringify(otherName)})`,
     otherName,
   );
   await selectOu(CHILD);
-  await clickButton("Swap");
-  await clickButton("Use this");
-  await waitFor(
-    `(() => {
-      const card = document.querySelector(".pol-card");
-      return !!card && card.textContent.includes(${JSON.stringify(otherName)}) && card.textContent.includes("on this OU");
-    })()`,
-    otherName,
-  );
+  await clickNamed("#pt-rules", "Change");
+  await usePolicy(otherName);
+  await waitOwnPolicy(otherName);
   await checkNoWarning("swap");
   row("swap", "PASS", otherName);
 }
@@ -643,7 +702,8 @@ async function blockInheritance() {
 }
 
 async function removePolicy() {
-  await clickButton("Remove");
+  await clickNamed("#pt-rules", "Detach");
+  await clickNamed("#detachPolicyModal", "Detach");
   await waitFor(
     `[...document.querySelectorAll("button")].some((b) => b.textContent.includes("Attach a policy") && !b.disabled)`,
     "button Attach a policy",
@@ -652,33 +712,34 @@ async function removePolicy() {
   row("remove", "PASS");
 }
 
+// The first policy goes back on the OU, then is deleted on the Policy Editor: the OU loses it.
 async function deletePolicy() {
-  await clickButton("Attach a policy");
-  await clickButton("Use this");
-  await waitFor(
-    `(() => {
-      const card = document.querySelector(".pol-card");
-      return !!card && card.textContent.includes(${JSON.stringify(editedName)});
-    })()`,
-    editedName,
-  );
-  await clickButton("Edit");
-  await clickButton("Delete this policy everywhere");
-  await clickWithin("#deletePolicyModal", "Yes, delete it");
-  await waitFor(
-    `[...document.querySelectorAll("button")].some((b) => b.textContent.includes("Attach a policy") && !b.disabled)`,
-    "button Attach a policy",
-  );
-  const still = await evalValue(
-    `[...document.querySelectorAll(".pol-card")].some((card) => card.textContent.includes(${JSON.stringify(editedName)}))`,
-  );
-  if (still) throw fail(editedName, "still on the page");
+  await clickNamed("#pt-rules", "Attach a policy");
+  await usePolicy(editedName);
+  await waitOwnPolicy(editedName);
+  await openTab("Policy Editor");
+  await clickNamed("#pe-list", editedName);
+  await clickNamed("#pe-main", "Delete");
+  await clickNamed("#deletePolicyModal", "Delete");
   const deleted = `Policy ${editedName} deleted`;
   await waitFor(
     `[...document.querySelectorAll(".alert-success.mt-3")].some((n) => n.textContent.trim() === ${JSON.stringify(deleted)})`,
     deleted,
   );
+  // Read here: the line goes when the page moves on.
   await checkNoWarning("delete-policy");
+  const listed = await evalValue(
+    `[...document.querySelectorAll("#pe-list button.ou-pick")].some((b) => b.textContent.trim() === ${JSON.stringify(editedName)})`,
+  );
+  if (listed) throw fail(editedName, "still on the page");
+  await selectOu(CHILD);
+  await waitFor(
+    `[...document.querySelectorAll("button")].some((b) => b.textContent.includes("Attach a policy") && !b.disabled)`,
+    "button Attach a policy",
+  );
+  if (await evalValue(`!!document.querySelector("#wb-own-policy")`)) {
+    throw fail(editedName, "still on the OU");
+  }
   row("delete-policy", "PASS", deleted);
 }
 
@@ -752,35 +813,40 @@ async function overrideLine() {
   }
 }
 
+// Save is shut until the draft differs from what was opened: a rule is ticked first.
 async function emptyName() {
-  await clickButton("New policy");
-  await clickButton("Save");
+  await openTab("Policy Editor");
+  await clickNamed("#pe-list", "New policy");
+  await enableRule("enable-mfa");
+  await clickNamed("#pe-main", "Save");
   await waitFor(
     `[...document.querySelectorAll("span.text-danger")].some((node) => node.textContent.includes("Policy name must be 1 to 64 characters"))`,
     "Policy name must be 1 to 64 characters",
   );
-  await clickButton("Cancel");
+  await clickNamed("#pe-main", "Cancel");
   row("empty-name", "PASS", "Policy name must be 1 to 64 characters");
 }
 
 async function invalidInt() {
-  await clickButton("New policy");
+  await openTab("Policy Editor");
+  await clickNamed("#pe-list", "New policy");
   await fill('input[placeholder="e.g. Front Desk"]', badIntName);
   await setRule("lockout-threshold", "number", "101");
-  await clickButton("Save");
+  await clickNamed("#pe-main", "Save");
   await waitFor(
-    `[...document.querySelectorAll("span.text-danger")].some((node) => node.textContent.includes("Failed logins before lockout: must be between 0 and 100"))`,
-    "Failed logins before lockout: must be between 0 and 100",
+    `[...document.querySelectorAll("span.text-danger")].some((node) => node.textContent.includes("Lock after: must be between 0 and 100"))`,
+    "Lock after: must be between 0 and 100",
   );
-  await clickButton("Cancel");
-  row("invalid-int", "PASS", "Failed logins before lockout: must be between 0 and 100");
+  await clickNamed("#pe-main", "Cancel");
+  row("invalid-int", "PASS", "Lock after: must be between 0 and 100");
 }
 
 async function invalidString() {
-  await clickButton("New policy");
+  await openTab("Policy Editor");
+  await clickNamed("#pe-list", "New policy");
   await fill('input[placeholder="e.g. Front Desk"]', badHoursName);
   await setRule("login-hours", "text", "nope");
-  await clickButton("Save");
+  await clickNamed("#pe-main", "Save");
   await waitFor(
     `document.querySelector(".alert-danger")?.textContent.includes("login-hours entries must be DAY[-DAY] HH:MM-HH:MM")`,
     "login-hours entries must be DAY[-DAY] HH:MM-HH:MM",
@@ -788,16 +854,16 @@ async function invalidString() {
   await evalValue(`document.querySelector("#wb-rule-login-hours").click()`);
   await waitFor(`!document.querySelector("#wb-rule-login-hours").checked`, "#wb-rule-login-hours");
   await setRule("allowed-networks", "text", "not-a-cidr");
-  await clickButton("Save");
+  await clickNamed("#pe-main", "Save");
   await waitFor(
     `document.querySelector(".alert-danger")?.textContent.includes("CIDR must include an explicit prefix")`,
     "CIDR must include an explicit prefix",
   );
   const stillEditing = await evalValue(
-    `[...document.querySelectorAll("button")].some((b) => b.textContent.trim() === "Save")`,
+    `[...document.querySelectorAll("#pe-main button")].some((b) => b.textContent.trim() === "Save")`,
   );
   if (!stillEditing) throw fail("invalid-string", "the editor closed");
-  await clickButton("Cancel");
+  await clickNamed("#pe-main", "Cancel");
   row(
     "invalid-string",
     "PASS",
@@ -816,12 +882,11 @@ async function refused(name, kind) {
   while (Date.now() < deadline) {
     const now = await evalValue(`(() => {
       const alert = document.querySelector(".alert-danger");
-      const workbench = [...document.querySelectorAll("button")].some((b) =>
-        b.textContent.includes("New policy"));
+      const workbench = !!document.querySelector("#pt-tree, #pe-list");
       if (workbench) return "WORKBENCH";
       return alert ? alert.textContent.trim() : "";
     })()`);
-    if (now === "WORKBENCH") throw fail("button New policy", "the workbench opened");
+    if (now === "WORKBENCH") throw fail("#pt-tree", "the workbench opened");
     if (now && now === text && now.includes("Unauthorized")) {
       row(name, kind, now);
       return;
@@ -851,8 +916,7 @@ async function readOnly() {
   while (Date.now() < deadline) {
     const now = await evalValue(`(() => {
       const alert = document.querySelector(".alert-danger");
-      const workbench = [...document.querySelectorAll("button")].some((b) =>
-        b.textContent.includes("New policy"));
+      const workbench = !!document.querySelector("#pt-tree, #pe-list");
       if (workbench) return "WORKBENCH";
       return alert ? alert.textContent.replace(/\\s+/g, " ").trim() : "";
     })()`);

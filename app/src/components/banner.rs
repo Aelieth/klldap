@@ -70,7 +70,7 @@ pub fn banner(props: &Props) -> Html {
                   <li>
                     <Link
                       classes="nav-link px-2 h6"
-                      to={AppRoute::Kerberos}>
+                      to={AppRoute::KerberosDevices}>
                       <i class="bi-key me-2"></i>
                       {"Kerberos"}
                     </Link>

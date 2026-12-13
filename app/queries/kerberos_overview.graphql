@@ -1,4 +1,4 @@
-query KerberosOverviewQuery($recent: LogFilter!) {
+query KerberosOverviewQuery($recent: LogFilter!, $limit: Int!) {
   kerberosOverview {
     enabled
     realm
@@ -20,12 +20,15 @@ query KerberosOverviewQuery($recent: LogFilter!) {
     realmPrincipals
     others
   }
-  logs(filter: $recent, limit: 5) {
+  logs(filter: $recent, limit: $limit) {
     timestamp
     kind
     success
     actor
     target
     detail
+  }
+  logSummary(filter: $recent) {
+    count
   }
 }

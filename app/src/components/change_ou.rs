@@ -1,4 +1,4 @@
-use crate::components::{ou_selector::OuSelector, status_modal::StatusModal};
+use crate::components::{ou_tree::OuTree, status_modal::StatusModal};
 use crate::infra::{
     common_component::{CommonComponent, CommonComponentParts},
     modal::ModalHandle,
@@ -35,6 +35,8 @@ pub enum OuChangeKind {
 pub struct ChangeOuProps {
     pub kind: OuChangeKind,
     pub ous: Vec<String>,
+    #[prop_or_default]
+    pub domain: Option<String>,
     pub on_ou_changed: Callback<String>,
     pub on_error: Callback<Error>,
 }
@@ -259,12 +261,15 @@ impl ChangeOu {
                     onclick={link.callback(|_| Msg::DismissModal)} />
                 </div>
                 <div class="modal-body">
-                  <label class="form-label">{"New Organizational Unit"}</label>
-                  <OuSelector
-                    ous={ctx.props().ous.clone()}
-                    current_ou={self.selected_ou.clone()}
-                    on_ou_changed={link.callback(Msg::NewOuSelected)}
-                    show_all={false} />
+                  <div class="form-label">{"New Organizational Unit"}</div>
+                  <div class="border rounded py-1 ou-box">
+                    <OuTree
+                      ous={ctx.props().ous.clone()}
+                      domain={ctx.props().domain.clone()}
+                      selected={Some(self.selected_ou.clone())}
+                      on_pick={link.callback(Msg::NewOuSelected)}
+                      off={vec![String::new()]} />
+                  </div>
                 </div>
                 <div class="modal-footer">
                   <button

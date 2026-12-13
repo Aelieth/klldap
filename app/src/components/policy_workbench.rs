@@ -1,22 +1,34 @@
-//! The one-page policies workbench: an OU tree pane and an inspector with
-//! view / pick / edit modes. Every emit here originates from a DOM event on a
-//! plain control — never send_message from view/changed/rendered (the house
-//! Select re-emits on every render, which once locked the whole browser).
-use crate::infra::{
-    common_component::{CommonComponent, CommonComponentParts},
-    form_utils::{input_checked, input_value, select_value},
-    modal::ModalHandle,
-    ou_policy::{
-        DraftEntry, OuRow, ROOT_OU_WIRE, after_save, catalog_text, flatten_ou_rows,
-        format_item_value, governing_policy, kept_error, note_refusal, ou_display_name,
-        policy_color, seen_as_note, validate_draft_items, zone_note,
+//! The Policies page: the Policy Tree (the directory, with the policy on each OU and the rules
+//! each OU resolves to) and the Policy Editor (the policies themselves). Every emit here
+//! originates from a DOM event on a plain control — never send_message from
+//! view/changed/rendered (the house Select re-emits on every render, which once locked the
+//! whole browser).
+use crate::{
+    components::{
+        create_ou::CreateOu,
+        delete_ou::DeleteOu,
+        info_tip::InfoTip,
+        ou_dropdown::ou_buttons,
+        ou_tree::{OuTree, filter_of},
+        toolbar::{page_title, tab_button, tab_row},
     },
-    queries::{ListOusQuery, list_ous_query},
-    schema::{PolicyScope, PolicyValueKind},
+    infra::{
+        common_component::{CommonComponent, CommonComponentParts},
+        form_utils::{input_checked, input_value, select_value},
+        ou_policy::{
+            DraftEntry, DurationUnit, ROOT_OU_WIRE, RuleGroup, after_save, catalog_text,
+            format_item_value, governing_policy, is_duration, kept_error, note_refusal,
+            option_label, ou_display_name, policy_color, rule_group, seen_as_note,
+            validate_draft_items, value_suffix, zone_note,
+        },
+        queries::{ListOusQuery, list_ous_query},
+        schema::{PolicyScope, PolicyValueKind},
+    },
 };
-use anyhow::Result;
+use anyhow::{Error, Result, anyhow};
 use graphql_client::GraphQLQuery;
 use std::collections::{HashMap, HashSet};
+use web_sys::Element;
 use yew::prelude::*;
 
 #[derive(GraphQLQuery)]
@@ -127,22 +139,57 @@ type EffectiveItem = get_effective_policy_items::GetEffectivePolicyItemsEffectiv
 
 const DEFAULT_CHIP_COLOR: &str = "#adb5bd";
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Mode {
-    View,
+/// The two views of the page: the directory with the policy on each OU, and the policies themselves.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Tab {
+    Tree,
+    Editor,
+}
+
+/// The dialog in front of the page, if any.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Dialog {
+    None,
+    /// Picks the policy of the selected OU.
     Pick,
-    Edit,
+    /// Asks before taking the selected OU's policy off it.
+    Detach,
+    /// Asks before deleting the policy with this id.
+    Delete(i64),
 }
 
 struct PolicyDraft {
     id: Option<i64>,
-    orig_name: String,
     name: String,
     description: String,
     enabled: HashMap<String, bool>,
     values: HashMap<String, String>,
-    attach_after: bool,
+    /// The unit each length of time is typed in.
+    units: HashMap<String, DurationUnit>,
+    /// The OU a new policy goes on once it is made. Kept here, so that it does not follow the
+    /// tree's selection while the editor is open.
+    attach_to: Option<String>,
+    /// Whether a save or a cancel returns to the Policy Tree, where the editor was opened from.
+    back: bool,
+    /// The draft as it was opened, to tell whether it has changed.
+    opened_as: String,
     error: Option<String>,
+}
+
+impl PolicyDraft {
+    fn signature(&self) -> String {
+        let mut rules: Vec<_> = self
+            .enabled
+            .iter()
+            .map(|(key, on)| (key, on, self.values.get(key), self.units.get(key)))
+            .collect();
+        rules.sort();
+        format!("{:?}", (&self.name, &self.description, rules))
+    }
+
+    fn changed(&self) -> bool {
+        self.signature() != self.opened_as
+    }
 }
 
 struct PendingUpdate {
@@ -176,6 +223,32 @@ pub fn server_wide_lines<'a>(set: impl IntoIterator<Item = (&'a str, &'a str)>) 
     set.into_iter().filter_map(line).collect()
 }
 
+/// "1 rule", "3 rules": a count with its noun.
+pub fn counted(n: usize, one: &str, many: &str) -> String {
+    format!("{n} {}", if n == 1 { one } else { many })
+}
+
+/// The line at the right of the title: how many policies there are, and how many no OU uses.
+pub fn summary_words(policies: usize, unused: usize) -> String {
+    let all = counted(policies, "policy", "policies");
+    match unused {
+        0 => all,
+        n => format!("{all} · {n} unused"),
+    }
+}
+
+/// What the delete dialog says about the OUs a policy is on, by their names.
+pub fn delete_words(used_on: &[String]) -> String {
+    match used_on {
+        [] => "It is not used on any OU.".to_owned(),
+        [one] => format!("Used on {one}. It falls back to inherited rules."),
+        many => format!(
+            "Used on {}. They fall back to inherited rules.",
+            many.join(", ")
+        ),
+    }
+}
+
 pub struct PolicyWorkbench {
     common: CommonComponentParts<Self>,
     ous: Option<Vec<String>>,
@@ -186,13 +259,24 @@ pub struct PolicyWorkbench {
     blocked: HashSet<String>,
     effective: HashMap<String, Vec<EffectiveItem>>,
     selected: String,
-    mode: Mode,
+    tab: Tab,
+    dialog: Dialog,
+    /// The policy the Policy Editor shows; the first one when none was picked.
+    viewed: Option<i64>,
+    hide_defaults: bool,
     draft: Option<PolicyDraft>,
     pending_update: Option<PendingUpdate>,
     created_warnings: Vec<String>,
-    modal: ModalHandle,
     saved: Vec<(&'static str, String)>,
     client_address: Option<Option<String>>,
+    /// Each opens its dialog when its number changes.
+    create_ou: u32,
+    delete_ou: u32,
+    page: NodeRef,
+    rules_pane: NodeRef,
+    /// The height of the rules pane with the realm selected and its defaults shown: the box at
+    /// the left keeps it on both tabs, whatever is selected.
+    box_height: i32,
 }
 
 pub enum Msg {
@@ -202,17 +286,25 @@ pub enum Msg {
     CatalogResponse(Result<get_policy_item_catalog::ResponseData>),
     StatesResponse(Result<get_ou_policy_states::ResponseData>),
     EffectiveResponse(String, Result<get_effective_policy_items::ResponseData>),
+    SetTab(Tab),
     SelectOu(String),
-    StartPick,
+    /// Shows an OU on the Policy Tree, from wherever it was named.
+    JumpToOu(String),
+    ViewPolicy(i64),
+    ToggleDefaults,
+    OpenDialog(Dialog),
+    CloseDialog,
     StartEditor {
         policy_id: Option<i64>,
-        attach_after: bool,
+        attach_to: Option<String>,
+        back: bool,
     },
-    CancelToView,
+    CancelEdit,
     DraftNameChanged(String),
     DraftDescriptionChanged(String),
     DraftRuleToggled(String),
     DraftValueChanged(String, String),
+    DraftUnitChanged(String, String),
     SubmitDraft,
     CreateResponse(Result<create_policy::ResponseData>),
     UpdateResponse(i64, Result<update_policy::ResponseData>),
@@ -223,7 +315,7 @@ pub enum Msg {
         String,
         Result<set_ou_policy_query::ResponseData>,
     ),
-    RemovePolicy,
+    ConfirmDetach,
     ClearResponse(String, Result<clear_ou_policy_query::ResponseData>),
     ToggleBlock(bool),
     BlockResponse(
@@ -231,10 +323,37 @@ pub enum Msg {
         bool,
         Result<set_ou_policy_inheritance_query::ResponseData>,
     ),
-    ClickedDeletePolicy,
-    DismissModal,
-    ConfirmDeletePolicy,
+    ConfirmDeletePolicy(i64),
     DeleteResponse(i64, Result<delete_policy_query::ResponseData>),
+    AskCreateOu,
+    AskDeleteOu,
+    OuCreated(String),
+    OuDeleted(String),
+    OuError(String),
+}
+
+impl Msg {
+    /// Whether the lines of the last save stay up through this message. They go when the admin
+    /// moves on or starts another change; an answer from the server and a change inside the
+    /// editor or a dialog leave them.
+    fn keeps_saved_lines(&self) -> bool {
+        !matches!(
+            self,
+            Msg::SetTab(..)
+                | Msg::SelectOu(..)
+                | Msg::JumpToOu(..)
+                | Msg::ViewPolicy(..)
+                | Msg::StartEditor { .. }
+                | Msg::CancelEdit
+                | Msg::SubmitDraft
+                | Msg::UsePolicy(..)
+                | Msg::ConfirmDetach
+                | Msg::ToggleBlock(..)
+                | Msg::ConfirmDeletePolicy(..)
+                | Msg::OuCreated(..)
+                | Msg::OuDeleted(..)
+        )
+    }
 }
 
 impl CommonComponent<PolicyWorkbench> for PolicyWorkbench {
@@ -294,29 +413,48 @@ impl CommonComponent<PolicyWorkbench> for PolicyWorkbench {
                 }
                 Err(error)
             }
-            Msg::SelectOu(ou) => {
-                if !self.effective.contains_key(&ou) {
-                    self.fetch_effective(ctx, ou.clone());
-                }
-                self.selected = ou;
-                self.mode = Mode::View;
-                self.draft = None;
+            Msg::SetTab(tab) => {
+                self.tab = tab;
                 Ok(true)
             }
-            Msg::StartPick => {
-                self.mode = Mode::Pick;
+            Msg::SelectOu(ou) => {
+                self.select_ou(ctx, ou);
+                Ok(true)
+            }
+            Msg::JumpToOu(ou) => {
+                self.tab = Tab::Tree;
+                self.dialog = Dialog::None;
+                self.select_ou(ctx, ou);
+                Ok(true)
+            }
+            Msg::ViewPolicy(id) => {
+                self.viewed = Some(id);
+                Ok(true)
+            }
+            Msg::ToggleDefaults => {
+                self.hide_defaults = !self.hide_defaults;
+                Ok(true)
+            }
+            Msg::OpenDialog(dialog) => {
+                self.dialog = dialog;
+                Ok(true)
+            }
+            Msg::CloseDialog => {
+                self.dialog = Dialog::None;
                 Ok(true)
             }
             Msg::StartEditor {
                 policy_id,
-                attach_after,
+                attach_to,
+                back,
             } => {
-                self.start_editor(policy_id, attach_after);
+                self.start_editor(policy_id, attach_to, back);
                 Ok(true)
             }
-            Msg::CancelToView => {
-                self.mode = Mode::View;
-                self.draft = None;
+            Msg::CancelEdit => {
+                if self.draft.take().is_some_and(|draft| draft.back) {
+                    self.tab = Tab::Tree;
+                }
                 Ok(true)
             }
             Msg::DraftNameChanged(name) => {
@@ -347,12 +485,21 @@ impl CommonComponent<PolicyWorkbench> for PolicyWorkbench {
                 }
                 Ok(true)
             }
+            Msg::DraftUnitChanged(key, token) => {
+                if let Some(draft) = &mut self.draft {
+                    draft.units.insert(key, DurationUnit::from_token(&token));
+                    draft.error = None;
+                }
+                Ok(true)
+            }
             Msg::SubmitDraft => self.submit_draft(ctx),
             Msg::CreateResponse(response) => {
                 let created = response?.create_policy;
                 let (id, warnings) = (created.id, created.warnings);
                 let name = created.name.clone();
-                let attach = self.draft.as_ref().is_some_and(|d| d.attach_after);
+                // The OU comes from the draft: the tree's selection may have moved since.
+                let draft = self.draft.take();
+                let attach_to = draft.as_ref().and_then(|d| d.attach_to.clone());
                 if let Some(policies) = &mut self.policies {
                     policies.push(Policy {
                         id,
@@ -369,11 +516,12 @@ impl CommonComponent<PolicyWorkbench> for PolicyWorkbench {
                         linked_ous: created.linked_ous,
                     });
                 }
-                self.draft = None;
-                self.mode = Mode::View;
-                if attach {
+                self.viewed = Some(id);
+                if draft.is_some_and(|d| d.back) {
+                    self.tab = Tab::Tree;
+                }
+                if let Some(ou) = attach_to {
                     self.created_warnings = warnings;
-                    let ou = self.selected.clone();
                     let callback_ou = ou.clone();
                     self.common.call_graphql::<SetOuPolicyQuery, _>(
                         ctx,
@@ -390,6 +538,7 @@ impl CommonComponent<PolicyWorkbench> for PolicyWorkbench {
             }
             Msg::UpdateResponse(id, response) => {
                 let pending = self.pending_update.take();
+                // A refused save leaves the editor open with what was typed.
                 let warnings = response?.update_policy.warnings;
                 if let (Some(pending), Some(policies)) =
                     (pending.filter(|p| p.id == id), self.policies.as_mut())
@@ -407,6 +556,10 @@ impl CommonComponent<PolicyWorkbench> for PolicyWorkbench {
                         *name = pending.name.clone();
                     }
                 }
+                if self.draft.take().is_some_and(|draft| draft.back) {
+                    self.tab = Tab::Tree;
+                }
+                self.viewed = Some(id);
                 self.finish_mutation(ctx, "Policy saved".to_owned(), warnings);
                 Ok(true)
             }
@@ -414,6 +567,7 @@ impl CommonComponent<PolicyWorkbench> for PolicyWorkbench {
                 let Some(name) = self.policy_name(id) else {
                     return Ok(false);
                 };
+                self.dialog = Dialog::None;
                 let ou = self.selected.clone();
                 let callback_ou = ou.clone();
                 self.common.call_graphql::<SetOuPolicyQuery, _>(
@@ -439,7 +593,8 @@ impl CommonComponent<PolicyWorkbench> for PolicyWorkbench {
                 self.finish_mutation(ctx, format!("Policy {name} set on {display}"), warnings);
                 Ok(true)
             }
-            Msg::RemovePolicy => {
+            Msg::ConfirmDetach => {
+                self.dialog = Dialog::None;
                 let ou = self.selected.clone();
                 let callback_ou = ou.clone();
                 self.common.call_graphql::<ClearOuPolicyQuery, _>(
@@ -489,19 +644,8 @@ impl CommonComponent<PolicyWorkbench> for PolicyWorkbench {
                 self.finish_mutation(ctx, message, warnings);
                 Ok(true)
             }
-            Msg::ClickedDeletePolicy => {
-                self.modal.show();
-                Ok(true)
-            }
-            Msg::DismissModal => {
-                self.modal.hide();
-                Ok(true)
-            }
-            Msg::ConfirmDeletePolicy => {
-                self.modal.hide();
-                let Some(id) = self.draft.as_ref().and_then(|d| d.id) else {
-                    return Ok(false);
-                };
+            Msg::ConfirmDeletePolicy(id) => {
+                self.dialog = Dialog::None;
                 self.common.call_graphql::<DeletePolicyQuery, _>(
                     ctx,
                     delete_policy_query::Variables { policy_id: id },
@@ -517,9 +661,45 @@ impl CommonComponent<PolicyWorkbench> for PolicyWorkbench {
                     policies.retain(|p| p.id != id);
                 }
                 self.direct.retain(|_, (pid, _)| *pid != id);
+                if self.viewed == Some(id) {
+                    self.viewed = None;
+                }
+                if self.draft.as_ref().is_some_and(|d| d.id == Some(id)) {
+                    self.draft = None;
+                }
                 self.finish_mutation(ctx, format!("Policy {name} deleted"), warnings);
                 Ok(true)
             }
+            Msg::AskCreateOu => {
+                self.create_ou += 1;
+                Ok(true)
+            }
+            Msg::AskDeleteOu => {
+                self.delete_ou += 1;
+                Ok(true)
+            }
+            Msg::OuCreated(ou) => {
+                let ous = self.ous.get_or_insert_with(Vec::new);
+                if !ou.trim().is_empty() && !ous.contains(&ou) {
+                    ous.push(ou);
+                }
+                Ok(true)
+            }
+            Msg::OuDeleted(ou) => {
+                if let Some(ous) = &mut self.ous {
+                    ous.retain(|o| o != &ou);
+                    if !self.selected.is_empty() && !ous.contains(&self.selected) {
+                        self.selected = ROOT_OU_WIRE.to_owned();
+                    }
+                }
+                // What the OU held went with it: its policy link, its block, and whatever its
+                // members now resolve to.
+                self.refetch_states_and_policies(ctx);
+                self.effective.clear();
+                self.fetch_effective(ctx, self.selected.clone());
+                Ok(true)
+            }
+            Msg::OuError(error) => Err(anyhow!(error)),
         }
     }
 
@@ -543,13 +723,20 @@ impl Component for PolicyWorkbench {
             blocked: HashSet::new(),
             effective: HashMap::new(),
             selected: ROOT_OU_WIRE.to_owned(),
-            mode: Mode::View,
+            tab: Tab::Tree,
+            dialog: Dialog::None,
+            viewed: None,
+            hide_defaults: false,
             draft: None,
             pending_update: None,
             created_warnings: Vec::new(),
-            modal: ModalHandle::new(),
             saved: Vec::new(),
             client_address: None,
+            create_ou: 0,
+            delete_ou: 0,
+            page: NodeRef::default(),
+            rules_pane: NodeRef::default(),
+            box_height: 0,
         };
         page.common.call_graphql::<ListOusQuery, _>(
             ctx,
@@ -579,17 +766,37 @@ impl Component for PolicyWorkbench {
         page
     }
 
+    /// Hands the rules pane's height to the box at its left, as a style of the page: no message
+    /// is sent from here, and the page's own markup never sets that style.
     fn rendered(&mut self, _: &Context<Self>, _: bool) {
-        self.modal.init_once();
+        let measurable = self.tab == Tab::Tree
+            && self.selected == ROOT_OU_WIRE
+            && !self.hide_defaults
+            && self.effective.contains_key(ROOT_OU_WIRE);
+        if measurable {
+            let height = self
+                .rules_pane
+                .cast::<Element>()
+                .map(|pane| pane.client_height());
+            if let Some(height) = height.filter(|h| *h >= 200) {
+                self.box_height = height;
+            }
+        }
+        if let (true, Some(page)) = (self.box_height > 0, self.page.cast::<Element>()) {
+            // The box stands a hair under the tabs: that much shorter, its foot meets the pane's.
+            let style = format!("--pt-box-height: {}px", self.box_height - 2);
+            if page.get_attribute("style").as_deref() != Some(style.as_str()) {
+                let _ = page.set_attribute("style", &style);
+            }
+        }
     }
 
     fn update(&mut self, ctx: &Context<Self>, msg: Self::Message) -> bool {
-        // The effective refetch chained after every mutation must not wipe the
-        // freshly set success banner.
-        let late = matches!(msg, Msg::ClientAddressResponse(..));
-        if !late && !matches!(msg, Msg::EffectiveResponse(..)) {
+        if !msg.keeps_saved_lines() {
             self.saved.clear();
         }
+        // The address is asked late, and its answer must not clear an error already on show.
+        let late = matches!(msg, Msg::ClientAddressResponse(..));
         let shown = if late { self.common.error.take() } else { None };
         let render = CommonComponentParts::<Self>::update(self, ctx, msg);
         if late {
@@ -599,57 +806,98 @@ impl Component for PolicyWorkbench {
     }
 
     fn view(&self, ctx: &Context<Self>) -> Html {
+        let link = ctx.link();
         let loaded = self.ous.is_some()
             && self.policies.is_some()
             && self.catalog.is_some()
             && self.states_loaded;
+        let summary = match loaded {
+            true => {
+                let policies = self.policies.as_deref().unwrap_or_default();
+                let unused = policies.iter().filter(|p| self.linked_count(p.id) == 0);
+                html! { <span class="text-muted">{summary_words(policies.len(), unused.count())}</span> }
+            }
+            false => html! {},
+        };
+        let error = match &self.common.error {
+            Some(e) => {
+                html! { <div class="alert alert-danger" role="alert">{"Error: "}{e.to_string()}</div> }
+            }
+            None => html! {},
+        };
         if !loaded {
-            return match &self.common.error {
-                Some(e) => {
-                    html! { <div class="alert alert-danger">{"Error: "}{e.to_string()}</div> }
-                }
-                None => html! { {"Loading..."} },
+            return html! {
+              <div>
+                {page_title("Policies", summary)}
+                {error}
+                { if self.common.error.is_none() { html! { {"Loading..."} } } else { html! {} } }
+              </div>
             };
         }
-        let link = ctx.link();
+        let tab = |tab: Tab, label: &str| {
+            tab_button(
+                label,
+                self.tab == tab,
+                link.callback(move |_| Msg::SetTab(tab)),
+            )
+        };
         html! {
-            <div class="w-100">
-                <div class="d-flex align-items-center flex-wrap gap-2 mb-2">
-                    <h5 class="fw-bold mb-0">{"Policies"}</h5>
-                    <span class="text-muted small">
-                        {"One policy per organizational unit · rules flow down · the closest OU wins"}
-                    </span>
-                    <span class="flex-grow-1"></span>
-                    <button
-                        class="btn btn-primary btn-sm"
-                        type="button"
-                        disabled={self.common.is_task_running()}
-                        onclick={link.callback(|_| Msg::StartEditor { policy_id: None, attach_after: false })}>
-                        <i class="bi-journal-plus me-1"></i>
-                        {"New policy"}
-                    </button>
-                </div>
-                <div class="d-flex border rounded overflow-hidden wb-frame">
-                    {self.view_tree_pane(ctx)}
-                    <div class="flex-grow-1 p-3 d-flex flex-column gap-3" style="min-width: 0">
-                        {self.view_inspector_header(ctx)}
-                        { match self.mode {
-                            Mode::View => self.view_inspector(ctx),
-                            Mode::Pick => self.view_pick(ctx),
-                            Mode::Edit => self.view_editor(ctx),
-                        } }
-                    </div>
-                </div>
-                { if let Some(e) = &self.common.error {
-                    html! { <div class="alert alert-danger mt-3">{"Error: "}{e.to_string()}</div> }
-                } else { html! {} } }
-                { for self.saved.iter().map(|(class, text)| html! {
-                    <div class={*class}>{text}</div>
-                }) }
-                {self.view_delete_modal(ctx)}
+          <div ref={self.page.clone()}>
+            {page_title("Policies", summary)}
+            {error}
+            // In a box of their own: lines that come and go must not shift what follows them,
+            // or the tab's pane and the OU dialogs would be made anew and lose what they hold.
+            <div>
+              { for self.saved.iter().map(|(class, text)| html! {
+                <div class={*class} role="status">{text}</div>
+              }) }
             </div>
+            {tab_row(html! {
+              <>
+                {tab(Tab::Tree, "Policy Tree")}
+                {tab(Tab::Editor, "Policy Editor")}
+              </>
+            })}
+            { match self.tab {
+                Tab::Tree => self.view_tree_tab(ctx),
+                Tab::Editor => self.view_editor_tab(ctx),
+            } }
+            { match self.dialog {
+                Dialog::None => html! {},
+                Dialog::Pick => self.view_pick_dialog(ctx),
+                Dialog::Detach => self.view_detach_dialog(ctx),
+                Dialog::Delete(id) => self.view_delete_dialog(ctx, id),
+            } }
+            // Last on the page, and there whichever tab shows: a dialog outlives the button
+            // that opened it.
+            <CreateOu
+              ous={self.ous.clone().unwrap_or_default()}
+              default_primary="people"
+              open={self.create_ou}
+              on_ou_created={link.callback(Msg::OuCreated)}
+              on_error={link.callback(|e: Error| Msg::OuError(e.to_string()))} />
+            <DeleteOu
+              ou={filter_of(&self.selected)}
+              ous={self.ous.clone().unwrap_or_default()}
+              domain={ctx.props().domain.clone()}
+              reassign_to="'people' and 'groups'"
+              open={self.delete_ou}
+              trailing={self.chips()}
+              blocked={self.blocked.clone()}
+              on_ou_deleted={link.callback(Msg::OuDeleted)}
+              on_error={link.callback(|e: Error| Msg::OuError(e.to_string()))} />
+          </div>
         }
     }
+}
+
+/// One rule as the Policy Editor's cards list it.
+struct Rule<'a> {
+    key: String,
+    label: String,
+    /// What the rule does, with its key: the text of its tooltip.
+    tip: String,
+    spec: Option<&'a CatalogRow>,
 }
 
 impl PolicyWorkbench {
@@ -678,20 +926,43 @@ impl PolicyWorkbench {
         );
     }
 
+    fn select_ou(&mut self, ctx: &Context<Self>, ou: String) {
+        // An OU named by the server may differ in case from the one the tree lists.
+        let listed = self
+            .ous
+            .iter()
+            .flatten()
+            .find(|o| o.eq_ignore_ascii_case(&ou));
+        let ou = listed.cloned().unwrap_or(ou);
+        if !self.effective.contains_key(&ou) {
+            self.fetch_effective(ctx, ou.clone());
+        }
+        self.selected = ou;
+    }
+
+    /// The end of every change: its lines go up, and the rules are read again, since a change
+    /// to one OU or one policy may move what others resolve to.
     fn finish_mutation(&mut self, ctx: &Context<Self>, message: String, warnings: Vec<String>) {
         self.saved = after_save(message, warnings);
-        self.mode = Mode::View;
-        self.draft = None;
+        self.dialog = Dialog::None;
         self.effective.clear();
         self.fetch_effective(ctx, self.selected.clone());
     }
 
+    fn policy(&self, id: i64) -> Option<&Policy> {
+        self.policies.iter().flatten().find(|p| p.id == id)
+    }
+
     fn policy_name(&self, id: i64) -> Option<String> {
-        self.policies
-            .iter()
-            .flatten()
-            .find(|p| p.id == id)
-            .map(|p| p.name.clone())
+        self.policy(id).map(|p| p.name.clone())
+    }
+
+    /// The OUs a policy is set on, in the tree's order of names.
+    fn used_on(&self, id: i64) -> Vec<String> {
+        let on = self.direct.iter().filter(|(_, (pid, _))| *pid == id);
+        let mut ous: Vec<String> = on.map(|(ou, _)| ou.clone()).collect();
+        ous.sort();
+        ous
     }
 
     fn linked_count(&self, id: i64) -> usize {
@@ -706,6 +977,12 @@ impl PolicyWorkbench {
         catalog_text(key)
             .map(|t| t.label.to_owned())
             .unwrap_or_else(|| key.to_owned())
+    }
+
+    /// The policy the Policy Editor shows when nothing is being edited.
+    fn viewed_policy(&self) -> Option<&Policy> {
+        let picked = self.viewed.and_then(|id| self.policy(id));
+        picked.or_else(|| self.policies.iter().flatten().next())
     }
 
     /// Catalog-order (label, formatted value) lines for a policy's items,
@@ -733,19 +1010,30 @@ impl PolicyWorkbench {
         lines
     }
 
-    fn start_editor(&mut self, policy_id: Option<i64>, attach_after: bool) {
-        let policy = policy_id.and_then(|id| self.policies.iter().flatten().find(|p| p.id == id));
+    fn start_editor(&mut self, policy_id: Option<i64>, attach_to: Option<String>, back: bool) {
+        let policy = policy_id.and_then(|id| self.policy(id));
         let mut enabled = HashMap::new();
         let mut values = HashMap::new();
+        let mut units = HashMap::new();
         for spec in self.catalog_rows() {
             let existing = policy.and_then(|p| p.items.iter().find(|i| i.key == spec.key));
+            let value = existing.map_or(&spec.default_value, |i| &i.value);
             enabled.insert(spec.key.clone(), existing.is_some());
-            values.insert(
-                spec.key.clone(),
-                existing
-                    .map(|i| i.value.clone())
-                    .unwrap_or_else(|| spec.default_value.clone()),
-            );
+            // A length of time opens in its largest whole unit: 900 seconds as 15 minutes.
+            let seconds = match (spec.value_kind, is_duration(&spec.key)) {
+                (PolicyValueKind::Int, true) => value.parse::<i64>().ok(),
+                _ => None,
+            };
+            match seconds {
+                Some(seconds) => {
+                    let unit = DurationUnit::of(seconds);
+                    units.insert(spec.key.clone(), unit);
+                    values.insert(spec.key.clone(), (seconds / unit.seconds()).to_string());
+                }
+                None => {
+                    values.insert(spec.key.clone(), value.clone());
+                }
+            }
         }
         if let Some(policy) = policy {
             for item in &policy.items {
@@ -755,17 +1043,25 @@ impl PolicyWorkbench {
                     .or_insert_with(|| item.value.clone());
             }
         }
-        self.draft = Some(PolicyDraft {
+        let mut draft = PolicyDraft {
             id: policy.map(|p| p.id),
-            orig_name: policy.map(|p| p.name.clone()).unwrap_or_default(),
             name: policy.map(|p| p.name.clone()).unwrap_or_default(),
             description: policy.map(|p| p.description.clone()).unwrap_or_default(),
             enabled,
             values,
-            attach_after,
+            units,
+            attach_to,
+            back,
+            opened_as: String::new(),
             error: None,
-        });
-        self.mode = Mode::Edit;
+        };
+        draft.opened_as = draft.signature();
+        if let Some(id) = draft.id {
+            self.viewed = Some(id);
+        }
+        self.draft = Some(draft);
+        self.dialog = Dialog::None;
+        self.tab = Tab::Editor;
     }
 
     fn draft_entries(&self) -> Vec<DraftEntry> {
@@ -786,6 +1082,7 @@ impl PolicyWorkbench {
                         spec.int_max.unwrap_or(i64::MAX),
                     )
                 }),
+                unit: draft.units.get(&spec.key).copied(),
             });
         }
         let mut unknown: Vec<_> = draft
@@ -801,6 +1098,7 @@ impl PolicyWorkbench {
                 enabled: draft.enabled.get(&key).copied().unwrap_or(false),
                 value: draft.values.get(&key).cloned().unwrap_or_default(),
                 int_range: None,
+                unit: None,
                 key,
             });
         }
@@ -864,648 +1162,805 @@ impl PolicyWorkbench {
         Ok(true)
     }
 
-    fn breadcrumb(&self, domain: Option<&str>) -> String {
-        let mut parts = vec![ou_display_name(ROOT_OU_WIRE, domain)];
-        if !self.selected.is_empty() {
-            parts.extend(self.selected.split('\\').map(str::to_owned));
-        }
-        parts.join("  ▸  ")
-    }
-
-    fn view_tree_pane(&self, ctx: &Context<Self>) -> Html {
-        let rows = flatten_ou_rows(self.ous.as_deref().unwrap_or_default());
-        html! {
-            <div class="wb-pane-tree border-end py-2 d-flex flex-column">
-                <div class="text-muted small text-uppercase px-3 pb-1">
-                    {"Organizational Units"}
-                </div>
-                { for rows.iter().map(|row| self.view_tree_row(ctx, row)) }
-                <div class="flex-grow-1"></div>
-                <div class="border-top mx-3 pt-2 mt-2 small text-muted d-flex flex-column gap-1">
-                    <span>
-                        <span class="pol-chip" style={format!("border-color:{DEFAULT_CHIP_COLOR}")}>{"solid"}</span>
-                        {" set on that OU"}
-                    </span>
-                    <span>
-                        <span class="pol-chip pol-chip-inherited" style={format!("border-color:{DEFAULT_CHIP_COLOR}")}>{"↓ dashed"}</span>
-                        {" inherited from above"}
-                    </span>
-                    <span>
-                        <i class="bi-sign-stop-fill text-danger"></i>
-                        {" blocks rule inheritance"}
-                    </span>
-                </div>
-            </div>
-        }
-    }
-
-    fn view_tree_row(&self, ctx: &Context<Self>, row: &OuRow) -> Html {
-        let domain = ctx.props().domain.as_deref();
-        let is_root = row.key == ROOT_OU_WIRE;
-        let is_selected = row.key == self.selected;
-        let label = if is_root {
-            ou_display_name(ROOT_OU_WIRE, domain)
-        } else {
-            row.leaf.clone()
-        };
-        let own = self.direct.get(&row.key);
-        let governing = if own.is_none() {
-            governing_policy(&row.key, &self.direct, &self.blocked)
-        } else {
-            None
-        };
-        let chip = match (own, governing) {
-            (Some((id, name)), _) => {
-                let color = policy_color(*id);
-                html! {
-                    <span
-                        class="pol-chip"
-                        style={format!("border-color:{color};color:{color}")}
-                        title={name.clone()}>
-                        {name}
-                    </span>
-                }
-            }
-            (None, Some((id, name, _))) => {
-                let color = policy_color(id);
-                html! {
-                    <span
-                        class="pol-chip pol-chip-inherited"
-                        style={format!("border-color:{color};color:{color}")}
-                        title={name.clone()}>
-                        {format!("↓ {name}")}
-                    </span>
-                }
-            }
-            _ => html! {},
-        };
-        let key = row.key.clone();
-        let row_class = if is_selected {
-            "wb-tree-row wb-selected"
-        } else {
-            "wb-tree-row"
-        };
-        let name_class = if is_selected || is_root {
-            "fw-semibold text-truncate"
-        } else {
-            "text-truncate"
-        };
-        html! {
-            <div
-                class={row_class}
-                onclick={ctx.link().callback(move |_| Msg::SelectOu(key.clone()))}>
-                <span class="d-flex align-items-center" style="min-width: 0">
-                    <span class="wb-glyph">{&row.prefix}</span>
-                    <span class={name_class} title={label.clone()}>{&label}</span>
-                    { if self.blocked.contains(&row.key) {
-                        html! { <i class="bi-sign-stop-fill text-danger ms-1 flex-shrink-0"></i> }
-                    } else { html! {} } }
-                </span>
-                {chip}
-            </div>
-        }
-    }
-
-    fn view_inspector_header(&self, ctx: &Context<Self>) -> Html {
-        let link = ctx.link();
-        let domain = ctx.props().domain.as_deref();
-        let is_root = self.selected == ROOT_OU_WIRE;
-        let blocked = self.blocked.contains(&self.selected);
-        html! {
-            <div class="d-flex align-items-center flex-wrap gap-3">
-                <b>{self.breadcrumb(domain)}</b>
-                <span class="flex-grow-1"></span>
-                { if !is_root {
+    /// The label at the right of each OU's row: the policy set there, or the one that reaches it.
+    fn chips(&self) -> HashMap<String, Html> {
+        let keys =
+            std::iter::once(ROOT_OU_WIRE.to_owned()).chain(self.ous.iter().flatten().cloned());
+        let chip = |key: String| {
+            let html = match self.direct.get(&key) {
+                Some((id, name)) => html! {
+                  <span class="pol-chip" style={format!("border-color:{}", policy_color(*id))}
+                    title={name.clone()}>{name}</span>
+                },
+                None => {
+                    let (id, name, _) = governing_policy(&key, &self.direct, &self.blocked)?;
                     html! {
-                        <div class="form-check form-switch d-flex align-items-center gap-2 mb-0">
-                            <input
-                                class="form-check-input wb-block-switch"
-                                type="checkbox"
-                                role="switch"
-                                id="wb-block-switch"
-                                checked={blocked}
-                                disabled={self.common.is_task_running()}
-                                onchange={link.callback(|e: Event| Msg::ToggleBlock(input_checked(&e)))}
-                            />
-                            <label class="form-check-label small" for="wb-block-switch">
-                                <i class="bi-sign-stop-fill text-danger me-1"></i>
-                                { if blocked { "Rules above blocked" } else { "Rules above inherited" } }
-                            </label>
-                        </div>
+                      <span class="pol-chip pol-chip-inherited"
+                        style={format!("border-color:{}", policy_color(id))}
+                        title={format!("{name}, inherited")}>{format!("↓ {name}")}</span>
                     }
-                } else { html! {} } }
-            </div>
-        }
+                }
+            };
+            Some((key, html))
+        };
+        keys.filter_map(chip).collect()
     }
 
-    fn view_inspector(&self, ctx: &Context<Self>) -> Html {
-        let own = self
-            .direct
-            .get(&self.selected)
-            .and_then(|(id, _)| self.policies.iter().flatten().find(|p| p.id == *id));
+    /// The box at the left of both tabs: a list, and what stands under it.
+    fn view_box(id: &'static str, faded: bool, list: Html, foot: Html) -> Html {
         html! {
-            <>
-            { match own {
-                Some(policy) => self.view_own_policy_card(ctx, policy),
-                None => self.view_attach_box(ctx),
-            } }
-            {self.view_effective_table(ctx)}
-            </>
+          <div id={id} data-bs-popper="none"
+            class={classes!("dropdown-menu", "show", "py-2", "d-flex", "flex-column", "pt-box",
+              faded.then_some("opacity-50"))}>
+            <div class="pt-box-list">{list}</div>
+            {foot}
+          </div>
         }
     }
 
-    fn view_own_policy_card(&self, ctx: &Context<Self>, policy: &Policy) -> Html {
+    fn view_tree_tab(&self, ctx: &Context<Self>) -> Html {
         let link = ctx.link();
+        let list = html! {
+          <OuTree
+            ous={self.ous.clone().unwrap_or_default()}
+            domain={ctx.props().domain.clone()}
+            selected={Some(self.selected.clone())}
+            on_pick={link.callback(Msg::SelectOu)}
+            trailing={self.chips()}
+            blocked={self.blocked.clone()} />
+        };
+        let foot = html! {
+          <>
+            <div class="border-top mt-2 pt-2 px-2 small text-muted d-flex flex-wrap align-items-center gap-2">
+              <span class="pol-chip" style={format!("border-color:{DEFAULT_CHIP_COLOR}")}>{"set here"}</span>
+              <span class="pol-chip pol-chip-inherited" style={format!("border-color:{DEFAULT_CHIP_COLOR}")}>
+                {"↓ inherited"}
+              </span>
+              <span class="text-nowrap">
+                <i class="bi-sign-stop-fill text-danger" aria-hidden="true"></i>{" blocked"}
+              </span>
+            </div>
+            {ou_buttons(link.callback(|_| Msg::AskCreateOu), link.callback(|_| Msg::AskDeleteOu))}
+          </>
+        };
+        html! {
+          <div>
+            <div class="d-flex flex-wrap align-items-start">
+              {Self::view_box("pt-tree", false, list, foot)}
+              <div id="pt-rules" class="pt-main pt-3 pb-0 ps-3 pe-0 d-flex flex-column gap-3"
+                ref={self.rules_pane.clone()}>
+                {self.view_ou_header(ctx)}
+                {self.view_ou_policy(ctx)}
+                {self.view_effective(ctx)}
+              </div>
+            </div>
+            <p class="text-muted small mt-2 mb-0">
+              {"One policy per OU. Rules flow down; the closest OU that sets a rule wins."}
+            </p>
+          </div>
+        }
+    }
+
+    fn view_ou_header(&self, ctx: &Context<Self>) -> Html {
+        let link = ctx.link();
+        let domain = ctx.props().domain.as_deref();
+        let blocked = self.blocked.contains(&self.selected);
+        let parts = self.selected.split('\\').filter(|part| !part.is_empty());
+        html! {
+          <div class="d-flex align-items-center flex-wrap gap-3">
+            <span class="fw-bold">
+              {ou_display_name(ROOT_OU_WIRE, domain)}
+              { for parts.map(|part| html! {
+                <>
+                  <i class="bi-chevron-right text-muted small mx-1" aria-hidden="true"></i>
+                  {part}
+                </>
+              }) }
+            </span>
+            <span class="flex-grow-1"></span>
+            { if self.selected != ROOT_OU_WIRE { html! {
+              <div class="form-check form-switch mb-0 small">
+                <input class="form-check-input wb-block-switch" type="checkbox" role="switch"
+                  id="wb-block-switch" checked={blocked}
+                  disabled={self.common.is_task_running()}
+                  onchange={link.callback(|e: Event| Msg::ToggleBlock(input_checked(&e)))} />
+                <label class="form-check-label" for="wb-block-switch">{"Block rules from above"}</label>
+              </div>
+            }} else { html! {} }}
+          </div>
+        }
+    }
+
+    /// The policy set on the selected OU with what can be done to it, or what the OU goes by
+    /// without one.
+    fn view_ou_policy(&self, ctx: &Context<Self>) -> Html {
+        let link = ctx.link();
+        let domain = ctx.props().domain.as_deref();
         let task = self.common.is_task_running();
+        let own = self.direct.get(&self.selected);
+        let Some(policy) = own.and_then(|(id, _)| self.policy(*id)) else {
+            let note = match governing_policy(&self.selected, &self.direct, &self.blocked) {
+                Some((_, name, origin)) => {
+                    format!("Inherits {name} from {}", ou_display_name(&origin, domain))
+                }
+                None if self.blocked.contains(&self.selected) => {
+                    "Blocked from above · defaults apply".to_owned()
+                }
+                None => "No policy · defaults apply".to_owned(),
+            };
+            return html! {
+              <div class="wb-dashed-box d-flex align-items-center flex-wrap gap-3 px-3 py-2">
+                <span class="text-muted small flex-grow-1">{note}</span>
+                <button class="btn btn-primary btn-sm flex-shrink-0" type="button" disabled={task}
+                  onclick={link.callback(|_| Msg::OpenDialog(Dialog::Pick))}>
+                  <i class="bi-link-45deg me-1" aria-hidden="true"></i>{"Attach a policy"}
+                </button>
+              </div>
+            };
+        };
         let color = policy_color(policy.id);
         let policy_id = policy.id;
-        let linked_elsewhere = self.linked_count(policy.id).saturating_sub(1);
+        let elsewhere = self.linked_count(policy.id).saturating_sub(1);
+        let meta = match elsewhere {
+            0 => counted(policy.items.len(), "rule", "rules"),
+            n => format!(
+                "{} · also on {}",
+                counted(policy.items.len(), "rule", "rules"),
+                counted(n, "other OU", "other OUs")
+            ),
+        };
         html! {
-            <div class="pol-card" style={format!("border-color:{color}")}>
-                <div
-                    class="pol-card-header d-flex align-items-center flex-wrap gap-2 px-3 py-2"
-                    style={format!("background-color:{color}14;border-color:{color}")}>
-                    <span class="pol-dot" style={format!("background-color:{color}")}></span>
-                    <b>{&policy.name}</b>
-                    <span class="text-muted small">{"on this OU"}</span>
-                    <span class="flex-grow-1"></span>
-                    <button
-                        class="btn btn-outline-secondary btn-sm"
-                        type="button"
-                        disabled={task}
-                        onclick={link.callback(move |_| Msg::StartEditor { policy_id: Some(policy_id), attach_after: false })}>
-                        <i class="bi-pencil me-1"></i>{"Edit"}
-                    </button>
-                    <button
-                        class="btn btn-outline-secondary btn-sm"
-                        type="button"
-                        disabled={task}
-                        onclick={link.callback(|_| Msg::StartPick)}>
-                        <i class="bi-arrow-left-right me-1"></i>{"Swap"}
-                    </button>
-                    <button
-                        class="btn btn-outline-danger btn-sm"
-                        type="button"
-                        disabled={task}
-                        onclick={link.callback(|_| Msg::RemovePolicy)}>
-                        <i class="bi-x-circle me-1"></i>{"Remove"}
-                    </button>
-                </div>
-                <div class="px-3 py-2 d-flex flex-column gap-1">
-                    { if !policy.description.is_empty() {
-                        html! { <span class="text-muted small">{&policy.description}</span> }
-                    } else { html! {} } }
-                    { for self.policy_item_lines(policy).into_iter().map(|(label, value)| html! {
-                        <div class="d-flex gap-3">
-                            <span class="text-muted" style="min-width: 220px">{label}</span>
-                            <b>{value}</b>
-                        </div>
-                    }) }
-                    { if linked_elsewhere > 0 {
-                        html! {
-                            <span class="small text-warning-emphasis">
-                                <i class="bi-info-circle me-1"></i>
-                                {format!("Also on {linked_elsewhere} other OU(s) — edits apply everywhere it is linked.")}
-                            </span>
-                        }
-                    } else { html! {} } }
-                </div>
-            </div>
+          <div id="wb-own-policy" class="d-flex align-items-center flex-wrap gap-2 px-3 py-2 rounded"
+            style={format!("border:1.5px solid {color};background-color:{color}14")}>
+            <span class="pol-dot" style={format!("background-color:{color}")}></span>
+            <b>{&policy.name}</b>
+            <span class="text-muted small">{meta}</span>
+            <span class="flex-grow-1"></span>
+            <button class="btn btn-outline-secondary btn-sm" type="button" disabled={task}
+              onclick={link.callback(move |_| Msg::StartEditor {
+                  policy_id: Some(policy_id), attach_to: None, back: true,
+              })}>
+              <i class="bi-pencil me-1" aria-hidden="true"></i>{"Edit"}
+            </button>
+            <button class="btn btn-outline-secondary btn-sm" type="button" disabled={task}
+              onclick={link.callback(|_| Msg::OpenDialog(Dialog::Pick))}>
+              <i class="bi-arrow-left-right me-1" aria-hidden="true"></i>{"Change"}
+            </button>
+            <button class="btn btn-outline-danger btn-sm" type="button" disabled={task}
+              onclick={link.callback(|_| Msg::OpenDialog(Dialog::Detach))}>
+              <i class="bi-x-circle me-1" aria-hidden="true"></i>{"Detach"}
+            </button>
+          </div>
         }
     }
 
-    fn view_attach_box(&self, ctx: &Context<Self>) -> Html {
+    /// Every rule with the value the selected OU resolves it to and where that comes from,
+    /// straight from the server: the page never works out closest-wins itself.
+    fn view_effective(&self, ctx: &Context<Self>) -> Html {
         let link = ctx.link();
         let domain = ctx.props().domain.as_deref();
-        let note = match governing_policy(&self.selected, &self.direct, &self.blocked) {
-            Some((_, name, origin)) => format!(
-                "Inheriting “{name}” from {} — attach one here to override.",
-                ou_display_name(&origin, domain)
-            ),
-            None => "Nothing flows in from above — built-in defaults apply.".to_owned(),
-        };
-        html! {
-            <div class="wb-dashed-box d-flex align-items-center gap-3 p-3">
-                <span class="text-muted small flex-grow-1">{note}</span>
-                <button
-                    class="btn btn-primary btn-sm flex-shrink-0"
-                    type="button"
-                    disabled={self.common.is_task_running()}
-                    onclick={link.callback(|_| Msg::StartPick)}>
-                    <i class="bi-link-45deg me-1"></i>{"Attach a policy"}
-                </button>
-            </div>
-        }
-    }
-
-    fn view_effective_table(&self, ctx: &Context<Self>) -> Html {
-        let domain = ctx.props().domain.as_deref();
-        let body = match self.effective.get(&self.selected) {
-            None => html! {
-                <div class="text-muted small">{"Loading effective items..."}</div>
-            },
-            Some(rows) => html! {
-                <div class="border rounded overflow-hidden">
-                { for rows.iter().map(|row| {
-                    let label = self.item_label(&row.key);
-                    let value = format_item_value(&row.key, &row.value);
-                    let chip = match (&row.source_policy_id, &row.source_policy_name) {
-                        (Some(id), Some(name)) => {
-                            let color = policy_color(*id);
-                            let origin = row
-                                .source_ou
-                                .as_deref()
-                                .map(|ou| {
-                                    if ou.eq_ignore_ascii_case(&self.selected) {
-                                        "this OU".to_owned()
-                                    } else {
-                                        ou_display_name(ou, domain)
-                                    }
-                                })
-                                .unwrap_or_default();
-                            let text = format!("{name} · {origin}");
+        let row = |item: &EffectiveItem| {
+            let source = match (&item.source_policy_id, &item.source_policy_name) {
+                (Some(id), Some(name)) => Some((*id, name)),
+                _ => None,
+            };
+            let from = match source {
+                Some((id, name)) => {
+                    let ou = item.source_ou.clone().unwrap_or_default();
+                    let place = match ou.eq_ignore_ascii_case(&self.selected) {
+                        true => html! { <span class="text-muted small ms-1">{"this OU"}</span> },
+                        false => {
+                            let words = ou_display_name(&ou, domain);
                             html! {
-                                <span
-                                    class="pol-chip"
-                                    style={format!("border-color:{color};color:{color}")}
-                                    title={text.clone()}>
-                                    {text}
-                                </span>
+                              <button type="button" title="Go to this OU"
+                                class="btn btn-link btn-sm text-reset p-0 ms-1 align-baseline"
+                                onclick={link.callback(move |_| Msg::JumpToOu(ou.clone()))}>
+                                {words}
+                              </button>
                             }
                         }
-                        _ => html! {
-                            <span
-                                class="pol-chip pol-chip-inherited"
-                                style={format!("border-color:{DEFAULT_CHIP_COLOR};color:{DEFAULT_CHIP_COLOR}")}>
-                                {"built-in default"}
-                            </span>
-                        },
                     };
                     html! {
-                        <div class="d-flex align-items-center gap-3 px-3 py-2 border-bottom">
-                            <span class="text-truncate" style="flex: 2; min-width: 0" title={label.clone()}>{&label}</span>
-                            <b class="text-truncate" style="flex: 1; min-width: 0" title={value.clone()}>{&value}</b>
-                            <span class="ms-auto flex-shrink-0">{chip}</span>
-                        </div>
+                      <>
+                        <span class="pol-chip" style={format!("border-color:{}", policy_color(id))}
+                          title={name.clone()}>{name}</span>
+                        {place}
+                      </>
                     }
-                }) }
-                </div>
-            },
+                }
+                None => html! { <span class="small">{"default"}</span> },
+            };
+            html! {
+              <tr class={classes!(source.is_none().then_some("text-muted"))}>
+                <td title={item.key.clone()}>{self.item_label(&item.key)}</td>
+                <td class="pt-value">{format_item_value(&item.key, &item.value)}</td>
+                <td class="text-nowrap">{from}</td>
+              </tr>
+            }
         };
-        let unenforced: Vec<String> = self
-            .catalog_rows()
+        let body = match self.effective.get(&self.selected) {
+            None => {
+                html! { <tr><td colspan="3" class="text-muted">{"Loading effective items..."}</td></tr> }
+            }
+            Some(items) => {
+                let sourced = |item: &&EffectiveItem| item.source_policy_id.is_some();
+                let shown: Vec<&EffectiveItem> = match self.hide_defaults {
+                    true => items.iter().filter(sourced).collect(),
+                    false => items.iter().collect(),
+                };
+                match shown.is_empty() {
+                    true => {
+                        html! { <tr><td colspan="3" class="text-muted">{"Only defaults apply here."}</td></tr> }
+                    }
+                    false => html! { <>{ for shown.into_iter().map(row) }</> },
+                }
+            }
+        };
+        let catalog = self.catalog_rows();
+        let unenforced: Vec<String> = catalog
             .iter()
             .filter(|row| !row.enforced)
             .map(|row| self.item_label(&row.key))
             .collect();
-        let rows = self.catalog_rows();
-        let set = rows
+        let set = catalog
             .iter()
             .filter_map(|row| Some((row.key.as_str(), row.server_wide.as_deref()?)));
         let server_wide = server_wide_lines(set);
         html! {
-            <div class="d-flex flex-column gap-2">
-                <div class="text-muted small text-uppercase">{"Current OU policy"}</div>
-                {body}
+          <div>
+            <div class="d-flex align-items-center mb-2">
+              <h6 class="text-muted mb-0 me-auto text-decoration-underline">{"Effective rules"}</h6>
+              <div class="form-check form-switch mb-0 small">
+                <input class="form-check-input" type="checkbox" role="switch" id="pt-hide-defaults"
+                  checked={self.hide_defaults}
+                  onchange={link.callback(|_| Msg::ToggleDefaults)} />
+                <label class="form-check-label" for="pt-hide-defaults">{"Hide defaults"}</label>
+              </div>
+            </div>
+            <div class="table-responsive">
+              <table class="table table-sm table-hover align-middle mb-0">
+                <thead><tr><th>{"Rule"}</th><th>{"Value"}</th><th>{"From"}</th></tr></thead>
+                <tbody>{body}</tbody>
+              </table>
+            </div>
+            { if server_wide.is_empty() && unenforced.is_empty() { html! {} } else { html! {
+              <div class="d-flex flex-column gap-1 mt-2">
                 { for server_wide.into_iter().map(|line| html! {
-                    <span class="small text-muted">{line}</span>
+                  <span class="small text-muted">{line}</span>
                 }) }
-                { if unenforced.is_empty() { html! {} } else {
-                    html! {
-                        <span class="small text-muted">
-                            {format!(
-                                "Not enforced yet in {}: {}. These values are saved and resolve per OU until the enforcement pass.",
-                                env!("CARGO_PKG_VERSION"),
-                                unenforced.join(", ")
-                            )}
-                        </span>
-                    }
-                } }
-            </div>
+                { if unenforced.is_empty() { html! {} } else { html! {
+                  <span class="small text-muted">
+                    {format!(
+                        "Not enforced yet in {}: {}. These values are saved and resolve per OU until the enforcement pass.",
+                        env!("CARGO_PKG_VERSION"),
+                        unenforced.join(", ")
+                    )}
+                  </span>
+                }}}
+              </div>
+            }}}
+          </div>
         }
     }
 
-    fn view_pick(&self, ctx: &Context<Self>) -> Html {
+    fn view_editor_tab(&self, ctx: &Context<Self>) -> Html {
         let link = ctx.link();
-        let domain = ctx.props().domain.as_deref();
-        let display = ou_display_name(&self.selected, domain);
-        let current = self.direct.get(&self.selected).map(|(id, _)| *id);
+        let editing = self.draft.is_some();
+        let viewed = match editing {
+            true => None,
+            false => self.viewed_policy(),
+        };
+        let policies = self.policies.as_deref().unwrap_or_default();
+        let row = |policy: &Policy| {
+            let on = viewed.is_some_and(|v| v.id == policy.id);
+            let id = policy.id;
+            let used = match self.linked_count(id) {
+                0 => html! { <span class="badge bg-warning text-dark">{"unused"}</span> },
+                n => html! { <span class="text-muted small">{counted(n, "OU", "OUs")}</span> },
+            };
+            html! {
+              <div class={classes!("ou-row", on.then_some("ou-on"))}>
+                <span class="d-flex align-items-center" style="min-width: 0">
+                  <span class="ou-twist">
+                    <span class="pol-dot" style={format!("background-color:{}", policy_color(id))}></span>
+                  </span>
+                  <button type="button" disabled={editing} title={policy.name.clone()}
+                    class={classes!("ou-pick", "stretched-link", "text-truncate", on.then_some("fw-semibold"))}
+                    onclick={link.callback(move |_| Msg::ViewPolicy(id))}>
+                    {&policy.name}
+                  </button>
+                </span>
+                {used}
+              </div>
+            }
+        };
+        let list = html! {
+          <>
+            { for policies.iter().map(row) }
+            { if policies.is_empty() {
+                html! { <div class="text-muted small px-3">{"No policies yet."}</div> }
+            } else { html! {} }}
+          </>
+        };
+        let foot = html! {
+          <div class="border-top mt-2 pt-2 px-2 d-flex gap-2">
+            <button type="button" class="btn btn-sm btn-primary"
+              disabled={editing || self.common.is_task_running()}
+              onclick={link.callback(|_| Msg::StartEditor { policy_id: None, attach_to: None, back: false })}>
+              <i class="bi-plus-circle me-1" aria-hidden="true"></i>{"New policy"}
+            </button>
+          </div>
+        };
         html! {
-            <div class="d-flex flex-column gap-2">
-                <div class="d-flex align-items-center flex-wrap gap-2">
-                    <b>{format!("Pick a policy for {display}")}</b>
-                    <span class="text-muted small">
-                        {"an OU holds one policy — picking replaces the current one"}
-                    </span>
-                    <span class="flex-grow-1"></span>
-                    <button
-                        class="btn btn-outline-secondary btn-sm"
-                        type="button"
-                        onclick={link.callback(|_| Msg::CancelToView)}>
-                        {"Cancel"}
-                    </button>
-                </div>
-                { for self.policies.iter().flatten().map(|policy| {
-                    let color = policy_color(policy.id);
-                    let is_current = current == Some(policy.id);
-                    let summary = self
-                        .policy_item_lines(policy)
-                        .into_iter()
-                        .map(|(label, value)| format!("{label}: {value}"))
-                        .collect::<Vec<_>>()
-                        .join("  ·  ");
-                    let policy_id = policy.id;
-                    html! {
-                        <div class="pol-card d-flex align-items-center gap-3 px-3 py-2" style={format!("border-color:{color}")}>
-                            <span class="pol-dot" style={format!("background-color:{color}")}></span>
-                            <div class="flex-grow-1" style="min-width: 0">
-                                <div class="d-flex align-items-baseline gap-2">
-                                    <b>{&policy.name}</b>
-                                    <span class="text-muted small">{format!("on {} OU(s)", self.linked_count(policy.id))}</span>
-                                </div>
-                                <div class="small text-muted text-truncate" title={summary.clone()}>{&summary}</div>
-                            </div>
-                            { if is_current {
-                                html! { <span class="text-muted small flex-shrink-0"><i class="bi-check me-1"></i>{"current"}</span> }
-                            } else { html! {} } }
-                            <button
-                                class="btn btn-outline-primary btn-sm flex-shrink-0"
-                                type="button"
-                                disabled={self.common.is_task_running() || is_current}
-                                onclick={link.callback(move |_| Msg::UsePolicy(policy_id))}>
-                                {"Use this"}
-                            </button>
-                        </div>
-                    }
-                }) }
-                <div
-                    class="wb-dashed-box text-center text-muted p-3"
-                    role="button"
-                    onclick={link.callback(|_| Msg::StartEditor { policy_id: None, attach_after: true })}>
-                    <i class="bi-journal-plus me-1"></i>
-                    {"Make a new policy and attach it here"}
-                </div>
+          <div class="d-flex flex-wrap align-items-start">
+            {Self::view_box("pe-list", editing, list, foot)}
+            <div id="pe-main" class="pt-main pt-3 pb-0 ps-3 pe-0 d-flex flex-column gap-3">
+              { match (&self.draft, viewed) {
+                  (Some(draft), _) => self.view_draft(ctx, draft),
+                  (None, Some(policy)) => self.view_policy(ctx, policy),
+                  (None, None) => html! {
+                    <span class="text-muted">{"No policies yet. New policy makes the first one."}</span>
+                  },
+              } }
             </div>
+          </div>
         }
     }
 
-    fn view_editor(&self, ctx: &Context<Self>) -> Html {
-        let Some(draft) = &self.draft else {
-            return html! {};
-        };
+    /// The rules of the catalog, then those a policy or the draft holds that the catalog does
+    /// not name, each in the card of its group.
+    fn rules<'a>(
+        &'a self,
+        extra: impl Iterator<Item = &'a String>,
+    ) -> Vec<(RuleGroup, Vec<Rule<'a>>)> {
+        let catalog = self.catalog_rows();
+        let mut unknown: Vec<&String> = extra
+            .filter(|key| !catalog.iter().any(|spec| &&spec.key == key))
+            .collect();
+        unknown.sort();
+        unknown.dedup();
+        let known = catalog.iter().map(|spec| (&spec.key, Some(spec)));
+        let all: Vec<Rule> = known
+            .chain(unknown.into_iter().map(|key| (key, None)))
+            .map(|(key, spec)| {
+                let text = catalog_text(key);
+                let help = match (&text, spec) {
+                    (Some(text), _) => text.help.to_owned(),
+                    (None, Some(spec)) => spec.description.clone(),
+                    (None, None) => "A rule this page has no words for".to_owned(),
+                };
+                Rule {
+                    key: key.clone(),
+                    label: self.item_label(key),
+                    tip: format!("{help} ({key})"),
+                    spec,
+                }
+            })
+            .collect();
+        let mut groups: Vec<(RuleGroup, Vec<Rule>)> = RuleGroup::ALL
+            .iter()
+            .map(|group| (*group, Vec::new()))
+            .collect();
+        for rule in all {
+            let group = rule_group(&rule.key);
+            if let Some((_, rules)) = groups.iter_mut().find(|(g, _)| *g == group) {
+                rules.push(rule);
+            }
+        }
+        groups.retain(|(_, rules)| !rules.is_empty());
+        groups
+    }
+
+    fn view_cards<'a>(
+        groups: Vec<(RuleGroup, Vec<Rule<'a>>)>,
+        row: impl Fn(&Rule<'a>) -> Html,
+    ) -> Html {
+        html! {
+          <div class="pe-cards">
+            { for groups.iter().map(|(group, rules)| html! {
+              <div class="card"><div class="card-body p-3">
+                <h6 class="text-muted mb-2 text-decoration-underline">{group.title()}</h6>
+                { for rules.iter().map(&row) }
+              </div></div>
+            }) }
+          </div>
+        }
+    }
+
+    fn view_policy(&self, ctx: &Context<Self>, policy: &Policy) -> Html {
         let link = ctx.link();
         let domain = ctx.props().domain.as_deref();
         let task = self.common.is_task_running();
-        let title = match draft.id {
-            Some(_) => format!("Edit “{}”", draft.orig_name),
-            None => "New policy".to_owned(),
+        let id = policy.id;
+        let used_on = self.used_on(id);
+        let row = |rule: &Rule| {
+            let item = policy.items.iter().find(|i| i.key == rule.key);
+            let value = match item {
+                Some(item) => html! {
+                  <span class="text-end pt-value">{format_item_value(&item.key, &item.value)}</span>
+                },
+                None => html! { <span class="text-muted">{"—"}</span> },
+            };
+            html! {
+              <div class="d-flex justify-content-between gap-3 small py-1 border-top">
+                <span class="text-muted" title={rule.tip.clone()}>{&rule.label}</span>
+                {value}
+              </div>
+            }
         };
-        let linked = draft.id.map(|id| self.linked_count(id)).unwrap_or(0);
         html! {
-            <div class="d-flex flex-column gap-3">
-                <div class="d-flex align-items-center flex-wrap gap-2">
-                    <b>{title}</b>
-                    { if draft.id.is_none() && draft.attach_after {
-                        html! {
-                            <span class="small text-primary">
-                                <i class="bi-link-45deg me-1"></i>
-                                {format!("Saving will also attach it to {}", ou_display_name(&self.selected, domain))}
-                            </span>
-                        }
-                    } else { html! {} } }
-                </div>
-                { if linked > 1 {
-                    html! {
-                        <div class="alert alert-warning py-2 mb-0 small">
-                            {format!("This policy is on {linked} OUs. Your changes apply to all of them.")}
-                        </div>
-                    }
-                } else { html! {} } }
-                <div class="d-flex flex-wrap gap-3">
-                    <label class="form-label small mb-0" style="flex: 1; min-width: 180px">
-                        {"Name"}
-                        <input
-                            class="form-control"
-                            value={draft.name.clone()}
-                            placeholder="e.g. Front Desk"
-                            oninput={link.callback(|e: InputEvent| Msg::DraftNameChanged(input_value(&e)))}
-                        />
-                    </label>
-                    <label class="form-label small mb-0" style="flex: 2; min-width: 220px">
-                        {"Description (optional)"}
-                        <input
-                            class="form-control"
-                            value={draft.description.clone()}
-                            placeholder="What is this policy for?"
-                            oninput={link.callback(|e: InputEvent| Msg::DraftDescriptionChanged(input_value(&e)))}
-                        />
-                    </label>
-                </div>
-                <div class="d-flex flex-column gap-2">
-                    <div class="text-muted small text-uppercase">
-                        {"Rules — tick the ones this policy sets"}
-                    </div>
-                    { for self.draft_entries().iter().map(|entry| self.view_rule_row(ctx, entry)) }
-                </div>
-                { if let Some(error) = &draft.error {
-                    html! { <span class="text-danger small">{error}</span> }
-                } else { html! {} } }
-                <div class="d-flex align-items-center gap-2">
-                    <button
-                        class="btn btn-primary"
-                        type="button"
-                        disabled={task}
-                        onclick={link.callback(|_| Msg::SubmitDraft)}>
-                        {"Save"}
-                    </button>
-                    <button
-                        class="btn btn-outline-secondary"
-                        type="button"
-                        disabled={task}
-                        onclick={link.callback(|_| Msg::CancelToView)}>
-                        {"Cancel"}
-                    </button>
-                    <span class="flex-grow-1"></span>
-                    { if draft.id.is_some() {
-                        html! {
-                            <button
-                                class="btn btn-link btn-sm text-danger text-decoration-none"
-                                type="button"
-                                disabled={task}
-                                onclick={link.callback(|_| Msg::ClickedDeletePolicy)}>
-                                <i class="bi-x-circle-fill me-1"></i>
-                                {"Delete this policy everywhere"}
-                            </button>
-                        }
-                    } else { html! {} } }
-                </div>
+          <>
+            <div class="d-flex align-items-center flex-wrap gap-2">
+              <span class="pol-dot" style={format!("background-color:{}", policy_color(id))}></span>
+              <span class="pe-name">{&policy.name}</span>
+              <span class="text-muted small">{&policy.description}</span>
+              <span class="flex-grow-1"></span>
+              <button class="btn btn-outline-secondary btn-sm" type="button" disabled={task}
+                onclick={link.callback(move |_| Msg::StartEditor {
+                    policy_id: Some(id), attach_to: None, back: false,
+                })}>
+                <i class="bi-pencil me-1" aria-hidden="true"></i>{"Edit"}
+              </button>
+              <button class="btn btn-outline-danger btn-sm" type="button" disabled={task}
+                onclick={link.callback(move |_| Msg::OpenDialog(Dialog::Delete(id)))}>
+                <i class="bi-trash me-1" aria-hidden="true"></i>{"Delete"}
+              </button>
             </div>
+            <div class="d-flex align-items-center flex-wrap gap-2 small">
+              <span class="text-muted">{"Used on"}</span>
+              { for used_on.iter().map(|ou| {
+                  let key = ou.clone();
+                  html! {
+                    <button type="button" class="btn btn-sm btn-outline-secondary py-0"
+                      title="Show in the Policy Tree"
+                      onclick={link.callback(move |_| Msg::JumpToOu(key.clone()))}>
+                      {ou_display_name(ou, domain)}
+                    </button>
+                  }
+              }) }
+              { if used_on.is_empty() {
+                  html! { <span class="badge bg-warning text-dark">{"no OU yet"}</span> }
+              } else { html! {} }}
+            </div>
+            {Self::view_cards(self.rules(policy.items.iter().map(|i| &i.key)), row)}
+          </>
         }
     }
 
-    fn view_rule_row(&self, ctx: &Context<Self>, entry: &DraftEntry) -> Html {
+    fn view_draft(&self, ctx: &Context<Self>, draft: &PolicyDraft) -> Html {
         let link = ctx.link();
-        let spec = self.catalog_rows().iter().find(|s| s.key == entry.key);
-        let text = catalog_text(&entry.key);
-        let help = text
-            .as_ref()
-            .map(|t| t.help.to_owned())
-            .or_else(|| spec.map(|s| s.description.clone()))
-            .unwrap_or_default();
-        let placeholder = text.as_ref().map(|t| t.placeholder).unwrap_or_default();
-        let off = !entry.enabled;
-        let control_disabled = off || self.common.is_task_running();
+        let domain = ctx.props().domain.as_deref();
+        let task = self.common.is_task_running();
+        let changed = draft.changed();
+        let used = draft.id.map_or(0, |id| self.linked_count(id));
+        let note = match (&draft.attach_to, used) {
+            (Some(ou), _) => Some((
+                "bi-link-45deg",
+                format!("Will be attached to {}", ou_display_name(ou, domain)),
+            )),
+            (None, n) if n > 1 => Some((
+                "bi-exclamation-triangle-fill text-warning",
+                format!("Used on {n} OUs: changes apply to all"),
+            )),
+            _ => None,
+        };
+        let entries = self.draft_entries();
+        let row = |rule: &Rule| match entries.iter().find(|e| e.key == rule.key) {
+            Some(entry) => self.view_rule_row(ctx, rule, entry),
+            None => html! {},
+        };
+        html! {
+          <>
+            <div class="d-flex align-items-center flex-wrap gap-2">
+              <h6 class="text-muted mb-0 text-decoration-underline">
+                { if draft.id.is_some() { "Edit policy" } else { "New policy" } }
+              </h6>
+              { if changed {
+                  html! { <span class="badge bg-warning text-dark">{"Unsaved"}</span> }
+              } else { html! {} }}
+              { match note {
+                  Some((icon, words)) => html! {
+                    <span class="small ms-auto">
+                      <i class={classes!(icon, "me-1")} aria-hidden="true"></i>{words}
+                    </span>
+                  },
+                  None => html! {},
+              } }
+            </div>
+            <div class="d-flex flex-wrap gap-3">
+              <label class="form-label small mb-0" style="flex: 1 1 180px">
+                {"Name"}
+                <input class="form-control form-control-sm" value={draft.name.clone()}
+                  placeholder="e.g. Front Desk" disabled={task}
+                  oninput={link.callback(|e: InputEvent| Msg::DraftNameChanged(input_value(&e)))} />
+              </label>
+              <label class="form-label small mb-0" style="flex: 2 1 220px">
+                {"Description"}
+                <input class="form-control form-control-sm" value={draft.description.clone()}
+                  placeholder="Optional" disabled={task}
+                  oninput={link.callback(|e: InputEvent| Msg::DraftDescriptionChanged(input_value(&e)))} />
+              </label>
+            </div>
+            {Self::view_cards(self.rules(draft.enabled.keys()), row)}
+            { match &draft.error {
+                Some(error) => html! { <span class="text-danger small" role="alert">{error}</span> },
+                None => html! {},
+            } }
+            <div class="d-flex align-items-center gap-2">
+              <button class="btn btn-primary" type="button" disabled={task || !changed}
+                onclick={link.callback(|_| Msg::SubmitDraft)}>
+                <i class="bi-check-circle me-2" aria-hidden="true"></i>{"Save"}
+              </button>
+              <button class="btn btn-outline-secondary" type="button" disabled={task}
+                onclick={link.callback(|_| Msg::CancelEdit)}>
+                {"Cancel"}
+              </button>
+            </div>
+          </>
+        }
+    }
+
+    /// One rule of the draft: a tick that makes the policy set it, and its control once ticked.
+    fn view_rule_row(&self, ctx: &Context<Self>, rule: &Rule, entry: &DraftEntry) -> Html {
+        let link = ctx.link();
+        let task = self.common.is_task_running();
+        let spec = rule.spec;
         let key = entry.key.clone();
-        let value_key = entry.key.clone();
-        let control = match spec.map(|s| s.value_kind) {
-            Some(PolicyValueKind::Enum) => {
+        let sets = {
+            let key = entry.key.clone();
+            link.callback(move |e: InputEvent| Msg::DraftValueChanged(key.clone(), input_value(&e)))
+        };
+        let label = entry.label.clone();
+        let control = match (entry.enabled, spec.map(|s| s.value_kind)) {
+            (false, _) => {
+                let default = spec.map(|s| format_item_value(&s.key, &s.default_value));
+                html! { <span class="text-muted">{format!("default: {}", default.unwrap_or_default())}</span> }
+            }
+            (true, Some(PolicyValueKind::Enum)) => {
                 let allowed = spec
                     .and_then(|s| s.allowed_values.clone())
                     .unwrap_or_default();
+                let key = entry.key.clone();
                 html! {
-                    <select
-                        class="form-select form-select-sm w-auto"
-                        disabled={control_disabled}
-                        onchange={link.callback(move |e: Event| {
-                            Msg::DraftValueChanged(value_key.clone(), select_value(&e))
-                        })}>
-                        { for allowed.iter().map(|token| html! {
-                            <option value={token.clone()} selected={token == &entry.value}>{token}</option>
-                        }) }
-                    </select>
+                  <select class="form-select form-select-sm w-auto" aria-label={label} disabled={task}
+                    onchange={link.callback(move |e: Event| {
+                        Msg::DraftValueChanged(key.clone(), select_value(&e))
+                    })}>
+                    { for allowed.iter().map(|token| html! {
+                      <option value={token.clone()} selected={token == &entry.value}>
+                        {option_label(&entry.key, token).unwrap_or(token)}
+                      </option>
+                    }) }
+                  </select>
                 }
             }
-            Some(PolicyValueKind::Int) => {
-                let min = spec.and_then(|s| s.int_min).map(|n| n.to_string());
-                let max = spec.and_then(|s| s.int_max).map(|n| n.to_string());
-                html! {
-                    <input
-                        type="number"
-                        class="form-control form-control-sm"
-                        style="width: 110px"
-                        min={min.unwrap_or_default()}
-                        max={max.unwrap_or_default()}
-                        value={entry.value.clone()}
-                        disabled={control_disabled}
-                        oninput={link.callback(move |e: InputEvent| {
-                            Msg::DraftValueChanged(value_key.clone(), input_value(&e))
-                        })}
-                    />
+            (true, Some(PolicyValueKind::Int)) => match entry.unit {
+                Some(unit) => {
+                    let key = entry.key.clone();
+                    html! {
+                      <span class="d-flex gap-1">
+                        <input type="number" min="0" class="form-control form-control-sm pe-number"
+                          aria-label={label.clone()} value={entry.value.clone()} disabled={task}
+                          oninput={sets} />
+                        <select class="form-select form-select-sm pe-unit" disabled={task}
+                          aria-label={format!("{label}, unit")}
+                          onchange={link.callback(move |e: Event| {
+                              Msg::DraftUnitChanged(key.clone(), select_value(&e))
+                          })}>
+                          { for DurationUnit::ALL.into_iter().map(|u| html! {
+                            <option value={u.token()} selected={u == unit}>{u.words()}</option>
+                          }) }
+                        </select>
+                      </span>
+                    }
                 }
-            }
-            _ => html! {
-                <input
-                    type="text"
-                    class="form-control form-control-sm font-monospace"
-                    style="flex: 1; min-width: 140px"
-                    placeholder={placeholder}
-                    value={entry.value.clone()}
-                    disabled={control_disabled}
-                    oninput={link.callback(move |e: InputEvent| {
-                        Msg::DraftValueChanged(value_key.clone(), input_value(&e))
-                    })}
-                />
+                None => {
+                    let min = spec.and_then(|s| s.int_min).map(|n| n.to_string());
+                    let max = spec.and_then(|s| s.int_max).map(|n| n.to_string());
+                    let input = html! {
+                      <input type="number" class="form-control form-control-sm pe-number"
+                        aria-label={label} min={min.unwrap_or_default()} max={max.unwrap_or_default()}
+                        value={entry.value.clone()} disabled={task} oninput={sets} />
+                    };
+                    match value_suffix(&entry.key) {
+                        Some(suffix) => html! {
+                          <span class="input-group input-group-sm flex-nowrap w-auto">
+                            {input}
+                            <span class="input-group-text">{suffix}</span>
+                          </span>
+                        },
+                        None => input,
+                    }
+                }
             },
+            (true, _) => {
+                let placeholder = catalog_text(&entry.key).map_or("", |text| text.placeholder);
+                html! {
+                  <input type="text" class="form-control form-control-sm font-monospace pe-text"
+                    aria-label={label} placeholder={placeholder} value={entry.value.clone()}
+                    disabled={task} oninput={sets} />
+                }
+            }
         };
-        let row_class = if off {
-            "border rounded px-3 py-2 d-flex align-items-center flex-wrap gap-2 wb-rule-row-off"
-        } else {
-            "border rounded px-3 py-2 d-flex align-items-center flex-wrap gap-2"
-        };
-        let note = match entry.key.as_str() {
-            "login-hours" => zone_note(ctx.props().login_hours_timezone.as_deref()),
-            "allowed-networks" => self
+        // Said only beside a rule the policy sets: where its value is judged from.
+        let note = match (entry.enabled, entry.key.as_str()) {
+            (true, "login-hours") => zone_note(ctx.props().login_hours_timezone.as_deref()),
+            (true, "allowed-networks") => self
                 .client_address
                 .as_ref()
                 .map(|address| seen_as_note(address.as_deref())),
             _ => None,
         };
-        let note_id = format!("wb-note-{}", entry.key);
         let checkbox_id = format!("wb-rule-{}", entry.key);
         html! {
-            <div class={row_class}>
-                <input
-                    class="form-check-input mt-0 flex-shrink-0"
-                    type="checkbox"
-                    id={checkbox_id.clone()}
-                    checked={entry.enabled}
-                    disabled={self.common.is_task_running()}
-                    onchange={link.callback(move |_| Msg::DraftRuleToggled(key.clone()))}
-                />
-                <label class="flex-shrink-0" for={checkbox_id} style="width: 230px; cursor: pointer">
-                    <span class="fw-semibold d-block">{&entry.label}</span>
-                    <span class="font-monospace small text-muted">{&entry.key}</span>
-                </label>
-                {control}
-                { note.map_or_else(|| html! {}, |note| html! {
-                    <span class="small text-nowrap" id={note_id}>{note}</span>
-                }) }
-                <span class="small text-muted" style="flex: 1; min-width: 150px">{help}</span>
+          <>
+            <div class="d-flex justify-content-between align-items-center flex-wrap gap-2 small py-1 border-top wb-rule">
+              <div class="form-check mb-0">
+                <input class="form-check-input" type="checkbox" id={checkbox_id.clone()}
+                  checked={entry.enabled} disabled={task}
+                  onchange={link.callback(move |_| Msg::DraftRuleToggled(key.clone()))} />
+                <label class="form-check-label" for={checkbox_id}>{&entry.label}</label>
+                <InfoTip text={rule.tip.clone()} />
+              </div>
+              {control}
             </div>
+            { match note {
+                Some(note) => html! {
+                  <div class="text-muted text-end pb-1 pe-note" id={format!("wb-note-{}", entry.key)}>{note}</div>
+                },
+                None => html! {},
+            } }
+          </>
         }
     }
 
-    fn view_delete_modal(&self, ctx: &Context<Self>) -> Html {
-        let link = ctx.link();
-        let (name, linked) = self
-            .draft
-            .as_ref()
-            .and_then(|d| d.id)
-            .map(|id| {
-                (
-                    self.policy_name(id).unwrap_or_default(),
-                    self.linked_count(id),
-                )
-            })
-            .unwrap_or_default();
+    /// A dialog drawn by the page while it is open, over a dimmed page.
+    fn view_dialog(
+        &self,
+        ctx: &Context<Self>,
+        id: &'static str,
+        title: String,
+        body: Html,
+    ) -> Html {
+        let label = format!("{id}Label");
         html! {
-            <div
-                class="modal fade"
-                id="deletePolicyModal"
-                tabindex="-1"
-                aria-labelledby="deletePolicyModalLabel"
-                aria-hidden="true"
-                ref={self.modal.node_ref()}>
-                <div class="modal-dialog">
-                    <div class="modal-content">
-                        <div class="modal-header">
-                            <h5 class="modal-title" id="deletePolicyModalLabel">
-                                {format!("Delete “{name}” everywhere?")}
-                            </h5>
-                            <button
-                                type="button"
-                                class="btn-close"
-                                aria-label="Close"
-                                onclick={link.callback(|_| Msg::DismissModal)} />
-                        </div>
-                        <div class="modal-body">
-                            <span>
-                                {format!(
-                                    "This permanently deletes the policy. It is linked to {linked} OU(s); they fall back to inherited policies."
-                                )}
-                            </span>
-                        </div>
-                        <div class="modal-footer">
-                            <button
-                                type="button"
-                                class="btn btn-secondary"
-                                onclick={link.callback(|_| Msg::DismissModal)}>
-                                <i class="bi-x-circle me-2"></i>
-                                {"Cancel"}
-                            </button>
-                            <button
-                                type="button"
-                                class="btn btn-danger"
-                                disabled={self.common.is_task_running()}
-                                onclick={link.callback(|_| Msg::ConfirmDeletePolicy)}>
-                                <i class="bi-check-circle me-2"></i>
-                                {"Yes, delete it"}
-                            </button>
-                        </div>
-                    </div>
-                </div>
-            </div>
+          <div class="modal fade show d-block pt-dialog" id={id} tabindex="-1" role="dialog"
+            aria-modal="true" aria-labelledby={label.clone()}>
+            <div class="modal-dialog"><div class="modal-content">
+              <div class="modal-header">
+                <h5 class="modal-title" id={label}>{title}</h5>
+                <button type="button" class="btn-close" aria-label="Close"
+                  onclick={ctx.link().callback(|_| Msg::CloseDialog)} />
+              </div>
+              {body}
+            </div></div>
+          </div>
         }
+    }
+
+    fn view_pick_dialog(&self, ctx: &Context<Self>) -> Html {
+        let link = ctx.link();
+        let domain = ctx.props().domain.as_deref();
+        let task = self.common.is_task_running();
+        let current = self.direct.get(&self.selected).map(|(id, _)| *id);
+        let policies = self.policies.as_deref().unwrap_or_default();
+        let attach_to = self.selected.clone();
+        let item = |policy: &Policy| {
+            let id = policy.id;
+            let lines = self.policy_item_lines(policy).into_iter();
+            let summary = lines
+                .map(|(label, value)| format!("{label}: {value}"))
+                .collect::<Vec<_>>()
+                .join(" · ");
+            html! {
+              <div class="list-group-item d-flex align-items-center gap-3">
+                <span class="pol-dot" style={format!("background-color:{}", policy_color(id))}></span>
+                <div class="flex-grow-1" style="min-width: 0">
+                  <div class="fw-bold">{&policy.name}</div>
+                  <div class="small text-muted text-truncate" title={summary.clone()}>{&summary}</div>
+                </div>
+                { if current == Some(id) {
+                    html! { <span class="badge bg-secondary">{"current"}</span> }
+                } else { html! {
+                  <button type="button" class="btn btn-outline-primary btn-sm flex-shrink-0"
+                    disabled={task} onclick={link.callback(move |_| Msg::UsePolicy(id))}>
+                    {"Use"}
+                  </button>
+                }}}
+              </div>
+            }
+        };
+        let body = html! {
+          <>
+            <div class="list-group list-group-flush">
+              { for policies.iter().map(item) }
+              { if policies.is_empty() {
+                  html! { <div class="list-group-item text-muted">{"No policies yet."}</div> }
+              } else { html! {} }}
+            </div>
+            <div class="modal-footer justify-content-between">
+              <button type="button" class="btn btn-outline-secondary" disabled={task}
+                onclick={link.callback(move |_| Msg::StartEditor {
+                    policy_id: None, attach_to: Some(attach_to.clone()), back: true,
+                })}>
+                <i class="bi-plus-circle me-2" aria-hidden="true"></i>{"New policy"}
+              </button>
+              <button type="button" class="btn btn-secondary"
+                onclick={link.callback(|_| Msg::CloseDialog)}>
+                {"Cancel"}
+              </button>
+            </div>
+          </>
+        };
+        let title = format!("Policy for {}", ou_display_name(&self.selected, domain));
+        self.view_dialog(ctx, "pickPolicyModal", title, body)
+    }
+
+    fn view_confirm(
+        &self,
+        ctx: &Context<Self>,
+        id: &'static str,
+        (title, words, action): (String, String, &str),
+        confirm: Callback<MouseEvent>,
+    ) -> Html {
+        let link = ctx.link();
+        let body = html! {
+          <>
+            <div class="modal-body"><p class="mb-0">{words}</p></div>
+            <div class="modal-footer">
+              <button type="button" class="btn btn-secondary"
+                onclick={link.callback(|_| Msg::CloseDialog)}>
+                {"Cancel"}
+              </button>
+              <button type="button" class="btn btn-danger" disabled={self.common.is_task_running()}
+                onclick={confirm}>
+                <i class="bi-check-circle me-2" aria-hidden="true"></i>{action}
+              </button>
+            </div>
+          </>
+        };
+        self.view_dialog(ctx, id, title, body)
+    }
+
+    fn view_detach_dialog(&self, ctx: &Context<Self>) -> Html {
+        let domain = ctx.props().domain.as_deref();
+        let Some((_, name)) = self.direct.get(&self.selected) else {
+            return html! {};
+        };
+        // What the OU goes by once its own policy is off it.
+        let mut without = self.direct.clone();
+        without.remove(&self.selected);
+        let fallback = match governing_policy(&self.selected, &without, &self.blocked) {
+            Some((_, name, origin)) => format!("{name} from {}", ou_display_name(&origin, domain)),
+            None => "the defaults".to_owned(),
+        };
+        let display = ou_display_name(&self.selected, domain);
+        let words = (
+            format!("Detach {name}?"),
+            format!("{display} falls back to {fallback}."),
+            "Detach",
+        );
+        let confirm = ctx.link().callback(|_| Msg::ConfirmDetach);
+        self.view_confirm(ctx, "detachPolicyModal", words, confirm)
+    }
+
+    fn view_delete_dialog(&self, ctx: &Context<Self>, id: i64) -> Html {
+        let domain = ctx.props().domain.as_deref();
+        let Some(policy) = self.policy(id) else {
+            return html! {};
+        };
+        let used_on = self.used_on(id);
+        let used_on: Vec<String> = used_on
+            .iter()
+            .map(|ou| ou_display_name(ou, domain))
+            .collect();
+        let words = (
+            format!("Delete {}?", policy.name),
+            delete_words(&used_on),
+            "Delete",
+        );
+        let confirm = ctx.link().callback(move |_| Msg::ConfirmDeletePolicy(id));
+        self.view_confirm(ctx, "deletePolicyModal", words, confirm)
     }
 }
 
@@ -1585,6 +2040,42 @@ mod tests {
                 ),
             ]
         );
+    }
+
+    #[test]
+    fn test_the_title_counts_the_policies_and_the_unused_ones() {
+        assert_eq!(summary_words(0, 0), "0 policies");
+        assert_eq!(summary_words(1, 0), "1 policy");
+        assert_eq!(summary_words(4, 1), "4 policies · 1 unused");
+        assert_eq!(counted(1, "other OU", "other OUs"), "1 other OU");
+    }
+
+    #[test]
+    fn test_the_delete_dialog_names_the_ous_that_lose_the_policy() {
+        let ous = |names: &[&str]| names.iter().map(|n| (*n).to_owned()).collect::<Vec<_>>();
+        assert_eq!(delete_words(&[]), "It is not used on any OU.");
+        assert_eq!(
+            delete_words(&ous(&["people"])),
+            "Used on people. It falls back to inherited rules."
+        );
+        assert_eq!(
+            delete_words(&ous(&["EXAMPLE.COM", "people\\labs"])),
+            "Used on EXAMPLE.COM, people\\labs. They fall back to inherited rules."
+        );
+    }
+
+    #[test]
+    fn test_a_saves_lines_stay_until_the_admin_moves_on() {
+        // The read that follows every save, and what is typed in the editor, leave them up.
+        assert!(Msg::EffectiveResponse(String::new(), Err(anyhow!("late"))).keeps_saved_lines());
+        assert!(Msg::ToggleDefaults.keeps_saved_lines());
+        assert!(Msg::DraftNameChanged("n".to_owned()).keeps_saved_lines());
+        assert!(Msg::OpenDialog(Dialog::Pick).keeps_saved_lines());
+        // Moving on, or starting another change, takes them down.
+        assert!(!Msg::SelectOu("people".to_owned()).keeps_saved_lines());
+        assert!(!Msg::SetTab(Tab::Editor).keeps_saved_lines());
+        assert!(!Msg::SubmitDraft.keeps_saved_lines());
+        assert!(!Msg::ConfirmDetach.keeps_saved_lines());
     }
 
     #[test]

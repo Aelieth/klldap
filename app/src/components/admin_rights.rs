@@ -1,11 +1,18 @@
-use crate::components::kerberos_page::{DISABLED, KerberosHeading, KerberosTab};
+use crate::components::{
+    kerberos_devices::{ListKerberosPrincipals, list_kerberos_principals},
+    kerberos_page::{DISABLED, KerberosHeading, KerberosTab},
+    search::SearchControls,
+    table_sort::{Sort, compare_text, sort_header},
+};
 use crate::infra::{
     common_component::{CommonComponent, CommonComponentParts},
     form_utils::{input_checked, input_value, select_value},
     modal::ModalHandle,
 };
 use anyhow::Result;
+use gloo_timers::callback::Timeout;
 use graphql_client::GraphQLQuery;
+use list_kerberos_principals::PrincipalClass;
 use web_sys::HtmlTextAreaElement;
 use yew::prelude::*;
 
@@ -46,6 +53,7 @@ pub struct WhoMayDoWhat;
 pub struct SaveKerberosAdminRights;
 
 type Checked = check_kerberos_admin_rights::CheckKerberosAdminRightsCheckKerberosAdminRights;
+type LineView = check_kerberos_admin_rights::CheckKerberosAdminRightsCheckKerberosAdminRightsLines;
 use check_kerberos_admin_rights::RightsOperation as Right;
 type Rights = get_kerberos_admin_rights::GetKerberosAdminRightsKerberosAdminRights;
 use who_may_do_what::RightsOperation;
@@ -186,7 +194,7 @@ pub fn review_words(holds: bool, live: bool) -> &'static str {
     }
 }
 
-/// The errors of the whole text (line 0), which no line of the Explained view carries (L2).
+/// The errors of the whole text (line 0), which no line of the Rules view carries (L2).
 fn whole_text_errors<'a>(errors: impl IntoIterator<Item = (i64, &'a str)>) -> Vec<&'a str> {
     let whole = errors.into_iter().filter(|(line, _)| *line == 0);
     whole.map(|(_, message)| message).collect()
@@ -195,7 +203,7 @@ fn whole_text_errors<'a>(errors: impl IntoIterator<Item = (i64, &'a str)>) -> Ve
 pub fn saved_words(version: i64, holds: bool, live: bool) -> String {
     let when = match (holds, live) {
         (_, false) => "It serves from the next start of the server that holds the realm.",
-        (true, true) => "It applies now; the line above says when it is in effect.",
+        (true, true) => "It applies now; the line below says when it is in effect.",
         (false, true) => "The server that holds the realm applies it within about 30 seconds.",
     };
     format!("Saved as version {version}. {when}")
@@ -216,17 +224,191 @@ pub fn line_text(client: &str, letters: &str, target: &str, restrictions: &str) 
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
+    /// The Rules view: the table that is edited by pointing and clicking.
     Explained,
     Text,
 }
 
+/// The rights in the table's column order, each with its short heading.
+const COLUMNS: [(char, &str); 9] = [
+    ('a', "Add"),
+    ('d', "Delete"),
+    ('m', "Modify"),
+    ('c', "Password"),
+    ('s', "Set key"),
+    ('e', "Take key"),
+    ('i', "Look up"),
+    ('l', "List"),
+    ('p', "Propagate"),
+];
+
+/// The order the editor writes a line's letters in.
+const WRITTEN: &str = "admcilpse";
+
+/// What a picker's "Other name or pattern…" entry is called in its select.
+const OTHER: &str = "__other";
+
+const WHO_FIXED: [(&str, &str); 2] = [("Everyone", "*"), ("Anyone with an /admin name", "*/admin")];
+const FOR_FIXED: [(&str, &str); 4] = [
+    ("every principal", ""),
+    ("any host (host/*)", "host/*"),
+    ("any NFS service (nfs/*)", "nfs/*"),
+    ("any web service (HTTP/*)", "HTTP/*"),
+];
+const SEARCH_FIELDS: [&str; 3] = ["Who", "Rights", "For"];
+const FIRST_DECIDES: &str =
+    "The first line that matches decides. The built-in line comes first and cannot change.";
+const UPPER_CASE: &str = "Taking a right away (upper case) is written in the Text view.";
+/// How long the Text view waits after the last keystroke before it asks for a check.
+const CHECK_AFTER_MS: u32 = 600;
+
+fn words_of(letter: char) -> &'static str {
+    let right = RIGHTS.iter().find(|(l, _)| *l == letter);
+    right.map(|(_, words)| *words).unwrap_or_default()
+}
+
+fn right_of(letter: char) -> Option<Right> {
+    Some(match letter {
+        'a' => Right::CREATE,
+        'd' => Right::DELETE,
+        'm' => Right::MODIFY,
+        'c' => Right::CHANGE_PASSWORD,
+        'i' => Right::INQUIRE,
+        'l' => Right::LIST,
+        'p' => Right::PROPAGATE,
+        's' => Right::SET_KEY,
+        'e' => Right::EXTRACT,
+        _ => return None,
+    })
+}
+
+/// The letters the editor writes for a set of rights: `*` for all eight but `e`, and each in
+/// the editor's own order.
+pub fn letters_of(granted: &[char]) -> String {
+    let all_eight = WRITTEN
+        .chars()
+        .filter(|l| *l != 'e')
+        .all(|l| granted.contains(&l));
+    match (all_eight, granted.contains(&'e')) {
+        (true, true) => "*e".to_owned(),
+        (true, false) => "*".to_owned(),
+        _ => WRITTEN.chars().filter(|l| granted.contains(l)).collect(),
+    }
+}
+
+/// A comment line's words, without its `#`.
+pub fn comment_text(raw: &str) -> String {
+    let text = raw.trim_start().trim_start_matches('#');
+    text.strip_prefix(' ').unwrap_or(text).to_owned()
+}
+
+fn comment_line(text: &str) -> String {
+    format!("# {}", text.trim()).trim_end().to_owned()
+}
+
+/// Who a rule is for, as the table says it.
+fn who_words(client: &str) -> String {
+    match client {
+        "*" => "Everyone".to_owned(),
+        client => client.to_owned(),
+    }
+}
+
+/// Whom a rule reaches, as the table says it.
+fn for_words(target: Option<&str>) -> String {
+    match target {
+        None | Some("") | Some("*") => "every principal".to_owned(),
+        Some(target) => target.to_owned(),
+    }
+}
+
+/// The answer of Try it, before the sentence of the line that decided.
+pub fn tried_words(allowed: bool, line: Option<i64>) -> String {
+    let verdict = if allowed { "Allowed" } else { "Refused" };
+    match line {
+        Some(0) => format!("{verdict} by the built-in line."),
+        Some(n) => format!("{verdict} by line {n}."),
+        None => format!("{verdict}: no line matches."),
+    }
+}
+
+/// The line under the table: which rights are saved, and whether they serve.
+fn status_words(rights: &Rights) -> String {
+    let effect = effect(
+        rights.version,
+        rights.in_effect_version,
+        rights.holds_realm,
+        rights.applies_live,
+    );
+    match (rights.source.as_str(), rights.history.first()) {
+        ("database", Some(newest)) => format!(
+            "v{} · saved {} by {}{effect}",
+            newest.version,
+            newest.saved_at.naive_local().format("%Y-%m-%d %H:%M"),
+            newest.saved_by,
+        ),
+        ("file", _) => format!(
+            "Set by the configuration file (kerberos_options.kadmin_acl). Saving here \
+             stores the rights in the database; the file is then no longer read.{effect}"
+        ),
+        _ => format!("Only the built-in line: nothing is saved and no file is configured.{effect}"),
+    }
+}
+
+/// The line being edited in its row. Nothing is written to the text until Done.
 #[derive(Clone, Default, PartialEq, Eq)]
 pub struct Editing {
+    /// The line's place in the text; none for a line being added.
     pub at: Option<usize>,
     pub client: String,
     pub letters: String,
     pub target: String,
     pub restrictions: String,
+    /// The rights the toggles show: what the server read the letters to grant.
+    pub granted: Vec<char>,
+    /// "Other name or pattern…" is picked: the name is typed.
+    pub client_other: bool,
+    pub target_other: bool,
+    /// The words of a comment line; none for a rule.
+    pub comment: Option<String>,
+}
+
+impl Editing {
+    fn line(&self) -> String {
+        match &self.comment {
+            Some(text) => comment_line(text),
+            None => line_text(
+                &self.client,
+                &self.letters,
+                &self.target,
+                &self.restrictions,
+            ),
+        }
+    }
+
+    /// A rule needs someone it is for; a comment may say anything.
+    fn complete(&self) -> bool {
+        self.comment.is_some() || !self.client.trim().is_empty()
+    }
+
+    fn sentence(&self) -> String {
+        let grants: Vec<Right> = self.granted.iter().copied().filter_map(right_of).collect();
+        let target = Some(self.target.trim()).filter(|target| !target.is_empty());
+        sentence(
+            self.client.trim(),
+            &grants,
+            target,
+            self.restrictions.trim(),
+        )
+    }
+}
+
+/// The columns the rules sort by. The line number is the real order: the one that decides.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RuleColumn {
+    Line,
+    Who,
+    For,
 }
 
 pub struct AdminRights {
@@ -236,11 +418,21 @@ pub struct AdminRights {
     enabled: bool,
     draft: String,
     mode: Mode,
+    /// The server's last check, and the text it was of: fresh while that is still the draft.
     checked: Option<Checked>,
     checked_for: String,
+    /// Held until the next keystroke replaces it: a timer that has fired asks for a check only
+    /// if the text still has none.
+    check_timer: Option<Timeout>,
     editing: Option<Editing>,
     ticked: Vec<usize>,
     saved: Option<i64>,
+    /// The principals the pickers and Try it offer: users and admin names, then devices.
+    who_names: Vec<String>,
+    device_names: Vec<String>,
+    search_field: String,
+    search_term: String,
+    sort: Sort<RuleColumn>,
     try_actor: String,
     try_op: usize,
     try_target: String,
@@ -252,16 +444,24 @@ pub struct AdminRights {
 
 pub enum Msg {
     Loaded(Box<Result<get_kerberos_admin_rights::ResponseData>>),
+    Principals(Result<list_kerberos_principals::ResponseData>),
     Checked(Result<check_kerberos_admin_rights::ResponseData>, String),
     Mode(Mode),
     Text(String),
     Check,
     Edit(Option<usize>),
+    AddComment,
     EditField(&'static str, String),
+    EditPick(&'static str, String),
     EditLetter(char, bool),
     EditDone,
+    EditCancel,
     Move(usize, bool),
     Remove(usize),
+    Discard,
+    SearchField(String),
+    SearchTerm(String),
+    Sort(RuleColumn),
     Review,
     Tick(usize, bool),
     Save,
@@ -295,18 +495,43 @@ pub fn moved(mut lines: Vec<String>, at: usize, up: bool) -> Option<Vec<String>>
     })
 }
 
+/// The lines the table shows: every line of the text but the empty one after a last line end.
+fn shown_lines(draft: &str) -> Vec<&str> {
+    let mut lines: Vec<&str> = draft.split('\n').collect();
+    if lines.last().is_some_and(|line| line.is_empty()) {
+        lines.pop();
+    }
+    lines
+}
+
 impl AdminRights {
+    /// The last check, if it was of the text as it stands.
+    fn fresh(&self) -> Option<&Checked> {
+        self.checked
+            .as_ref()
+            .filter(|_| self.checked_for == self.draft)
+    }
+
     /// The last check was of the text as it stands, and found no error.
     fn reviewable(&self) -> bool {
-        let checked = self
-            .checked
+        self.fresh()
+            .is_some_and(|checked| checked.errors.is_empty())
+    }
+
+    /// The text differs from what is saved; rights read from the file are saved by a first save.
+    fn unsaved(&self) -> bool {
+        self.rights
             .as_ref()
-            .filter(|_| self.checked_for == self.draft);
-        checked.is_some_and(|checked| checked.errors.is_empty())
+            .is_some_and(|rights| self.draft != rights.text)
+    }
+
+    fn worth_saving(&self) -> bool {
+        let from_file = self.rights.as_ref().is_some_and(|r| r.source == "file");
+        self.unsaved() || from_file
     }
 
     fn all_ticked(&self) -> bool {
-        let warnings = self.checked.as_ref().map_or(0, |c| c.warnings.len());
+        let warnings = self.fresh().map_or(0, |c| c.warnings.len());
         (0..warnings).all(|at| self.ticked.contains(&at))
     }
 
@@ -314,9 +539,28 @@ impl AdminRights {
         self.draft.split('\n').map(str::to_owned).collect()
     }
 
+    /// The text changed: what was asked and answered of the old one no longer stands.
+    fn set_draft(&mut self, draft: String) {
+        self.draft = draft;
+        self.saved = None;
+        self.tried = None;
+    }
+
     fn set_lines(&mut self, lines: Vec<String>) {
-        self.draft = lines.join("\n");
-        self.checked = None;
+        self.set_draft(lines.join("\n"));
+    }
+
+    /// What the server read line `at` as. While a check of the new text is on its way, a line
+    /// the last check read keeps that reading, wherever it has moved to.
+    fn view_at(&self, at: usize, raw: &str) -> Option<&LineView> {
+        let checked = self.checked.as_ref()?;
+        if self.checked_for == self.draft {
+            let wanted = i64::try_from(at + 1).ok()?;
+            return checked.lines.iter().find(|view| view.line == wanted);
+        }
+        let was = self.checked_for.split('\n').position(|line| line == raw)?;
+        let wanted = i64::try_from(was + 1).ok()?;
+        checked.lines.iter().find(|view| view.line == wanted)
     }
 
     fn check(&mut self, ctx: &Context<Self>) {
@@ -339,6 +583,84 @@ impl AdminRights {
             "Error trying to fetch the admin rights",
         );
     }
+
+    /// Opens line `at` in its row, as the server read it.
+    fn edit(&mut self, at: usize) {
+        let lines = self.lines();
+        let Some(raw) = lines.get(at) else {
+            return;
+        };
+        let Some(view) = self.view_at(at, raw).cloned() else {
+            return;
+        };
+        self.editing = Some(match view.kind.as_str() {
+            "comment" => Editing {
+                at: Some(at),
+                comment: Some(comment_text(raw)),
+                ..Editing::default()
+            },
+            _ => {
+                let granted = match &view.grants {
+                    Some(grants) => grants.iter().filter_map(letter).collect(),
+                    None => WRITTEN
+                        .chars()
+                        .filter(|l| view.letters.contains(*l))
+                        .collect(),
+                };
+                let target = view.target.filter(|t| t != "*").unwrap_or_default();
+                Editing {
+                    at: Some(at),
+                    client_other: !self.who_options().iter().any(|(_, v)| *v == view.client),
+                    target_other: !self.for_options().iter().any(|(_, v)| *v == target),
+                    client: view.client,
+                    letters: view.letters,
+                    target,
+                    restrictions: view.restrictions,
+                    granted,
+                    comment: None,
+                }
+            }
+        });
+    }
+
+    /// Writes the line being edited into the text; one not worth keeping is dropped.
+    fn finish_editing(&mut self) -> bool {
+        let Some(editing) = self.editing.take().filter(Editing::complete) else {
+            return false;
+        };
+        let new = editing.line();
+        let mut lines = self.lines();
+        match editing.at {
+            Some(at) if at < lines.len() => lines[at] = new,
+            _ => lines = added(lines, new),
+        }
+        let changed = lines.join("\n") != self.draft;
+        if changed {
+            self.set_lines(lines);
+        }
+        changed
+    }
+
+    fn who_options(&self) -> Vec<(String, String)> {
+        let fixed = WHO_FIXED
+            .iter()
+            .map(|(l, v)| ((*l).to_owned(), (*v).to_owned()));
+        let names = self.who_names.iter().map(|n| (n.clone(), n.clone()));
+        fixed.chain(names).collect()
+    }
+
+    fn for_options(&self) -> Vec<(String, String)> {
+        let fixed = FOR_FIXED
+            .iter()
+            .map(|(l, v)| ((*l).to_owned(), (*v).to_owned()));
+        let names = self.device_names.iter().map(|n| (n.clone(), n.clone()));
+        fixed.chain(names).collect()
+    }
+
+    /// Search and sort only change what the table shows: lines move by their real order alone.
+    fn reordered(&self) -> bool {
+        !self.search_term.trim().is_empty() || self.sort != Sort::ascending(RuleColumn::Line)
+    }
 }
 
 impl CommonComponent<AdminRights> for AdminRights {
@@ -349,6 +671,7 @@ impl CommonComponent<AdminRights> for AdminRights {
                 self.enabled = data.kerberos_info.enabled;
                 if !std::mem::take(&mut self.keep_draft) {
                     self.draft = data.kerberos_admin_rights.text.clone();
+                    self.editing = None;
                 }
                 self.moved = false;
                 if data.kerberos_admin_rights.start_problem.is_some() {
@@ -357,76 +680,129 @@ impl CommonComponent<AdminRights> for AdminRights {
                 self.rights = Some(data.kerberos_admin_rights);
                 self.check(ctx);
             }
+            // The pickers still offer their fixed entries and a typed name without the list.
+            Msg::Principals(Err(_)) => return Ok(false),
+            Msg::Principals(Ok(data)) => {
+                let named = |classes: &[PrincipalClass]| {
+                    let of_class = data
+                        .kerberos_principals
+                        .iter()
+                        .filter(|p| classes.contains(&p.class));
+                    let mut names: Vec<String> = of_class.map(|p| p.name.clone()).collect();
+                    names.sort();
+                    names.dedup();
+                    names
+                };
+                self.who_names = named(&[PrincipalClass::ADMIN_NAME, PrincipalClass::USER]);
+                self.device_names = named(&[PrincipalClass::DEVICE]);
+            }
             Msg::Checked(response, text) => {
                 let checked = response?.check_kerberos_admin_rights;
                 if text == self.draft {
                     (self.checked, self.checked_for) = (Some(checked), text);
                 }
             }
-            Msg::Mode(mode) => self.mode = mode,
-            Msg::Text(text) => {
-                self.draft = text;
-                self.checked = None;
-                self.saved = None;
+            Msg::Mode(mode) => {
+                if mode == Mode::Text {
+                    self.finish_editing();
+                }
+                self.mode = mode;
+                if self.fresh().is_none() {
+                    self.check(ctx);
+                }
             }
-            Msg::Check => self.check(ctx),
+            Msg::Text(text) => {
+                self.set_draft(text);
+                let link = ctx.link().clone();
+                self.check_timer = Some(Timeout::new(CHECK_AFTER_MS, move || {
+                    link.send_message(Msg::Check)
+                }));
+            }
+            Msg::Check => {
+                if self.fresh().is_none() {
+                    self.check(ctx);
+                }
+            }
             Msg::Edit(at) => {
-                let wanted = at.and_then(|at| i64::try_from(at + 1).ok());
-                let view = self.checked.as_ref().and_then(|checked| {
-                    let wanted = wanted?;
-                    checked
-                        .lines
-                        .iter()
-                        .find(|view| view.line == wanted)
-                        .cloned()
+                let changed = self.finish_editing();
+                match at {
+                    Some(at) => self.edit(at),
+                    None => self.editing = Some(Editing::default()),
+                }
+                if changed {
+                    self.check(ctx);
+                }
+            }
+            Msg::AddComment => {
+                let changed = self.finish_editing();
+                self.editing = Some(Editing {
+                    comment: Some(String::new()),
+                    ..Editing::default()
                 });
-                self.editing = Some(match view {
-                    Some(view) => Editing {
-                        at,
-                        client: view.client,
-                        letters: view.letters,
-                        target: view.target.unwrap_or_default(),
-                        restrictions: view.restrictions,
-                    },
-                    None => Editing::default(),
-                });
+                if changed {
+                    self.check(ctx);
+                }
             }
             Msg::EditField(field, value) => {
                 if let Some(editing) = &mut self.editing {
                     match field {
                         "client" => editing.client = value,
                         "target" => editing.target = value,
+                        "comment" => editing.comment = Some(value),
                         _ => editing.restrictions = value,
+                    }
+                }
+            }
+            Msg::EditPick(field, value) => {
+                if let Some(editing) = &mut self.editing {
+                    let other = value == OTHER;
+                    match field {
+                        "client" => {
+                            editing.client_other = other;
+                            if !other {
+                                editing.client = value;
+                            }
+                        }
+                        _ => {
+                            editing.target_other = other;
+                            if !other {
+                                editing.target = value;
+                            }
+                        }
                     }
                 }
             }
             Msg::EditLetter(letter, on) => {
                 if let Some(editing) = &mut self.editing {
-                    editing.letters.retain(|c| c != letter);
+                    editing.granted.retain(|c| *c != letter);
                     if on {
-                        editing.letters.push(letter);
+                        editing.granted.push(letter);
                     }
+                    editing.letters = letters_of(&editing.granted);
                 }
             }
             Msg::EditDone => {
-                if let Some(editing) = self.editing.take() {
-                    let new = line_text(
-                        &editing.client,
-                        &editing.letters,
-                        &editing.target,
-                        &editing.restrictions,
-                    );
-                    let mut lines = self.lines();
-                    match editing.at {
-                        Some(at) if at < lines.len() => lines[at] = new,
-                        _ => lines = added(lines, new),
-                    }
-                    self.set_lines(lines);
+                if self.editing.as_ref().is_some_and(|e| !e.complete()) {
+                    return Ok(false);
+                }
+                if self.finish_editing() {
                     self.check(ctx);
                 }
             }
+            Msg::EditCancel => self.editing = None,
             Msg::Move(at, up) => {
+                if self.reordered() {
+                    return Ok(false);
+                }
                 if let Some(lines) = moved(self.lines(), at, up) {
+                    let other = if up { at.saturating_sub(1) } else { at + 1 };
+                    if let Some(editing) = &mut self.editing {
+                        editing.at = match editing.at {
+                            Some(e) if e == at => Some(other),
+                            Some(e) if e == other => Some(at),
+                            e => e,
+                        };
+                    }
                     self.set_lines(lines);
                     self.check(ctx);
                 }
@@ -435,12 +811,29 @@ impl CommonComponent<AdminRights> for AdminRights {
                 let mut lines = self.lines();
                 if at < lines.len() {
                     lines.remove(at);
+                    self.editing = match self.editing.take() {
+                        Some(editing) if editing.at == Some(at) => None,
+                        Some(mut editing) => {
+                            editing.at = editing.at.map(|e| if e > at { e - 1 } else { e });
+                            Some(editing)
+                        }
+                        None => None,
+                    };
                     self.set_lines(lines);
                     self.check(ctx);
                 }
             }
+            Msg::Discard => {
+                let saved = self.rights.as_ref().map(|rights| rights.text.clone());
+                self.editing = None;
+                self.set_draft(saved.unwrap_or_default());
+                self.check(ctx);
+            }
+            Msg::SearchField(field) => self.search_field = field,
+            Msg::SearchTerm(term) => self.search_term = term,
+            Msg::Sort(column) => self.sort = self.sort.clicked(column),
             Msg::Review => {
-                if !self.reviewable() {
+                if !self.reviewable() || !self.worth_saving() || self.editing.is_some() {
                     return Ok(false);
                 }
                 self.ticked.clear();
@@ -524,9 +917,15 @@ impl Component for AdminRights {
             mode: Mode::Explained,
             checked: None,
             checked_for: String::new(),
+            check_timer: None,
             editing: None,
             ticked: Vec::new(),
             saved: None,
+            who_names: Vec::new(),
+            device_names: Vec::new(),
+            search_field: SEARCH_FIELDS[0].to_owned(),
+            search_term: String::new(),
+            sort: Sort::ascending(RuleColumn::Line),
             try_actor: String::new(),
             try_op: 0,
             try_target: String::new(),
@@ -535,6 +934,12 @@ impl Component for AdminRights {
             keep_draft: false,
         };
         page.load(ctx);
+        page.common.call_graphql::<ListKerberosPrincipals, _>(
+            ctx,
+            list_kerberos_principals::Variables { class: None },
+            Msg::Principals,
+            "Error trying to fetch the principals",
+        );
         page
     }
 
@@ -547,17 +952,17 @@ impl Component for AdminRights {
     }
 
     fn view(&self, ctx: &Context<Self>) -> Html {
-        let body = match (&self.rights, self.enabled) {
-            (_, false) => html! { <p>{DISABLED}</p> },
-            (None, _) => html! { {"Loading..."} },
-            (Some(rights), true) => self.view_rights(ctx, rights),
+        let (controls, body) = match (&self.rights, self.enabled) {
+            (_, false) => (html! {}, html! { <p>{DISABLED}</p> }),
+            (None, _) => (html! {}, html! { {"Loading..."} }),
+            (Some(rights), true) => (self.view_toolbar(ctx), self.view_rights(ctx, rights)),
         };
         html! {
           <div>
-            <KerberosHeading tab={KerberosTab::AdminRights} />
+            <KerberosHeading tab={KerberosTab::AdminRights}>{controls}</KerberosHeading>
             {body}
             { match &self.common.error {
-                Some(e) => html! { <div class="alert alert-danger">{"Error: "}{e.to_string()}</div> },
+                Some(e) => html! { <div class="alert alert-danger mt-3">{"Error: "}{e.to_string()}</div> },
                 None => html! {},
             }}
           </div>
@@ -565,80 +970,200 @@ impl Component for AdminRights {
     }
 }
 
-impl AdminRights {
-    fn view_rights(&self, ctx: &Context<Self>, rights: &Rights) -> Html {
-        let link = ctx.link();
-        let head = match (rights.source.as_str(), rights.history.first()) {
-            ("database", Some(newest)) => format!(
-                "Saved {} by {} · version {}",
-                newest.saved_at.naive_local().format("%Y-%m-%d %H:%M"),
-                newest.saved_by,
-                newest.version
-            ),
-            ("file", _) => {
-                "Set by the configuration file (kerberos_options.kadmin_acl). Saving here \
-                stores the rights in the database; the file is then no longer read."
-                    .to_owned()
+/// One line of the text as the table draws it.
+struct Row<'a> {
+    at: usize,
+    raw: &'a str,
+    view: Option<&'a LineView>,
+}
+
+impl Row<'_> {
+    fn kind(&self) -> &str {
+        match self.view {
+            Some(view) => view.kind.as_str(),
+            None if self.raw.trim().is_empty() => "",
+            None if self.raw.trim_start().starts_with('#') => "comment",
+            None => "rule",
+        }
+    }
+
+    fn granted(&self) -> Vec<char> {
+        let grants = self.view.and_then(|view| view.grants.as_ref());
+        grants.map_or_else(Vec::new, |grants| {
+            grants.iter().filter_map(letter).collect()
+        })
+    }
+
+    fn who(&self) -> String {
+        self.view
+            .map_or_else(|| self.raw.to_owned(), |view| who_words(&view.client))
+    }
+
+    fn whom(&self) -> String {
+        self.view
+            .map_or_else(String::new, |view| for_words(view.target.as_deref()))
+    }
+
+    /// The text the search looks in, for the field it was asked to look at.
+    fn searched(&self, field: &str) -> String {
+        match (field, self.view) {
+            ("Rights", _) => {
+                let granted = self.granted();
+                let named = COLUMNS.iter().filter(|(l, _)| granted.contains(l));
+                let words: Vec<String> = named
+                    .map(|(l, short)| format!("{short} {} {l}", words_of(*l)))
+                    .collect();
+                words.join(" ")
             }
-            _ => "Only the built-in line: nothing is saved and no file is configured.".to_owned(),
-        };
-        let effect = effect(
-            rights.version,
-            rights.in_effect_version,
-            rights.holds_realm,
-            rights.applies_live,
-        );
+            ("For", Some(view)) => {
+                format!(
+                    "{} {}",
+                    self.whom(),
+                    view.target.as_deref().unwrap_or_default()
+                )
+            }
+            ("For", None) => String::new(),
+            (_, Some(view)) => format!("{} {}", self.who(), view.client),
+            (_, None) => self.raw.to_owned(),
+        }
+    }
+}
+
+impl AdminRights {
+    fn view_toolbar(&self, ctx: &Context<Self>) -> Html {
+        let link = ctx.link();
+        let rules = self.mode == Mode::Explained;
         let tab = |mode: Mode, label: &'static str| {
             html! {
               <button type="button"
-                class={classes!("btn", "btn-sm", if self.mode == mode { "btn-secondary" } else { "btn-outline-secondary" })}
+                class={classes!("btn", if self.mode == mode { "btn-secondary" } else { "btn-outline-secondary" })}
+                aria-pressed={(self.mode == mode).to_string()}
                 onclick={link.callback(move |_| Msg::Mode(mode))}>{label}</button>
             }
         };
         html! {
           <>
-            <h5 class="fw-bold">{"Who may administer Kerberos with kadmin"}</h5>
-            <p class="text-muted">{head}{effect}</p>
-            { match &self.saved {
-                Some(v) => html! { <div class="alert alert-success">
-                  {saved_words(*v, rights.holds_realm, rights.applies_live)}
-                </div> },
-                None => html! {},
-            }}
+            { if rules { html! {
+              <div class="col-auto">
+                <button type="button" class="btn btn-primary" onclick={link.callback(|_| Msg::Edit(None))}>
+                  <i class="bi-plus-circle me-2" aria-hidden="true"></i>
+                  {"Add a rule"}
+                </button>
+              </div>
+            }} else { html! {} }}
+            <div class="col-auto">
+              <div class="btn-group">{tab(Mode::Explained, "Rules")}{tab(Mode::Text, "Text")}</div>
+            </div>
+            { if rules { html! {
+              <SearchControls
+                after_lead=true
+                search_field={self.search_field.clone()}
+                search_term={self.search_term.clone()}
+                search_fields={SEARCH_FIELDS.map(str::to_owned).to_vec()}
+                on_search_field_changed={link.callback(Msg::SearchField)}
+                on_search_term_changed={link.callback(Msg::SearchTerm)} />
+            }} else { html! {} }}
+          </>
+        }
+    }
+
+    fn view_rights(&self, ctx: &Context<Self>, rights: &Rights) -> Html {
+        let link = ctx.link();
+        let errors = self.fresh().map_or(0, |checked| checked.errors.len());
+        let whole = self
+            .fresh()
+            .map(|c| whole_text_errors(c.errors.iter().map(|e| (e.line, e.message.as_str()))));
+        let can_review = self.reviewable()
+            && self.worth_saving()
+            && self.editing.is_none()
+            && !self.common.is_task_running();
+        html! {
+          <>
             { match &rights.start_problem {
                 Some(problem) => html! { <div class="alert alert-danger">{problem}</div> },
                 None => html! {},
             }}
+            { for whole.unwrap_or_default().into_iter().map(|m| html! { <div class="text-danger small mb-2">{"✖ "}{m}</div> }) }
+            { match self.mode {
+                Mode::Explained => self.view_explained(ctx, rights),
+                Mode::Text => self.view_text(ctx),
+            }}
+            { match &self.saved {
+                Some(v) => html! { <div class="alert alert-success mt-3 mb-0">
+                  {saved_words(*v, rights.holds_realm, rights.applies_live)}
+                </div> },
+                None => html! {},
+            }}
             { if self.moved { html! {
-                <div class="alert alert-warning">
+                <div class="alert alert-warning mt-3 mb-0">
                   {"Another admin saved the rights meanwhile, so this save was refused. Your text stays here; it is checked again against what they saved."}
                   <button type="button" class="btn btn-sm btn-outline-secondary ms-2"
                     onclick={link.callback(|_| Msg::Reload)}>{"Reload the saved rights"}</button>
                 </div>
             }} else { html! {} } }
-            <div class="d-flex justify-content-between mb-2">
-              <div class="btn-group">{tab(Mode::Explained, "Explained")}{tab(Mode::Text, "Text")}</div>
-              <div>
-                <button type="button" class="btn btn-sm btn-outline-primary me-2"
-                  onclick={link.callback(|_| Msg::Check)}>{"Check"}</button>
-                <button type="button" class="btn btn-sm btn-primary"
-                  disabled={!self.reviewable() || self.common.is_task_running()}
-                  onclick={link.callback(|_| Msg::Review)}>{"Review and save"}</button>
-              </div>
+            <div class="d-flex flex-wrap align-items-center gap-2 mt-3">
+              <button type="button" class="btn btn-primary" disabled={!can_review}
+                onclick={link.callback(|_| Msg::Review)}>
+                <i class="bi-check-circle me-2" aria-hidden="true"></i>
+                {"Review and save"}
+              </button>
+              // An open row is not in the text yet: Discard is also how it is given up.
+              { if self.unsaved() || self.editing.is_some() { html! {
+                <button type="button" class="btn btn-outline-secondary"
+                  onclick={link.callback(|_| Msg::Discard)}>{"Discard"}</button>
+              }} else { html! {} }}
+              { if self.unsaved() { html! {
+                <span class="badge bg-warning text-dark">{"Unsaved"}</span>
+              }} else { html! {} }}
+              { match errors {
+                  0 => html! {},
+                  1 => html! { <span class="badge bg-danger">{"1 problem"}</span> },
+                  n => html! { <span class="badge bg-danger">{format!("{n} problems")}</span> },
+              }}
+              { if self.mode == Mode::Explained { html! {
+                <button type="button" class="btn btn-outline-secondary ms-auto"
+                  onclick={link.callback(|_| Msg::AddComment)}>
+                  <i class="bi-chat-left-text me-2" aria-hidden="true"></i>
+                  {"Add a comment"}
+                </button>
+              }} else { html! {} }}
             </div>
-            { match self.mode {
-                Mode::Explained => self.view_explained(ctx, rights),
-                Mode::Text => self.view_text(ctx),
-            }}
-            {self.view_editor(ctx)}
+            <p class="text-muted small mt-3 mb-0">{status_words(rights)}<br />{FIRST_DECIDES}</p>
             {self.view_try(ctx)}
             {self.view_review(ctx)}
           </>
         }
     }
 
+    /// The marks of a line's problems for the `#` cell, the messages in its title.
+    fn problem_mark(&self, line: i64) -> Html {
+        let Some(checked) = self.fresh() else {
+            return html! {};
+        };
+        let said = |problems: Vec<&str>| problems.join("\n");
+        let errors: Vec<&str> = checked
+            .errors
+            .iter()
+            .filter(|e| e.line == line)
+            .map(|e| e.message.as_str())
+            .collect();
+        let warnings: Vec<&str> = checked
+            .warnings
+            .iter()
+            .filter(|w| w.line == line)
+            .map(|w| w.message.as_str())
+            .collect();
+        match (errors.is_empty(), warnings.is_empty()) {
+            (false, _) => html! { <span class="text-danger" title={said(errors)}>{"✖ "}</span> },
+            (true, false) => {
+                html! { <span class="text-warning" title={said(warnings)}>{"⚠ "}</span> }
+            }
+            (true, true) => html! {},
+        }
+    }
+
     fn problems_at(&self, line: i64) -> Html {
-        let Some(checked) = &self.checked else {
+        let Some(checked) = self.fresh() else {
             return html! {};
         };
         let errors = checked.errors.iter().filter(|e| e.line == line);
@@ -651,138 +1176,349 @@ impl AdminRights {
         }
     }
 
+    fn decides(&self, line: i64) -> Html {
+        match self.tried {
+            Some((_, Some(decided))) if decided == line => {
+                html! { <span class="badge bg-info text-dark">{"decides"}</span> }
+            }
+            _ => html! {},
+        }
+    }
+
     fn view_explained(&self, ctx: &Context<Self>, rights: &Rights) -> Html {
-        let link = ctx.link();
-        let lines = self.lines();
-        let views = self
-            .checked
-            .as_ref()
-            .map(|c| c.lines.clone())
-            .unwrap_or_default();
-        let has_errors = self.checked.as_ref().is_some_and(|c| !c.errors.is_empty());
-        let whole = self
-            .checked
-            .as_ref()
-            .map(|c| whole_text_errors(c.errors.iter().map(|e| (e.line, e.message.as_str()))));
+        let on_sort = ctx.link().callback(Msg::Sort);
+        let lines = shown_lines(&self.draft);
+        let editing_at = self.editing.as_ref().and_then(|editing| editing.at);
+        let field = self.search_field.as_str();
+        let needle = self.search_term.trim().to_lowercase();
+        let mut rows: Vec<Row> = lines
+            .iter()
+            .enumerate()
+            .map(|(at, raw)| Row {
+                at,
+                raw,
+                view: self.view_at(at, raw),
+            })
+            .filter(|row| {
+                let hit =
+                    row.kind() == "rule" && row.searched(field).to_lowercase().contains(&needle);
+                needle.is_empty() || Some(row.at) == editing_at || hit
+            })
+            .collect();
+        let sort = self.sort;
+        rows.sort_by(|a, b| {
+            let in_order = a.at.cmp(&b.at);
+            let rules_first = (a.kind() != "rule").cmp(&(b.kind() != "rule"));
+            match sort.key {
+                RuleColumn::Line => sort.directed(in_order),
+                RuleColumn::Who => rules_first
+                    .then_with(|| sort.directed(compare_text(&a.who(), &b.who())))
+                    .then(in_order),
+                RuleColumn::For => rules_first
+                    .then_with(|| sort.directed(compare_text(&a.whom(), &b.whom())))
+                    .then(in_order),
+            }
+        });
+        // With an error in the text the server's reading of the lines is not to be trusted:
+        // each rule shows as it is written.
+        let as_written = self.checked.as_ref().is_none_or(|c| !c.errors.is_empty());
+        let adding = self.editing.as_ref().filter(|editing| editing.at.is_none());
+        let nothing = rows.is_empty() && adding.is_none() && !lines.is_empty();
         html! {
-          <div class="table-responsive">
-            { for whole.unwrap_or_default().into_iter().map(|m| html! { <div class="text-danger small mb-2">{"✖ "}{m}</div> }) }
-            <table class="table table-hover">
-              <tbody>
-                <tr key="built-in">
-                  <td>{"—"}</td>
-                  <td>
-                    {"🔒 "}{ match self.checked.as_ref().and_then(|c| c.built_in.as_ref()) {
-                        Some(b) => sentence(&b.client, b.grants.as_deref().unwrap_or_default(), b.target.as_deref(), &b.restrictions),
-                        None => rights.built_in_line.clone(),
-                    }}
-                    <div class="text-muted small"><code>{&rights.built_in_line}</code>{" (built in)"}</div>
+          <>
+            <div class="table-responsive">
+              <table class="table table-hover align-middle" style="min-width: 1000px">
+                <thead>
+                  <tr>
+                    {sort_header("#", Some("line number"), RuleColumn::Line, sort, &on_sort, "text-nowrap", Some("width: 72px"))}
+                    {sort_header("Who", None, RuleColumn::Who, sort, &on_sort, "", Some("width: 210px"))}
+                    { for COLUMNS.iter().map(|(l, short)| html! {
+                      <th class="fw-bold fs-8 text-center text-nowrap px-1" style="width: 62px" title={words_of(*l)}>{*short}</th>
+                    })}
+                    {sort_header("For", None, RuleColumn::For, sort, &on_sort, "", Some("width: 220px; padding-left: 1.5rem"))}
+                    <th><span class="visually-hidden">{"Actions"}</span></th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {self.view_built_in(rights)}
+                  { if nothing { html! { <tr><td colspan="13">{"No rule matches."}</td></tr> } } else { html! {} } }
+                  { for rows.iter().map(|row| match &self.editing {
+                      Some(editing) if editing.at == Some(row.at) => self.view_editing_row(ctx, editing, row.at),
+                      _ => self.view_row(ctx, row, as_written),
+                  })}
+                  { match adding {
+                      Some(editing) => self.view_editing_row(ctx, editing, lines.len()),
+                      None => html! {},
+                  }}
+                </tbody>
+              </table>
+            </div>
+            {self.view_edit_panel(ctx)}
+          </>
+        }
+    }
+
+    fn view_built_in(&self, rights: &Rights) -> Html {
+        let built_in = self.checked.as_ref().and_then(|c| c.built_in.as_ref());
+        let Some(built_in) = built_in else {
+            return html! {
+              <tr class="text-muted">
+                <td><i class="bi-lock-fill" role="img" aria-label="Built in"></i></td>
+                <td colspan="11"><code>{&rights.built_in_line}</code>{" "}<span class="small">{"(built in)"}</span></td>
+                <td></td>
+              </tr>
+            };
+        };
+        let granted: Vec<char> = built_in
+            .grants
+            .as_deref()
+            .unwrap_or_default()
+            .iter()
+            .filter_map(letter)
+            .collect();
+        html! {
+          <tr class="text-muted">
+            <td class="text-nowrap">
+              <i class="bi-lock-fill" role="img" aria-label="Built in"></i>
+              {" "}{self.decides(0)}
+            </td>
+            // Its realm is this server's: the name alone keeps the column narrow.
+            <td class="text-nowrap" title={built_in.client.clone()}>
+              {built_in.client.split('@').next().unwrap_or_default().to_owned()}
+              {" "}<span class="small">{"(built in)"}</span>
+            </td>
+            {view_ticks(&granted)}
+            <td class="text-nowrap" style="padding-left: 1.5rem">
+              {for_words(built_in.target.as_deref())}
+              { if built_in.restrictions.is_empty() { html! {} } else { html! {
+                <div class="text-muted small">{"Limits: "}{&built_in.restrictions}</div>
+              }}}
+            </td>
+            <td></td>
+          </tr>
+        }
+    }
+
+    /// A line that is not being edited: a rule, a comment, or an empty line. The rows carry no
+    /// key: Yew 0.19 misplaces keyed rows when a sort reorders them.
+    fn view_row(&self, ctx: &Context<Self>, row: &Row, as_written: bool) -> Html {
+        let link = ctx.link();
+        let at = row.at;
+        let line = i64::try_from(at + 1).unwrap_or_default();
+        let number = html! {
+          <td class="text-nowrap">{at + 1}{" "}{self.problem_mark(line)}{self.decides(line)}</td>
+        };
+        let remove = html! {
+          <button type="button" class="btn btn-link btn-sm px-1 text-danger" title="Remove" aria-label="Remove"
+            onclick={link.callback(move |_| Msg::Remove(at))}><i class="bi-trash" aria-hidden="true"></i></button>
+        };
+        // A line the server has not read yet opens once it has.
+        let edit = html! {
+          <button type="button" class="btn btn-sm btn-outline-secondary me-1" disabled={row.view.is_none()}
+            onclick={link.callback(move |_| Msg::Edit(Some(at)))}>
+            <i class="bi-pencil me-1" aria-hidden="true"></i>{"Edit"}
+          </button>
+        };
+        match (row.kind(), row.view) {
+            ("rule", Some(view)) if !as_written && view.grants.is_some() => html! {
+              <tr>
+                {number}
+                <td class="text-nowrap">{row.who()}</td>
+                {view_ticks(&row.granted())}
+                <td class="text-nowrap" style="padding-left: 1.5rem">
+                  {row.whom()}
+                  { if view.restrictions.is_empty() { html! {} } else { html! {
+                    <div class="text-muted small">{"Limits: "}{&view.restrictions}</div>
+                  }}}
+                </td>
+                <td class="text-nowrap text-end">{edit}{remove}</td>
+              </tr>
+            },
+            ("rule", _) => html! {
+              <tr>
+                {number}
+                <td colspan="11"><code>{row.raw}</code></td>
+                <td class="text-nowrap text-end">{edit}{remove}</td>
+              </tr>
+            },
+            ("comment", _) => html! {
+              <tr class="text-muted">
+                {number}
+                <td colspan="11" class="fst-italic">{"# "}{comment_text(row.raw)}</td>
+                <td class="text-nowrap text-end">{edit}{remove}</td>
+              </tr>
+            },
+            _ => html! {
+              <tr class="text-muted">
+                {number}
+                <td colspan="11"></td>
+                <td class="text-nowrap text-end">{remove}</td>
+              </tr>
+            },
+        }
+    }
+
+    /// The line being edited, its controls in the row's own cells. `at` is where it stands, or
+    /// will stand once added.
+    fn view_editing_row(&self, ctx: &Context<Self>, editing: &Editing, at: usize) -> Html {
+        let link = ctx.link();
+        let line = i64::try_from(at + 1).unwrap_or_default();
+        let existing = editing.at.is_some();
+        let no_move = self.reordered() || !existing;
+        let remove = match existing {
+            true => link.callback(move |_| Msg::Remove(at)),
+            false => link.callback(|_| Msg::EditCancel),
+        };
+        let actions = html! {
+          <td class="text-nowrap text-end">
+            <button type="button" class="btn btn-link btn-sm px-1" title="Move up" aria-label="Move up" disabled={no_move}
+              onclick={link.callback(move |_| Msg::Move(at, true))}><i class="bi-arrow-up" aria-hidden="true"></i></button>
+            <button type="button" class="btn btn-link btn-sm px-1" title="Move down" aria-label="Move down" disabled={no_move}
+              onclick={link.callback(move |_| Msg::Move(at, false))}><i class="bi-arrow-down" aria-hidden="true"></i></button>
+            <button type="button" class="btn btn-link btn-sm px-1 text-danger" title="Remove" aria-label="Remove"
+              onclick={remove}><i class="bi-trash" aria-hidden="true"></i></button>
+            <button type="button" class="btn btn-sm btn-primary ms-1" disabled={!editing.complete()}
+              onclick={link.callback(|_| Msg::EditDone)}>{"Done"}</button>
+          </td>
+        };
+        let number = html! {
+          <td class="text-nowrap">
+            {at + 1}{" "}
+            { if existing { html! { <>{self.problem_mark(line)}{self.decides(line)}</> } } else { html! {} } }
+          </td>
+        };
+        if let Some(text) = &editing.comment {
+            return html! {
+              <tr class="table-active">
+                {number}
+                <td colspan="11">
+                  <input class="form-control form-control-sm fst-italic" type="text" placeholder="Comment"
+                    aria-label="Comment" value={text.clone()}
+                    oninput={link.callback(|e: InputEvent| Msg::EditField("comment", input_value(&e)))} />
+                </td>
+                {actions}
+              </tr>
+            };
+        }
+        // A select of the fixed entries and the known principals, then a name typed by hand.
+        let picker = |name: &'static str,
+                      label: &'static str,
+                      choose: Option<&'static str>,
+                      options: Vec<(String, String)>,
+                      value: &str,
+                      other: bool| {
+            let known = options.iter().any(|(_, v)| v == value);
+            let other = other || (!known && !value.is_empty());
+            html! {
+              <>
+                <select class="form-select form-select-sm" aria-label={label}
+                  onchange={link.callback(move |e: Event| Msg::EditPick(name, select_value(&e)))}>
+                  { match choose {
+                      Some(choose) => html! { <option value="" selected={!other && value.is_empty()}>{choose}</option> },
+                      None => html! {},
+                  }}
+                  { for options.iter().map(|(label, v)| html! {
+                    <option value={v.clone()} selected={!other && v == value}>{label}</option>
+                  })}
+                  <option value={OTHER} selected={other}>{"Other name or pattern…"}</option>
+                </select>
+                { if other { html! {
+                  <input class="form-control form-control-sm mt-1" type="text" placeholder="name, or pattern with *"
+                    aria-label={label} value={value.to_owned()}
+                    oninput={link.callback(move |e: InputEvent| Msg::EditField(name, input_value(&e)))} />
+                }} else { html! {} }}
+              </>
+            }
+        };
+        html! {
+          <tr class="table-active">
+            {number}
+            <td>
+              {picker("client", "Who", Some("Choose who…"), self.who_options(), &editing.client, editing.client_other)}
+            </td>
+            { for COLUMNS.iter().map(|(l, _)| {
+                let (l, on) = (*l, editing.granted.contains(l));
+                let colour = match (on, l) {
+                    (true, 'e') => "btn-danger",
+                    (true, _) => "btn-primary",
+                    (false, _) => "btn-outline-secondary",
+                };
+                html! {
+                  <td class="text-center">
+                    <button type="button" class={classes!("btn", "btn-sm", "p-0", "right-toggle", colour)}
+                      title={words_of(l)} aria-label={words_of(l)} aria-pressed={on.to_string()}
+                      onclick={link.callback(move |_| Msg::EditLetter(l, !on))}>
+                      <i class={classes!("bi-check-lg", (!on).then_some("invisible"))} aria-hidden="true"></i>
+                    </button>
                   </td>
-                  <td></td>
-                </tr>
-                { for views.iter().enumerate().map(|(at, view)| {
-                    let raw = lines.get(at).cloned().unwrap_or_default();
-                    let said = match view.kind.as_str() {
-                        "rule" if has_errors => raw.clone(),
-                        "rule" => match &view.grants {
-                            Some(grants) => sentence(&view.client, grants, view.target.as_deref(), &view.restrictions),
-                            None => raw.clone(),
-                        },
-                        "comment" => raw.clone(),
-                        _ => String::new(),
-                    };
-                    html! {
-                      <tr key={at}>
-                        <td>{at + 1}</td>
-                        <td>
-                          {said}
-                          { if view.kind == "rule" { html! { <div class="text-muted small"><code>{raw}</code></div> } } else { html! {} } }
-                          {self.problems_at(view.line)}
-                        </td>
-                        <td class="text-nowrap">
-                          { if view.kind == "rule" { html! {
-                            <button type="button" class="btn btn-link btn-sm" onclick={link.callback(move |_| Msg::Edit(Some(at)))}>{"Edit"}</button>
-                          }} else { html! {} }}
-                          <button type="button" class="btn btn-link btn-sm" onclick={link.callback(move |_| Msg::Move(at, true))}>{"↑"}</button>
-                          <button type="button" class="btn btn-link btn-sm" onclick={link.callback(move |_| Msg::Move(at, false))}>{"↓"}</button>
-                          <button type="button" class="btn btn-link btn-sm text-danger" onclick={link.callback(move |_| Msg::Remove(at))}>{"Remove"}</button>
-                        </td>
-                      </tr>
-                    }
-                })}
-              </tbody>
-            </table>
-            <p class="text-muted small">{DIRECTORY_NOTE}{" The first line that matches decides; the built-in line comes first and cannot change."}</p>
-            <button type="button" class="btn btn-outline-secondary btn-sm"
-              onclick={link.callback(|_| Msg::Edit(None))}>{"Add a line"}</button>
+                }
+            })}
+            <td style="padding-left: 1.5rem">
+              {picker("target", "For", None, self.for_options(), &editing.target, editing.target_other)}
+            </td>
+            {actions}
+          </tr>
+        }
+    }
+
+    /// Under the table while a rule is being edited: what the line reads as, and its limits.
+    fn view_edit_panel(&self, ctx: &Context<Self>) -> Html {
+        let link = ctx.link();
+        let Some(editing) = self.editing.as_ref().filter(|e| e.comment.is_none()) else {
+            return html! {};
+        };
+        let at = editing.at.unwrap_or_else(|| shown_lines(&self.draft).len());
+        let line = i64::try_from(at + 1).unwrap_or_default();
+        let unchanged = editing
+            .at
+            .is_some_and(|at| self.lines().get(at) == Some(&editing.line()));
+        html! {
+          <div class="d-flex flex-wrap align-items-center gap-3 p-3 mb-3 soft-panel">
+            <div style="flex: 1 1 360px; min-width: 0">
+              { match editing.complete() {
+                  true => html! { <div><strong>{format!("Line {}", at + 1)}</strong>{" reads: "}{editing.sentence()}</div> },
+                  false => html! { <div class="text-danger small">{"✖ Choose who this rule is for."}</div> },
+              }}
+              <div class="text-muted small"><code>{editing.line()}</code></div>
+              { if unchanged { self.problems_at(line) } else { html! {} } }
+              <div class="form-text">{UPPER_CASE}</div>
+            </div>
+            <div class="d-flex align-items-center gap-2">
+              <label class="small text-muted" for="rule-limits">{"Limits"}</label>
+              <input id="rule-limits" class="form-control form-control-sm" style="width: 190px" type="text"
+                placeholder="e.g. -maxlife 1h" value={editing.restrictions.clone()}
+                oninput={link.callback(|e: InputEvent| Msg::EditField("restrictions", input_value(&e)))} />
+            </div>
           </div>
         }
     }
 
     fn view_text(&self, ctx: &Context<Self>) -> Html {
         let link = ctx.link();
-        let errors = self
-            .checked
-            .as_ref()
-            .map(|c| c.errors.clone())
-            .unwrap_or_default();
+        let problems = self.fresh().map(|checked| {
+            let errors = checked.errors.iter().filter(|e| e.line != 0).map(|e| {
+                html! { <div class="text-danger small">{format!("✖ Line {}: {}", e.line, e.message)}</div> }
+            });
+            let warnings = checked.warnings.iter().map(|w| {
+                html! { <div class="text-warning small">{format!("⚠ Line {}: {}", w.line, w.message)}</div> }
+            });
+            errors.chain(warnings).collect::<Html>()
+        });
         html! {
           <>
-            <textarea class="form-control font-monospace" rows="12" id="admin-rights-text"
+            <textarea class="form-control font-monospace" rows="10" id="admin-rights-text"
+              aria-label="The access rules as text"
               value={self.draft.clone()}
               oninput={link.callback(|e: InputEvent| {
                   let area: HtmlTextAreaElement = e.target_unchecked_into();
                   Msg::Text(area.value())
-              })} />
-            <p class="text-muted small">{"The built-in line comes before these lines and cannot be removed. Press Check after editing."}</p>
-            { for errors.iter().map(|e| html! { <div class="text-danger small">{format!("Line {}: {}", e.line, e.message)}</div> }) }
+              })}
+              onblur={link.callback(|_| Msg::Check)} />
+            <p class="text-muted small mt-1">
+              {"One line each: who, rights letters, then optionally a target and limits. Upper-case letters take a right away."}
+            </p>
+            {problems.unwrap_or_default()}
           </>
-        }
-    }
-
-    fn view_editor(&self, ctx: &Context<Self>) -> Html {
-        let link = ctx.link();
-        let Some(editing) = &self.editing else {
-            return html! {};
-        };
-        let field = |label: &'static str, name: &'static str, value: &str, hint: &'static str| {
-            html! {
-              <div class="row mb-2">
-                <label class="col-3 col-form-label">{label}</label>
-                <div class="col-9">
-                  <input class="form-control" type="text" value={value.to_owned()} placeholder={hint}
-                    oninput={link.callback(move |e: InputEvent| Msg::EditField(name, input_value(&e)))} />
-                </div>
-              </div>
-            }
-        };
-        html! {
-          <div class="card my-3">
-            <div class="card-body">
-              <h6>{if editing.at.is_some() { "Edit the line" } else { "Add a line" }}</h6>
-              {field("Who", "client", &editing.client, "helpdesk, */admin, or * for everyone")}
-              <div class="row mb-2">
-                <label class="col-3 col-form-label">{"May"}</label>
-                <div class="col-9">
-                  { for RIGHTS.iter().map(|(letter, words)| {
-                      let letter = *letter;
-                      html! {
-                        <div class="form-check form-check-inline">
-                          <input class="form-check-input" type="checkbox" id={format!("right-{letter}")}
-                            checked={editing.letters.contains(letter)}
-                            onchange={link.callback(move |e: Event| Msg::EditLetter(letter, input_checked(&e)))} />
-                          <label class="form-check-label" for={format!("right-{letter}")}>{*words}</label>
-                        </div>
-                      }
-                  })}
-                  <div class="form-text">{"Taking a right away (upper case) is written in the Text view."}</div>
-                </div>
-              </div>
-              {field("To whom", "target", &editing.target, "empty for every principal, a name or a pattern")}
-              {field("Limits", "restrictions", &editing.restrictions, "e.g. -maxlife 1h")}
-              <button type="button" class="btn btn-primary btn-sm" onclick={link.callback(|_| Msg::EditDone)}>{"Done"}</button>
-            </div>
-          </div>
         }
     }
 
@@ -791,46 +1527,81 @@ impl AdminRights {
         let answer = match &self.tried {
             None => html! {},
             Some((allowed, line)) => {
-                let verdict = if *allowed { "allowed" } else { "refused" };
-                let by = match line {
-                    Some(0) => " by the built-in line".to_owned(),
-                    Some(n) => format!(" by line {n}"),
-                    None => ": no line matches".to_owned(),
+                let checked = self.fresh();
+                let said = match line {
+                    Some(0) => checked.and_then(|c| c.built_in.as_ref()).map(|b| {
+                        sentence(
+                            &b.client,
+                            b.grants.as_deref().unwrap_or_default(),
+                            b.target.as_deref(),
+                            &b.restrictions,
+                        )
+                    }),
+                    Some(n) => checked
+                        .and_then(|c| c.lines.iter().find(|view| view.line == *n))
+                        .and_then(|view| {
+                            let grants = view.grants.as_ref()?;
+                            Some(sentence(
+                                &view.client,
+                                grants,
+                                view.target.as_deref(),
+                                &view.restrictions,
+                            ))
+                        }),
+                    None => None,
                 };
-                html! { <p class="mt-2"><b>{format!("The ACL on this page, saved or not, says: {verdict}{by}.")}</b></p> }
+                let class = if *allowed {
+                    "alert-success"
+                } else {
+                    "alert-danger"
+                };
+                html! {
+                  <div class={classes!("alert", class, "py-2", "mt-3", "mb-0")}>
+                    <strong>{tried_words(*allowed, *line)}</strong>
+                    {" "}{said.unwrap_or_default()}
+                  </div>
+                }
             }
         };
+        let names = self.who_names.iter().chain(&self.device_names);
         html! {
-          <div class="card my-3">
+          <div class="card my-4">
             <div class="card-body">
               <h6>{"Try it"}</h6>
               <div class="row g-2 align-items-center">
                 <div class="col-auto">
-                  <input class="form-control" type="text" placeholder="who (a principal)"
-                    value={self.try_actor.clone()}
+                  <input class="form-control" type="text" list="kerberos-principals" placeholder="who (a principal)"
+                    aria-label="Who" value={self.try_actor.clone()}
                     oninput={link.callback(|e: InputEvent| Msg::TryField("actor", input_value(&e)))} />
                 </div>
                 <div class="col-auto">{"wants to"}</div>
                 <div class="col-auto">
-                  <select class="form-select" onchange={link.callback(|e: Event| Msg::TryField("op", select_value(&e)))}>
+                  <select class="form-select" aria-label="Operation"
+                    onchange={link.callback(|e: Event| Msg::TryField("op", select_value(&e)))}>
                     { for TRY_WORDS.iter().enumerate().map(|(at, words)| html! {
                       <option value={at.to_string()} selected={self.try_op == at}>{*words}</option>
                     })}
                   </select>
                 </div>
                 <div class="col-auto">
-                  <input class="form-control" type="text" placeholder="whom (empty: none)"
-                    value={self.try_target.clone()}
+                  <input class="form-control" type="text" list="kerberos-principals" placeholder="whom (empty: none)"
+                    aria-label="Whom" value={self.try_target.clone()}
                     oninput={link.callback(|e: InputEvent| Msg::TryField("target", input_value(&e)))} />
                 </div>
                 <div class="col-auto">
                   <button type="button" class="btn btn-outline-primary" onclick={link.callback(|_| Msg::Try)}>{"Ask"}</button>
                 </div>
               </div>
+              <datalist id="kerberos-principals">
+                { for names.map(|name| html! { <option value={name.clone()} /> }) }
+              </datalist>
               {answer}
-              <ul class="text-muted small mt-2 mb-0">
-                { for TRY_NOTES.iter().map(|note| html! { <li>{*note}</li> }) }
-              </ul>
+              <details class="mt-3 text-muted small">
+                <summary>{"What these rules do not decide"}</summary>
+                <ul class="mt-2 mb-0">
+                  { for TRY_NOTES.iter().map(|note| html! { <li>{*note}</li> }) }
+                </ul>
+              </details>
             </div>
           </div>
         }
@@ -838,7 +1609,7 @@ impl AdminRights {
 
     fn view_review(&self, ctx: &Context<Self>) -> Html {
         let link = ctx.link();
-        let checked = self.checked.clone();
+        let checked = self.fresh().cloned();
         let (diff, warnings) = checked.map(|c| (c.diff, c.warnings)).unwrap_or_default();
         let all_ticked = (0..warnings.len()).all(|at| self.ticked.contains(&at));
         let applies = self
@@ -851,18 +1622,22 @@ impl AdminRights {
             <div class="modal-dialog modal-lg">
               <div class="modal-content">
                 <div class="modal-header">
-                  <h5 class="modal-title" id="reviewRightsModalLabel">{"Review and save the admin rights"}</h5>
+                  <h5 class="modal-title" id="reviewRightsModalLabel">{"Review and save the access rules"}</h5>
                   <button type="button" class="btn-close" aria-label="Close" onclick={link.callback(|_| Msg::Dismiss)} />
                 </div>
                 <div class="modal-body">
                   <pre class="small">
                     { for diff.iter().map(|d| {
-                        let mark = match d.change.as_str() { "added" => "+ ", "removed" => "- ", _ => "  " };
+                        let (mark, colour) = match d.change.as_str() {
+                            "added" => ("+ ", Some("text-success")),
+                            "removed" => ("- ", Some("text-danger")),
+                            _ => ("  ", None),
+                        };
                         let said = d.view.as_ref().map(|v| {
                             sentence(&v.client, v.grants.as_deref().unwrap_or_default(), v.target.as_deref(), &v.restrictions)
                         });
                         html! {
-                          <div>
+                          <div class={classes!(colour)}>
                             {format!("{mark}{}", d.text)}
                             { match said { Some(said) => html! { <div class="text-muted">{format!("  {said}")}</div> }, None => html! {} } }
                           </div>
@@ -891,6 +1666,21 @@ impl AdminRights {
           </div>
         }
     }
+}
+
+/// The nine rights cells of a line that is only read: a tick where the right is granted.
+fn view_ticks(granted: &[char]) -> Html {
+    COLUMNS
+        .iter()
+        .map(|(l, _)| {
+            let tick = match (granted.contains(l), l) {
+                (false, _) => html! {},
+                (true, 'e') => html! { <i class="bi-check-lg text-danger" role="img" aria-label="granted"></i> },
+                (true, _) => html! { <i class="bi-check-lg" role="img" aria-label="granted"></i> },
+            };
+            html! { <td class="text-center" title={words_of(*l)}>{tick}</td> }
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -970,7 +1760,7 @@ mod tests {
         assert_eq!(
             [saved_words(4, true, true), saved_words(4, false, true), saved_words(4, true, false)],
             [
-                "Saved as version 4. It applies now; the line above says when it is in effect.",
+                "Saved as version 4. It applies now; the line below says when it is in effect.",
                 "Saved as version 4. The server that holds the realm applies it within about 30 seconds.",
                 "Saved as version 4. It serves from the next start of the server that holds the realm.",
             ]
@@ -1024,6 +1814,115 @@ mod tests {
                 offered.last().map(String::as_str)
             ),
             (9, 9, Some("\"PROPAGATE\""))
+        );
+    }
+
+    #[test]
+    fn test_the_letters_the_toggles_write() {
+        let written = |granted: &str| letters_of(&granted.chars().collect::<Vec<_>>());
+        for (granted, letters, case) in [
+            ("ic", "ci", "in the editor's own order"),
+            ("spldmica", "*", "all eight but e"),
+            ("espldmica", "*e", "all nine"),
+            ("e", "e", "taking keys out alone"),
+            ("", "", "nothing"),
+            ("eadmcil", "admcile", "seven and e are spelled out"),
+        ] {
+            assert_eq!(written(granted), letters, "{case}");
+        }
+        assert_eq!(
+            WRITTEN
+                .chars()
+                .filter_map(right_of)
+                .filter_map(|r| letter(&r))
+                .collect::<String>(),
+            WRITTEN,
+            "every letter the editor writes is a right the server reads"
+        );
+        let mut columns: Vec<char> = COLUMNS.iter().map(|(l, _)| *l).collect();
+        let mut rights: Vec<char> = RIGHTS.iter().map(|(l, _)| *l).collect();
+        columns.sort_unstable();
+        rights.sort_unstable();
+        assert_eq!(columns, rights, "the table has a column for each right");
+    }
+
+    #[test]
+    fn test_a_line_edited_in_its_row() {
+        let rule = Editing {
+            client: " helpdesk ".to_owned(),
+            letters: "xD".to_owned(),
+            granted: "amcilps".chars().collect(),
+            restrictions: "-maxlife 1h".to_owned(),
+            ..Editing::default()
+        };
+        assert_eq!(
+            (rule.complete(), rule.line(), rule.sentence()),
+            (
+                true,
+                "helpdesk xD * -maxlife 1h".to_owned(),
+                "helpdesk may add principals, modify principals, change passwords, look up principals, list principals, propagate the database, set keys, for every principal. Limits: -maxlife 1h.".to_owned(),
+            ),
+            "letters no toggle touched are written as they were, upper case included"
+        );
+        let nobody = Editing::default();
+        let comment = |text: &str| Editing {
+            comment: Some(text.to_owned()),
+            ..Editing::default()
+        };
+        assert_eq!(
+            (
+                nobody.complete(),
+                comment("").complete(),
+                comment("").line(),
+                comment(" Help desk ").line()
+            ),
+            (false, true, "#".to_owned(), "# Help desk".to_owned())
+        );
+        assert_eq!(
+            ["# Help desk: resets", "#no space", "  #  two", "#"].map(comment_text),
+            ["Help desk: resets", "no space", " two", ""]
+        );
+    }
+
+    #[test]
+    fn test_what_try_it_answers_and_what_the_table_shows() {
+        assert_eq!(
+            [
+                tried_words(true, Some(2)),
+                tried_words(false, Some(2)),
+                tried_words(true, Some(0)),
+                tried_words(false, None),
+            ],
+            [
+                "Allowed by line 2.",
+                "Refused by line 2.",
+                "Allowed by the built-in line.",
+                "Refused: no line matches.",
+            ]
+        );
+        assert_eq!(
+            [
+                who_words("*"),
+                who_words("*/admin"),
+                for_words(None),
+                for_words(Some("*")),
+                for_words(Some("host/*"))
+            ],
+            [
+                "Everyone",
+                "*/admin",
+                "every principal",
+                "every principal",
+                "host/*"
+            ]
+        );
+        assert_eq!(
+            [
+                shown_lines("a l\nb l\n"),
+                shown_lines("a l\n\nb l"),
+                shown_lines("")
+            ],
+            [vec!["a l", "b l"], vec!["a l", "", "b l"], vec![]]
         );
     }
 

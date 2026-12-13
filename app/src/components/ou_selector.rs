@@ -13,6 +13,8 @@ pub struct OuSelectorProps {
     pub show_all: bool,
     #[prop_or_default]
     pub domain: Option<String>,
+    #[prop_or_default]
+    pub id: Option<String>,
 }
 
 #[function_component(OuSelector)]
@@ -35,6 +37,7 @@ pub fn ou_selector(props: &OuSelectorProps) -> Html {
     html! {
         <select
             class="form-select"
+            id={props.id.clone()}
             onchange={props.on_ou_changed.reform(|e: Event| {
 
                 select_value(&e)

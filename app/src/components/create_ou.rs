@@ -25,6 +25,7 @@ pub struct CreateOu {
     selected_primary: String,
     secondary_name: String,
     status_message: Option<(String, bool)>,
+    opened: u32,
 }
 
 #[derive(yew::Properties, Clone, PartialEq, Debug)]
@@ -33,6 +34,9 @@ pub struct CreateOuProps {
     pub on_error: Callback<Error>,
     pub ous: Vec<String>,
     pub default_primary: String, // "people" or "groups"
+    /// The dialog has no button of its own: it opens each time this number changes.
+    #[prop_or_default]
+    pub open: u32,
 }
 
 pub enum Msg {
@@ -150,7 +154,16 @@ impl Component for CreateOu {
             selected_primary: ctx.props().default_primary.clone(),
             secondary_name: String::new(),
             status_message: None,
+            opened: ctx.props().open,
         }
+    }
+
+    fn changed(&mut self, ctx: &Context<Self>) -> bool {
+        if ctx.props().open != self.opened {
+            self.opened = ctx.props().open;
+            ctx.link().send_message(Msg::ClickedCreateOu);
+        }
+        true
     }
 
     fn rendered(&mut self, _: &Context<Self>, first_render: bool) {
@@ -178,13 +191,6 @@ impl Component for CreateOu {
 
         html! {
           <>
-          <button
-            class="btn btn-primary"
-            disabled={self.common.is_task_running()}
-            onclick={link.callback(|_| Msg::ClickedCreateOu)}>
-            <i class="bi-plus-circle me-2" aria-label="Create OU" />
-            {"Create OU"}
-          </button>
           {self.show_create_modal(ctx)}
           {status_html}
           </>
@@ -232,8 +238,9 @@ impl CreateOu {
 
             html! {
                 <div class="mb-3">
-                    <label class="form-label">{"Primary OU"}</label>
+                    <label class="form-label" for="co-parent">{"Primary OU"}</label>
                     <OuSelector
+                        id="co-parent"
                         ous={primaries}
                         current_ou={self.selected_primary.clone()}
                         on_ou_changed={link.callback(Msg::PrimarySelected)}
@@ -249,6 +256,7 @@ impl CreateOu {
                 <input
                     type="text"
                     class="form-control"
+                    id="co-name"
                     placeholder="Enter primary OU name (e.g. office)"
                     value={self.selected_primary.clone()}
                     oninput={link.callback(|e: InputEvent| {
@@ -261,6 +269,7 @@ impl CreateOu {
                 <input
                     type="text"
                     class="form-control"
+                    id="co-name"
                     placeholder="Enter secondary OU name (e.g. accounting)"
                     value={self.secondary_name.clone()}
                     oninput={link.callback(|e: InputEvent| {
@@ -291,7 +300,7 @@ impl CreateOu {
                 <div class="modal-body">
                   {mode_selector}
                   {primary_selector}
-                  <label class="form-label">
+                  <label class="form-label" for="co-name">
                     {if self.is_primary { "Primary OU name" } else { "Secondary OU name" }}
                   </label>
                   {name_input}

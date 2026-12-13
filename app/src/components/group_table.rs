@@ -1,22 +1,77 @@
 use crate::infra::queries::{GetGroupList, ListOusQuery, get_group_list, list_ous_query};
 use crate::{
     components::{
-        change_ou::OuChangeKind,
+        change_ou::{ChangeOu, OuChangeKind},
         delete_group::DeleteGroup,
-        ou_table::OuTable,
+        ou_dropdown::{OuDropdown, ou_counts},
         router::{AppRoute, Link},
-        table_action_bar::TableActionBar,
+        search::SearchControls,
         table_bulk_selection::TableBulkSelection,
+        table_sort::{Sort, compare_cells, sort_header, status_header},
+        toolbar::{page_title, toolbar},
     },
     infra::common_component::{CommonComponent, CommonComponentParts},
 };
 use anyhow::{Error, Result};
 use list_ous_query::ResponseData as OusResponseData;
+use std::cmp::Ordering;
 use yew::prelude::*;
 
 use get_group_list::ResponseData;
 
 pub type Group = get_group_list::GetGroupListGroups;
+
+const FIELDS: [&str; 4] = [
+    "Group Name",
+    "Creation Date",
+    "Member Count <",
+    "Member Count >",
+];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Column {
+    Name,
+    Ou,
+    Created,
+    Members,
+}
+
+/// The cells of one row that the search, the sort and the table all read.
+pub struct Cells {
+    pub id: i64,
+    pub name: String,
+    pub ou: String,
+    pub created: String,
+    pub members: u64,
+}
+
+impl Cells {
+    /// Whether the row answers `term` (lower case) in the search field named `field`. The two
+    /// member counts want a whole number and match nothing without one.
+    pub fn matches(&self, field: &str, term: &str) -> bool {
+        let count = term.parse::<u64>().ok();
+        match field {
+            "Group Name" => self.name.to_lowercase().contains(term),
+            "Creation Date" => self.created.contains(term),
+            "Member Count <" => count.is_some_and(|n| self.members < n),
+            "Member Count >" => count.is_some_and(|n| self.members > n),
+            _ => true,
+        }
+    }
+
+    /// The order of two rows under `sort`; rows that tie stand by name, then by id.
+    pub fn compare(&self, other: &Self, sort: Sort<Column>) -> Ordering {
+        let order = match sort.key {
+            Column::Name => compare_cells(&self.name, &other.name, sort),
+            Column::Ou => compare_cells(&self.ou, &other.ou, sort),
+            Column::Created => compare_cells(&self.created, &other.created, sort),
+            Column::Members => sort.directed(self.members.cmp(&other.members)),
+        };
+        order
+            .then_with(|| self.name.to_lowercase().cmp(&other.name.to_lowercase()))
+            .then_with(|| self.id.cmp(&other.id))
+    }
+}
 
 pub struct GroupTable {
     common: CommonComponentParts<Self>,
@@ -26,6 +81,7 @@ pub struct GroupTable {
     search_field: String,
     ous: Vec<String>,
     bulk_selection: TableBulkSelection<i64>,
+    sort: Sort<Column>,
 }
 
 pub enum Msg {
@@ -38,6 +94,7 @@ pub enum Msg {
     SearchFieldChanged(String),
     ToggleGroupSelection(i64),
     ToggleSelectAll,
+    Sort(Column),
     OuCreated(String),
     OuDeleted(String),
     ChangeOuForSelected(String),
@@ -88,24 +145,12 @@ impl CommonComponent<GroupTable> for GroupTable {
                 Ok(true)
             }
             Msg::ToggleSelectAll => {
-                if let Some(groups) = &self.groups {
-                    let mut filtered = groups.clone();
-                    if self.ou_filter != "All" {
-                        filtered.retain(|g| Self::get_ou(g) == self.ou_filter);
-                    }
-                    if !self.search_term.is_empty() {
-                        let term = self.search_term.to_lowercase();
-                        filtered.retain(|g| match self.search_field.as_str() {
-                            "Group Name" => g.display_name.to_lowercase().contains(&term),
-                            "Creation Date" => Self::get_creation_date_str(g).contains(&term),
-                            "Member Count <" => Self::member_count_less_than(g, &term),
-                            "Member Count >" => Self::member_count_greater_than(g, &term),
-                            _ => true,
-                        });
-                    }
-                    self.bulk_selection
-                        .toggle_all(&filtered.iter().map(|g| g.id).collect::<Vec<_>>());
-                }
+                let shown: Vec<i64> = self.shown().into_iter().map(|(g, _)| g.id).collect();
+                self.bulk_selection.toggle_all(&shown);
+                Ok(true)
+            }
+            Msg::Sort(column) => {
+                self.sort = self.sort.clicked(column);
                 Ok(true)
             }
             Msg::OuCreated(new_ou) => {
@@ -119,6 +164,13 @@ impl CommonComponent<GroupTable> for GroupTable {
                 if self.ou_filter == deleted_ou {
                     self.ou_filter = "All".to_string();
                 }
+                // The OU's members were moved: their rows and the tree's counts are read again.
+                self.common.call_graphql::<GetGroupList, _>(
+                    ctx,
+                    get_group_list::Variables {},
+                    Msg::ListGroupsResponse,
+                    "Error trying to fetch groups after an OU was deleted",
+                );
                 Ok(true)
             }
             Msg::ChangeOuForSelected(_new_ou) => {
@@ -160,20 +212,28 @@ impl GroupTable {
         group.member_count as u64
     }
 
-    fn member_count_less_than(group: &Group, term: &str) -> bool {
-        if let Ok(num) = term.parse::<u64>() {
-            Self::get_member_count(group) < num
-        } else {
-            false
+    fn cells(group: &Group) -> Cells {
+        Cells {
+            id: group.id,
+            name: group.display_name.clone(),
+            ou: Self::get_ou(group),
+            created: Self::get_creation_date_str(group),
+            members: Self::get_member_count(group),
         }
     }
 
-    fn member_count_greater_than(group: &Group, term: &str) -> bool {
-        if let Ok(num) = term.parse::<u64>() {
-            Self::get_member_count(group) > num
-        } else {
-            false
-        }
+    /// The rows on show, in order: the OU picked, the search, then the sort. The table and
+    /// "select all" both read this one list.
+    fn shown(&self) -> Vec<(&Group, Cells)> {
+        let term = self.search_term.to_lowercase();
+        let groups = self.groups.iter().flatten();
+        let mut shown: Vec<(&Group, Cells)> = groups
+            .map(|g| (g, Self::cells(g)))
+            .filter(|(_, c)| self.ou_filter == "All" || c.ou == self.ou_filter)
+            .filter(|(_, c)| term.is_empty() || c.matches(&self.search_field, &term))
+            .collect();
+        shown.sort_by(|(_, a), (_, b)| a.compare(b, self.sort));
+        shown
     }
 }
 
@@ -195,6 +255,7 @@ impl Component for GroupTable {
             search_field: "Group Name".to_string(),
             ous: vec![],
             bulk_selection: TableBulkSelection::default(),
+            sort: Sort::ascending(Column::Name),
         };
 
         table.common.call_graphql::<GetGroupList, _>(
@@ -219,67 +280,59 @@ impl Component for GroupTable {
     }
 
     fn view(&self, ctx: &Context<Self>) -> Html {
-        let filtered_groups = self.groups.as_ref().map_or(vec![], |groups| {
-            let mut filtered = groups.clone();
-            if self.ou_filter != "All" {
-                filtered.retain(|g| Self::get_ou(g) == self.ou_filter);
-            }
-            if !self.search_term.is_empty() {
-                let term = self.search_term.to_lowercase();
-                filtered.retain(|g| match self.search_field.as_str() {
-                    "Group Name" => g.display_name.to_lowercase().contains(&term),
-                    "Creation Date" => Self::get_creation_date_str(g).contains(&term),
-                    "Member Count <" => Self::member_count_less_than(g, &term),
-                    "Member Count >" => Self::member_count_greater_than(g, &term),
-                    _ => true,
-                });
-            }
-            filtered
-        });
+        let link = ctx.link();
+        let counts = ou_counts(self.groups.iter().flatten().map(Self::get_ou));
+        let lead = html! {
+          <OuDropdown
+            ous={self.ous.clone()}
+            domain={ctx.props().domain.clone()}
+            current={self.ou_filter.clone()}
+            counts={counts}
+            default_primary="groups"
+            on_ou_changed={link.callback(Msg::OuFilterChanged)}
+            on_ou_created={link.callback(Msg::OuCreated)}
+            on_ou_deleted={link.callback(Msg::OuDeleted)}
+            on_error={link.callback(|e: Error| Msg::CreateOuError(e.to_string()))} />
+        };
+        let controls = html! {
+          <>
+            <div class="col-auto">
+              <Link classes="btn btn-primary" to={AppRoute::CreateGroup}>
+                <i class="bi-people-fill me-2" aria-hidden="true"></i>
+                {" Create Group"}
+              </Link>
+            </div>
+            <div class="col-auto">
+              <ChangeOu
+                kind={OuChangeKind::Groups(self.bulk_selection.selected.clone())}
+                ous={self.ous.clone()}
+                domain={ctx.props().domain.clone()}
+                on_ou_changed={link.callback(Msg::ChangeOuForSelected)}
+                on_error={link.callback(Msg::OnError)} />
+            </div>
+            <SearchControls
+              after_lead=true
+              search_field={self.search_field.clone()}
+              search_term={self.search_term.clone()}
+              search_fields={FIELDS.map(str::to_owned).to_vec()}
+              on_search_field_changed={link.callback(Msg::SearchFieldChanged)}
+              on_search_term_changed={link.callback(Msg::SearchTermChanged)} />
+          </>
+        };
 
         html! {
             <div>
-            <OuTable
-            ou_filter={self.ou_filter.clone()}
-            ous={self.ous.clone()}
-            on_ou_changed={ctx.link().callback(Msg::OuFilterChanged)}
-            on_ou_created={ctx.link().callback(Msg::OuCreated)}
-            on_ou_deleted={ctx.link().callback(Msg::OuDeleted)}
-            on_error={ctx.link().callback(|e: Error| Msg::CreateOuError(e.to_string()))}
-            error={self.common.error.as_ref().map(|e| e.to_string())}
-            default_primary={"groups".to_string()}
-            domain={ctx.props().domain.clone()}
-            />
-            <hr class="my-4" />
+            {page_title("Groups", html! {})}
+            {toolbar(lead, controls)}
 
-            <TableActionBar
-                create_route={AppRoute::CreateGroup}
-                create_label={"Create Group".to_string()}
-                create_icon={"bi-people-fill me-2".to_string()}
-                kind={OuChangeKind::Groups(self.bulk_selection.selected.clone())}
-                ous={self.ous.clone()}
-                on_ou_changed={ctx.link().callback(|new_ou: String| Msg::ChangeOuForSelected(new_ou))}
-                on_error={ctx.link().callback(Msg::OnError)}
-                search_field={self.search_field.clone()}
-                search_term={self.search_term.clone()}
-                search_fields={vec![
-                    "Group Name".to_string(),
-                    "Creation Date".to_string(),
-                    "Member Count <".to_string(),
-                    "Member Count >".to_string(),
-                ]}
-                on_search_field_changed={ctx.link().callback(Msg::SearchFieldChanged)}
-                on_search_term_changed={ctx.link().callback(Msg::SearchTermChanged)}
-            />
-
-            {self.view_groups(ctx, &filtered_groups)}
+            {self.view_groups(ctx)}
 
             <div class="row justify-content-start mt-3">
                 <div class="col-auto">
                     <DeleteGroup
                         selected_groups={self.bulk_selection.selected.clone()}
-                        on_group_deleted={ctx.link().callback(Msg::OnGroupDeleted)}
-                        on_error={ctx.link().callback(Msg::OnError)}
+                        on_group_deleted={link.callback(Msg::OnGroupDeleted)}
+                        on_error={link.callback(Msg::OnError)}
                     />
                 </div>
             </div>
@@ -291,10 +344,19 @@ impl Component for GroupTable {
 }
 
 impl GroupTable {
-    fn view_groups(&self, ctx: &Context<Self>, filtered_groups: &[Group]) -> Html {
-        let all_selected = self
-            .bulk_selection
-            .all_selected(&filtered_groups.iter().map(|g| g.id).collect::<Vec<_>>());
+    /// The rows carry no key: Yew 0.19 misplaces keyed rows when a sort reorders them.
+    fn view_groups(&self, ctx: &Context<Self>) -> Html {
+        let link = ctx.link();
+        let shown = self.shown();
+        let ids: Vec<i64> = shown.iter().map(|(g, _)| g.id).collect();
+        let all_selected = self.bulk_selection.all_selected(&ids);
+        let on_sort = link.callback(Msg::Sort);
+        let head = |label, column| sort_header(label, None, column, self.sort, &on_sort, "", None);
+        let empty = match (&self.groups, shown.is_empty()) {
+            (None, _) => Some("Loading..."),
+            (Some(_), true) => Some("No group matches."),
+            (Some(_), false) => None,
+        };
 
         html! {
             <div class="table-responsive">
@@ -302,37 +364,43 @@ impl GroupTable {
             <thead>
             <tr>
             <th>
-            <input type="checkbox" checked={all_selected}
-            onclick={ctx.link().callback(|_| Msg::ToggleSelectAll)} />
+            <input type="checkbox" aria-label="Select all" checked={all_selected}
+            onclick={link.callback(|_| Msg::ToggleSelectAll)} />
             </th>
-            <th class="fw-bold fs-8">{"Group name"}</th>
-            <th class="fw-bold fs-8">{"OU"}</th>
-            <th class="fw-bold fs-8">{"Creation date"}</th>
-            <th class="fw-bold fs-8">{"Members"}</th>
+            {status_header()}
+            {head("Group name", Column::Name)}
+            {head("OU", Column::Ou)}
+            {head("Creation date", Column::Created)}
+            {head("Members", Column::Members)}
             </tr>
             </thead>
             <tbody>
-            {for filtered_groups.iter().map(|g| self.view_group(ctx, g))}
+            { match empty {
+                Some(text) => html! { <tr><td colspan="6" class="text-muted">{text}</td></tr> },
+                None => html! {},
+            } }
+            {for shown.iter().map(|(g, c)| self.view_group(ctx, g, c))}
             </tbody>
             </table>
             </div>
         }
     }
 
-    fn view_group(&self, ctx: &Context<Self>, group: &Group) -> Html {
+    fn view_group(&self, ctx: &Context<Self>, group: &Group, cells: &Cells) -> Html {
         let is_selected = self.bulk_selection.is_selected(&group.id);
         let group_id = group.id;
 
         html! {
-            <tr key={group.id}>
+            <tr>
             <td>
-            <input type="checkbox" checked={is_selected}
+            <input type="checkbox" aria-label={format!("Select {}", group.display_name)} checked={is_selected}
             onclick={ctx.link().callback(move |_| Msg::ToggleGroupSelection(group_id))} />
             </td>
+            <td></td>
             <td><Link to={AppRoute::GroupDetails{group_id: group.id}}>{&group.display_name}</Link></td>
-            <td>{Self::get_ou(group)}</td>
-            <td>{group.creation_date.naive_local().date()}</td>
-            <td>{Self::get_member_count(group)}</td>
+            <td>{&cells.ou}</td>
+            <td>{&cells.created}</td>
+            <td>{cells.members}</td>
             </tr>
         }
     }
@@ -340,7 +408,60 @@ impl GroupTable {
     fn view_errors(&self) -> Html {
         match &self.common.error {
             None => html! {},
-            Some(e) => html! {<div class="alert alert-danger">{"Error: "}{e.to_string()}</div>},
+            Some(e) => {
+                html! {<div class="alert alert-danger mt-3">{"Error: "}{e.to_string()}</div>}
+            }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cells(id: i64, name: &str, members: u64) -> Cells {
+        Cells {
+            id,
+            name: name.to_owned(),
+            ou: "groups".to_owned(),
+            created: "2026-12-13".to_owned(),
+            members,
+        }
+    }
+
+    #[test]
+    fn test_groups_sort_by_member_count_as_numbers() {
+        let rows = [
+            cells(1, "staff", 10),
+            cells(2, "labs", 9),
+            cells(3, "admins", 9),
+        ];
+        let names = |sort: Sort<Column>| {
+            let mut order: Vec<&Cells> = rows.iter().collect();
+            order.sort_by(|a, b| a.compare(b, sort));
+            order.iter().map(|c| c.name.as_str()).collect::<Vec<_>>()
+        };
+        assert_eq!(
+            names(Sort::ascending(Column::Members)),
+            ["admins", "labs", "staff"]
+        );
+        assert_eq!(
+            names(Sort::descending(Column::Members)),
+            ["staff", "admins", "labs"]
+        );
+        assert_eq!(
+            names(Sort::ascending(Column::Name)),
+            ["admins", "labs", "staff"]
+        );
+    }
+
+    #[test]
+    fn test_the_member_count_searches_want_a_whole_number() {
+        let row = cells(1, "staff", 5);
+        assert!(row.matches("Member Count <", "6"));
+        assert!(!row.matches("Member Count <", "5"));
+        assert!(row.matches("Member Count >", "4"));
+        assert!(!row.matches("Member Count >", "four"));
+        assert!(row.matches("Group Name", "sta"));
     }
 }

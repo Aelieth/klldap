@@ -158,55 +158,55 @@ pub struct CatalogText {
 /// key and the server-supplied description.
 pub fn catalog_text(key: &str) -> Option<CatalogText> {
     let (label, help, placeholder) = match key {
-        "enable-mfa" => (
-            "Enable MFA",
-            "Must users show a TOTP code to log in? off, enabled (who enrolled), always",
-            "",
-        ),
+        "enable-mfa" => ("Require MFA", "Who must show a TOTP code to log in.", ""),
         "mfa-proof-window-seconds" => (
-            "Kerberos after a code (seconds)",
-            "How long a password and code given at a directory door let kinit through; 0: never",
+            "Kerberos after a code",
+            "How long a password and code at a directory door let kinit through. 0: never.",
             "",
         ),
         "mfa-proof-address" => (
-            "Kerberos after a code: from where",
-            "same-address: kinit only from the address the code was given from",
+            "Kerberos from",
+            "Whether that kinit must come from the address the code was given from.",
             "",
         ),
-        "lockout-threshold" => ("Failed logins before lockout", "0 turns lockout off", ""),
+        "lockout-threshold" => (
+            "Lock after",
+            "Failed logins in a row before lockout. 0 turns lockout off.",
+            "",
+        ),
         "lockout-duration-seconds" => (
-            "Lockout duration (seconds)",
-            "How long a locked account stays locked",
+            "Lockout lasts",
+            "How long a lockout lasts. 0 holds it until an admin unlocks.",
             "",
         ),
         "lockout-action" => (
-            "At the threshold",
-            "lock: the account locks · slow-source: only the address the failures came from is refused",
+            "At the limit",
+            "Lock the account, or refuse only the address the failures came from.",
             "",
         ),
         "lockout-ceiling" => (
-            "Failed logins before lockout, any address",
-            "Under slow-source, the account itself locks at this many in a row; 1 to 1000",
+            "Lock after, any address",
+            "When only the address is refused, the account itself still locks after this many failures in a row.",
             "",
         ),
         "password-min-length" => (
             "Minimum password length",
-            "Fewest characters in a new password, 8 to 128",
+            "Fewest characters in a new password, 8 to 128.",
             "",
         ),
         "login-hours" => (
             "Login hours",
-            "DAY[-DAY] HH:MM-HH:MM, ; separated · empty = always",
+            "DAY[-DAY] HH:MM-HH:MM; separate several with a semicolon. Empty: always.",
             "mon-fri 08:00-18:00",
         ),
         "allowed-networks" => (
             "Allowed networks",
-            "CIDRs with explicit prefix, comma-separated · empty = any",
+            "CIDRs with a prefix, comma-separated. Empty: any.",
             "10.0.0.0/8, 2001:db8::/32",
         ),
         "inactivity-days" => (
-            "Inactivity limit (days)",
-            "Refuses sign-in to a user with no successful sign-in for this many days; 0 turns it off. An admin re-enables the user.",
+            "Disable after idle",
+            "Refuses sign-in after this many days without one; an admin re-enables the user. 0 turns it off.",
             "",
         ),
         _ => return None,
@@ -216,6 +216,136 @@ pub fn catalog_text(key: &str) -> Option<CatalogText> {
         help,
         placeholder,
     })
+}
+
+/// The card a rule stands in on the Policy Editor.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RuleGroup {
+    Mfa,
+    Lockout,
+    SignIn,
+    /// A key this page has no words for: a newer server's.
+    Other,
+}
+
+impl RuleGroup {
+    pub const ALL: [Self; 4] = [Self::Mfa, Self::Lockout, Self::SignIn, Self::Other];
+
+    pub fn title(self) -> &'static str {
+        match self {
+            Self::Mfa => "MFA",
+            Self::Lockout => "Lockout",
+            Self::SignIn => "Sign-in",
+            Self::Other => "Other",
+        }
+    }
+}
+
+pub fn rule_group(key: &str) -> RuleGroup {
+    match key {
+        "enable-mfa" | "mfa-proof-window-seconds" | "mfa-proof-address" => RuleGroup::Mfa,
+        "lockout-threshold" | "lockout-duration-seconds" | "lockout-action" | "lockout-ceiling" => {
+            RuleGroup::Lockout
+        }
+        "password-min-length" | "login-hours" | "allowed-networks" | "inactivity-days" => {
+            RuleGroup::SignIn
+        }
+        _ => RuleGroup::Other,
+    }
+}
+
+/// How the page names one of a rule's fixed values. The value itself goes to the server as it is.
+pub fn option_label(key: &str, token: &str) -> Option<&'static str> {
+    Some(match (key, token) {
+        ("enable-mfa", "off") => "Off",
+        ("enable-mfa", "enabled") => "Enrolled users",
+        ("enable-mfa", "always") => "Everyone",
+        ("mfa-proof-address", "any-address") => "Any address",
+        ("mfa-proof-address", "same-address") => "Same address as the code",
+        ("lockout-action", "lock") => "Lock the account",
+        ("lockout-action", "slow-source") => "Refuse that address",
+        _ => return None,
+    })
+}
+
+/// What a whole-number rule counts, as the page says it after the number.
+pub fn value_suffix(key: &str) -> Option<&'static str> {
+    match key {
+        "lockout-threshold" | "lockout-ceiling" => Some("tries"),
+        "password-min-length" => Some(PASSWORD_LENGTH_UNIT),
+        "inactivity-days" => Some("days"),
+        _ => None,
+    }
+}
+
+/// Whether a rule's number is a length of time in seconds: the page then offers a unit for it.
+pub fn is_duration(key: &str) -> bool {
+    key.ends_with("-seconds")
+}
+
+/// The unit a length of time is typed in. The server only ever sees seconds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum DurationUnit {
+    Seconds,
+    Minutes,
+    Hours,
+    Days,
+}
+
+impl DurationUnit {
+    pub const ALL: [Self; 4] = [Self::Seconds, Self::Minutes, Self::Hours, Self::Days];
+
+    pub fn seconds(self) -> i64 {
+        match self {
+            Self::Seconds => 1,
+            Self::Minutes => 60,
+            Self::Hours => 3600,
+            Self::Days => 86400,
+        }
+    }
+
+    /// The value of the unit's option.
+    pub fn token(self) -> &'static str {
+        match self {
+            Self::Seconds => "s",
+            Self::Minutes => "m",
+            Self::Hours => "h",
+            Self::Days => "d",
+        }
+    }
+
+    pub fn words(self) -> &'static str {
+        match self {
+            Self::Seconds => "seconds",
+            Self::Minutes => "minutes",
+            Self::Hours => "hours",
+            Self::Days => "days",
+        }
+    }
+
+    pub fn from_token(token: &str) -> Self {
+        let found = Self::ALL.into_iter().find(|unit| unit.token() == token);
+        found.unwrap_or(Self::Seconds)
+    }
+
+    /// The largest unit that holds `seconds` with nothing left over.
+    pub fn of(seconds: i64) -> Self {
+        let fits = |unit: &Self| seconds >= unit.seconds() && seconds % unit.seconds() == 0;
+        let found = Self::ALL.into_iter().rev().find(fits);
+        found.unwrap_or(Self::Seconds)
+    }
+}
+
+/// A length of time in its largest whole unit: "15 min", "2 h", "45 s".
+pub fn span_words(seconds: i64) -> String {
+    let unit = DurationUnit::of(seconds);
+    let words = match unit {
+        DurationUnit::Seconds => "s",
+        DurationUnit::Minutes => "min",
+        DurationUnit::Hours => "h",
+        DurationUnit::Days => "d",
+    };
+    format!("{} {words}", seconds / unit.seconds())
 }
 
 pub fn zone_note(zone: Option<&str>) -> Option<String> {
@@ -262,18 +392,24 @@ pub fn kept_error<E>(shown: Option<E>, late: Option<E>) -> Option<E> {
 }
 
 pub fn format_item_value(key: &str, value: &str) -> String {
-    match key {
-        "login-hours" if value.is_empty() => "always".to_owned(),
-        "allowed-networks" if value.is_empty() => "any network".to_owned(),
-        "inactivity-days" if value == "0" => "off".to_owned(),
-        "inactivity-days" => format!("{value} days"),
-        "lockout-threshold" if value == "0" => "off".to_owned(),
-        "lockout-threshold" => format!("{value} tries"),
-        "lockout-duration-seconds" => format!("{value} s"),
-        "lockout-ceiling" => format!("{value} tries"),
-        "mfa-proof-window-seconds" if value == "0" => "never".to_owned(),
-        "mfa-proof-window-seconds" => format!("{value} s"),
-        "password-min-length" => format!("{value} {PASSWORD_LENGTH_UNIT}"),
+    if let Some(words) = option_label(key, value) {
+        return words.to_owned();
+    }
+    let zero = match key {
+        "mfa-proof-window-seconds" => Some("never"),
+        "lockout-threshold" | "inactivity-days" => Some("off"),
+        "lockout-duration-seconds" => Some("until unlocked"),
+        _ => None,
+    };
+    match (key, zero, value_suffix(key)) {
+        ("login-hours", ..) if value.is_empty() => "always".to_owned(),
+        ("allowed-networks", ..) if value.is_empty() => "any".to_owned(),
+        (_, Some(zero), _) if value == "0" => zero.to_owned(),
+        (_, _, Some(suffix)) => format!("{value} {suffix}"),
+        _ if is_duration(key) => match value.parse() {
+            Ok(seconds) => span_words(seconds),
+            Err(_) => value.to_owned(),
+        },
         _ => value.to_owned(),
     }
 }
@@ -292,11 +428,14 @@ pub struct DraftEntry {
     pub enabled: bool,
     pub value: String,
     pub int_range: Option<(i64, i64)>,
+    /// The unit `value` is typed in, for a length of time: it is submitted in seconds.
+    pub unit: Option<DurationUnit>,
 }
 
 /// Editor gate before submit: the trimmed name is 1..=64 characters, every
 /// ticked int is whole and in its catalog range (normalized to `n.to_string()`,
-/// matching the server), and at least one rule is ticked. Ok = the (key, value)
+/// matching the server; a length of time first turned into seconds), and at
+/// least one rule is ticked. Ok = the (key, value)
 /// items to submit; Err = the inline error line. Unticked rows are ignored.
 pub fn validate_draft_items(
     name: &str,
@@ -313,7 +452,15 @@ pub fn validate_draft_items(
             let n: i64 = value
                 .parse()
                 .map_err(|_| format!("{}: must be a whole number", entry.label))?;
+            let n = match entry.unit {
+                Some(unit) => n.checked_mul(unit.seconds()).unwrap_or(i64::MAX),
+                None => n,
+            };
             if n < min || n > max {
+                let (min, max) = match entry.unit {
+                    Some(_) => (span_words(min), span_words(max)),
+                    None => (min.to_string(), max.to_string()),
+                };
                 return Err(format!("{}: must be between {min} and {max}", entry.label));
             }
             items.push((entry.key.clone(), n.to_string()));
@@ -459,7 +606,7 @@ mod tests {
 
     #[test]
     fn test_catalog_text() {
-        assert_eq!(catalog_text("enable-mfa").unwrap().label, "Enable MFA");
+        assert_eq!(catalog_text("enable-mfa").unwrap().label, "Require MFA");
         assert_eq!(
             catalog_text("password-min-length").unwrap().label,
             "Minimum password length"
@@ -470,8 +617,12 @@ mod tests {
         );
         assert_eq!(
             catalog_text("mfa-proof-window-seconds").unwrap().label,
-            "Kerberos after a code (seconds)"
+            "Kerberos after a code"
         );
+        assert_eq!(rule_group("lockout-ceiling"), RuleGroup::Lockout);
+        assert_eq!(rule_group("future-key"), RuleGroup::Other);
+        assert_eq!(option_label("enable-mfa", "always"), Some("Everyone"));
+        assert_eq!(option_label("enable-mfa", "future-token"), None);
         assert!(catalog_text("future-key").is_none(), "unknown key → None");
     }
 
@@ -481,8 +632,8 @@ mod tests {
         assert_eq!(
             (text.label, text.help, text.placeholder),
             (
-                "Inactivity limit (days)",
-                "Refuses sign-in to a user with no successful sign-in for this many days; 0 turns it off. An admin re-enables the user.",
+                "Disable after idle",
+                "Refuses sign-in after this many days without one; an admin re-enables the user. 0 turns it off.",
                 "",
             )
         );
@@ -592,7 +743,8 @@ mod tests {
     #[test]
     fn test_format_item_value() {
         for (name, key, value, expected) in [
-            ("mfa token verbatim", "enable-mfa", "always", "always"),
+            ("mfa token by its name", "enable-mfa", "always", "Everyone"),
+            ("an unknown token verbatim", "enable-mfa", "later", "later"),
             ("empty hours mean always", "login-hours", "", "always"),
             (
                 "set hours verbatim",
@@ -600,12 +752,7 @@ mod tests {
                 "mon 08:00-18:00",
                 "mon 08:00-18:00",
             ),
-            (
-                "empty networks mean any",
-                "allowed-networks",
-                "",
-                "any network",
-            ),
+            ("empty networks mean any", "allowed-networks", "", "any"),
             (
                 "set networks verbatim",
                 "allowed-networks",
@@ -614,28 +761,40 @@ mod tests {
             ),
             ("zero inactivity is off", "inactivity-days", "0", "off"),
             ("no window", "mfa-proof-window-seconds", "0", "never"),
-            ("a window", "mfa-proof-window-seconds", "600", "600 s"),
+            ("a window", "mfa-proof-window-seconds", "600", "10 min"),
             (
-                "the tie verbatim",
+                "the tie by its name",
                 "mfa-proof-address",
                 "same-address",
-                "same-address",
+                "Same address as the code",
             ),
             ("inactivity gets a unit", "inactivity-days", "90", "90 days"),
             ("zero threshold is off", "lockout-threshold", "0", "off"),
             ("threshold gets tries", "lockout-threshold", "5", "5 tries"),
             ("ceiling gets tries", "lockout-ceiling", "100", "100 tries"),
             (
-                "the action verbatim",
+                "the action by its name",
                 "lockout-action",
                 "slow-source",
-                "slow-source",
+                "Refuse that address",
             ),
             (
-                "duration gets seconds",
+                "duration in its largest whole unit",
                 "lockout-duration-seconds",
                 "900",
-                "900 s",
+                "15 min",
+            ),
+            (
+                "a duration that fits no larger unit",
+                "lockout-duration-seconds",
+                "90",
+                "90 s",
+            ),
+            (
+                "a duration of 0 holds",
+                "lockout-duration-seconds",
+                "0",
+                "until unlocked",
             ),
             (
                 "min length gets characters",
@@ -664,7 +823,36 @@ mod tests {
             enabled,
             value: value.to_owned(),
             int_range,
+            unit: None,
         };
+        let timed = |value: &str, unit| DraftEntry {
+            unit: Some(unit),
+            ..entry("lockout-duration-seconds", true, value, Some((0, 604800)))
+        };
+        assert_eq!(
+            validate_draft_items("P", &[timed("15", DurationUnit::Minutes)]),
+            Ok(vec![(
+                "lockout-duration-seconds".to_owned(),
+                "900".to_owned()
+            )]),
+            "a length of time is submitted in seconds"
+        );
+        assert_eq!(
+            validate_draft_items("P", &[timed("8", DurationUnit::Days)]),
+            Err("Label lockout-duration-seconds: must be between 0 s and 7 d".to_owned()),
+        );
+        assert_eq!(
+            [0, 59, 60, 5400, 7200, 172800].map(DurationUnit::of),
+            [
+                DurationUnit::Seconds,
+                DurationUnit::Seconds,
+                DurationUnit::Minutes,
+                DurationUnit::Minutes,
+                DurationUnit::Hours,
+                DurationUnit::Days,
+            ]
+        );
+        assert_eq!(DurationUnit::from_token("h"), DurationUnit::Hours);
         let ok = validate_draft_items(
             "  Front Desk  ",
             &[

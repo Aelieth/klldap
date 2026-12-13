@@ -10,7 +10,6 @@ use crate::{
         create_user_attribute::CreateUserAttributeForm,
         federation::Federation,
         group_details::GroupDetails,
-        group_schema_table::ListGroupSchema,
         group_table::GroupTable,
         kerberos_device::KerberosDeviceDetails,
         kerberos_devices::KerberosDevices,
@@ -23,8 +22,8 @@ use crate::{
         reset_password_step1::ResetPasswordStep1Form,
         reset_password_step2::ResetPasswordStep2Form,
         router::{AppRoute, Redirect},
+        schema_page::{ListGroupSchema, ListUserSchema},
         user_details::UserDetails,
-        user_schema_table::ListUserSchema,
         user_table::UserTable,
     },
     infra::{

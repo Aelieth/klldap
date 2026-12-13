@@ -117,9 +117,9 @@ ar_browser() {
             >"$out" 2>"$D/browser.err"
     )
     if grep -q '^ROW tab PASS' "$out" 2>/dev/null; then
-        p_ok "the Admin rights tab renders"
+        p_ok "the Access tab renders"
     else
-        p_bad "the Admin rights tab did not render (see browser.out)"
+        p_bad "the Access tab did not render (see browser.out)"
     fi
 }
 

@@ -1,8 +1,9 @@
 use crate::components::{
-    kerberos_page::{DISABLED, KerberosHeading, KerberosTab, not_ready},
+    kerberos_page::{DISABLED, KerberosHeading, KerberosTab, ShowQuery, not_ready},
     router::{AppRoute, Link},
-    table_action_bar::TableActionBar,
+    search::SearchControls,
     table_bulk_selection::TableBulkSelection,
+    table_sort::{Sort, compare_text, sort_header},
 };
 use crate::infra::{
     common_component::{CommonComponent, CommonComponentParts},
@@ -13,6 +14,7 @@ use anyhow::{Error, Result};
 use graphql_client::GraphQLQuery;
 use web_sys::{HtmlInputElement, InputEvent};
 use yew::prelude::*;
+use yew_router::{history::Location, scope_ext::RouterScopeExt};
 
 #[derive(GraphQLQuery)]
 #[graphql(
@@ -35,16 +37,35 @@ pub struct DeleteKerberosDevice;
 pub type Principal = list_kerberos_principals::ListKerberosPrincipalsKerberosPrincipals;
 use list_kerberos_principals::PrincipalClass;
 
-const SHOW: [&str; 5] = ["Devices", "Users", "Admin names", "All", "Realm"];
-const FIELDS: [&str; 5] = ["Name", "Kind", "Status", "Keytab", "Changed"];
+const SHOW: [&str; 5] = ["All", "Devices", "Users", "Admin names", "Realm"];
+const FIELDS: [&str; 7] = [
+    "Name",
+    "Type",
+    "Status",
+    "Keytab issuer",
+    "Keytab date",
+    "Keytab key",
+    "Changed",
+];
+
+/// The columns the table sorts by.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Column {
+    Name,
+    Type,
+    Issuer,
+    Date,
+    Key,
+    Changed,
+}
 
 fn class_of(show: &str) -> Option<PrincipalClass> {
     match show {
         "Users" => Some(PrincipalClass::USER),
         "Admin names" => Some(PrincipalClass::ADMIN_NAME),
         "Realm" => Some(PrincipalClass::REALM),
-        "All" => None,
-        _ => Some(PrincipalClass::DEVICE),
+        "Devices" => Some(PrincipalClass::DEVICE),
+        _ => None,
     }
 }
 
@@ -88,9 +109,36 @@ pub fn keytab_text(
     }
 }
 
-fn principal_keytab(p: &Principal) -> String {
+const NONE: &str = "—";
+
+/// The three keytab columns: who issued it, when, and the key version the device holds. The
+/// same cases as `keytab_text`, in the same order.
+pub fn keytab_columns(
+    p_kvno: Option<i64>,
+    issued: Option<(i64, String, Option<String>)>,
+    keycloak: bool,
+) -> [String; 3] {
+    let known = |text: Option<String>| text.filter(|t| !t.is_empty());
+    let or_none = |text: Option<String>| known(text).unwrap_or_else(|| NONE.to_owned());
+    let key = |kvno: Option<i64>| or_none(kvno.map(|k| k.to_string()));
+    match (keycloak, issued) {
+        (true, issued) => [
+            "Keycloak".to_owned(),
+            or_none(issued.map(|(_, at, _)| at)),
+            key(p_kvno),
+        ],
+        (false, Some((issued, _, _))) if p_kvno.is_some_and(|k| k > issued) => {
+            ["Rekeyed".to_owned(), NONE.to_owned(), key(p_kvno)]
+        }
+        (false, Some((issued, at, by))) => [or_none(by), or_none(Some(at)), key(Some(issued))],
+        (false, None) => ["External".to_owned(), NONE.to_owned(), key(p_kvno)],
+    }
+}
+
+/// A device's keytab columns; a principal that is no device has none.
+fn principal_keytab(p: &Principal) -> [String; 3] {
     if p.class != PrincipalClass::DEVICE {
-        return String::new();
+        return Default::default();
     }
     let issued = p.issued_kvno.map(|kvno| {
         let at = p
@@ -99,7 +147,30 @@ fn principal_keytab(p: &Principal) -> String {
             .unwrap_or_default();
         (kvno, at, p.issued_by.clone())
     });
-    keytab_text(p.kvno, issued, p.keycloak)
+    keytab_columns(p.kvno, issued, p.keycloak)
+}
+
+fn changed(p: &Principal) -> String {
+    p.modified_date.naive_local().date().to_string()
+}
+
+fn column_text(p: &Principal, column: Column) -> String {
+    let [issuer, date, key] = principal_keytab(p);
+    match column {
+        Column::Name => p.name.clone(),
+        Column::Type => kind(p),
+        Column::Issuer => issuer,
+        Column::Date => date,
+        Column::Key => key,
+        Column::Changed => changed(p),
+    }
+}
+
+/// The Show filter a link asked for in the address, if it names one.
+fn asked_show(asked: Option<ShowQuery>) -> &'static str {
+    let asked = asked.map(|query| query.show);
+    let known = SHOW.iter().find(|show| Some(**show) == asked.as_deref());
+    known.copied().unwrap_or(SHOW[0])
 }
 
 pub struct KerberosDevices {
@@ -112,6 +183,7 @@ pub struct KerberosDevices {
     show: String,
     search_field: String,
     search_term: String,
+    sort: Sort<Column>,
     bulk_selection: TableBulkSelection<String>,
 }
 
@@ -120,6 +192,7 @@ pub enum Msg {
     Show(String),
     SearchField(String),
     SearchTerm(String),
+    Sort(Column),
     Toggle(String),
     ToggleAll,
     Deleted(String),
@@ -145,15 +218,23 @@ impl KerberosDevices {
         if !term.is_empty() {
             rows.retain(|p| {
                 let text = match self.search_field.as_str() {
-                    "Kind" => kind(p),
+                    "Type" => kind(p),
                     "Status" => status(p).to_owned(),
-                    "Keytab" => principal_keytab(p),
-                    "Changed" => p.modified_date.naive_local().date().to_string(),
+                    "Keytab issuer" => column_text(p, Column::Issuer),
+                    "Keytab date" => column_text(p, Column::Date),
+                    "Keytab key" => column_text(p, Column::Key),
+                    "Changed" => changed(p),
                     _ => p.names.join(" "),
                 };
                 text.to_lowercase().contains(&term)
             });
         }
+        let sort = self.sort;
+        rows.sort_by(|a, b| {
+            let by_column = compare_text(&column_text(a, sort.key), &column_text(b, sort.key));
+            sort.directed(by_column)
+                .then_with(|| compare_text(&a.name, &b.name))
+        });
         rows
     }
 
@@ -184,6 +265,7 @@ impl CommonComponent<KerberosDevices> for KerberosDevices {
             }
             Msg::SearchField(field) => self.search_field = field,
             Msg::SearchTerm(term) => self.search_term = term,
+            Msg::Sort(column) => self.sort = self.sort.clicked(column),
             Msg::Toggle(name) => self.bulk_selection.toggle(name),
             Msg::ToggleAll => {
                 let names = Self::selectable(&self.filtered());
@@ -210,6 +292,8 @@ impl Component for KerberosDevices {
     type Properties = ();
 
     fn create(ctx: &Context<Self>) -> Self {
+        let location = ctx.link().location();
+        let asked = location.and_then(|location| location.query::<ShowQuery>().ok());
         let mut table = Self {
             common: CommonComponentParts::<Self>::create(),
             principals: None,
@@ -217,9 +301,10 @@ impl Component for KerberosDevices {
             ready: false,
             cause: None,
             disabled: false,
-            show: SHOW[0].to_owned(),
+            show: asked_show(asked).to_owned(),
             search_field: FIELDS[0].to_owned(),
             search_term: String::new(),
+            sort: Sort::ascending(Column::Name),
             bulk_selection: TableBulkSelection::default(),
         };
         table.fetch(ctx);
@@ -248,30 +333,35 @@ impl Component for KerberosDevices {
             .collect();
         html! {
           <div>
-            <KerberosHeading tab={KerberosTab::Devices} />
-            { if self.ready || self.principals.is_none() { html! {} } else { html! {
-              {not_ready(self.cause.as_deref())}
-            }}}
-            <TableActionBar
-              create_route={AppRoute::CreateKerberosDevice}
-              create_label={"Add device".to_string()}
-              create_icon={"bi-plus-circle me-2".to_string()}
-              create_disabled={!self.ready}
-              search_field={self.search_field.clone()}
-              search_term={self.search_term.clone()}
-              search_fields={FIELDS.map(str::to_owned).to_vec()}
-              on_search_field_changed={link.callback(Msg::SearchField)}
-              on_search_term_changed={link.callback(Msg::SearchTerm)}>
-              <div class="input-group">
-                <span class="input-group-text">{"Show"}</span>
-                <select class="form-select" id="kerberos-show"
+            <KerberosHeading tab={KerberosTab::Devices}>
+              <div class="col-auto">
+                <Link
+                  classes={classes!("btn", "btn-primary", (!self.ready).then_some("disabled"))}
+                  to={AppRoute::CreateKerberosDevice}
+                  disabled={!self.ready}>
+                  <i class="bi-plus-circle me-2" aria-hidden="true"></i>
+                  {"Add device"}
+                </Link>
+              </div>
+              <div class="col-auto">
+                <select class="form-select" id="kerberos-show" aria-label="Show"
                   onchange={link.callback(|e: Event| Msg::Show(select_value(&e)))}>
                   { for SHOW.iter().map(|s| html! {
                     <option value={*s} selected={self.show == *s}>{*s}</option>
                   })}
                 </select>
               </div>
-            </TableActionBar>
+              <SearchControls
+                after_lead=true
+                search_field={self.search_field.clone()}
+                search_term={self.search_term.clone()}
+                search_fields={FIELDS.map(str::to_owned).to_vec()}
+                on_search_field_changed={link.callback(Msg::SearchField)}
+                on_search_term_changed={link.callback(Msg::SearchTerm)} />
+            </KerberosHeading>
+            { if self.ready || self.principals.is_none() { html! {} } else { html! {
+              {not_ready(self.cause.as_deref())}
+            }}}
             {self.view_table(ctx, &rows)}
             <div class="row justify-content-start mt-3">
                 <div class="col-auto">
@@ -305,25 +395,30 @@ impl KerberosDevices {
             ),
             (Some(_), _) => Some("No principal matches."),
         };
+        let on_sort = ctx.link().callback(Msg::Sort);
+        let head =
+            |label, words, column| sort_header(label, words, column, self.sort, &on_sort, "", None);
         html! {
           <div class="table-responsive">
             <table class="table table-hover">
               <thead>
                 <tr>
                   <th>
-                    <input type="checkbox" checked={all}
+                    <input type="checkbox" aria-label="Select all" checked={all}
                       onclick={ctx.link().callback(|_| Msg::ToggleAll)} />
                   </th>
-                  <th class="fw-bold fs-8">{"Name"}</th>
-                  <th class="fw-bold fs-8">{"Kind"}</th>
-                  <th class="fw-bold fs-8">{"Status"}</th>
-                  <th class="fw-bold fs-8">{"Keytab"}</th>
-                  <th class="fw-bold fs-8">{"Changed"}</th>
+                  <th style="width: 1.75rem"><span class="visually-hidden">{"Status"}</span></th>
+                  {head("Name", None, Column::Name)}
+                  {head("Type", None, Column::Type)}
+                  {head("Keytab issuer", None, Column::Issuer)}
+                  {head("Keytab date", None, Column::Date)}
+                  {head("Keytab key", Some("keytab key version (kvno)"), Column::Key)}
+                  {head("Changed", None, Column::Changed)}
                 </tr>
               </thead>
               <tbody>
                 { match empty {
-                    Some(text) => html! { <tr key="EmptyRow"><td colspan="6">{text}</td></tr> },
+                    Some(text) => html! { <tr><td colspan="8">{text}</td></tr> },
                     None => html! { for rows.iter().map(|p| self.view_row(ctx, p)) },
                 }}
               </tbody>
@@ -332,12 +427,14 @@ impl KerberosDevices {
         }
     }
 
+    /// The rows carry no key: Yew 0.19 misplaces keyed rows when a sort reorders them.
     fn view_row(&self, ctx: &Context<Self>, p: &Principal) -> Html {
         let device = p.class == PrincipalClass::DEVICE;
         let name = p.name.clone();
         let check = match device {
             true => html! {
-              <input type="checkbox" checked={self.bulk_selection.is_selected(&p.name)}
+              <input type="checkbox" aria-label={format!("Select {}", p.name)}
+                checked={self.bulk_selection.is_selected(&p.name)}
                 onclick={ctx.link().callback(move |_| Msg::Toggle(name.clone()))} />
             },
             false => html! {},
@@ -358,17 +455,21 @@ impl KerberosDevices {
             _ => html! { {&p.name} },
         };
         let suspended = p.disabled == Some(true);
+        let [issuer, date, key] = principal_keytab(p);
         html! {
-          <tr key={p.name.clone()} class={classes!(suspended.then_some("text-muted"))}>
+          <tr class={classes!(suspended.then_some("text-muted"))}>
             <td>{check}</td>
             <td>
-              { if suspended { html! { <span class="text-danger">{"✖️ "}</span> } } else { html! {} } }
-              {named}
+              { if suspended { html! {
+                <i class="bi-x-lg text-secondary" role="img" aria-label="Suspended" title="Suspended"></i>
+              }} else { html! {} } }
             </td>
+            <td>{named}</td>
             <td>{kind(p)}</td>
-            <td>{status(p)}</td>
-            <td>{principal_keytab(p)}</td>
-            <td>{p.modified_date.naive_local().date()}</td>
+            <td>{issuer}</td>
+            <td class="text-nowrap">{date}</td>
+            <td>{key}</td>
+            <td>{changed(p)}</td>
           </tr>
         }
     }
@@ -514,7 +615,7 @@ impl Component for DeleteDevice {
               <button class="btn btn-danger"
               disabled={self.common.is_task_running() || count == 0 || props.disabled}
               onclick={link.callback(|_| DeleteMsg::Clicked)}>
-              <i class="bi-x-circle-fill me-2" aria-label="Remove the selected devices" />
+              <i class="bi-x-circle-fill me-2" aria-hidden="true"></i>
               {label}
             </button>
             }}}
@@ -604,6 +705,80 @@ mod tests {
                 "Keycloak: server file (key 4)",
             ]
             .map(str::to_owned)
+        );
+    }
+
+    #[test]
+    fn test_what_the_three_keytab_columns_say() {
+        let issued =
+            |kvno, by: Option<&str>| Some((kvno, "2026-11-30".to_owned(), by.map(str::to_owned)));
+        let columns = |kvno, issued, keycloak| keytab_columns(kvno, issued, keycloak).join(" | ");
+        for (said, expected, case) in [
+            (
+                columns(Some(2), issued(2, Some("phil")), false),
+                "phil | 2026-11-30 | 2",
+                "issued here",
+            ),
+            (
+                columns(Some(2), issued(2, None), false),
+                "— | 2026-11-30 | 2",
+                "issued here, by no one known",
+            ),
+            (
+                columns(Some(3), issued(2, Some("phil")), false),
+                "Rekeyed | — | 3",
+                "keys changed elsewhere",
+            ),
+            (
+                columns(Some(1), None, false),
+                "External | — | 1",
+                "never issued here",
+            ),
+            (
+                columns(None, None, false),
+                "External | — | —",
+                "never issued here, no key known",
+            ),
+            (
+                columns(Some(4), issued(4, Some("admin")), true),
+                "Keycloak | 2026-11-30 | 4",
+                "Keycloak's",
+            ),
+            (
+                columns(Some(4), None, true),
+                "Keycloak | — | 4",
+                "Keycloak's, not exported yet",
+            ),
+        ] {
+            assert_eq!(said, expected, "{case}");
+        }
+    }
+
+    #[test]
+    fn test_a_link_may_ask_for_a_show_filter() {
+        let asked = |show: &str| {
+            asked_show(Some(ShowQuery {
+                show: show.to_owned(),
+            }))
+        };
+        assert_eq!(
+            [
+                asked("Users"),
+                asked("Admin names"),
+                asked("users"),
+                asked_show(None)
+            ],
+            ["Users", "Admin names", "All", "All"]
+        );
+        assert_eq!(
+            SHOW.map(class_of),
+            [
+                None,
+                Some(PrincipalClass::DEVICE),
+                Some(PrincipalClass::USER),
+                Some(PrincipalClass::ADMIN_NAME),
+                Some(PrincipalClass::REALM),
+            ]
         );
     }
 }

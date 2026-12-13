@@ -90,9 +90,9 @@ for part in detail.split(";"):
     key, shown = part.split(" page=", 1)
     page[key] = shown
 expect_page = {
-    "enable-mfa": "always",
+    "enable-mfa": "Everyone",
     "lockout-threshold": "3 tries",
-    "lockout-duration-seconds": "120 s",
+    "lockout-duration-seconds": "2 min",
     "login-hours": "Mon-Fri 09:00-17:00",
     "allowed-networks": "10.0.0.0/8",
     "inactivity-days": "30 days",

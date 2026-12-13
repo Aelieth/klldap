@@ -783,7 +783,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_policy_lifecycle() {
+    #[serial]
+    async fn test_a_policy_is_stored_logged_and_swapped() {
+        let guard = LogGuard::install_on_this_thread();
         let handler = handler().await.with_policy_cache(own_cache());
         let id = handler
             .create_policy(CreatePolicyRequest {
@@ -854,25 +856,19 @@ mod tests {
             .await
             .unwrap();
         assert!(handler.list_ou_policy_states().await.unwrap().is_empty());
-    }
 
-    #[tokio::test]
-    #[serial]
-    async fn test_policy_log_rows() {
-        let guard = LogGuard::install_on_this_thread();
         let peer = "10.88.0.1";
-        with_request(
+        let swaps = with_request(
             RequestMeta::http(Some(peer.parse().unwrap()), None),
             async {
-                let handler = handler().await;
-                let id = handler
-                    .create_policy(CreatePolicyRequest {
-                        name: "Hours".to_owned(),
-                        description: String::new(),
-                        items: BTreeMap::new(),
-                    })
-                    .await
-                    .unwrap();
+                let mut seen = handler.policy_changes();
+                let take = |seen: &mut u64, now: u64| {
+                    let changed = now - *seen;
+                    *seen = now;
+                    changed
+                };
+                let id = policy(&handler, "Hours", &[]).await;
+                let created = take(&mut seen, handler.policy_changes());
                 handler
                     .update_policy(UpdatePolicyRequest {
                         id,
@@ -882,65 +878,68 @@ mod tests {
                     })
                     .await
                     .unwrap();
+                let described = take(&mut seen, handler.policy_changes());
+                set_items(&handler, id, &[("login-hours", "mon 08:00-09:00")]).await;
+                let updated = take(&mut seen, handler.policy_changes());
                 handler.set_ou_policy("people", id).await.unwrap();
+                let set = take(&mut seen, handler.policy_changes());
                 handler
                     .set_ou_policy_inheritance("people", true)
                     .await
                     .unwrap();
+                let blocked = take(&mut seen, handler.policy_changes());
+                handler
+                    .set_ou_policy_inheritance("people", true)
+                    .await
+                    .unwrap();
+                let blocked_again = take(&mut seen, handler.policy_changes());
                 handler.clear_ou_policy("people").await.unwrap();
+                let cleared = take(&mut seen, handler.policy_changes());
                 handler.delete_ou_policy_state("people").await.unwrap();
+                let removed = take(&mut seen, handler.policy_changes());
+                handler.delete_ou_policy_state("people").await.unwrap();
+                let nothing = take(&mut seen, handler.policy_changes());
                 handler.delete_policy(id).await.unwrap();
+                let deleted = take(&mut seen, handler.policy_changes());
+                (
+                    created,
+                    described,
+                    updated,
+                    set,
+                    blocked,
+                    blocked_again,
+                    cleared,
+                    removed,
+                    nothing,
+                    deleted,
+                )
             },
         )
         .await;
-        let rows: Vec<(LogKind, Option<String>, Option<String>)> = guard
+        assert_eq!(
+            swaps,
+            (0, 1, 1, 1, 1, 0, 1, 1, 0, 1),
+            "create does not swap; a repeated block and a delete of nothing do not either"
+        );
+        let rows: Vec<_> = guard
             .recorder()
             .take_events()
             .into_iter()
-            .filter(|e| e.peer.as_deref() == Some(peer))
-            .filter(|e| e.kind == LogKind::PolicyChange)
-            .map(|e| (e.kind, e.target, e.detail))
+            .filter(|e| e.peer.as_deref() == Some(peer) && e.kind == LogKind::PolicyChange)
+            .map(|e| (e.target.unwrap(), e.detail.unwrap()))
             .collect();
-        assert_eq!(
-            rows,
-            vec![
-                (
-                    LogKind::PolicyChange,
-                    Some("Hours".into()),
-                    Some("created".into())
-                ),
-                (
-                    LogKind::PolicyChange,
-                    Some("Hours".into()),
-                    Some("updated: description".into())
-                ),
-                (
-                    LogKind::PolicyChange,
-                    Some("people".into()),
-                    Some("policy set: Hours".into())
-                ),
-                (
-                    LogKind::PolicyChange,
-                    Some("people".into()),
-                    Some("inheritance blocked".into())
-                ),
-                (
-                    LogKind::PolicyChange,
-                    Some("people".into()),
-                    Some("policy cleared: Hours".into())
-                ),
-                (
-                    LogKind::PolicyChange,
-                    Some("people".into()),
-                    Some("ou removed".into())
-                ),
-                (
-                    LogKind::PolicyChange,
-                    Some("Hours".into()),
-                    Some("deleted".into())
-                ),
-            ]
-        );
+        let want = [
+            ("Hours", "created"),
+            ("Hours", "updated: description"),
+            ("Hours", "updated: items"),
+            ("people", "policy set: Hours"),
+            ("people", "inheritance blocked"),
+            ("people", "policy cleared: Hours"),
+            ("people", "ou removed"),
+            ("Hours", "deleted"),
+        ]
+        .map(|(target, detail)| (target.to_owned(), detail.to_owned()));
+        assert_eq!(rows, want);
     }
 
     async fn policy_rows(pool: &DbConnection) -> Vec<(Option<String>, Option<String>, bool)> {
@@ -993,45 +992,16 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_each_policy_write_swaps_the_cache() {
-        let handler = handler().await.with_policy_cache(own_cache());
-        let mut seen = handler.policy_changes();
-        let mut swapped = |handler: &SqlBackendHandler| {
-            let now = handler.policy_changes();
-            let changed = now - seen;
-            seen = now;
-            changed
-        };
-        let id = policy(&handler, "Hours", &[]).await;
-        assert_eq!(swapped(&handler), 0, "create");
-        set_items(&handler, id, &[("login-hours", "mon 08:00-09:00")]).await;
-        assert_eq!(swapped(&handler), 1, "update");
-        handler.set_ou_policy("people", id).await.unwrap();
-        assert_eq!(swapped(&handler), 1, "set");
-        handler
-            .set_ou_policy_inheritance("people", true)
-            .await
-            .unwrap();
-        assert_eq!(swapped(&handler), 1, "block");
-        handler
-            .set_ou_policy_inheritance("people", true)
-            .await
-            .unwrap();
-        assert_eq!(swapped(&handler), 0, "block again");
-        handler.clear_ou_policy("people").await.unwrap();
-        assert_eq!(swapped(&handler), 1, "clear");
-        handler.delete_ou_policy_state("people").await.unwrap();
-        assert_eq!(swapped(&handler), 1, "ou removed");
-        handler.delete_ou_policy_state("people").await.unwrap();
-        assert_eq!(swapped(&handler), 0, "nothing to remove");
-        handler.delete_policy(id).await.unwrap();
-        assert_eq!(swapped(&handler), 1, "delete");
-    }
-
-    #[tokio::test]
     #[serial]
-    async fn test_the_minimum_is_the_users_ou_value_else_eight() {
+    async fn test_a_minimum_is_read_enforced_and_not_applied_backwards() {
+        let log = LogGuard::install_on_this_thread();
         let h = doors::handler().await;
+        let plain = PasswordSync::Off;
+        let old = UserId::new("e3old");
+        doors::user_in(&h, "e3old", "e3ou").await;
+        change_password_everywhere(&h, &old, "Nine-99ch", plain, PASSWORD_MIN_LENGTH)
+            .await
+            .unwrap();
         doors::user_in(&h, "e3long", "e3ou").await;
         doors::user_in(&h, "e3east", "e3ou\\east").await;
         doors::user_in(&h, "e3plain", "e3other").await;
@@ -1049,16 +1019,19 @@ mod tests {
             (vec![12, 12, 8, 8], 8),
             "the OU's 12, inherited below it; 8 elsewhere, for no user, and below a block"
         );
-    }
-
-    #[tokio::test]
-    #[serial]
-    async fn test_a_change_is_held_to_the_minimum_it_is_given_with_one_row() {
-        let log = LogGuard::install_on_this_thread();
-        let h = doors::handler().await;
-        doors::user_in(&h, "e3change", "e3ou").await;
+        let web = doors::web(&h, "e3old", "Nine-99ch", None).await;
+        assert_eq!(
+            (
+                "Nine-99ch".chars().count(),
+                min_length_for_user(&h, &old).await.unwrap(),
+                doors::bind(&h, "e3old", "Nine-99ch").await,
+                matches!(web, Ok(LoginOutcome::Authenticated { .. }))
+            ),
+            (9, 12, true, true),
+            "a 9-character password set under 8 still binds and logs in under 12"
+        );
         let user = UserId::new("e3change");
-        let plain = PasswordSync::Off;
+        doors::user_in(&h, "e3change", "e3ou").await;
         let _ = doors::rows(&log, &[]);
         let short = change_password_everywhere(&h, &user, "Eleven-11ch", plain, 12).await;
         let short_rows = doors::rows(&log, &[LogKind::PasswordChange]);
@@ -1127,90 +1100,16 @@ mod tests {
 
     #[tokio::test]
     #[serial]
-    async fn test_a_password_set_before_the_minimum_rose_still_signs_in() {
-        let h = doors::handler().await;
-        doors::user_in(&h, "e3old", "e3ou").await;
-        let user = UserId::new("e3old");
-        let floor = PASSWORD_MIN_LENGTH;
-        let set = change_password_everywhere(&h, &user, "Nine-99ch", PasswordSync::Off, floor);
-        set.await.unwrap();
-        doors::policy_on(&h, "e3ou", &[(PASSWORD_MIN_LENGTH_ITEM, "12")]).await;
-        let web = doors::web(&h, "e3old", "Nine-99ch", None).await;
-        assert_eq!(
-            (
-                "Nine-99ch".chars().count(),
-                min_length_for_user(&h, &user).await.unwrap(),
-                doors::bind(&h, "e3old", "Nine-99ch").await,
-                matches!(web, Ok(LoginOutcome::Authenticated { .. }))
-            ),
-            (9, 12, true, true),
-            "a 9-character password set under 8 still binds and logs in under 12"
-        );
-    }
-
-    #[tokio::test]
-    #[serial]
-    async fn test_an_unreadable_minimum_refuses_the_change_never_eight() {
-        let log = LogGuard::install_on_this_thread();
-        let h = doors::handler().await;
-        doors::user_in(&h, "e3unread", "e3bad").await;
-        let id = doors::policy_on(&h, "e3bad", &[(PASSWORD_MIN_LENGTH_ITEM, "12")]).await;
-        store_items(&h, id, "not json").await;
-        let user = UserId::new("e3unread");
-        let _ = doors::rows(&log, &[]);
-        let read = min_length_for_user(&h, &user).await;
-        let refused = min_length_of(&h, &user).await;
-        assert_eq!(
-            (
-                read.is_err(),
-                refused,
-                doors::rows(&log, &[LogKind::PasswordChange])
-            ),
-            (
-                true,
-                Err(PasswordChangeError::PolicyUnreadable),
-                vec![(
-                    LogKind::PasswordChange,
-                    Some("e3unread".to_owned()),
-                    Some("the password policy could not be read; try again".to_owned())
-                )]
-            )
-        );
-    }
-
-    #[tokio::test]
-    #[serial]
     async fn test_a_stored_minimum_that_is_not_a_number_refuses_the_change_never_eight() {
         const NAN: &str = "Internal error: `the stored password-min-length is not a number`";
         const UNREADABLE: &str = "the password policy could not be read; try again";
-        type Row = (
-            &'static str,
-            std::result::Result<usize, &'static str>,
-            std::result::Result<usize, PasswordChangeError>,
-            bool,
-        );
-        let rows: [Row; 6] = [
-            (
-                "x",
-                Err(NAN),
-                Err(PasswordChangeError::PolicyUnreadable),
-                true,
-            ),
-            (
-                "",
-                Err(NAN),
-                Err(PasswordChangeError::PolicyUnreadable),
-                true,
-            ),
-            (
-                "12.5",
-                Err(NAN),
-                Err(PasswordChangeError::PolicyUnreadable),
-                true,
-            ),
-            ("500", Ok(128), Ok(128), false),
-            ("-1", Ok(8), Ok(8), false),
-            ("12", Ok(12), Ok(12), false),
+        let rows = [
+            ("x", None),
+            ("", None),
+            ("12.5", None),
+            ("500", Some(128)),
+            ("-1", Some(8)),
+            ("12", Some(12)),
         ];
         let log = LogGuard::install_on_this_thread();
         let h = doors::handler().await;
@@ -1218,7 +1117,7 @@ mod tests {
         let id = doors::policy_on(&h, "e3nan", &[(PASSWORD_MIN_LENGTH_ITEM, "12")]).await;
         let user = UserId::new("e3nan");
         let mut got = Vec::new();
-        for (value, ..) in rows.clone() {
+        for (value, _) in rows {
             let stored = format!("{{\"{PASSWORD_MIN_LENGTH_ITEM}\":\"{value}\"}}");
             store_items(&h, id, &stored).await;
             let _ = doors::rows(&log, &[]);
@@ -1229,23 +1128,41 @@ mod tests {
             let written = doors::rows(&log, &[LogKind::PasswordChange]);
             got.push((value, read, refused, written));
         }
+        let row = || {
+            vec![(
+                LogKind::PasswordChange,
+                Some("e3nan".to_owned()),
+                Some(UNREADABLE.to_owned()),
+            )]
+        };
         let want: Vec<_> = rows
             .into_iter()
-            .map(|(value, read, refused, row)| {
-                let written = match row {
-                    true => vec![(
-                        LogKind::PasswordChange,
-                        Some("e3nan".to_owned()),
-                        Some(UNREADABLE.to_owned()),
-                    )],
-                    false => Vec::new(),
-                };
-                (value, read.map_err(str::to_owned), refused, written)
+            .map(|(value, number)| match number {
+                None => (
+                    value,
+                    Err(NAN.to_owned()),
+                    Err(PasswordChangeError::PolicyUnreadable),
+                    row(),
+                ),
+                Some(n) => (value, Ok(n), Ok(n), Vec::new()),
             })
             .collect();
         assert_eq!(
             got, want,
             "a stored value that is not a number is unreadable, never 8"
+        );
+        store_items(&h, id, "not json").await;
+        let _ = doors::rows(&log, &[]);
+        let read = min_length_for_user(&h, &user).await;
+        let refused = min_length_of(&h, &user).await;
+        assert_eq!(
+            (
+                read.is_err(),
+                refused,
+                doors::rows(&log, &[LogKind::PasswordChange])
+            ),
+            (true, Err(PasswordChangeError::PolicyUnreadable), row()),
+            "items that are not JSON are unreadable, never 8"
         );
     }
 

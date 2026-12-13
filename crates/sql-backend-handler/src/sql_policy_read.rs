@@ -391,100 +391,85 @@ pub(crate) mod tests {
         handler
     }
 
-    #[tokio::test]
-    #[serial]
-    async fn test_a_sign_in_waiting_for_sqlites_one_connection_is_refused_within_the_bound() {
-        let log = LogGuard::install_on_this_thread();
-        let pool = get_initialized_db().await;
-        let handler = signing_in(&pool, &["k2lite"]).await;
-        let _guard = EnforcementGuard::allowing(&["k2lite"], "login-hours");
-        let (held, holding) = tokio::sync::oneshot::channel();
-        let holder = tokio::spawn(async move {
-            let txn = pool.begin().await.unwrap();
-            held.send(()).unwrap();
-            tokio::time::sleep(Duration::from_secs(5)).await;
-            txn.rollback().await.unwrap();
-        });
-        holding.await.unwrap();
-        let user = UserId::new("k2lite");
-        log.recorder().take_events();
-        let started = Instant::now();
-        let answered = admit(&handler, &Attempt::new(&user, Door::LdapBind)).await;
-        let took = started.elapsed();
-        holder.await.unwrap();
-        let next = Instant::now();
-        let read = handler.get_user_details(&user).await.map(|u| u.user_id);
-        let next = next.elapsed();
-        let rows: Vec<_> = log
-            .recorder()
-            .take_events()
-            .into_iter()
-            .filter(|e| e.actor.as_deref() == Some("k2lite"))
-            .map(|e| (e.kind, e.success, e.detail))
-            .collect();
-        let refusal = Refusal {
-            item: UNREADABLE,
-            door: Door::LdapBind,
-            reason: None,
-        };
-        let row = (LogKind::Bind, false, Some("policy: unreadable".to_owned()));
-        assert_eq!(
-            (answered, rows, (took >= POLICY_READ_WAIT, took < WITHIN)),
-            (Err(refusal), vec![row], (true, true)),
-            "the one connection held: refused at the bound, with the door's one row"
-        );
-        assert_eq!(
-            (read.ok(), next < AT_ONCE),
-            (Some(user), true),
-            "the refused read left nothing held"
-        );
-    }
-
     fn timed(took: Duration) -> (bool, bool) {
         (took >= POLICY_READ_WAIT, took < WITHIN)
     }
 
     #[tokio::test]
     #[serial]
-    async fn test_a_minimum_read_waiting_for_sqlites_one_connection_is_refused_within_the_bound() {
-        type Row = (
-            &'static str,
-            std::result::Result<usize, String>,
-            (bool, bool),
-        );
+    async fn test_a_wait_on_sqlites_one_connection_is_refused_within_the_bound() {
         let log = LogGuard::install_on_this_thread();
         let pool = get_initialized_db().await;
-        let handler = signing_in(&pool, &["e3lite"]).await;
-        let (held, holding) = tokio::sync::oneshot::channel();
+        let handler = signing_in(&pool, &["k2lite", "e3lite"]).await;
+        let _guard = EnforcementGuard::allowing(&["k2lite"], "login-hours");
+        let (held, holding) = tokio::sync::oneshot::channel::<()>();
+        let (release, released) = tokio::sync::oneshot::channel::<()>();
         let holder = tokio::spawn(async move {
             let txn = pool.begin().await.unwrap();
             held.send(()).unwrap();
-            tokio::time::sleep(Duration::from_secs(5)).await;
+            let _ = released.await;
             txn.rollback().await.unwrap();
         });
         holding.await.unwrap();
-        let user = UserId::new("e3lite");
+        let bound = UserId::new("k2lite");
         let _ = doors::rows(&log, &[]);
-        let mut got: Vec<Row> = Vec::new();
         let started = Instant::now();
-        let changed = min_length_of(&handler, &user).await;
-        got.push((
+        let answered = admit(&handler, &Attempt::new(&bound, Door::LdapBind)).await;
+        let took = started.elapsed();
+        let minimum = UserId::new("e3lite");
+        let started = Instant::now();
+        let changed = min_length_of(&handler, &minimum).await;
+        let user_row = (
             "user",
             changed.map_err(|e| e.to_string()),
             timed(started.elapsed()),
-        ));
+        );
         let started = Instant::now();
-        let added = min_length_in_ou(&handler, OU, &user, LogKind::UserCreate).await;
-        got.push((
+        let added = min_length_in_ou(&handler, OU, &minimum, LogKind::UserCreate).await;
+        let ou_row = (
             "OU",
             added.map_err(|e| e.to_string()),
             timed(started.elapsed()),
-        ));
-        let written = doors::rows(&log, &[LogKind::PasswordChange, LogKind::UserCreate]);
+        );
+        let events = log.recorder().take_events();
+        let bind_rows: Vec<_> = events
+            .iter()
+            .filter(|e| e.actor.as_deref() == Some("k2lite"))
+            .map(|e| (e.kind, e.success, e.detail.clone()))
+            .collect();
+        let written: Vec<_> = events
+            .iter()
+            .filter(|e| e.kind == LogKind::PasswordChange || e.kind == LogKind::UserCreate)
+            .map(|e| {
+                (
+                    e.kind,
+                    e.target.clone().or(e.actor.clone()),
+                    e.detail.clone(),
+                )
+            })
+            .collect();
+        release.send(()).unwrap();
         holder.await.unwrap();
         let next = Instant::now();
-        let read = min_length_for_user(&handler, &user).await.ok();
-        let next = next.elapsed();
+        let read = handler.get_user_details(&bound).await.map(|u| u.user_id);
+        let freed = next.elapsed();
+        let again = Instant::now();
+        let length = min_length_for_user(&handler, &minimum).await.ok();
+        let length_freed = again.elapsed();
+        let refusal = Refusal {
+            item: UNREADABLE,
+            door: Door::LdapBind,
+            reason: None,
+        };
+        assert_eq!(
+            (answered, bind_rows, timed(took)),
+            (
+                Err(refusal),
+                vec![(LogKind::Bind, false, Some("policy: unreadable".to_owned()))],
+                (true, true)
+            ),
+            "the one connection held: refused at the bound, with the door's one row"
+        );
         let refused = || Err(POLICY_UNREAD.to_owned());
         let row = |kind| {
             (
@@ -494,7 +479,7 @@ pub(crate) mod tests {
             )
         };
         assert_eq!(
-            (got, written),
+            (vec![user_row, ou_row], written),
             (
                 vec![
                     ("user", refused(), (true, true)),
@@ -505,8 +490,8 @@ pub(crate) mod tests {
             "the one connection held: each minimum refused at the bound, with its door's one row"
         );
         assert_eq!(
-            (read, next < AT_ONCE),
-            (Some(8), true),
+            (read.ok(), freed < AT_ONCE, length, length_freed < AT_ONCE),
+            (Some(bound), true, Some(8), true),
             "the refused reads left nothing held"
         );
     }
@@ -626,6 +611,12 @@ pub(crate) mod tests {
         }
     }
 
+    async fn read_at_once(handler: &SqlBackendHandler, user: &str) -> bool {
+        let next = Instant::now();
+        let unrelated = handler.get_user_details(&UserId::new(user)).await;
+        unrelated.is_ok() && next.elapsed() < AT_ONCE
+    }
+
     /// PostgreSQL and MySQL lanes, a pool of six: one holds a policy table, five serve.
     pub(crate) async fn held_table_lane(pool: &DbConnection) {
         init_table(pool).await.unwrap();
@@ -635,9 +626,7 @@ pub(crate) mod tests {
         for table in ["ou_policies", "policies"] {
             let holder = Holder::take(pool, table).await;
             let answers = seven_at_once(&handler).await;
-            let next = Instant::now();
-            let unrelated = handler.get_user_details(&UserId::new(SIGN_INS[0])).await;
-            let at_once = unrelated.is_ok() && next.elapsed() < AT_ONCE;
+            let at_once = read_at_once(&handler, SIGN_INS[0]).await;
             holder.release().await;
             got.push((table, answers, at_once, pooled_defaults(pool, 6).await));
             want.push((table, refused_within_the_bound(), true, (6, 6)));
@@ -665,9 +654,7 @@ pub(crate) mod tests {
         policy_cache().replace(Entries::default());
         let holder = Holder::take(pool, "user_activity").await;
         let answers = seven_at_once(&handler).await;
-        let next = Instant::now();
-        let unrelated = handler.get_user_details(&UserId::new(SIGN_INS[0])).await;
-        let at_once = unrelated.is_ok() && next.elapsed() < AT_ONCE;
+        let at_once = read_at_once(&handler, SIGN_INS[0]).await;
         holder.release().await;
         let defaults = pooled_defaults(pool, 6).await;
         let user = UserId::new(SIGN_INS[0]);
@@ -725,9 +712,7 @@ pub(crate) mod tests {
             let started = Instant::now();
             let added = min_length_in_ou(&handler, OU, &added_by, LogKind::UserCreate).await;
             let added = (added.map_err(|e| e.to_string()), started.elapsed() < WITHIN);
-            let next = Instant::now();
-            let unrelated = handler.get_user_details(&UserId::new(SIGN_INS[0])).await;
-            let at_once = unrelated.is_ok() && next.elapsed() < AT_ONCE;
+            let at_once = read_at_once(&handler, SIGN_INS[0]).await;
             holder.release().await;
             got.push((
                 table,

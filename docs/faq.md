@@ -65,6 +65,9 @@ set isn't working, try the following:
 
 No. A user's id is fixed when the user is created. The web UI and its API have
 no rename, and an LDAP ModifyDN is answered with result 53 (*unwillingToPerform*).
+An LDAP Modify changes only a user's `givenName`, `sn`, `cn`, `mail`, `avatar`,
+`sshPublicKey` and `userPassword`; a Modify of any other attribute is answered
+with 53 as well.
 
 A person who needs a new sign-in name gets a new user, and the old one is
 deleted. Their groups, their uid and gid numbers and their home directory have

@@ -1,5 +1,183 @@
 # Changelog
 
+## [0.8.5] - 2026-12-12
+
+0.8.5 is a code release, with no published pre-release: a new Bind after a password change,
+rights and sign-outs read from the database at each use, kpasswd, Keycloak and Kerberos devices
+with several host names, key stretching shared out by client address, LDAP searches that page
+and stop at their size limit, a graceful stop, and fixes to LDAP filters. It is not merged to
+`main`, and its images are not published to a registry. Its KDC and kadmin are kerber-rust
+v1.3.1. Its release run, planned for this cut, is the server's unit and integration tests, the
+whole gate on SQLite and PostgreSQL, and the PostgreSQL, MySQL and MariaDB lanes.
+
+### Security
+
+- **A bound LDAP connection whose user's password has since changed, or whose user has been
+  disabled or removed,** is refused at its next operation with result 8
+  (`strongerAuthRequired`). It must bind again within 5 seconds; any other operation, a failed
+  Bind, or no Bind in that time ends it, with a Notice of Disconnection first. One limit
+  remains: a session made in the very second of a change at the API, LDAP, kadmin or kpasswd
+  doors is honoured. A Kerberos ticket issued before the change can no longer be renewed or used
+  for a service ticket; a service ticket already issued runs to its end.
+- **A sign-out is seen by every server that shares the database,** at the token's next use;
+  there is no list of ended sessions in memory any more. A deleted user's old token is answered
+  "user not found", where a server that had it listed answered "JWT was logged out".
+- **Key stretching is shared out by client address.** It runs on one slot for each core the
+  server may use (its CPU affinity or quota, at least 4), and on one more slot that only
+  `/auth/simple/login` takes, for an address holding no other slot. The slots go to client
+  addresses in turn, an IPv6 address by its /64. A bind or a password set that gets no slot
+  within 2 seconds is answered busy: LDAP 51, HTTP 503, kpasswd result code 2. An LDAP Add with
+  a password stretches it before the user is made, so a busy server makes no user.
+- **Kerberos connections that stall are closed.** A TCP connection to the KDC or to kpasswd is
+  closed when its request has not arrived whole 35 seconds after it was accepted, or when its
+  reply makes no progress for 35 seconds. A kadmin connection that sends nothing for 35 seconds
+  before it signs in is closed too; a signed-in kadmin session is not.
+- **Each LDAP message is wiped after it is read,** including a message that is refused.
+
+### Added
+
+- **kpasswd, on UDP and TCP** (`enable_kpasswd`, `kpasswd_host`, `kpasswd_port`; on by default,
+  `0.0.0.0:1464`). It changes a directory user's own password, by the same rules as `kinit` and
+  in one transaction with the directory. It never sets another principal's password, and it
+  refuses such a request with a row. The image exposes 1464, the example quadlet publishes it as
+  464, and the client file names it. Over UDP it does not answer a datagram whose request does
+  not decode; a request that decodes and then fails gets its error, of a fixed size (144 bytes
+  in the lab's realm) whatever the request's size, at the address the datagram names. Its
+  limits, and how to publish it on TCP alone, are in [docs/kerberos.md](docs/kerberos.md).
+- **Keycloak and Kerberos devices with several host names.** Export keytab writes one keytab for
+  all of Keycloak's host names saved on the Federation page, and keeps the previous keys until
+  the hourly cleanup. An export that cannot write its file changes no key and marks nothing
+  issued. A Kerberos device can have several host names, made, rotated, suspended and deleted as
+  one, with one keytab.
+- **Keycloak: the client trusts the system's certificate store** as well as the bundled roots,
+  and `keycloak_options.ca_file`; Test Settings shows the whole cause of a failure.
+- **`accountEnabled`, `TRUE` or `FALSE` on every user;** a push to Keycloak maps it to
+  Keycloak's `enabled`, so Keycloak shows a disabled user as disabled.
+- **A group's members through an attribute-scoped query (ASQ, `1.2.840.113556.1.4.1504`).** A
+  base search of a group's DN with the control and the source attribute `member` or
+  `uniqueMember` returns those member entries, `objectClass` included, under the caller's
+  ordinary access, and pages with the paged-results control. The root DSE lists the control. A
+  critical ASQ the server cannot serve is refused; one not marked critical is ignored. SSSD uses
+  it to read a large group in one search; see the
+  [SSSD guide](docs/SSSD_LDAP_Kerberos_Setup_Guide.md).
+- **Two OU policy items for the lockout:** `lockout-action` (`lock`, the default, or
+  `slow-source`) and `lockout-ceiling` (1 to 1000, default 100). Under `slow-source`, the
+  threshold refuses one source (a client address, for one user) instead of locking the user; a
+  further failure from a source that failed within the duration is answered 1 second late
+  (Kerberos at once); and the user locks at the ceiling's count of failures in a row. A new log
+  kind, `source_refused`; the `bind` and `login` rows gain the detail `source refused`. GraphQL
+  gains `Policy.warnings` and `SignInState.refusedSources`, and `createPolicy` and
+  `updatePolicy` return warnings for a ceiling above 100 or at or below the threshold.
+- **Settings: `workers` (`LLDAP_WORKERS`) and `database_max_connections`
+  (`LLDAP_DATABASE_MAX_CONNECTIONS`).** The defaults are as before: one worker, and one database
+  connection on SQLite or five elsewhere. The server does not start with
+  `database_max_connections` above 1 on SQLite, or with either setting at 0.
+- **What a delete does, before and after.** `deleteUser`, `deleteGroup` and `deleteOu` answer
+  with what the delete moved, removed and retired, and the policies that stopped applying
+  (`DeleteOutcome`, which keeps `ok` and `warnings`). A new query, `deleteOutcome`, says what
+  deleting one user, group or OU would do, with nothing written; admins only. An LDAP Delete's
+  success answer names what was removed and retired.
+- **The SSSD guide's two `sssd.conf` templates ship as files,**
+  `example_configs/sssd/sssd-secure.conf` and `example_configs/sssd/sssd-insecure.conf`; each
+  template in the guide is that file.
+
+### Changed
+
+- **A bind, a Modify, a Password Modify, a Delete, or a base search for a leaf, under the
+  wrong OU,** is refused. A bind is refused by the login handler. The others answer
+  NoSuchObject when the DN's OU is not the stored OU. A DN with spaces matches by its parsed
+  parts. Modify and Compare errors use their own result operations, and Modify looks the user
+  up once.
+- **A group can no longer be created in or moved to `people`,** an OU under it, or no OU,
+  because LDAP reads such DNs as users. Admins should move any group already there to another
+  OU; nothing moves them automatically.
+- **`deleteOu` on an OU that holds users or groups needs `members: MOVE`;** without it, the
+  delete is refused and nothing changes. The checks, the moves, the OU list and its policy row
+  change in one transaction. The OU delete's refusals for a built-in OU and for a primary OU
+  with secondaries now read as the server's other refusals do (`Internal error: ` and the text).
+- **An LDAP Modify is judged whole before anything is written,** and a password set with a
+  profile change in one Modify is written in one transaction (RFC 4511, section 4.6). Some
+  refusals read differently. Over LDAP, removing `mail`, `email`, `cn`, `displayname` or
+  `commonname` answers 50 "Attribute X is required and cannot be removed", where it answered
+  "Deletion of X is not allowed via LDAP Modify (use GraphQL or protected path)"; a password
+  manager's change to another user's profile answers 50 "Permission denied: Attribute X of
+  another user", and a Modify that also sets a password is refused whole; a set of another
+  user's password at the Modify door answers 50 "Permission denied: the password of this user",
+  where it answered "User … cannot modify the password of user …". Over GraphQL, removing `mail`
+  or `displayName` is a field error, "Attribute X is required and cannot be removed", where it
+  was dropped without a word; a regular user's removal of a generated attribute answers
+  "Permission denied: Attribute X is not editable by regular users".
+- **LDAP filters are compiled from one table of attributes** for users and for groups. An
+  attribute of the other entry kind, an unknown one, or one hidden from the caller matches
+  nothing on that kind, `>=` and `<=` included (RFC 4511, section 4.5.1.7), and a search whose
+  filter can match nothing skips the database. Equality on a date attribute an admin created
+  takes Generalized Time or RFC 3339, and a malformed date matches nothing, for built-in and
+  admin-created dates alike, where 0.8.4 refused a malformed built-in date with result 53.
+  `(memberOf=*)` returns the users in at least one group, and no group. `objectClass` names the
+  built-in classes beside the admin-added ones; `posixAccount` and `posixGroup` are present, and
+  matched, only on entries that carry a `uidNumber` or a `gidNumber`.
+  [docs/ldap-filters.md](docs/ldap-filters.md) lists every attribute a filter can name, with its
+  matching rule and operators.
+- The new-group form says, above the name, not to take a local system group's name. Nothing is
+  checked or refused.
+- kadmin: `addprinc` or `renprinc` onto a one-part name that no directory user has is refused
+  with a reason of its own, and its row says why.
+- The Kerberos client file the server writes (`client_config`, `/data/krb5.conf` in the image)
+  no longer looks the KDC up in DNS.
+- A client that drops its LDAP connection is logged at debug, not as a `WARN` "[LDAP] Service
+  Error".
+- A refused Kerberos, kadmin or kpasswd request no longer prints the library's `ERROR` lines for
+  a client message that does not decode or decrypt; they are at debug. The LDAP library's own
+  lines for a message it cannot decode are left out by default; they show with `verbose` on, or
+  with a `RUST_LOG` that does not quiet `ldap3_proto`.
+
+### Fixed
+
+- **LDAP answers go out at once.** A search over an open connection answered each entry about
+  44 ms late, so an SSSD client's cold group lookup took one such wait per member (8.8 s for
+  200).
+- **Paged searches page** (RFC 2696). The server listed the paged-results control but sent every
+  entry in one answer, whatever page size was asked. Paged searches now page, from a snapshot
+  taken at the first page, with rights checked again on each page; a connection may hold 4 paged
+  searches and 10,000 entries.
+- **A search stops at its size limit** and answers `sizeLimitExceeded` (4). The limit was
+  ignored.
+- **A stop with a client connected ends on time.** It ended only when the supervisor killed the
+  server, and the next start waited for the realm. A stop now tells open LDAP sessions it is
+  ending and finishes within `shutdown_grace_seconds` (default 5, `0` refused).
+- **LDAP `memberOf` names each group under its own OU.** It always said `ou=groups`, so a search
+  could not find a group kept in another OU by that DN.
+- **An automatic `uidNumber` or `gidNumber` is not given twice.** KLLDAP keeps the highest
+  number it has given in each range, and a delete retires the deleted entry's numbers; only
+  numbers inside the configured range count. Automatic group `gidNumber`s skip the users'
+  default `gidNumber` and any number a user holds as its own `gidNumber`, and KLLDAP's built-in
+  groups get none. The `uidNumber` and group `gidNumber` reassign actions count the numbers they
+  give; the page warns that files on disk keep the old numbers, and that the group reassign
+  numbers every group, KLLDAP's own included. Saving the POSIX settings warns, and still saves,
+  when the users' default `gidNumber` belongs to a group or when the next automatic number would
+  fall above the maximum. The SQLite dump script carries `posix_number_marks`: a database moved
+  to PostgreSQL or MySQL keeps the numbers it will not give again, and the
+  [migration guide](docs/database_migration.md) says to delete the two rows `create_schema`
+  writes before the import.
+- **Kerberos refusals that wrote no row now write one.** A renewal or service ticket the KDC
+  refuses by itself, such as one for a service the realm does not hold, writes an
+  `access_denied` row for the ticket's client, with the client's address and the detail
+  `<status>, code <code>, for <service>`; a request refused by one of KLLDAP's checks gets only
+  that check's row, and a request whose ticket does not open writes no row. A request kadmind
+  refuses by itself, before KLLDAP is asked, writes an `access_denied` row saying
+  `refused by kadmind` with its code: a right the client does not hold, `ktadd -norandkey`, or a
+  kpasswd ticket that is not initial. A write KLLDAP refuses, while the realm is starting or for
+  a principal it cannot store, writes a failed `kerberos_sync` row with the reason. kadmin and
+  kpasswd rows, and a disabled user's refused request, carry the client's address.
+- **Equality filters follow each attribute's matching rule** on every database:
+  `krbPrincipalName` and the text attributes an admin created match ignoring case.
+
+### Dependencies
+
+- kerber-rust v1.3.1 (was v1.3.0).
+- `serde_json` 1.0.157 (was 1.0.149), the release that closes RUSTSEC-2026-0649 and
+  RUSTSEC-2026-0650, and `pin-project-lite` 0.2.19 (0.2.17 is yanked).
+
 ## [0.8.4] - 2026-12-03
 
 0.8.4 is a pre-release: fixes to how the LDAP server answers binds, controls and filters,

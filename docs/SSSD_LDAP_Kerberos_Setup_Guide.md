@@ -103,6 +103,8 @@ DNS, so name kpasswd in the realm's section: `kpasswd_server = <KLLDAP host>`.
 kadmin listens on loopback inside the container; an `admin_server` line applies
 only if the operator has changed `kadmin_host` or `kadmin_port`.
 
+The user needs `kerberosSync` on, and a password set after it was turned on.
+
 Test it:
 
 ```bash
@@ -288,7 +290,10 @@ either way. Keep `ldap_tls_reqcert = demand`, and set `ldap_tls_cacert` as descr
 default), SSSD automatically resolves large group memberships in one paged ASQ search once a group
 has more uncached members than `ldap_deref_threshold` (default `10`). Set
 `ldap_deref_threshold = 0` in `[domain/klldap]` to disable dereferencing and fall back to
-per-member lookups, or adjust the number to change when SSSD switches to ASQ.
+per-member lookups, or adjust the number to change when SSSD switches to ASQ. SSSD does not
+dereference at all when any user or group search base carries a filter
+(`dc=example,dc=com?subtree?(…)`); it then looks members up one by one, as with
+`ldap_deref_threshold = 0`.
 
 **Notes for Production:**
 
@@ -691,7 +696,7 @@ sssctl domain-status klldap && getent passwd testuser && klist
 ```yaml
 services:
   klldap:
-    image: aelieth/klldap:0.8.4
+    image: aelieth/klldap:0.8.5
     volumes:
       - ./data:/data
       - ./krb5kdc:/var/kerberos/krb5kdc

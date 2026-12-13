@@ -3,22 +3,23 @@
 The Kerberos KDC runs inside the `lldap` process. You run the server from an image you build,
 or from the release tarball on a host.
 
-0.8.4 is a pre-release, and its images are not published to a registry. To run it in a
-container, build the image yourself, at the root of a checkout of the `v0.8.4` tag:
+0.8.5 is a code release, with no published pre-release, and its images are not published to a
+registry. To run it in a container, build the image yourself, at the root of a checkout of the
+`v0.8.5` tag:
 
 ```sh
-docker build --build-arg VERSION=0.8.4 --tag aelieth/klldap:0.8.4 .
+docker build --build-arg VERSION=0.8.5 --tag aelieth/klldap:0.8.5 .
 ```
 
-`VERSION=0.8.4` sets the image's `version` label (`dev` without it), and `aelieth/klldap:0.8.4`
+`VERSION=0.8.5` sets the image's `version` label (`dev` without it), and `aelieth/klldap:0.8.5`
 is the name the examples on this page use. The build fetches its dependencies, kerber-rust
-v1.3.0 among them from GitHub, so it needs the network. The
+v1.3.1 among them from GitHub, so it needs the network. The
 `Dockerfile`'s `rootless` target gives the rootless image; name it
-`aelieth/klldap:0.8.4-rootless`. The image builds for amd64 and arm64; the arm64 image is built
+`aelieth/klldap:0.8.5-rootless`. The image builds for amd64 and arm64; the arm64 image is built
 under emulation and is not tested by us. To install without building, use the
 [release tarball](#install-from-the-release-tarball).
 
-KLLDAP 0.8.4 is 64-bit only (x86_64 and arm64); there is no 32-bit or ARMv7 build.
+KLLDAP 0.8.5 is 64-bit only (x86_64 and arm64); there is no 32-bit or ARMv7 build.
 
 **Set a restart policy. If a Kerberos thread dies, or the server gives the
 Kerberos realm up because its writes stopped reaching the database, the process
@@ -55,7 +56,7 @@ names it; the server must still be able to read it, and a file it writes cannot 
 a mount. The simplest place for such a file is outside `/data`.
 `tini` is the init. The rootless image starts as user `lldap` and does not change
 ownership; `/data` must already be writable by that user. `--user` on the standard
-image fails, because `gosu` cannot switch user without root. Use `aelieth/klldap:0.8.4-rootless`,
+image fails, because `gosu` cannot switch user without root. Use `aelieth/klldap:0.8.5-rootless`,
 and the compose `user:` field in place of `UID` and `GID`.
 
 The KDC listens on 1088 and kadmin on `127.0.0.1:1749`. Publish the KDC as `88:1088`
@@ -86,7 +87,7 @@ volumes:
 
 services:
   klldap:
-    image: aelieth/klldap:0.8.4
+    image: aelieth/klldap:0.8.5
     container_name: klldap
     restart: unless-stopped
     ports:
@@ -227,8 +228,8 @@ as shipped:
 accepting new connections, finishes in-flight LDAP and HTTP operations, sends an RFC 4511
 Notice of Disconnection (`unavailable`) to open LDAP sessions, stops the scheduler and
 embedded Kerberos realm, flushes background writers (lockout, policy, Kerberos committer and
-audit log), closes the database pool and exits 0. All of these steps share one deadline set by
-`shutdown_grace_seconds` (`LLDAP_SHUTDOWN_GRACE_SECONDS`, default `5`; `0` is refused).
+the log writer), closes the database pool and exits 0. All of these steps share one deadline
+set by `shutdown_grace_seconds` (`LLDAP_SHUTDOWN_GRACE_SECONDS`, default `5`; `0` is refused).
 
 The shipped units leave room above the default: [lldap.service](../example_configs/lldap.service)
 sets `TimeoutStopSec=15`, and
@@ -252,7 +253,7 @@ Moving between database backends is in [database_migration.md](database_migratio
 
 ### Upgrading from KLLDAP 0.7.2
 
-Write a dump of the Kerberos realm with the 0.7.2 image before the first 0.8.4 start; 0.8.4
+Write a dump of the Kerberos realm with the 0.7.2 image before the first 0.8.5 start; 0.8.5
 loads it and keeps the MIT files: [kerberos.md](kerberos.md#upgrading-from-072).
 
 At each start, a principal of a directory user without `kerberosSync`, a migrated one
@@ -261,7 +262,7 @@ turn `kerberosSync` on for the user, then change the user's password: the passwo
 what brings kinit back. Or remove the principal with kadmin.
 
 On MySQL and MariaDB schema changes are not transactional (the server commits at each DDL
-statement), so take a backup before the first 0.8.4 start; if a start is interrupted
+statement), so take a backup before the first 0.8.5 start; if a start is interrupted
 mid-migration the next start completes it.
 
 **A 0.7.2 compose file that publishes `88:88` must publish `88:1088`, or the KDC is
@@ -408,10 +409,8 @@ alone where `::1` cannot be used.
   the log row says *session older than the password*. After changing their own password on its
   page, the user is taken to sign-in.
 - Two limits to know. A session made in the very second of a change at the API, LDAP or kadmin
-  doors is still honoured. And an issued Kerberos ticket is not ended by a password change, as
-  before. A bound LDAP connection whose user's password has since changed is answered with result
-  8 at its next operation, and must bind again within 5 seconds or be ended (see
-  [logging.md](logging.md)).
+  doors is still honoured. And a bound LDAP connection or an issued Kerberos ticket is not ended
+  by a password change, as before.
 - **If `force_ldap_user_pass_reset` is `always`,** the admin's password is set again at each
   start, so every web session of the admin ends at each start of that server.
 - A user who has just enrolled a second factor on its page is signed out on every device, not
@@ -480,3 +479,51 @@ Also changed:
   printed.
 - **Containers: a read-only file under `/data`** that the server's user does not own no longer
   stops the start; the start names it and goes on. See the note on the entrypoint above.
+
+### Upgrading from KLLDAP 0.8.4
+
+Nothing has to be set before the first start: the server adds its new tables and columns itself
+when it starts, and there is nothing to run by hand. Servers that share one database (only with
+Kerberos disabled; see [policies.md](policies.md)) should all run the same version. A few changes
+may touch a client, a script, a supervisor or a container's memory limit.
+
+- **A bound LDAP connection whose user's password has since changed, or whose user has been
+  disabled or removed,** is answered with result 8 (strongerAuthRequired) at its next operation.
+  It must bind again within 5 seconds; any other operation, a failed Bind, or no Bind in that time
+  ends it, with a Notice of Disconnection first (see [logging.md](logging.md)).
+- **A Kerberos ticket issued before a password change** can no longer be renewed or used for a
+  service ticket; a service ticket already issued runs to its end.
+- **kpasswd is on by default** and listens on 1464 inside the container. Clients reach it on 464
+  once that port is published, TCP and UDP, as the example quadlet now does. A unit copied from an
+  earlier example needs its two `PublishPort` lines. `enable_kpasswd = false` binds nothing. See
+  [kerberos.md](kerberos.md).
+- **A supervisor must wait longer than `shutdown_grace_seconds`** (default 5) before it kills the
+  server; see the stop paragraph above. The shipped `lldap.service` sets `TimeoutStopSec=15`, and
+  `lldap.container` sets `TimeoutStopSec=30` with `PodmanArgs=--stop-timeout=15`. A unit copied
+  from an earlier example has none of these lines.
+- **Key stretching holds about 50 MB per slot,** with one slot for each core the server may use
+  (at least 4) and one more: 850 MB on 16 cores, where 0.8.4's fixed 4 slots held 200 MB. Size a
+  container's memory limit for its CPU count.
+- **A group can no longer sit in `people`,** an OU under it, or no OU, because LDAP reads such DNs
+  as users. Move any group already there to another OU; nothing moves them automatically.
+- **A script that deletes an OU holding users or groups** must add `members: MOVE` to `deleteOu`;
+  without it, the delete is refused and nothing changes.
+- **GraphQL: `exportKeytabForKeycloak` takes no argument.** It exports the host names saved on the
+  Federation page. A script that passed `hostname` must drop it.
+- **GraphQL: `keycloakSuggestedConfig` answers `hosts`, a list,** in place of `keycloakHostname`.
+  A script that read `keycloakHostname` must read `hosts`.
+- **A Keycloak target saved before 0.8.5 has no host names.** It reads as the one name
+  `keycloak.<domain>`, the name earlier versions exported, so the next export makes the same
+  principal. If Keycloak answers at another name, save that name on the Federation page and export
+  again.
+- **After an export, the keytab holds the previous keys too,** until the hourly cleanup drops
+  them.
+- **New optional setting: `keycloak_options.ca_file`** (`LLDAP_KEYCLOAK_OPTIONS__CA_FILE`), a PEM
+  file of certificates trusted for Keycloak besides the bundled roots and the system's store.
+- **A device can have several host names:** `createKerberosDevice` takes `otherHosts`, and each
+  principal answers `names`. Both are additions. At start, the server adds a `device` column to
+  `kerberos_devices`; a database from 0.8.4 needs nothing else.
+- **Two attributes report a disabled user,** worked out from `lldap_disabled`: `loginDisabled`
+  (present, `TRUE`, on a disabled user) and the new `accountEnabled` (`TRUE` or `FALSE` on every
+  user). A push to Keycloak maps `accountEnabled` to Keycloak's `enabled`; a push over a realm
+  made before 0.8.5 adds that mapper.

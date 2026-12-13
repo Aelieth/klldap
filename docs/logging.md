@@ -119,8 +119,8 @@ bind_coalesce_seconds = 300 # one stored successful bind per actor/protocol/addr
 `LLDAP_LOG_OPTIONS__PERSIST`, `LLDAP_LOG_OPTIONS__RETENTION_DAYS`,
 `LLDAP_LOG_OPTIONS__MAX_ENTRIES`, `LLDAP_LOG_OPTIONS__BIND_COALESCE_SECONDS`, or
 `--log-persist`, `--log-retention-days`, `--log-max-entries`, `--log-bind-coalesce-seconds`.
-A longer history is `retention_days = 90`, `max_entries = 100000` (~150 bytes a row, so
-100000 rows are ~15 MB on SQLite). The effective horizon is the smaller of `retention_days`
+A longer history is `retention_days = 90`, `max_entries = 100000` (~365 bytes a row, so
+100000 rows are ~36 MB on SQLite). The effective horizon is the smaller of `retention_days`
 and `max_entries / rows per day`: with the defaults, 1666 rows a day already shorten it below
 30 days, and `logSummary(filter: {kinds: [BIND], success: true, since: "<yesterday>"},
 groupBy: [ACTOR])` shows who produces them. A flood of sign-ins refused before a credential
@@ -164,11 +164,14 @@ writes for it. A log writer that cannot store says so once when that starts
 (`Log events are not being stored`) and once when it ends, with the number lost
 (`Log events are stored again after …: N lost`); these two lines are outside the limit. The
 embedded KDC's own lines (`target: krb5_klog`) are `debug` below a warning and share the
-limit from a warning up. The LDAP library's own lines for a message it cannot decode are left
-out unless `verbose` is on, and then show under the library's `ERROR` label; KLLDAP's own
-warning, sent with the notice of disconnection, is the line for that event. `RUST_LOG=info,logs=debug` shows the
-successes as well. What is printed still grows Docker's json-file log; cap it with
-`--log-opt max-size=10m --log-opt max-file=3`.
+limit from a warning up. kerber-rust's own `INFO` line for each ticket request (AS or TGS,
+served or refused; `target: krb5_kdc::audit`) is left out by default; it shows with `verbose`
+on, or with a `RUST_LOG` that does not quiet `krb5_kdc`. The LDAP library's own lines for a
+message it cannot decode are left out by the default filter (`ldap3_proto=off`); they show,
+under the library's `ERROR` label, with `verbose` on or with a `RUST_LOG` that does not quiet
+`ldap3_proto`. KLLDAP's own warning, sent with the notice of disconnection, is the line for
+that event. `RUST_LOG=info,logs=debug` shows the successes as well. What is printed still
+grows Docker's json-file log; cap it with `--log-opt max-size=10m --log-opt max-file=3`.
 
 ## Querying
 

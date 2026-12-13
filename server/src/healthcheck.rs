@@ -288,31 +288,19 @@ mod tests {
     #[test]
     fn test_the_answer_of_health_is_the_state_or_the_line_the_command_prints() {
         use reqwest::StatusCode;
-        let ok = StatusCode::OK;
-        let down = StatusCode::SERVICE_UNAVAILABLE;
+        let (ok, dn) = (StatusCode::OK, StatusCode::SERVICE_UNAVAILABLE);
+        const DO: &str = r#"{"kerberos":"directory-only","cause":"closed"}"#;
+        const AO: &str = r#"{"kerberos":"admin-only","cause":"closed"}"#;
+        const E_AO: &str = "503 Service Unavailable: Kerberos is admin-only: closed";
+        const E_LOST: &str = "503 Service Unavailable: Kerberos is lost";
+        const E_EMPTY: &str = "200 OK: /health did not name the Kerberos state: ";
         let rows = [
             (ok, r#"{"kerberos":"ready"}"#, Ok("ready")),
-            (
-                ok,
-                r#"{"kerberos":"directory-only","cause":"closed"}"#,
-                Ok("directory-only"),
-            ),
-            (
-                down,
-                r#"{"kerberos":"admin-only","cause":"closed"}"#,
-                Err("503 Service Unavailable: Kerberos is admin-only: closed"),
-            ),
-            (
-                down,
-                r#"{"kerberos":"lost"}"#,
-                Err("503 Service Unavailable: Kerberos is lost"),
-            ),
-            (down, "busy", Err("503 Service Unavailable: busy")),
-            (
-                ok,
-                "",
-                Err("200 OK: /health did not name the Kerberos state: "),
-            ),
+            (ok, DO, Ok("directory-only")),
+            (dn, AO, Err(E_AO)),
+            (dn, r#"{"kerberos":"lost"}"#, Err(E_LOST)),
+            (dn, "busy", Err("503 Service Unavailable: busy")),
+            (ok, "", Err(E_EMPTY)),
         ];
         for (status, body, want) in rows {
             let got = health_answer(status, body).map_err(|e| e.to_string());
@@ -323,48 +311,33 @@ mod tests {
 
     #[test]
     fn test_the_plain_command_passes_a_directory_only_server_and_the_flag_wants_a_ready_realm() {
-        let flag_line = |state: &str| {
+        let flag = |s: &str| {
             Err(format!(
-                "Healthcheck failed: --kerberos passes only a ready Kerberos realm, and this \
-                 server's is {state}"
+                "Healthcheck failed: --kerberos passes only a ready Kerberos realm, and this server's is {s}"
             ))
         };
-        let failed = || Err("Healthcheck failed".to_owned());
+        let fail = || Err("Healthcheck failed".to_owned());
+        const DO: &str = "directory-only";
         let rows = [
             (false, Some("ready"), false, true, Ok(())),
-            (false, Some("ready"), true, true, failed()),
-            (false, Some("directory-only"), false, false, Ok(())),
-            (false, Some("directory-only"), true, false, failed()),
+            (false, Some("ready"), true, true, fail()),
+            (false, Some(DO), false, false, Ok(())),
+            (false, Some(DO), true, false, fail()),
             (false, Some("disabled"), false, false, Ok(())),
-            (false, None, true, false, failed()),
+            (false, None, true, false, fail()),
             (true, Some("ready"), false, true, Ok(())),
-            (true, Some("ready"), true, true, failed()),
-            (
-                true,
-                Some("directory-only"),
-                false,
-                false,
-                flag_line("directory-only"),
-            ),
-            (
-                true,
-                Some("directory-only"),
-                true,
-                false,
-                flag_line("directory-only"),
-            ),
-            (true, Some("disabled"), false, false, flag_line("disabled")),
-            (true, None, true, false, failed()),
-            (true, None, false, false, failed()),
+            (true, Some("ready"), true, true, fail()),
+            (true, Some(DO), false, false, flag(DO)),
+            (true, Some(DO), true, false, flag(DO)),
+            (true, Some("disabled"), false, false, flag("disabled")),
+            (true, None, true, false, fail()),
+            (true, None, false, false, fail()),
         ];
-        for (kerberos, state, legs_failed, kdc, want) in rows {
-            let row = format!("--kerberos {kerberos}, {state:?}, a leg failed {legs_failed}");
-            let got = (
-                asks_the_kdc(true, state),
-                verdict(kerberos, state, legs_failed),
-            );
+        for (krb, st, legs, kdc, want) in rows {
+            let row = format!("--kerberos {krb}, {st:?}, legs {legs}");
+            let got = (asks_the_kdc(true, st), verdict(krb, st, legs));
             assert_eq!(got, (kdc, want), "{row}");
-            assert!(!asks_the_kdc(false, state), "Kerberos off here: {row}");
+            assert!(!asks_the_kdc(false, st), "Kerberos off: {row}");
         }
     }
 }

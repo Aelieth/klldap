@@ -171,35 +171,17 @@ mod tests {
     use super::build_reset_url;
     use pretty_assertions::assert_eq;
 
-    fn reset(base: &str) -> String {
-        build_reset_url(&url::Url::parse(base).unwrap(), "TOK123").to_string()
-    }
-
     #[test]
     fn test_reset_url_join() {
-        for (base, expected) in [
-            (
-                "http://localhost",
-                "http://localhost/reset-password/step2/TOK123",
-            ),
-            (
-                "https://ui.example.com",
-                "https://ui.example.com/reset-password/step2/TOK123",
-            ),
-            (
-                "https://host/lldap",
-                "https://host/lldap/reset-password/step2/TOK123",
-            ),
-            (
-                "https://host/lldap/",
-                "https://host/lldap/reset-password/step2/TOK123",
-            ),
+        for base in [
+            "http://localhost",
+            "https://ui.example.com",
+            "https://host/lldap",
+            "https://host/lldap/",
         ] {
-            assert_eq!(
-                reset(base),
-                expected,
-                "{base}: one step2 path, no double slash"
-            );
+            let got = build_reset_url(&url::Url::parse(base).unwrap(), "TOK123").to_string();
+            let want = format!("{}/reset-password/step2/TOK123", base.trim_end_matches('/'));
+            assert_eq!(got, want, "{base}");
         }
     }
 }

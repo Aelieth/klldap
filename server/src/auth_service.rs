@@ -1370,19 +1370,42 @@ where
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use actix_web::test::TestRequest;
     use lldap_auth::opaque;
-    use lldap_domain::types::{Attribute, User};
-    use lldap_domain_handlers::handler::{SessionFacts, SessionFactsBackendHandler, made_before};
+    use lldap_domain::requests::{CreateGroupRequest, CreateUserRequest};
+    use lldap_domain::types::{Attribute, GroupId, User};
+    use lldap_domain_handlers::enforcement::{
+        Entries, INACTIVITY_DAYS, ItemFlags, PolicyCache, policy_cache,
+    };
+    use lldap_domain_handlers::handler::{
+        GroupBackendHandler, SessionFacts, SessionFactsBackendHandler, UserBackendHandler,
+        made_before,
+    };
     use lldap_domain_handlers::instant::{Timestamp, days};
-    use lldap_domain_handlers::kerberos::CommitError;
+    use lldap_domain_handlers::kerberos::{
+        ADMINS_ONLY, ANSWER_UNSETTLED, CommitError, DegradedKerberos, KerberosSync, SYNC_CHANGED,
+        closed_to_writes, set_thread_kerberos_backend,
+    };
     use lldap_domain_handlers::logging::{Protocol, RequestMeta, with_request};
-    use lldap_domain_handlers::password::PASSWORD_MIN_LENGTH;
+    use lldap_domain_handlers::password::{
+        PASSWORD_HAS_NUL, PASSWORD_MIN_LENGTH, REGISTRATION_UNFINISHABLE,
+    };
+    use lldap_domain_handlers::policies::{
+        AttachedPolicy, CreatePolicyRequest, EffectiveItem, POLICY_READ_WAIT, PolicyId,
+        PolicyLevel, PolicyScope,
+    };
     use lldap_domain_model::error::{DomainError, Result as DomainResult};
+    use lldap_sql_backend_handler::SqlBackendHandler;
     use lldap_test_utils::enforcement::{EnforcementGuard, SeenAttempt};
-    use lldap_test_utils::recording_kerberos::{KerberosOp, RecordingGuard};
+    use lldap_test_utils::recording_kerberos::{
+        DEGRADED_CAUSE, DEGRADED_CLASS, DegradedGuard, KerberosOp, NotReadyGuard, RecordingGuard,
+        RecordingKerberos,
+    };
+    use lldap_test_utils::recording_log::LogGuard;
     use lldap_test_utils::{MockTestBackendHandler, minimum_entry};
     use mockall::predicate::eq;
     use pretty_assertions::assert_eq;
+    use sea_orm::{ConnectionTrait, EntityTrait, PaginatorTrait, Statement, TransactionTrait};
     use std::cell::Cell;
 
     mod door_rows;
@@ -1392,14 +1415,22 @@ pub(crate) mod tests {
     pub(crate) static ONE_BACKEND: std::sync::LazyLock<tokio::sync::Mutex<()>> =
         std::sync::LazyLock::new(|| tokio::sync::Mutex::new(()));
 
+    const KEY: &str = "the key";
+    const UNOPENED_MSG: &str = "the Kerberos password envelope did not open";
+    const POL_UNREAD: &str = "the password policy could not be read; try again";
+
+    fn err_status(e: TcpError) -> u16 {
+        error_to_http_response(e).status().as_u16()
+    }
+
     fn alice(sync: bool) -> User {
-        let attributes = sync.then(|| Attribute {
+        let attrs = sync.then(|| Attribute {
             name: "kerberossync".into(),
             value: 1i64.into(),
         });
         User {
             user_id: UserId::new("alice"),
-            attributes: attributes.into_iter().collect(),
+            attributes: attrs.into_iter().collect(),
             ..User::default()
         }
     }
@@ -1434,7 +1465,6 @@ pub(crate) mod tests {
         unreachable!("no envelope was sent")
     }
 
-    // Stands in for the RSA envelope: "for:<user>@<server data>" opens only for that user's start.
     fn open_as(password: &'static str) -> impl Fn(&str, &UserId, &str) -> Opened {
         move |envelope, user, server_data| {
             if envelope == format!("for:{user}@{server_data}") {
@@ -1444,8 +1474,6 @@ pub(crate) mod tests {
             }
         }
     }
-
-    const KEY: &str = "the key";
 
     fn the_key() -> String {
         KEY.to_owned()
@@ -1467,41 +1495,210 @@ pub(crate) mod tests {
     }
 
     fn unfinishable() -> (u16, String) {
-        let text = lldap_domain_handlers::password::REGISTRATION_UNFINISHABLE;
-        (401, format!("`Authentication error {text}`"))
+        (
+            401,
+            format!("`Authentication error {REGISTRATION_UNFINISHABLE}`"),
+        )
+    }
+
+    fn opt(s: &str) -> Option<String> {
+        Some(s.to_owned())
+    }
+
+    fn sign_jwt(key: &Hmac<Sha512>, user: &str, groups: &[&str], reset: bool) -> String {
+        let claims = JWTClaims {
+            exp: Utc::now() + chrono::Duration::hours(1),
+            iat: Utc::now(),
+            jti: Uuid::new_v4(),
+            user: user.to_owned(),
+            groups: groups.iter().map(|g| (*g).to_owned()).collect(),
+            password_reset: reset,
+        };
+        let hdr = jwt::Header {
+            algorithm: jwt::AlgorithmType::Hs512,
+            ..Default::default()
+        };
+        jwt::Token::new(hdr, claims)
+            .sign_with_key(key)
+            .unwrap()
+            .as_str()
+            .to_owned()
+    }
+
+    fn failed_rows(log: &LogGuard) -> Vec<(LogKind, Option<String>, Option<String>)> {
+        log.recorder()
+            .take_events()
+            .into_iter()
+            .filter(|e| !e.success)
+            .map(|e| (e.kind, e.target, e.detail))
+            .collect()
+    }
+
+    fn pw_failure_rows(log: &LogGuard) -> Vec<(Option<String>, Option<String>)> {
+        log.recorder()
+            .take_events()
+            .into_iter()
+            .filter(|e| e.kind == LogKind::PasswordChange && !e.success)
+            .map(|e| (e.target, e.detail))
+            .collect()
+    }
+
+    fn actor_rows(log: &LogGuard, user: &str) -> Vec<(LogKind, bool, Option<String>)> {
+        log.recorder()
+            .take_events()
+            .into_iter()
+            .filter(|e| e.actor.as_deref() == Some(user))
+            .map(|e| (e.kind, e.success, e.detail))
+            .collect()
+    }
+
+    async fn simple_login<
+        B: TcpBackendHandler + BackendHandler + OpaqueHandler + LoginHandler + 'static,
+    >(
+        state: &web::Data<AppState<B>>,
+        user: &str,
+        password: &str,
+    ) -> (u16, Vec<u8>) {
+        let req = login::ClientSimpleLoginRequest {
+            username: UserId::new(user),
+            password: password.to_owned().into(),
+            enrollment_proof: None,
+        };
+        answered(simple_login_handler(state.clone(), web::Json(req)).await).await
+    }
+
+    async fn finish_login_ans<B: TcpBackendHandler + BackendHandler + OpaqueHandler + 'static>(
+        state: &web::Data<AppState<B>>,
+        req: login::ClientLoginFinishRequest,
+    ) -> (u16, Vec<u8>) {
+        answered(opaque_login_finish_handler(state.clone(), web::Json(req)).await).await
+    }
+
+    async fn refresh_resp<B: TcpBackendHandler + BackendHandler + OpaqueHandler + 'static>(
+        state: &web::Data<AppState<B>>,
+        header: &str,
+    ) -> HttpResponse {
+        let req = TestRequest::get()
+            .insert_header(("refresh-token", header))
+            .to_http_request();
+        get_refresh_handler(state.clone(), req).await
+    }
+
+    async fn refresh_status<B: TcpBackendHandler + BackendHandler + OpaqueHandler + 'static>(
+        state: &web::Data<AppState<B>>,
+        header: &str,
+    ) -> u16 {
+        refresh_resp(state, header).await.status().as_u16()
+    }
+
+    async fn token_status<B: TcpBackendHandler + BackendHandler + OpaqueHandler + 'static>(
+        state: &web::Data<AppState<B>>,
+        token: &str,
+    ) -> u16 {
+        match check_if_token_is_valid(state, token).await {
+            Ok(_) => 200,
+            Err(e) => e.as_response_error().status_code().as_u16(),
+        }
+    }
+
+    async fn door_check<B: TcpBackendHandler + BackendHandler + OpaqueHandler + 'static>(
+        state: &web::Data<AppState<B>>,
+        door: Door,
+        peer: &str,
+        user: &str,
+        prefix: &str,
+    ) -> u16 {
+        let meta = RequestMeta::http(Some(peer.parse().unwrap()), None);
+        with_request(meta, async {
+            if door == Door::Refresh {
+                refresh_status(state, &format!("{prefix}-refresh+{user}")).await
+            } else {
+                let token = session_token(&state.jwt_key, user);
+                token_status(state, &token).await
+            }
+        })
+        .await
+    }
+
+    async fn create_group_and_add(handler: &SqlBackendHandler, group: &str, user: &str) -> GroupId {
+        let gid = handler
+            .create_group(CreateGroupRequest {
+                display_name: group.into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        handler
+            .add_user_to_group(&UserId::new(user), gid)
+            .await
+            .unwrap();
+        gid
+    }
+
+    async fn mint_jwt(
+        handler: &SqlBackendHandler,
+        key: &Hmac<Sha512>,
+        user: &UserId,
+        reset: bool,
+    ) -> String {
+        create_jwt(handler, key, user, HashSet::new(), reset)
+            .await
+            .unwrap()
+            .as_str()
+            .to_owned()
+    }
+
+    async fn enroll_totp(
+        handler: &SqlBackendHandler,
+        user: &str,
+    ) -> (PinnedEnrollmentClock, String, Vec<String>) {
+        let now = Utc::now().timestamp();
+        lldap_sql_backend_handler::set_enrollment_clock(Some(now));
+        let clock = PinnedEnrollmentClock;
+        let (now, id) = (now as u64, UserId::new(user));
+        let proof = handler.seal_enrollment_proof(&id).await.unwrap().unwrap();
+        let start = handler
+            .start_totp_enrollment(&id, None, Some(proof))
+            .await
+            .unwrap();
+        let seed = lldap_mfa::seed_from_base32(&start.secret_base32).unwrap();
+        let code_at = |t: u64| lldap_mfa::format_code(lldap_mfa::totp_code(&seed, t).unwrap());
+        let spent = code_at(now);
+        handler
+            .finish_totp_enrollment(&id, &start.state, &spent)
+            .await
+            .unwrap();
+        let valid = vec![code_at(now - 30), spent.clone(), code_at(now + 30)];
+        let fresh = valid.iter().find(|c| **c != spent).unwrap().clone();
+        (clock, fresh, valid)
+    }
+
+    fn cache_login_hours(user: &str, ou: &str) {
+        let hours = EffectiveItem {
+            key: "login-hours".to_owned(),
+            scope: PolicyScope::User,
+            value: "mon 08:00-18:00".to_owned(),
+            enforced: true,
+            source: None,
+        };
+        policy_cache().replace(Entries {
+            ous_of_users: [(UserId::new(user), ou.to_owned())].into(),
+            items_of_ous: [(ou.to_owned(), vec![hours].into())].into(),
+            ..Entries::default()
+        });
     }
 
     #[tokio::test]
     async fn test_only_a_synced_user_gets_the_envelope_key() {
         use KerberosState as K;
-        let starting = || K::NotReady("starting".to_owned());
+        let st = || K::NotReady("starting".to_owned());
         let rows = [
-            ("with sync", Ok(true), K::Ready, Ok(Some("the key"))),
-            (
-                "with sync, Kerberos disabled",
-                Ok(true),
-                K::Disabled,
-                Err(400),
-            ),
-            (
-                "with sync, Kerberos not ready",
-                Ok(true),
-                starting(),
-                Err(503),
-            ),
+            ("with sync", Ok(true), K::Ready, Ok(Some(KEY))),
+            ("with sync, disabled", Ok(true), K::Disabled, Err(400)),
+            ("with sync, not ready", Ok(true), st(), Err(503)),
             ("without sync", Ok(false), K::Ready, Ok(None)),
-            (
-                "without sync, Kerberos disabled",
-                Ok(false),
-                K::Disabled,
-                Ok(None),
-            ),
-            (
-                "without sync, Kerberos not ready",
-                Ok(false),
-                starting(),
-                Ok(None),
-            ),
+            ("without sync, disabled", Ok(false), K::Disabled, Ok(None)),
+            ("without sync, not ready", Ok(false), st(), Ok(None)),
             ("no such user", Err(false), K::Ready, Ok(None)),
             ("the read fails", Err(true), K::Ready, Err(500)),
         ];
@@ -1516,20 +1713,14 @@ pub(crate) mod tests {
                     Err(true) => Err(DomainError::InternalError("down".to_owned())),
                 });
             let given = Cell::new(false);
-            let key = || {
+            let got = envelope_key_for(&mock, &UserId::new("alice"), state, || {
                 given.set(true);
-                "the key".to_owned()
-            };
-            let got = envelope_key_for(&mock, &UserId::new("alice"), state, key)
-                .await
-                .map_err(|e| error_to_http_response(e).status().as_u16());
-            assert_eq!(
-                given.get(),
-                expected == Ok(Some("the key")),
-                "{row}: the key made"
-            );
-            let expected = expected.map(|key| key.map(str::to_owned));
-            assert_eq!(got, expected, "{row}");
+                the_key()
+            })
+            .await
+            .map_err(err_status);
+            assert_eq!(given.get(), expected == Ok(Some(KEY)), "{row}: key made");
+            assert_eq!(got, expected.map(|k| k.map(str::to_owned)), "{row}");
         }
     }
 
@@ -1538,28 +1729,23 @@ pub(crate) mod tests {
         let start = start_response();
         let plain = serde_json::to_value(&start).unwrap();
         let mut keyed = plain.clone();
-        keyed["kerberos_envelope_key"] = "the key".into();
+        keyed["kerberos_envelope_key"] = KEY.into();
         let mut twelve = plain.clone();
         twelve["password_min_length"] = 12.into();
         let mut both = keyed.clone();
         both["password_min_length"] = 12.into();
-        let rows = [
+        for (key, min, wire) in [
             (None, None, plain.clone()),
-            (Some("the key"), None, keyed),
+            (Some(KEY), None, keyed),
             (None, Some(12), twelve),
-            (Some("the key"), Some(12), both),
-        ];
-        for (key, min, wire) in rows {
-            let answer = registration::ServerRegistrationStart {
+            (Some(KEY), Some(12), both),
+        ] {
+            let ans = registration::ServerRegistrationStart {
                 response: start.clone(),
                 kerberos_envelope_key: key.map(str::to_owned),
                 password_min_length: min,
             };
-            assert_eq!(
-                serde_json::to_value(&answer).unwrap(),
-                wire,
-                "{key:?} {min:?}"
-            );
+            assert_eq!(serde_json::to_value(&ans).unwrap(), wire, "{key:?} {min:?}");
             let read: registration::ServerRegistrationStart =
                 serde_json::from_value(wire.clone()).unwrap();
             assert_eq!(
@@ -1567,34 +1753,29 @@ pub(crate) mod tests {
                     read.kerberos_envelope_key.as_deref(),
                     read.password_min_length
                 ),
-                (key, min),
-                "{key:?} {min:?}"
+                (key, min)
             );
-            let upstream: registration::ServerRegistrationStartResponse =
+            let up: registration::ServerRegistrationStartResponse =
                 serde_json::from_value(wire).unwrap();
-            assert_eq!(
-                serde_json::to_value(&upstream).unwrap(),
-                plain,
-                "{key:?} {min:?}"
-            );
+            assert_eq!(serde_json::to_value(&up).unwrap(), plain);
         }
-        let request = finish_request();
-        let plain = serde_json::to_value(&request).unwrap();
+        let req = finish_request();
+        let plain = serde_json::to_value(&req).unwrap();
         let mut sealed = plain.clone();
         sealed["kerberos_password_envelope"] = "sealed".into();
-        for (envelope, wire) in [(None, plain.clone()), (Some("sealed"), sealed)] {
+        for (env, wire) in [(None, plain.clone()), (Some("sealed"), sealed)] {
             let body = registration::ClientRegistrationFinish {
-                request: request.clone(),
-                kerberos_password_envelope: envelope.map(str::to_owned),
+                request: req.clone(),
+                kerberos_password_envelope: env.map(str::to_owned),
             };
-            assert_eq!(serde_json::to_value(&body).unwrap(), wire, "{envelope:?}");
+            assert_eq!(serde_json::to_value(&body).unwrap(), wire, "{env:?}");
             let read: registration::ClientRegistrationFinish =
                 serde_json::from_value(wire.clone()).unwrap();
-            assert_eq!(read.kerberos_password_envelope.as_deref(), envelope);
+            assert_eq!(read.kerberos_password_envelope.as_deref(), env);
             assert_eq!(serde_json::to_value(read.request).unwrap(), plain);
-            let upstream: registration::ClientRegistrationFinishRequest =
+            let up: registration::ClientRegistrationFinishRequest =
                 serde_json::from_value(wire).unwrap();
-            assert_eq!(serde_json::to_value(upstream).unwrap(), plain);
+            assert_eq!(serde_json::to_value(up).unwrap(), plain);
         }
     }
 
@@ -1612,13 +1793,13 @@ pub(crate) mod tests {
     fn login_start_response() -> login::ServerLoginStartResponse {
         let mut rng = rand::rngs::OsRng;
         let setup = opaque::server::ServerSetup::new(&mut rng);
-        let request = login_start_body(None).request;
+        let req = login_start_body(None).request;
         let started = opaque::server::login::start_login(
             &mut rng,
             &setup,
             None,
-            request.login_start_request,
-            &request.username,
+            req.login_start_request,
+            &req.username,
         );
         login::ServerLoginStartResponse {
             server_data: "sealed".to_owned(),
@@ -1629,50 +1810,69 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn test_a_login_start_that_asks_is_bound_to_the_envelope_key_whoever_the_user_is() {
         use KerberosState as K;
-        type Row = (
-            &'static str,
-            Option<bool>,
-            KerberosState,
-            Option<&'static str>,
+        let body = login_start_body(None);
+        let plain = serde_json::to_value(&body.request).unwrap();
+        let mut asked_wire = plain.clone();
+        asked_wire["kerberos_envelope_key"] = true.into();
+        let read = |w: &serde_json::Value| {
+            let s: login::ClientLoginStart = serde_json::from_value(w.clone()).unwrap();
+            (s.kerberos_envelope_key, s.request.username)
+        };
+        assert_eq!(
+            serde_json::to_value(&body).unwrap(),
+            plain,
+            "login start body serde"
         );
-        let rows: [Row; 5] = [
-            ("asked, the realm ready", Some(true), K::Ready, Some(KEY)),
+        assert_eq!(
+            (read(&plain), read(&asked_wire)),
             (
-                "asked, the realm not ready",
+                (None, UserId::new("alice")),
+                (Some(true), UserId::new("alice"))
+            )
+        );
+
+        let rows = [
+            ("asked, ready", Some(true), K::Ready, Some(KEY)),
+            (
+                "asked, not ready",
                 Some(true),
-                K::NotReady("starting".to_owned()),
+                K::NotReady("starting".into()),
                 None,
             ),
-            ("asked, Kerberos disabled", Some(true), K::Disabled, None),
+            ("asked, disabled", Some(true), K::Disabled, None),
             ("not asked", None, K::Ready, None),
-            ("asked not to", Some(false), K::Ready, None),
+            ("asked false", Some(false), K::Ready, None),
         ];
         for (row, asked, state, answered) in rows {
             let mut mock = MockTestBackendHandler::new();
-            let response = login_start_response();
+            let resp = login_start_response();
             if asked == Some(true) {
-                let context = login::envelope_key_context(answered);
+                let ctx = login::envelope_key_context(answered);
                 mock.expect_login_start_in_context()
-                    .withf(move |_, bound| *bound == context)
+                    .withf(move |_, b| *b == ctx)
                     .times(1)
-                    .return_once(move |_, _| Ok(response));
+                    .return_once(move |_, _| Ok(resp));
             } else {
                 mock.expect_login_start()
                     .times(1)
-                    .return_once(move |_| Ok(response));
+                    .return_once(move |_| Ok(resp));
             }
             let (judged, made) = (Cell::new(false), Cell::new(false));
-            let realm = || {
-                judged.set(true);
-                state
-            };
-            let key = || {
-                made.set(true);
-                the_key()
-            };
-            let body = login_start_body(asked);
-            let answer = login_start_bound(&mock, body, realm, key).await.unwrap();
-            let wire = serde_json::to_value(&answer).unwrap();
+            let ans = login_start_bound(
+                &mock,
+                login_start_body(asked),
+                || {
+                    judged.set(true);
+                    state
+                },
+                || {
+                    made.set(true);
+                    the_key()
+                },
+            )
+            .await
+            .unwrap();
+            let wire = serde_json::to_value(&ans).unwrap();
             let mut fields: Vec<_> = wire.as_object().unwrap().keys().cloned().collect();
             fields.sort();
             let mut want = vec!["credential_response", "server_data"];
@@ -1681,50 +1881,26 @@ pub(crate) mod tests {
             }
             assert_eq!(
                 (
-                    answer.kerberos_envelope_key.as_deref(),
-                    fields,
+                    ans.kerberos_envelope_key.as_deref(),
                     judged.get(),
                     made.get()
                 ),
-                (
-                    answered,
-                    want.into_iter().map(str::to_owned).collect::<Vec<_>>(),
-                    asked == Some(true),
-                    answered.is_some()
-                ),
+                (answered, asked == Some(true), answered.is_some()),
                 "{row}"
             );
+            assert_eq!(fields, want, "{row}");
         }
     }
 
     #[test]
     fn test_a_simple_login_body_is_upstreams_and_its_password_is_held_in_a_wiping_type() {
         let wire = serde_json::json!({"username": "bob", "password": "Bob-Pass-1"});
-        let request: login::ClientSimpleLoginRequest =
-            serde_json::from_value(wire.clone()).unwrap();
-        let password: &Zeroizing<String> = &request.password;
-        let printed = format!("{request:?}");
+        let req: login::ClientSimpleLoginRequest = serde_json::from_value(wire.clone()).unwrap();
+        let password: &Zeroizing<String> = &req.password;
+        let printed = format!("{req:?}");
         assert_eq!(password.as_str(), "Bob-Pass-1");
-        assert_eq!(serde_json::to_value(&request).unwrap(), wire);
+        assert_eq!(serde_json::to_value(&req).unwrap(), wire);
         assert!(!printed.contains("Bob-Pass-1"), "{printed}");
-    }
-
-    #[test]
-    fn test_a_login_start_body_asks_for_the_key_only_in_its_own_field() {
-        let body = login_start_body(None);
-        let plain = serde_json::to_value(&body.request).unwrap();
-        let mut asked = plain.clone();
-        asked["kerberos_envelope_key"] = true.into();
-        let read = |wire: &serde_json::Value| {
-            let start: login::ClientLoginStart = serde_json::from_value(wire.clone()).unwrap();
-            (start.kerberos_envelope_key, start.request.username)
-        };
-        let alice = UserId::new("alice");
-        assert_eq!(serde_json::to_value(&body).unwrap(), plain);
-        assert_eq!(
-            (read(&plain), read(&asked)),
-            ((None, alice.clone()), (Some(true), alice))
-        );
     }
 
     fn finish_request() -> registration::ClientRegistrationFinishRequest {
@@ -1755,288 +1931,132 @@ pub(crate) mod tests {
     async fn test_a_reset_for_another_user_is_refused_before_any_write() {
         let _backend = ONE_BACKEND.lock().await;
         let alice_id = UserId::new("alice");
-        let rows = [
+        for (row, reset, target, expected) in [
             ("no reset token", None, Ok("alice"), Ok(())),
             ("the token's user", Some("alice"), Ok("alice"), Ok(())),
             ("another user", Some("alice"), Ok("bob"), Err(401)),
             ("unsealable", Some("alice"), Err(()), Err(500)),
-        ];
-        for (row, reset, target, expected) in rows {
+        ] {
             let mut mock = MockTestBackendHandler::new();
             mock.expect_registration_claim()
                 .times(1)
                 .returning(move |_, _| match target {
-                    Ok(user) => Ok(claimed(user, None)),
+                    Ok(u) => Ok(claimed(u, None)),
                     Err(()) => Err(DomainError::InternalError("not sealed".to_owned())),
                 });
-            let written = usize::from(expected.is_ok());
+            let w = usize::from(expected.is_ok());
             mock.expect_get_user_details()
-                .times(written)
+                .times(w)
                 .returning(|_| Ok(alice(false)));
             mock.expect_registration_finish()
-                .times(written)
+                .times(w)
                 .returning(|_| Ok(UserId::new("alice")));
             let by = presenter(reset.unwrap_or("admin"), reset.is_some());
-            let finish = finish_registration(&mock, &by, finish_body(None), the_key, never_opened);
-            let got = finish
+            let got = finish_registration(&mock, &by, finish_body(None), the_key, never_opened)
                 .await
-                .map_err(|e| error_to_http_response(e).status().as_u16());
+                .map_err(err_status);
             assert_eq!(got, expected.map(|()| alice_id.clone()), "{row}");
         }
     }
 
-    // One test, so no other row swaps the process-wide Kerberos backend under it.
     #[tokio::test]
     async fn test_a_synced_users_finish_is_one_transaction_and_takes_only_its_own_envelope() {
         let _backend = ONE_BACKEND.lock().await;
-        use lldap_domain_handlers::kerberos::{ANSWER_UNSETTLED, SYNC_CHANGED, closed_to_writes};
-        use lldap_domain_handlers::password::PASSWORD_HAS_NUL;
-        use lldap_test_utils::recording_log::LogGuard;
-        const OPENED: &str = "Opened-pass-1";
-        const UNOPENED: &str = "the Kerberos password envelope did not open";
-        const REFUSAL: &str = "password policy: min_length 40";
-        use lldap_test_utils::recording_kerberos::{
-            DEGRADED_CAUSE, DEGRADED_CLASS, DegradedGuard, NotReadyGuard,
-        };
-        enum Kdc {
-            Ready,
-            Disabled,
-            NotReady,
-            DirectoryOnly,
-            Unsettled,
-            Refusing,
-            Answering(Result<(), CommitError>),
-            Holding(CommitError),
+        const O: &str = "Opened-pass-1";
+        const REF: &str = "password policy: min_length 40";
+        const E: Option<&str> = Some("for:alice@sealed");
+        const E_BOB: Option<&str> = Some("for:bob@sealed");
+        const E_OTH: Option<&str> = Some("for:alice@another");
+        const S8: &str = "the password must be at least 8 characters";
+        const EM: &str = ENVELOPE_MISSING;
+        const EWS: &str = ENVELOPE_WITHOUT_SYNC;
+        const UN: &str = UNOPENED_MSG;
+        const SC: &str = SYNC_CHANGED;
+        const NUL: &str = PASSWORD_HAS_NUL;
+        const CF: &str = "password change failed: the batch";
+        enum K {
+            Ok,
+            Off,
+            Nr,
+            Dir,
+            Uns,
+            Ref,
+            Ans(Result<(), CommitError>),
+            Hold(CommitError),
         }
-        let starting = realm_not_ready("the Kerberos KDC is still starting; retry shortly");
-        let starting = starting.to_string();
-        let starting = starting.as_str();
-        let unsettled = realm_not_ready(ANSWER_UNSETTLED).to_string();
-        let closed = format!("Kerberos KDC unavailable: {DEGRADED_CAUSE}");
+        let st_s = realm_not_ready("the Kerberos KDC is still starting; retry shortly").to_string();
+        let un_s = realm_not_ready(ANSWER_UNSETTLED).to_string();
+        let cl_s = format!("Kerberos KDC unavailable: {DEGRADED_CAUSE}");
         let told = format!(
             "`Kerberos KDC unavailable: {}`",
             closed_to_writes(DEGRADED_CLASS)
         );
-        let refused = Kdc::Answering(Err(CommitError::Refused(REFUSAL.to_owned())));
-        let changed = Kdc::Answering(Err(CommitError::Refused(SYNC_CHANGED.to_owned())));
-        let failed = Kdc::Answering(Err(CommitError::Failed("the batch".to_owned())));
-        let by_kerberos = format!("refused by Kerberos: {REFUSAL}");
-        let disabled = synced_without_kerberos();
+        let bk_s = format!("refused by Kerberos: {REF}");
+        let ds_s = synced_without_kerberos();
+        let (st, un, cl, bk, ds) = (
+            st_s.as_str(),
+            un_s.as_str(),
+            cl_s.as_str(),
+            bk_s.as_str(),
+            ds_s.as_str(),
+        );
+        let c_ref = K::Ans(Err(CommitError::Refused(REF.to_owned())));
+        let c_chg = K::Ans(Err(CommitError::Refused(SC.to_owned())));
+        let c_fail = K::Ans(Err(CommitError::Failed("the batch".to_owned())));
+        let c_hold = K::Hold(CommitError::Refused(SC.to_owned()));
         type Row<'a> = (
             &'static str,
             bool,
             Option<&'static str>,
             &'static str,
-            Kdc,
+            K,
             u16,
             bool,
             Option<&'a str>,
         );
         let rows: Vec<Row> = vec![
+            ("no sync, no env", false, None, O, K::Ok, 200, false, None),
+            ("no sync, env", false, E, O, K::Ok, 400, false, Some(EWS)),
+            ("sync, no env", true, None, O, K::Ok, 400, false, Some(EM)),
+            ("sync, for bob", true, E_BOB, O, K::Ok, 400, false, Some(UN)),
+            ("sync, other", true, E_OTH, O, K::Ok, 400, false, Some(UN)),
+            ("sync, disabled", true, E, O, K::Off, 400, false, Some(ds)),
+            ("sync, not ready", true, E, O, K::Nr, 503, false, Some(st)),
+            ("no sync, nr", false, None, O, K::Nr, 503, false, Some(st)),
+            ("sync, dir-only", true, E, O, K::Dir, 503, false, Some(cl)),
+            ("no sync, dir", false, None, O, K::Dir, 200, false, None),
+            ("sync, unsettled", true, E, O, K::Uns, 503, false, Some(un)),
+            ("no sync, uns", false, None, O, K::Uns, 503, false, Some(un)),
+            ("no sync, sw", false, None, O, c_hold, 400, false, Some(SC)),
             (
-                "no sync, no envelope",
-                false,
-                None,
-                OPENED,
-                Kdc::Ready,
-                200,
-                false,
-                None,
-            ),
-            (
-                "no sync, an envelope",
-                false,
-                Some("for:alice@sealed"),
-                OPENED,
-                Kdc::Ready,
-                400,
-                false,
-                Some(ENVELOPE_WITHOUT_SYNC),
-            ),
-            (
-                "sync, no envelope",
+                "sync, short",
                 true,
-                None,
-                OPENED,
-                Kdc::Ready,
-                400,
-                false,
-                Some(ENVELOPE_MISSING),
-            ),
-            (
-                "sync, sealed for bob",
-                true,
-                Some("for:bob@sealed"),
-                OPENED,
-                Kdc::Ready,
-                400,
-                false,
-                Some(UNOPENED),
-            ),
-            (
-                "sync, sealed for alice's other start",
-                true,
-                Some("for:alice@another"),
-                OPENED,
-                Kdc::Ready,
-                400,
-                false,
-                Some(UNOPENED),
-            ),
-            (
-                "sync, Kerberos disabled: never opened",
-                true,
-                Some("for:alice@sealed"),
-                OPENED,
-                Kdc::Disabled,
-                400,
-                false,
-                Some(disabled.as_str()),
-            ),
-            (
-                "sync, the KDC not ready: never opened",
-                true,
-                Some("for:alice@sealed"),
-                OPENED,
-                Kdc::NotReady,
-                503,
-                false,
-                Some(starting),
-            ),
-            (
-                "no sync, the KDC not ready: nothing written",
-                false,
-                None,
-                OPENED,
-                Kdc::NotReady,
-                503,
-                false,
-                Some(starting),
-            ),
-            (
-                "sync, directory-only: never opened",
-                true,
-                Some("for:alice@sealed"),
-                OPENED,
-                Kdc::DirectoryOnly,
-                503,
-                false,
-                Some(closed.as_str()),
-            ),
-            (
-                "no sync, directory-only: the directory write alone",
-                false,
-                None,
-                OPENED,
-                Kdc::DirectoryOnly,
-                200,
-                false,
-                None,
-            ),
-            (
-                "sync, the last write unsettled: never opened",
-                true,
-                Some("for:alice@sealed"),
-                OPENED,
-                Kdc::Unsettled,
-                503,
-                false,
-                Some(unsettled.as_str()),
-            ),
-            (
-                "no sync, the last write unsettled: nothing written",
-                false,
-                None,
-                OPENED,
-                Kdc::Unsettled,
-                503,
-                false,
-                Some(unsettled.as_str()),
-            ),
-            (
-                "no sync, the switch turned on meanwhile: nothing written",
-                false,
-                None,
-                OPENED,
-                Kdc::Holding(CommitError::Refused(SYNC_CHANGED.to_owned())),
-                400,
-                false,
-                Some(SYNC_CHANGED),
-            ),
-            (
-                "sync, too short",
-                true,
-                Some("for:alice@sealed"),
+                E,
                 "Short-7",
-                Kdc::Ready,
+                K::Ok,
                 400,
                 false,
-                Some("the password must be at least 8 characters"),
+                Some(S8),
             ),
             (
-                "sync, a NUL in nine characters",
+                "sync, NUL",
                 true,
-                Some("for:alice@sealed"),
+                E,
                 "a\0aaaaaaa",
-                Kdc::Ready,
+                K::Ok,
                 400,
                 false,
-                Some(PASSWORD_HAS_NUL),
+                Some(NUL),
             ),
-            (
-                "sync, Kerberos's check refuses",
-                true,
-                Some("for:alice@sealed"),
-                OPENED,
-                Kdc::Refusing,
-                400,
-                false,
-                Some(by_kerberos.as_str()),
-            ),
-            (
-                "sync, the commit is refused",
-                true,
-                Some("for:alice@sealed"),
-                OPENED,
-                refused,
-                400,
-                true,
-                Some(by_kerberos.as_str()),
-            ),
-            (
-                "sync, the sync changed before the commit",
-                true,
-                Some("for:alice@sealed"),
-                OPENED,
-                changed,
-                400,
-                true,
-                Some(SYNC_CHANGED),
-            ),
-            (
-                "sync, the commit fails",
-                true,
-                Some("for:alice@sealed"),
-                OPENED,
-                failed,
-                500,
-                true,
-                Some("password change failed: the batch"),
-            ),
-            (
-                "sync, committed",
-                true,
-                Some("for:alice@sealed"),
-                OPENED,
-                Kdc::Ready,
-                200,
-                true,
-                None,
-            ),
+            ("sync, krb ref", true, E, O, K::Ref, 400, false, Some(bk)),
+            ("sync, c-ref", true, E, O, c_ref, 400, true, Some(bk)),
+            ("sync, c-chg", true, E, O, c_chg, 400, true, Some(SC)),
+            ("sync, c-fail", true, E, O, c_fail, 500, true, Some(CF)),
+            ("sync, committed", true, E, O, K::Ok, 200, true, None),
         ];
         let log = LogGuard::install_on_this_thread();
         let reader = || Some(UserId::new("row-reader"));
-        let failures = || -> Vec<(LogKind, Option<String>, Option<String>)> {
+        let failures = || -> Vec<_> {
             log.recorder()
                 .take_events()
                 .into_iter()
@@ -2044,26 +2064,21 @@ pub(crate) mod tests {
                 .map(|e| (e.kind, e.target, e.detail))
                 .collect()
         };
-        let one_row =
-            |kind, detail: &str| vec![(kind, Some("alice".to_owned()), Some(detail.to_owned()))];
-        for (row, sync, envelope, password, kdc, status, committed, refusal) in rows {
-            let directory_only = matches!(kdc, Kdc::DirectoryOnly);
-            let opens = !matches!(
-                kdc,
-                Kdc::Disabled | Kdc::NotReady | Kdc::Unsettled | Kdc::DirectoryOnly
-            );
-            let _not_ready = matches!(kdc, Kdc::NotReady).then(NotReadyGuard::install);
-            let _closed = directory_only.then(DegradedGuard::install_directory_only);
+        let one_row = |k, d: &str| vec![(k, opt("alice"), opt(d))];
+        for (row, sync, env, pw, kdc, status, committed, refusal) in rows {
+            let dir_only = matches!(kdc, K::Dir);
+            let opens = !matches!(kdc, K::Off | K::Nr | K::Uns | K::Dir);
+            let _nr = matches!(kdc, K::Nr).then(NotReadyGuard::install);
+            let _cl = dir_only.then(DegradedGuard::install_directory_only);
             let guard = match &kdc {
-                Kdc::Ready => Some(RecordingGuard::install()),
-                Kdc::Disabled | Kdc::NotReady | Kdc::DirectoryOnly => None,
-                Kdc::Unsettled => Some(RecordingGuard::install_unsettled(ANSWER_UNSETTLED)),
-                Kdc::Refusing => Some(RecordingGuard::install_refusing(REFUSAL)),
-                Kdc::Answering(answer) => Some(RecordingGuard::install_answering(answer.clone())),
-                Kdc::Holding(held) => Some(RecordingGuard::install_holding(Err(held.clone()))),
+                K::Ok => Some(RecordingGuard::install()),
+                K::Off | K::Nr | K::Dir => None,
+                K::Uns => Some(RecordingGuard::install_unsettled(ANSWER_UNSETTLED)),
+                K::Ref => Some(RecordingGuard::install_refusing(REF)),
+                K::Ans(a) => Some(RecordingGuard::install_answering(a.clone())),
+                K::Hold(h) => Some(RecordingGuard::install_holding(Err(h.clone()))),
             };
-            let plain_realm = matches!(kdc, Kdc::Ready) || directory_only;
-            let upstream = !sync && envelope.is_none() && plain_realm;
+            let upstream = !sync && env.is_none() && (matches!(kdc, K::Ok) || dir_only);
             let mut mock = MockTestBackendHandler::new();
             mock.expect_registration_claim()
                 .times(1)
@@ -2076,72 +2091,81 @@ pub(crate) mod tests {
                 .times(usize::from(upstream))
                 .returning(|_| Ok(UserId::new("alice")));
             mock.expect_bounded_policy_entry()
-                .returning(|uid| Ok(minimum_entry(uid, PASSWORD_MIN_LENGTH)));
+                .returning(|u| Ok(minimum_entry(u, PASSWORD_MIN_LENGTH)));
             let start = start_response();
             mock.expect_registration_start()
                 .times(usize::from(committed))
                 .returning(move |_| Ok(start.clone()));
             let opened = Cell::new(false);
-            let open = |sealed: &str, user: &UserId, start: &str| {
+            let open = |s: &str, u: &UserId, d: &str| {
                 opened.set(true);
-                open_as(password)(sealed, user, start)
+                open_as(pw)(s, u, d)
             };
             let by = presenter("row-reader", false);
-            let finish = finish_registration(&mock, &by, finish_body(envelope), the_key, open);
-            let got = with_actor(reader(), finish).await;
-            let said = got.as_ref().err().map(ToString::to_string);
-            let got = got.map_err(|e| error_to_http_response(e).status().as_u16());
-            let expected = match status {
-                200 => Ok(UserId::new("alice")),
-                status => Err(status),
+            let res = with_actor(
+                reader(),
+                finish_registration(&mock, &by, finish_body(env), the_key, open),
+            )
+            .await;
+            let said = res.as_ref().err().map(ToString::to_string);
+            let want = if status == 200 {
+                Ok(UserId::new("alice"))
+            } else {
+                Err(status)
             };
-            assert_eq!(got, expected, "{row}");
-            let public = directory_only && sync;
+            assert_eq!(res.map_err(err_status), want, "{row}");
+            let pub_only = dir_only && sync;
             assert_eq!(
-                (said.filter(|_| public), told.contains(DEGRADED_CAUSE)),
-                (public.then(|| told.clone()), false),
-                "{row}: in directory-only the answer has the public cause, the row the full one"
+                (said.filter(|_| pub_only), told.contains(DEGRADED_CAUSE)),
+                (pub_only.then(|| told.clone()), false),
+                "{row}"
             );
             assert_eq!(
                 opened.get(),
-                sync && envelope.is_some() && opens,
+                sync && env.is_some() && opens,
                 "{row}: opened"
             );
             let commit = KerberosOp::CommitPassword {
                 username: "alice".into(),
-                password: password.into(),
+                password: pw.into(),
                 rows: vec![
                     "password alice".into(),
                     "synced alice".into(),
                     "log password_change".into(),
                 ],
             };
-            let expected_ops = if committed { vec![commit] } else { vec![] };
-            let ops = guard.map(|g| g.recorder().take_ops()).unwrap_or_default();
-            assert_eq!(ops, expected_ops, "{row}");
-            let expected_rows = refusal
-                .map(|detail| one_row(LogKind::PasswordChange, detail))
-                .unwrap_or_default();
-            assert_eq!(failures(), expected_rows, "{row}: one failure row");
+            assert_eq!(
+                guard.map(|g| g.recorder().take_ops()).unwrap_or_default(),
+                if committed { vec![commit] } else { vec![] },
+                "{row}"
+            );
+            assert_eq!(
+                failures(),
+                refusal
+                    .map(|d| one_row(LogKind::PasswordChange, d))
+                    .unwrap_or_default(),
+                "{row}"
+            );
         }
-
         let mut mock = MockTestBackendHandler::new();
         mock.expect_get_user_details()
             .returning(|_| Ok(alice(true)));
-        let alice_id = UserId::new("alice");
-        let start = envelope_key_for(&mock, &alice_id, KerberosState::Disabled, || unreachable!());
-        let start = with_actor(reader(), start)
-            .await
-            .map_err(|e| error_to_http_response(e).status().as_u16());
+        let start = with_actor(
+            reader(),
+            envelope_key_for(
+                &mock,
+                &UserId::new("alice"),
+                KerberosState::Disabled,
+                || unreachable!(),
+            ),
+        )
+        .await
+        .map_err(err_status);
         assert_eq!(
             (start, failures()),
-            (
-                Err(400),
-                one_row(LogKind::PasswordChange, disabled.as_str())
-            ),
-            "the start with Kerberos disabled: refused, no key, one row"
+            (Err(400), one_row(LogKind::PasswordChange, ds)),
+            "start disabled"
         );
-
         let ready = RecordingGuard::install();
         let mut mock = MockTestBackendHandler::new();
         mock.expect_registration_claim()
@@ -2152,58 +2176,65 @@ pub(crate) mod tests {
             .times(1)
             .returning(|_| Err(DomainError::InternalError("the disk is full".to_owned())));
         let by = presenter("row-reader", false);
-        let stored = finish_registration(&mock, &by, finish_body(None), the_key, never_opened);
-        let stored = with_actor(reader(), stored)
-            .await
-            .map_err(|e| error_to_http_response(e).status().as_u16());
-        let full = "password change failed: Internal error: `the disk is full`";
+        let stored = with_actor(
+            reader(),
+            finish_registration(&mock, &by, finish_body(None), the_key, never_opened),
+        )
+        .await
+        .map_err(err_status);
         assert_eq!(
             (stored, failures()),
-            (Err(500), one_row(LogKind::PasswordChange, full)),
-            "the plain store fails: one row"
+            (
+                Err(500),
+                one_row(
+                    LogKind::PasswordChange,
+                    "password change failed: Internal error: `the disk is full`"
+                )
+            ),
+            "plain store fail"
         );
         drop(ready);
-
         let mut mock = MockTestBackendHandler::new();
         mock.expect_registration_claim()
             .returning(|_, _| Ok(claimed("alice", None)));
         mock.expect_get_user_details().times(0);
         let bob = presenter("bob", true);
-        let reset = finish_registration(&mock, &bob, finish_body(None), the_key, never_opened);
-        let reset = with_actor(reader(), reset)
-            .await
-            .map_err(|e| error_to_http_response(e).status().as_u16());
+        let reset = with_actor(
+            reader(),
+            finish_registration(&mock, &bob, finish_body(None), the_key, never_opened),
+        )
+        .await
+        .map_err(err_status);
         assert_eq!(
             (reset, failures()),
             (Err(401), one_row(LogKind::AccessDenied, RESET_FOR_ANOTHER)),
-            "a reset for another user: refused, one row"
+            "reset for another"
         );
     }
 
     #[test]
     fn test_a_password_change_error_answers_its_status() {
-        let rows = [
-            (PasswordChangeError::Refused("policy".to_owned()), 400),
-            (PasswordChangeError::TooShort(8), 400),
-            (PasswordChangeError::TooShort(12), 400),
-            (PasswordChangeError::HasNul, 400),
-            (PasswordChangeError::PolicyUnreadable, 400),
-            (PasswordChangeError::SyncChanged, 400),
-            (PasswordChangeError::KerberosDisabled("off".to_owned()), 400),
-            (PasswordChangeError::InProgress, 409),
-            (PasswordChangeError::Busy("full".to_owned()), 503),
-            (PasswordChangeError::Unavailable("down".to_owned()), 503),
-            (PasswordChangeError::NoSuchUser, 404),
-            (PasswordChangeError::Failed("the batch".to_owned()), 500),
-            (PasswordChangeError::Unknown, 500),
-        ];
-        for (error, status) in rows {
-            let text = error.to_string();
-            let response = error_to_http_response(password_change_error(error));
-            assert_eq!(response.status().as_u16(), status, "{text}");
+        use PasswordChangeError as E;
+        for (err, status) in [
+            (E::Refused("policy".into()), 400),
+            (E::TooShort(8), 400),
+            (E::TooShort(12), 400),
+            (E::HasNul, 400),
+            (E::PolicyUnreadable, 400),
+            (E::SyncChanged, 400),
+            (E::KerberosDisabled("off".into()), 400),
+            (E::InProgress, 409),
+            (E::Busy("full".into()), 503),
+            (E::Unavailable("down".into()), 503),
+            (E::NoSuchUser, 404),
+            (E::Failed("the batch".into()), 500),
+            (E::Unknown, 500),
+        ] {
+            let text = err.to_string();
+            assert_eq!(err_status(password_change_error(err)), status, "{text}");
         }
         assert_eq!(
-            PasswordChangeError::TooShort(PASSWORD_MIN_LENGTH).to_string(),
+            E::TooShort(PASSWORD_MIN_LENGTH).to_string(),
             "the password must be at least 8 characters"
         );
     }
@@ -2211,30 +2242,16 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn test_a_synced_finish_asks_the_users_minimum_before_it_opens_the_envelope() {
         let _backend = ONE_BACKEND.lock().await;
-        use lldap_test_utils::recording_log::LogGuard;
         const ELEVEN: &str = "Eleven-11ch";
         const TWELVE: &str = "Twelve-12chr";
-        type Row = (Option<usize>, &'static str, u16, bool, Option<&'static str>);
-        let rows: [Row; 3] = [
-            (
-                Some(12),
-                ELEVEN,
-                400,
-                true,
-                Some("the password must be at least 12 characters"),
-            ),
-            (Some(12), TWELVE, 200, true, None),
-            (
-                None,
-                TWELVE,
-                400,
-                false,
-                Some("the password policy could not be read; try again"),
-            ),
-        ];
+        const S12: &str = "the password must be at least 12 characters";
         assert_eq!((ELEVEN.chars().count(), TWELVE.chars().count()), (11, 12));
         let log = LogGuard::install_on_this_thread();
-        for (min, password, status, opens, refusal) in rows {
+        for (min, pw, status, opens, refusal) in [
+            (Some(12), ELEVEN, 400, true, Some(S12)),
+            (Some(12), TWELVE, 200, true, None),
+            (None, TWELVE, 400, false, Some(POL_UNREAD)),
+        ] {
             let guard = RecordingGuard::install();
             let committed = status == 200;
             let mut mock = MockTestBackendHandler::new();
@@ -2249,8 +2266,8 @@ pub(crate) mod tests {
                 .with(eq(UserId::new("alice")))
                 .times(1)
                 .returning(move |uid| {
-                    let entry = min.map(|min| minimum_entry(uid, min));
-                    entry.ok_or_else(|| DomainError::InternalError("down".to_owned()))
+                    min.map(|m| minimum_entry(uid, m))
+                        .ok_or_else(|| DomainError::InternalError("down".into()))
                 });
             mock.expect_registration_finish().times(0);
             let start = start_response();
@@ -2258,40 +2275,37 @@ pub(crate) mod tests {
                 .times(usize::from(committed))
                 .returning(move |_| Ok(start.clone()));
             let opened = Cell::new(false);
-            let open = |sealed: &str, user: &UserId, start: &str| {
+            let open = |s: &str, u: &UserId, d: &str| {
                 opened.set(true);
-                open_as(password)(sealed, user, start)
+                open_as(pw)(s, u, d)
             };
             let (by, body) = (
                 presenter("alice", false),
                 finish_body(Some("for:alice@sealed")),
             );
-            let finish = finish_registration(&mock, &by, body, the_key, open);
-            let got = finish
+            let got = finish_registration(&mock, &by, body, the_key, open)
                 .await
-                .map_err(|e| error_to_http_response(e).status().as_u16());
-            let ops = guard.recorder().take_ops().len();
-            let rows: Vec<_> = log
-                .recorder()
-                .take_events()
-                .into_iter()
-                .filter(|e| e.kind == LogKind::PasswordChange && !e.success)
-                .map(|e| (e.target, e.detail))
-                .collect();
-            let expected = match status {
-                200 => Ok(UserId::new("alice")),
-                status => Err(status),
+                .map_err(err_status);
+            let want = if status == 200 {
+                Ok(UserId::new("alice"))
+            } else {
+                Err(status)
             };
-            let one_row = refusal.map(|text| (Some("alice".to_owned()), Some(text.to_owned())));
+            let row = refusal.map(|t| (Some("alice".to_owned()), Some(t.to_owned())));
             assert_eq!(
-                (got, opened.get(), ops, rows),
                 (
-                    expected,
+                    got,
+                    opened.get(),
+                    guard.recorder().take_ops().len(),
+                    pw_failure_rows(&log)
+                ),
+                (
+                    want,
                     opens,
                     usize::from(committed),
-                    one_row.into_iter().collect::<Vec<_>>()
+                    row.into_iter().collect()
                 ),
-                "{min:?} {password}"
+                "{min:?} {pw}"
             );
         }
     }
@@ -2299,26 +2313,13 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn test_every_start_answers_the_users_minimum_and_an_unreadable_one_refuses() {
         let _backend = ONE_BACKEND.lock().await;
-        use lldap_test_utils::recording_log::LogGuard;
         type Answer = Result<(Option<&'static str>, Option<u32>), (u16, &'static str)>;
+        const BAD_POL: &str = "Bad request: `the password policy could not be read; try again`";
         let rows: [(&str, bool, Option<usize>, Answer); 4] = [
             ("without sync, 12", false, Some(12), Ok((None, Some(12)))),
             ("without sync, 8", false, Some(8), Ok((None, Some(8)))),
-            (
-                "with sync, 12",
-                true,
-                Some(12),
-                Ok((Some("the key"), Some(12))),
-            ),
-            (
-                "unreadable",
-                false,
-                None,
-                Err((
-                    400,
-                    "Bad request: `the password policy could not be read; try again`",
-                )),
-            ),
+            ("with sync, 12", true, Some(12), Ok((Some(KEY), Some(12)))),
+            ("unreadable", false, None, Err((400, BAD_POL))),
         ];
         let log = LogGuard::install_on_this_thread();
         for (row, sync, min, expected) in rows {
@@ -2331,8 +2332,8 @@ pub(crate) mod tests {
                 .with(eq(UserId::new("alice")))
                 .times(1)
                 .returning(move |uid| {
-                    let entry = min.map(|min| minimum_entry(uid, min));
-                    entry.ok_or_else(|| DomainError::InternalError("down".to_owned()))
+                    min.map(|m| minimum_entry(uid, m))
+                        .ok_or_else(|| DomainError::InternalError("down".into()))
                 });
             let start = start_response();
             let sealed = (
@@ -2340,11 +2341,11 @@ pub(crate) mod tests {
                 sync.then(|| envelope_key_hash(KEY)),
             );
             mock.expect_registration_start_by()
-                .withf(move |_, by, key| (by, key) == (&sealed.0, &sealed.1))
+                .withf(move |_, by, k| (by, k) == (&sealed.0, &sealed.1))
                 .times(usize::from(expected.is_ok()))
                 .returning(move |_, _, _| Ok(start.clone()));
             let mut rng = rand::rngs::OsRng;
-            let request = registration::ClientRegistrationStartRequest {
+            let req = registration::ClientRegistrationStartRequest {
                 username: UserId::new("alice"),
                 registration_start_request: opaque::client::registration::start_registration(
                     b"s3cret-pass",
@@ -2353,33 +2354,28 @@ pub(crate) mod tests {
                 .unwrap()
                 .message,
             };
-            let by = presenter("admin", false);
-            let got = start_answer(&mock, request, by, KerberosState::Ready, the_key)
-                .await
-                .map(|answer| (answer.kerberos_envelope_key, answer.password_min_length))
-                .map_err(|e| {
-                    let text = e.to_string();
-                    (error_to_http_response(e).status().as_u16(), text)
-                });
-            let rows: Vec<_> = log
-                .recorder()
-                .take_events()
-                .into_iter()
-                .filter(|e| e.kind == LogKind::PasswordChange && !e.success)
-                .map(|e| (e.target, e.detail))
-                .collect();
-            let one_row = expected.is_err().then(|| {
-                (
-                    Some("alice".to_owned()),
-                    Some("the password policy could not be read; try again".to_owned()),
-                )
+            let got = start_answer(
+                &mock,
+                req,
+                presenter("admin", false),
+                KerberosState::Ready,
+                the_key,
+            )
+            .await
+            .map(|a| (a.kerberos_envelope_key, a.password_min_length))
+            .map_err(|e| {
+                let t = e.to_string();
+                (err_status(e), t)
             });
-            let expected = expected
-                .map(|(key, min)| (key.map(str::to_owned), min))
-                .map_err(|(status, text)| (status, text.to_owned()));
+            let one_row = expected
+                .is_err()
+                .then(|| (Some("alice".to_owned()), Some(POL_UNREAD.to_owned())));
+            let want = expected
+                .map(|(k, m)| (k.map(str::to_owned), m))
+                .map_err(|(s, t)| (s, t.to_owned()));
             assert_eq!(
-                (got, rows),
-                (expected, one_row.into_iter().collect::<Vec<_>>()),
+                (got, pw_failure_rows(&log)),
+                (want, one_row.into_iter().collect()),
                 "{row}"
             );
         }
@@ -2458,26 +2454,9 @@ pub(crate) mod tests {
     }
 
     fn reset_token(key: &Hmac<Sha512>, user: &str) -> String {
-        let claims = JWTClaims {
-            exp: Utc::now() + chrono::Duration::hours(1),
-            iat: Utc::now(),
-            jti: Uuid::new_v4(),
-            user: user.to_owned(),
-            groups: HashSet::new(),
-            password_reset: true,
-        };
-        let header = jwt::Header {
-            algorithm: jwt::AlgorithmType::Hs512,
-            ..Default::default()
-        };
-        jwt::Token::new(header, claims)
-            .sign_with_key(key)
-            .unwrap()
-            .as_str()
-            .to_owned()
+        sign_jwt(key, user, &[], true)
     }
 
-    /// The finish route's status and body for `body`, presented with `bearer`.
     async fn finished<B>(
         state: &web::Data<AppState<B>>,
         bearer: Option<&str>,
@@ -2486,14 +2465,14 @@ pub(crate) mod tests {
     where
         B: TcpBackendHandler + BackendHandler + OpaqueHandler + 'static,
     {
-        let request = actix_web::test::TestRequest::post().set_json(body);
-        let request = match bearer {
-            Some(token) => request.insert_header(("Authorization", format!("Bearer {token}"))),
-            None => request,
+        let req = TestRequest::post().set_json(body);
+        let req = match bearer {
+            Some(tok) => req.insert_header(("Authorization", format!("Bearer {tok}"))),
+            None => req,
         };
-        let (request, mut payload) = request.to_http_parts();
-        let response = opaque_register_finish(&request, &mut payload, state).await;
-        let (status, body) = answered(response.unwrap_or_else(error_to_http_response)).await;
+        let (req, mut payload) = req.to_http_parts();
+        let resp = opaque_register_finish(&req, &mut payload, state).await;
+        let (status, body) = answered(resp.unwrap_or_else(error_to_http_response)).await;
         (status, String::from_utf8(body).unwrap())
     }
 
@@ -2520,26 +2499,23 @@ pub(crate) mod tests {
                 .returning(|_, _| Ok(()));
             let state = app_state(mock);
             let token = reset_token(&state.jwt_key, "alice");
-            let (got, _) = finished(&state, Some(&token), &finish_body(None)).await;
-            assert_eq!(got, status, "sealed for {sealed_for}");
+            assert_eq!(
+                finished(&state, Some(&token), &finish_body(None)).await.0,
+                status,
+                "sealed for {sealed_for}"
+            );
         }
     }
 
     #[tokio::test]
     async fn test_a_start_answered_with_another_key_is_refused_before_the_envelope_is_opened() {
         let _backend = ONE_BACKEND.lock().await;
-        use lldap_domain_handlers::password::REGISTRATION_UNFINISHABLE;
-        use lldap_test_utils::recording_log::LogGuard;
-        let rows = [
-            ("this process's key", Some(KEY), Ok(())),
-            (
-                "another process's key",
-                Some("another key"),
-                Err(unfinishable()),
-            ),
-            ("a start that answered no key", None, Err(unfinishable())),
-        ];
         let log = LogGuard::install_on_this_thread();
+        let rows = [
+            ("this key", Some(KEY), Ok(())),
+            ("other key", Some("another key"), Err(unfinishable())),
+            ("no key", None, Err(unfinishable())),
+        ];
         for (row, answered_key, expected) in rows {
             let guard = RecordingGuard::install();
             let opens = usize::from(expected.is_ok());
@@ -2558,49 +2534,33 @@ pub(crate) mod tests {
                 .times(opens)
                 .returning(move |_| Ok(start.clone()));
             let opened = Cell::new(0);
-            let open = |sealed: &str, user: &UserId, start: &str| {
+            let open = |s: &str, u: &UserId, d: &str| {
                 opened.set(opened.get() + 1);
-                open_as("Opened-pass-1")(sealed, user, start)
+                open_as("Opened-pass-1")(s, u, d)
             };
-            let (by, body) = (
-                presenter("alice", false),
-                finish_body(Some("for:alice@sealed")),
-            );
-            let finish = finish_registration(&mock, &by, body, the_key, open);
-            let got = finish.await.map(drop).map_err(|e| {
-                let text = e.to_string();
-                (error_to_http_response(e).status().as_u16(), text)
-            });
-            let rows: Vec<_> = log
-                .recorder()
-                .take_events()
-                .into_iter()
-                .filter(|e| e.kind == LogKind::PasswordChange && !e.success)
-                .map(|e| (e.target, e.detail))
-                .collect();
-            let one_row = expected.is_err().then(|| {
-                let detail = REGISTRATION_UNFINISHABLE.to_owned();
-                (Some("alice".to_owned()), Some(detail))
-            });
+            let by = presenter("alice", false);
+            let body = finish_body(Some("for:alice@sealed"));
+            let got = finish_registration(&mock, &by, body, the_key, open)
+                .await
+                .map(drop)
+                .map_err(|e| {
+                    let t = e.to_string();
+                    (err_status(e), t)
+                });
+            let one = expected
+                .is_err()
+                .then(|| (opt("alice"), opt(REGISTRATION_UNFINISHABLE)));
             assert_eq!(
-                (got, opened.get(), guard.recorder().take_ops().len(), rows),
                 (
-                    expected,
-                    opens,
-                    opens,
-                    one_row.into_iter().collect::<Vec<_>>()
+                    got,
+                    opened.get(),
+                    guard.recorder().take_ops().len(),
+                    pw_failure_rows(&log)
                 ),
+                (expected, opens, opens, one.into_iter().collect()),
                 "{row}"
             );
         }
-    }
-
-    #[tokio::test]
-    async fn test_an_envelope_that_does_not_open_has_one_text_in_the_answer_and_the_row() {
-        let _backend = ONE_BACKEND.lock().await;
-        use lldap_test_utils::recording_log::LogGuard;
-        const UNOPENED: &str = "the Kerberos password envelope did not open";
-        let log = LogGuard::install_on_this_thread();
         let guard = RecordingGuard::install();
         let mut mock = MockTestBackendHandler::new();
         mock.expect_registration_claim()
@@ -2608,37 +2568,26 @@ pub(crate) mod tests {
         mock.expect_get_user_details()
             .returning(|_| Ok(alice(true)));
         mock.expect_bounded_policy_entry()
-            .returning(|uid| Ok(minimum_entry(uid, PASSWORD_MIN_LENGTH)));
+            .returning(|u| Ok(minimum_entry(u, PASSWORD_MIN_LENGTH)));
         let (by, body) = (presenter("alice", false), finish_body(Some("sealed")));
-        let unopened = |_: &str, _: &UserId, _: &str| Err(EnvelopeUnopened);
-        let refused = finish_registration(&mock, &by, body, the_key, unopened)
-            .await
-            .unwrap_err();
+        let refused =
+            finish_registration(&mock, &by, body, the_key, |_, _, _| Err(EnvelopeUnopened))
+                .await
+                .unwrap_err();
         let text = refused.to_string();
-        let rows: Vec<_> = log
-            .recorder()
-            .take_events()
-            .into_iter()
-            .filter(|e| !e.success)
-            .map(|e| (e.kind, e.target, e.detail))
-            .collect();
-        let row = (
-            LogKind::PasswordChange,
-            Some("alice".to_owned()),
-            Some(UNOPENED.to_owned()),
-        );
+        let want = vec![(LogKind::PasswordChange, opt("alice"), opt(UNOPENED_MSG))];
         assert_eq!(
             (
-                error_to_http_response(refused).status().as_u16(),
+                err_status(refused),
                 text,
-                rows,
+                failed_rows(&log),
                 guard.recorder().take_ops()
             ),
-            (400, format!("Bad request: `{UNOPENED}`"), vec![row], vec![])
+            (400, format!("Bad request: `{UNOPENED_MSG}`"), want, vec![]),
+            "unopened envelope: one text in 400 answer and audit row"
         );
     }
 
-    /// The start route as `bearer`, and the finish body a client makes of its answer.
     async fn started<B>(
         state: &web::Data<AppState<B>>,
         bearer: &str,
@@ -2655,168 +2604,150 @@ pub(crate) mod tests {
             username: UserId::new(user),
             registration_start_request: start.message,
         };
-        let (request, mut payload) = actix_web::test::TestRequest::post()
+        let (req, mut payload) = TestRequest::post()
             .insert_header(("Authorization", format!("Bearer {bearer}")))
             .set_json(body)
             .to_http_parts();
-        let answer = opaque_register_start(&request, &mut payload, state)
+        let ans = opaque_register_start(&req, &mut payload, state)
             .await
             .unwrap();
-        let finish = opaque::client::registration::finish_registration(
+        let fin = opaque::client::registration::finish_registration(
             start.state,
             password.as_bytes(),
-            answer.response.registration_response,
+            ans.response.registration_response,
             &mut rng,
         )
         .unwrap();
         registration::ClientRegistrationFinish {
             request: registration::ClientRegistrationFinishRequest {
-                server_data: answer.response.server_data,
-                registration_upload: finish.message,
+                server_data: ans.response.server_data,
+                registration_upload: fin.message,
             },
             kerberos_password_envelope: None,
         }
     }
 
-    async fn binds(
-        handler: &lldap_sql_backend_handler::SqlBackendHandler,
-        user: &str,
-        password: &str,
-    ) -> bool {
-        let request = BindRequest {
+    async fn binds(handler: &SqlBackendHandler, user: &str, password: &str) -> bool {
+        let req = BindRequest {
             name: UserId::new(user),
             password: password.to_owned().into(),
         };
-        handler.bind(request).await.is_ok()
+        handler.bind(req).await.is_ok()
     }
 
     #[tokio::test]
     async fn test_a_finish_without_its_starts_session_is_refused_before_any_write() {
-        use lldap_domain_handlers::handler::{GroupBackendHandler, UserBackendHandler};
-        use lldap_domain_handlers::password::REGISTRATION_UNFINISHABLE;
-        use lldap_test_utils::recording_log::LogGuard;
         const ANN: &str = "r2ann";
         let _backend = ONE_BACKEND.lock().await;
         let _guard = EnforcementGuard::none();
-        let users = [(ANN, "r2ann-pass-0"), ("r2ben", "r2ben-pass-0")];
-        let handler = sql_handler_with(&users).await;
+        let handler = sql_handler_with(&[(ANN, "r2ann-pass-0"), ("r2ben", "r2ben-pass-0")]).await;
         let state = app_state(handler.clone());
         let key = &state.jwt_key;
-        let unauthorized = (401, format!("Unauthorized: `{NOT_AUTHORIZED}`"));
-        let denied = (LogKind::AccessDenied, None, Some(NOT_AUTHORIZED.to_owned()));
-        let unfinished = (
+        let unauth = (401, format!("Unauthorized: `{NOT_AUTHORIZED}`"));
+        let denied = (LogKind::AccessDenied, None, opt(NOT_AUTHORIZED));
+        let unfin = (
             LogKind::PasswordChange,
-            Some(ANN.to_owned()),
-            Some(REGISTRATION_UNFINISHABLE.to_owned()),
+            opt(ANN),
+            opt(REGISTRATION_UNFINISHABLE),
         );
-        let rows = [
-            ("no bearer", None, unauthorized.clone(), denied),
+        let log = LogGuard::install_on_this_thread();
+        let mut current = "r2ann-pass-0".to_owned();
+        let cases = [
+            ("no bearer", None, unauth.clone(), denied),
             (
-                "another user's session",
+                "other user",
                 Some(("r2ben", false)),
                 unfinishable(),
-                unfinished.clone(),
+                unfin.clone(),
             ),
             (
-                "the same user's other session",
+                "other session",
                 Some((ANN, false)),
                 unfinishable(),
-                unfinished.clone(),
+                unfin.clone(),
             ),
             (
-                "the same user's reset token",
+                "reset token",
                 Some((ANN, true)),
                 unfinishable(),
-                unfinished.clone(),
+                unfin.clone(),
             ),
         ];
-        let log = LogGuard::install_on_this_thread();
-        let failures = || -> Vec<_> {
-            let events = log.recorder().take_events().into_iter();
-            let failed = events.filter(|e| !e.success);
-            failed.map(|e| (e.kind, e.target, e.detail)).collect()
-        };
-        let mut current = "r2ann-pass-0".to_owned();
-        for (n, (row, other, refusal, refusal_row)) in rows.into_iter().enumerate() {
-            // Made after the last row's change, which ended every session made before it.
-            let other = other.map(|(user, reset)| match reset {
-                true => reset_token(key, user),
-                false => session_token(key, user),
-            });
+        for (n, (row, other, refusal, refusal_row)) in cases.into_iter().enumerate() {
+            let other = other.map(|(u, r)| sign_jwt(key, u, &[], r));
             let own = session_token(key, ANN);
             let new = format!("r2ann-pass-{}", n + 1);
             let body = started(&state, &own, ANN, &new).await;
-            let _ = failures();
+            let _ = failed_rows(&log);
             let refused = finished(&state, other.as_deref(), &body).await;
             assert_eq!(
-                (refused, failures(), binds(&handler, ANN, &current).await),
+                (
+                    refused,
+                    failed_rows(&log),
+                    binds(&handler, ANN, &current).await
+                ),
                 (refusal, vec![refusal_row], true),
-                "{row}: refused with one row, and the password stays"
+                "{row}"
             );
-            // A later second than the session's: the new password then ends it (#1541).
             tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
             let taken = finished(&state, Some(&own), &body).await;
             let again = finished(&state, Some(&own), &body).await;
             let ended = (
                 LogKind::AccessDenied,
                 None,
-                Some(SessionRefusal::PasswordChanged.detail().to_owned()),
+                opt(SessionRefusal::PasswordChanged.detail()),
             );
             assert_eq!(
-                (taken.0, again, failures(), binds(&handler, ANN, &new).await),
-                (200, unauthorized.clone(), vec![ended], true),
-                "{row}: the start's own session finishes it, and the new password ends that session"
+                (
+                    taken.0,
+                    again,
+                    failed_rows(&log),
+                    binds(&handler, ANN, &new).await
+                ),
+                (200, unauth.clone(), vec![ended], true),
+                "{row}"
             );
             current = new;
         }
-
         let own = session_token(key, ANN);
         let ann = UserId::new(ANN);
-        let (_, request) =
+        let (_, req) =
             lldap_domain_handlers::password::prepare_registration(&handler, ann.clone(), b"x")
                 .await
                 .unwrap();
-        let in_process = registration::ClientRegistrationFinish {
-            request,
+        let in_proc = registration::ClientRegistrationFinish {
+            request: req,
             kerberos_password_envelope: None,
         };
-        let in_process = finished(&state, Some(&own), &in_process).await;
         assert_eq!(
-            (in_process, failures()),
-            (unfinishable(), vec![unfinished]),
-            "a start made in process"
+            (
+                finished(&state, Some(&own), &in_proc).await,
+                failed_rows(&log)
+            ),
+            (unfinishable(), vec![unfin]),
+            "in-process start"
         );
 
         let body = started(&state, &own, ANN, "r2ann-pass-8").await;
-        let logged_out = default_hash(own.as_str());
+        let h = default_hash(own.as_str());
         handler
-            .register_jwt(&ann, logged_out, Utc::now().naive_utc())
+            .register_jwt(&ann, h, Utc::now().naive_utc())
             .await
             .unwrap();
-        handler.blacklist_jwt(logged_out).await.unwrap();
+        handler.blacklist_jwt(h).await.unwrap();
         let logged_out = finished(&state, Some(&own), &body).await;
         let own = session_token(key, ANN);
         let body = started(&state, &own, ANN, "r2ann-pass-9").await;
-        let group = lldap_domain::requests::CreateGroupRequest {
-            display_name: "lldap_disabled".into(),
-            ..Default::default()
-        };
-        let group = handler.create_group(group).await.unwrap();
-        handler.add_user_to_group(&ann, group).await.unwrap();
+        let group = create_group_and_add(&handler, "lldap_disabled", ANN).await;
         let disabled = finished(&state, Some(&own), &body).await;
         handler.remove_user_from_group(&ann, group).await.unwrap();
         assert_eq!(
             (logged_out, disabled, binds(&handler, ANN, &current).await),
-            (unauthorized.clone(), unauthorized, true),
-            "a session logged out, and an account disabled, between the two requests"
+            (unauth.clone(), unauth, true)
         );
     }
 
-    /// A directory on SQLite with these users and their passwords, as the server keeps it.
-    pub(crate) async fn sql_handler_with(
-        users: &[(&str, &str)],
-    ) -> lldap_sql_backend_handler::SqlBackendHandler {
-        use lldap_domain_handlers::handler::UserBackendHandler;
+    pub(crate) async fn sql_handler_with(users: &[(&str, &str)]) -> SqlBackendHandler {
         let mut options = sea_orm::ConnectOptions::new("sqlite::memory:".to_owned());
         options.max_connections(1);
         let pool = sea_orm::Database::connect(options).await.unwrap();
@@ -2824,19 +2755,21 @@ pub(crate) mod tests {
             .await
             .unwrap();
         crate::jwt_sql_tables::init_table(&pool).await.unwrap();
-        let key = opaque::server::generate_random_private_key();
-        let handler = lldap_sql_backend_handler::SqlBackendHandler::new(key, pool);
+        let handler = SqlBackendHandler::new(opaque::server::generate_random_private_key(), pool);
         for (user, password) in users {
-            let request = lldap_domain::requests::CreateUserRequest {
+            let req = CreateUserRequest {
                 user_id: UserId::new(user),
                 email: format!("{user}@example.com").into(),
                 ..Default::default()
             };
-            handler.create_user(request).await.unwrap();
-            let id = UserId::new(user);
-            lldap_domain_handlers::password::register_password(&handler, id, password.as_bytes())
-                .await
-                .unwrap();
+            handler.create_user(req).await.unwrap();
+            lldap_domain_handlers::password::register_password(
+                &handler,
+                UserId::new(user),
+                password.as_bytes(),
+            )
+            .await
+            .unwrap();
         }
         handler
     }
@@ -2849,14 +2782,7 @@ pub(crate) mod tests {
         }
     }
 
-    /// e3plain, e3off in `lldap_disabled` and e3code enrolled, each with its own password. The
-    /// code is one e3code's next sign-in accepts.
-    pub(crate) async fn doors_directory() -> (
-        lldap_sql_backend_handler::SqlBackendHandler,
-        PinnedEnrollmentClock,
-        String,
-    ) {
-        use lldap_domain_handlers::handler::{GroupBackendHandler, UserBackendHandler};
+    pub(crate) async fn doors_directory() -> (SqlBackendHandler, PinnedEnrollmentClock, String) {
         let users = [
             ("e3plain", "e3plain-pass-1"),
             ("e3off", "e3off-pass-1"),
@@ -2865,233 +2791,158 @@ pub(crate) mod tests {
         let handler = sql_handler_with(&users)
             .await
             .with_mfa_policy(MfaPolicy::Enrolled);
-        let disabled = lldap_domain::requests::CreateGroupRequest {
-            display_name: "lldap_disabled".into(),
-            ..Default::default()
-        };
-        let disabled = handler.create_group(disabled).await.unwrap();
-        handler
-            .add_user_to_group(&UserId::new("e3off"), disabled)
-            .await
-            .unwrap();
-        let now = Utc::now().timestamp();
-        lldap_sql_backend_handler::set_enrollment_clock(Some(now));
-        let clock = PinnedEnrollmentClock;
-        let (now, id) = (now as u64, UserId::new("e3code"));
-        let proof = handler.seal_enrollment_proof(&id).await.unwrap().unwrap();
-        let start = handler
-            .start_totp_enrollment(&id, None, Some(proof))
-            .await
-            .unwrap();
-        let seed = lldap_mfa::seed_from_base32(&start.secret_base32).unwrap();
-        let code_at = |t: u64| lldap_mfa::format_code(lldap_mfa::totp_code(&seed, t).unwrap());
-        let spent = code_at(now);
-        handler
-            .finish_totp_enrollment(&id, &start.state, &spent)
-            .await
-            .unwrap();
-        let code = [code_at(now + 30), code_at(now - 30)]
-            .into_iter()
-            .find(|c| *c != spent)
-            .unwrap();
+        create_group_and_add(&handler, "lldap_disabled", "e3off").await;
+        let (clock, code, _) = enroll_totp(&handler, "e3code").await;
         (handler, clock, code)
     }
 
     #[tokio::test]
     async fn test_a_simple_login_with_no_password_answers_as_any_failure_and_mints_nothing() {
-        use lldap_test_utils::recording_log::LogGuard;
         let _backend = ONE_BACKEND.lock().await;
         let _guard = EnforcementGuard::none();
         let (handler, _clock, code) = doors_directory().await;
         let pool = handler.pool().clone();
         let state = app_state(handler);
-        let mut options = sea_orm::ConnectOptions::new("sqlite::memory:".to_owned());
-        options.max_connections(1);
-        let db = sea_orm::Database::connect(options).await.unwrap();
-        let key = opaque::server::generate_random_private_key();
-        let no_tables = app_state(lldap_sql_backend_handler::SqlBackendHandler::new(key, db));
+        let mut opts = sea_orm::ConnectOptions::new("sqlite::memory:".to_owned());
+        opts.max_connections(1);
+        let db = sea_orm::Database::connect(opts).await.unwrap();
+        let no_tables = app_state(SqlBackendHandler::new(
+            opaque::server::generate_random_private_key(),
+            db,
+        ));
         let log = LogGuard::install_on_this_thread();
-        let failed = |user: &str| format!("`Authentication error for user \"{user}\"`");
-        type Case = (
-            String,
-            bool,
-            &'static str,
-            String,
-            u16,
-            String,
-            Option<(bool, Option<&'static str>)>,
-        );
-        let mut cases: Vec<Case> = Vec::new();
-        let names = [
-            ("a user", "e3plain"),
-            ("a disabled user", "e3off"),
-            ("an enrolled user", "e3code"),
-            ("an unknown name", "e3nobody"),
-        ];
-        for (who, user) in names {
-            for (what, password) in [
-                ("no password", String::new()),
-                ("a code alone", format!(":{code}")),
-            ] {
-                for (place, bare) in [("", false), (", no tables", true)] {
-                    cases.push((
-                        format!("{who}, {what}{place}"),
+        let failed = |u: &str| format!("`Authentication error for user \"{u}\"`");
+        let totp_req = "`Authentication error TOTP code required for user \"e3code\"`";
+        let ctl = |l: &str, bare, u, pw: &str, s, body: String, r| {
+            (l.to_owned(), bare, u, pw.to_owned(), s, body, r)
+        };
+        let mut cases = Vec::new();
+        for (who, u) in [
+            ("user", "e3plain"),
+            ("disabled", "e3off"),
+            ("enrolled", "e3code"),
+            ("unknown", "e3nobody"),
+        ] {
+            for (what, pw) in [("empty", String::new()), ("code only", format!(":{code}"))] {
+                for (place, bare) in [("", false), (" no tables", true)] {
+                    cases.push(ctl(
+                        &format!("{who} {what}{place}"),
                         bare,
-                        user,
-                        password.clone(),
+                        u,
+                        &pw,
                         401,
-                        failed(user),
+                        failed(u),
                         Some((false, Some("no password given"))),
                     ));
                 }
             }
         }
-        cases.extend([
+        let controls = [
             (
-                "control: a user, a wrong password".to_owned(),
+                "wrong pw",
                 false,
                 "e3plain",
-                "e3plain-wrong-1".to_owned(),
+                "e3plain-wrong-1",
                 401,
-                failed("e3plain"),
-                Some((false, Some("invalid credentials"))),
+                "invalid credentials",
             ),
             (
-                "control: a disabled user, the password".to_owned(),
+                "disabled",
                 false,
                 "e3off",
-                "e3off-pass-1".to_owned(),
+                "e3off-pass-1",
                 401,
-                failed("e3off"),
-                Some((false, Some("account disabled"))),
+                "account disabled",
             ),
             (
-                "control: an enrolled user, the password alone".to_owned(),
+                "no code",
                 false,
                 "e3code",
-                "e3code-pass-1".to_owned(),
+                "e3code-pass-1",
                 401,
-                "`Authentication error TOTP code required for user \"e3code\"`".to_owned(),
-                Some((false, Some("totp code required"))),
+                "totp code required",
             ),
             (
-                "control: an unknown name, a password".to_owned(),
+                "unknown",
                 false,
                 "e3nobody",
-                "e3plain-wrong-1".to_owned(),
+                "e3plain-wrong-1",
                 401,
-                failed("e3nobody"),
-                Some((false, Some("unknown user"))),
+                "unknown user",
             ),
-            (
-                "control: a password, no tables".to_owned(),
-                true,
-                "e3plain",
-                "e3plain-pass-1".to_owned(),
-                500,
-                "<database error>".to_owned(),
-                None,
-            ),
-            (
-                "control: a user, the password".to_owned(),
-                false,
-                "e3plain",
-                "e3plain-pass-1".to_owned(),
-                200,
-                "<session>".to_owned(),
-                Some((true, None)),
-            ),
-        ]);
-        let (mut got, mut wanted) = (Vec::new(), Vec::new());
-        for (label, bare, user, password, status, body, row) in cases {
+            ("no tables", true, "e3plain", "e3plain-pass-1", 500, ""),
+            ("valid", false, "e3plain", "e3plain-pass-1", 200, ""),
+        ];
+        for (l, bare, u, pw, s, detail) in controls {
+            let body = match (s, detail) {
+                (200, _) => "<session>".to_owned(),
+                (500, _) => "<database error>".to_owned(),
+                (_, "totp code required") => totp_req.to_owned(),
+                _ => failed(u),
+            };
+            let row = match s {
+                500 => None,
+                200 => Some((true, None)),
+                _ => Some((false, Some(detail))),
+            };
+            cases.push(ctl(l, bare, u, pw, s, body, row));
+        }
+        for (label, bare, user, pw, status, body, row) in cases {
             let door = if bare { &no_tables } else { &state };
             let before = minted(&pool).await;
-            let request = login::ClientSimpleLoginRequest {
+            let req = login::ClientSimpleLoginRequest {
                 username: UserId::new(user),
-                password: password.into(),
+                password: pw.into(),
                 enrollment_proof: None,
             };
-            let response = simple_login_handler(door.clone(), web::Json(request)).await;
-            let got_status = response.status().as_u16();
-            let cookies = response.cookies().count();
-            let bytes = actix_web::body::to_bytes(response.into_body())
-                .await
-                .unwrap();
+            let resp = simple_login_handler(door.clone(), web::Json(req)).await;
+            let got_status = resp.status().as_u16();
+            let cookies = resp.cookies().count();
+            let bytes = actix_web::body::to_bytes(resp.into_body()).await.unwrap();
             let got_body = match got_status {
                 200 => "<session>".to_owned(),
                 500 => "<database error>".to_owned(),
                 _ => String::from_utf8_lossy(&bytes).into_owned(),
             };
-            let rows: Vec<_> = log
-                .recorder()
-                .take_events()
-                .into_iter()
-                .filter(|e| e.actor.as_deref() == Some(user))
-                .map(|e| (e.kind, e.success, e.detail))
-                .collect();
-            let (cookies_wanted, minted_wanted) = match status {
-                200 => (2_usize, (before.0 + 1, before.1 + 1)),
-                _ => (0, before),
+            let (c_want, m_want) = if status == 200 {
+                (2, (before.0 + 1, before.1 + 1))
+            } else {
+                (0, before)
             };
-            let row =
-                row.map(|(success, detail)| (LogKind::Bind, success, detail.map(str::to_owned)));
-            got.push((
-                label.clone(),
-                got_status,
-                got_body,
-                cookies,
-                minted(&pool).await,
-                rows,
-            ));
-            wanted.push((
-                label,
-                status,
-                body,
-                cookies_wanted,
-                minted_wanted,
-                Vec::from_iter(row),
-            ));
+            let want_row = row.map(|(ok, d)| (LogKind::Bind, ok, d.map(str::to_owned)));
+            assert_eq!(
+                (got_status, got_body, cookies, minted(&pool).await),
+                (status, body, c_want, m_want),
+                "{label}"
+            );
+            assert_eq!(actor_rows(&log, user), Vec::from_iter(want_row), "{label}");
         }
-        assert_eq!(
-            got, wanted,
-            "per row: status, body, cookies, minted tokens, its one row"
-        );
     }
 
     #[tokio::test]
     async fn test_a_policy_refusal_at_the_web_and_simple_login_routes_is_one_row_with_its_peer() {
-        use lldap_test_utils::recording_log::LogGuard;
         const PASSWORD: &str = "e0route-pass-1";
         let _backend = ONE_BACKEND.lock().await;
-        let handler = sql_handler_with(&[("e0route", PASSWORD)]).await;
+        let state = app_state(sql_handler_with(&[("e0route", PASSWORD)]).await);
         let log = LogGuard::install_on_this_thread();
         let _guard = EnforcementGuard::refusing(&["e0route"], "login-hours");
-        let state = app_state(handler);
-        let user = UserId::new("e0route");
-        let rows = [
-            ("the simple login", "192.0.2.61", LogKind::Bind, (401, None)),
+        for (label, peer, kind, answer) in [
+            ("simple login", "192.0.2.61", LogKind::Bind, (401, None)),
             (
-                "the web login",
+                "web login",
                 "192.0.2.62",
                 LogKind::Login,
                 (200, Some(false)),
             ),
-        ];
-        for (label, peer, kind, answer) in rows {
+        ] {
             let meta = RequestMeta::http(Some(peer.parse().unwrap()), None);
             let status = with_request(meta, async {
                 if kind == LogKind::Bind {
-                    let request = login::ClientSimpleLoginRequest {
-                        username: user.clone(),
-                        password: PASSWORD.to_owned().into(),
-                        enrollment_proof: None,
-                    };
-                    let response = simple_login_handler(state.clone(), web::Json(request)).await;
-                    return (response.status().as_u16(), None);
+                    (simple_login(&state, "e0route", PASSWORD).await.0, None)
+                } else {
+                    let (st, _, fin) = login_start_answer(&state, "e0route", PASSWORD).await;
+                    (st, Some(fin))
                 }
-                let (status, _, finishes) =
-                    login_start_answer(&state, user.as_str(), PASSWORD).await;
-                (status, Some(finishes))
             })
             .await;
             let rows: Vec<_> = log
@@ -3107,11 +2958,7 @@ pub(crate) mod tests {
                 Some(peer.to_owned()),
                 Some("policy: login-hours".to_owned()),
             );
-            assert_eq!(
-                (status, rows),
-                (answer, vec![refused]),
-                "{label}: the route's status, whether the sign-in can finish, the one row"
-            );
+            assert_eq!((status, rows), (answer, vec![refused]), "{label}");
         }
     }
 
@@ -3159,7 +3006,6 @@ pub(crate) mod tests {
         }
     }
 
-    /// The start route's status and body keys, and whether the sign-in can then finish.
     async fn login_start_answer<B: BackendHandler + OpaqueHandler + 'static>(
         state: &web::Data<AppState<B>>,
         user: &str,
@@ -3167,30 +3013,28 @@ pub(crate) mod tests {
     ) -> (u16, Vec<String>, bool) {
         let mut rng = rand::rngs::OsRng;
         let start = opaque::client::login::start_login(password, &mut rng).unwrap();
-        let request = login::ClientLoginStartRequest {
+        let req = login::ClientLoginStartRequest {
             username: UserId::new(user),
             login_start_request: start.message,
         };
-        match opaque_login_start(state.clone(), web::Json(request.into())).await {
+        match opaque_login_start(state.clone(), web::Json(req.into())).await {
             actix_web::Either::Left(web::Json(started)) => {
                 let body = serde_json::to_value(&started).unwrap();
                 let keys = body.as_object().unwrap().keys().cloned().collect();
-                let finished = opaque::client::login::finish_login(
+                let fin = opaque::client::login::finish_login(
                     start.state,
                     password.as_bytes(),
                     started.response.credential_response,
                     &mut rng,
                 );
-                (200, keys, finished.is_ok())
+                (200, keys, fin.is_ok())
             }
-            actix_web::Either::Right(response) => (response.status().as_u16(), vec![], false),
+            actix_web::Either::Right(resp) => (resp.status().as_u16(), vec![], false),
         }
     }
 
-    /// Refresh-token rows and registered JWTs.
     async fn minted(pool: &sea_orm::DatabaseConnection) -> (u64, u64) {
         use lldap_domain_model::model::{JwtRefreshStorage, JwtStorage};
-        use sea_orm::{EntityTrait, PaginatorTrait};
         (
             JwtRefreshStorage::find().count(pool).await.unwrap(),
             JwtStorage::find().count(pool).await.unwrap(),
@@ -3199,7 +3043,6 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn test_a_finish_without_a_session_mints_nothing_in_any_outcome() {
-        use lldap_test_utils::recording_log::LogGuard;
         use serde_json::json;
         const BOB_PASS: &str = "q1bob-pass-1";
         const KIM_PASS: &str = "q1kim-pass-1";
@@ -3207,32 +3050,8 @@ pub(crate) mod tests {
         let _guard = EnforcementGuard::none();
         let handler = sql_handler_with(&[("q1bob", BOB_PASS), ("q1kim", KIM_PASS)])
             .await
-            .with_mfa_policy(lldap_domain_handlers::mfa::MfaPolicy::Enrolled);
-        struct ClockOnThisThread;
-        impl Drop for ClockOnThisThread {
-            fn drop(&mut self) {
-                lldap_sql_backend_handler::set_enrollment_clock(None);
-            }
-        }
-        let now = Utc::now().timestamp();
-        lldap_sql_backend_handler::set_enrollment_clock(Some(now));
-        let _clock = ClockOnThisThread;
-        let now = now as u64;
-        let kim = UserId::new("q1kim");
-        let proof = handler.seal_enrollment_proof(&kim).await.unwrap().unwrap();
-        let start = handler
-            .start_totp_enrollment(&kim, None, Some(proof))
-            .await
-            .unwrap();
-        let seed = lldap_mfa::seed_from_base32(&start.secret_base32).unwrap();
-        let code_at = |t: u64| lldap_mfa::format_code(lldap_mfa::totp_code(&seed, t).unwrap());
-        let spent = code_at(now);
-        handler
-            .finish_totp_enrollment(&kim, &start.state, &spent)
-            .await
-            .unwrap();
-        let valid = [code_at(now - 30), spent.clone(), code_at(now + 30)];
-        let fresh = valid.iter().find(|c| **c != spent).unwrap().clone();
+            .with_mfa_policy(MfaPolicy::Enrolled);
+        let (_clock, fresh, valid) = enroll_totp(&handler, "q1kim").await;
         let wrong = (0..)
             .map(|c| format!("{c:06}"))
             .find(|c| !valid.contains(c))
@@ -3241,143 +3060,107 @@ pub(crate) mod tests {
         let state = app_state(handler);
         let log = LogGuard::install_on_this_thread();
 
-        let (first, first_started) = login_started(&state, "q1bob", BOB_PASS).await;
-        let crossed = opaque::client::login::finish_login(
-            first,
-            BOB_PASS.as_bytes(),
-            first_started.credential_response,
-            &mut rand::rngs::OsRng,
-        )
-        .unwrap()
-        .message;
-        let (other, other_started) = login_started(&state, "q1kim", KIM_PASS).await;
-        let crossed_kim = opaque::client::login::finish_login(
-            other,
-            KIM_PASS.as_bytes(),
-            other_started.credential_response,
-            &mut rand::rngs::OsRng,
-        )
-        .unwrap()
-        .message;
-        let check = |request: login::ClientLoginFinishRequest| login::ClientLoginFinishRequest {
-            session: Some(false),
-            ..request
-        };
-        let rows = [
+        let (v, m) = (json!({"verified": true}), json!({"mfaRequired": true}));
+        let vp = json!({"verified": true, "enrollmentProof": "<proof>"});
+        let mrp = json!({"mfaRequired": true, "mfaResetProof": "<proof>"});
+        let nil = json!(null);
+        let cases = [
+            ("verified", false, false, None, false, false, 200, &v),
             (
-                "verified",
-                check(login_finish_request(&state, "q1bob", BOB_PASS).await),
+                "verified + proof",
+                false,
+                false,
+                None,
+                true,
+                false,
                 200,
-                json!({"verified": true}),
+                &vp,
             ),
+            ("2FA required", true, false, None, false, false, 200, &m),
+            ("reset, no factor", false, false, None, false, true, 200, &v),
             (
-                "verified, a proof asked",
-                login::ClientLoginFinishRequest {
-                    enrollment_proof: Some(true),
-                    ..check(login_finish_request(&state, "q1bob", BOB_PASS).await)
-                },
+                "2FA + reset proof",
+                true,
+                false,
+                None,
+                false,
+                true,
                 200,
-                json!({"verified": true, "enrollmentProof": "<proof>"}),
+                &mrp,
             ),
+            ("refused pw + rp", true, true, None, false, true, 401, &nil),
             (
-                "second factor required",
-                check(login_finish_request(&state, "q1kim", KIM_PASS).await),
-                200,
-                json!({"mfaRequired": true}),
-            ),
-            (
-                "a reset proof asked, no factor: none",
-                login::ClientLoginFinishRequest {
-                    mfa_reset_proof: Some(true),
-                    ..check(login_finish_request(&state, "q1bob", BOB_PASS).await)
-                },
-                200,
-                json!({"verified": true}),
-            ),
-            (
-                "second factor required, a reset proof asked",
-                login::ClientLoginFinishRequest {
-                    mfa_reset_proof: Some(true),
-                    ..check(login_finish_request(&state, "q1kim", KIM_PASS).await)
-                },
-                200,
-                json!({"mfaRequired": true, "mfaResetProof": "<proof>"}),
-            ),
-            (
-                "refused at the password, a reset proof asked",
-                login::ClientLoginFinishRequest {
-                    credential_finalization: crossed_kim,
-                    mfa_reset_proof: Some(true),
-                    ..check(login_finish_request(&state, "q1kim", KIM_PASS).await)
-                },
+                "refused at 2FA",
+                true,
+                false,
+                Some(wrong.as_str()),
+                false,
+                false,
                 401,
-                json!(null),
+                &nil,
             ),
+            ("refused at pw", false, true, None, false, false, 401, &nil),
             (
-                "refused at the second factor",
-                login::ClientLoginFinishRequest {
-                    totp_code: Some(wrong),
-                    ..check(login_finish_request(&state, "q1kim", KIM_PASS).await)
-                },
-                401,
-                json!(null),
-            ),
-            (
-                "refused at the password",
-                login::ClientLoginFinishRequest {
-                    credential_finalization: crossed,
-                    ..check(login_finish_request(&state, "q1bob", BOB_PASS).await)
-                },
-                401,
-                json!(null),
-            ),
-            (
-                "an enrolled user's code verified, a proof asked",
-                login::ClientLoginFinishRequest {
-                    totp_code: Some(fresh),
-                    enrollment_proof: Some(true),
-                    ..check(login_finish_request(&state, "q1kim", KIM_PASS).await)
-                },
+                "enrolled code ok",
+                true,
+                false,
+                Some(fresh.as_str()),
+                true,
+                false,
                 200,
-                json!({"verified": true}),
+                &v,
             ),
         ];
-        for (label, request, status, expected) in rows {
+        for (label, kim, bad_pw, totp, ep, rp, status, expected) in cases {
+            let (u, pw) = if kim {
+                ("q1kim", KIM_PASS)
+            } else {
+                ("q1bob", BOB_PASS)
+            };
+            let mut req = login_finish_request(&state, u, pw).await;
+            req.session = Some(false);
+            if bad_pw {
+                req.credential_finalization = login_finish_request(&state, u, pw)
+                    .await
+                    .credential_finalization;
+            }
+            req.totp_code = totp.map(str::to_owned);
+            req.enrollment_proof = ep.then_some(true);
+            req.mfa_reset_proof = rp.then_some(true);
             let before = minted(&pool).await;
-            let response = opaque_login_finish_handler(state.clone(), web::Json(request)).await;
-            let got_status = response.status().as_u16();
-            let cookies = response.cookies().count();
-            let bytes = actix_web::body::to_bytes(response.into_body())
-                .await
-                .unwrap();
+            let resp = opaque_login_finish_handler(state.clone(), web::Json(req)).await;
+            let (got, cookies) = (resp.status().as_u16(), resp.cookies().count());
+            let bytes = actix_web::body::to_bytes(resp.into_body()).await.unwrap();
             let mut body: serde_json::Value = serde_json::from_slice(&bytes).unwrap_or_default();
-            for proof in ["enrollmentProof", "mfaResetProof"] {
-                if body[proof].is_string() {
-                    body[proof] = json!("<proof>");
+            for p in ["enrollmentProof", "mfaResetProof"] {
+                if body[p].is_string() {
+                    body[p] = json!("<proof>");
                 }
             }
             assert_eq!(
-                (got_status, cookies, minted(&pool).await),
+                (got, cookies, minted(&pool).await),
                 (status, 0, before),
-                "{label}: no cookie, no refresh-token row, no JWT row"
+                "{label}"
             );
             if status == 200 {
-                assert_eq!(body, expected, "{label}");
+                assert_eq!(&body, expected, "{label}");
             }
         }
 
         let before = minted(&pool).await;
-        let response = opaque_login_finish_handler(
+        let resp = opaque_login_finish_handler(
             state.clone(),
             web::Json(login_finish_request(&state, "q1bob", BOB_PASS).await),
         )
         .await;
         assert_eq!(
-            (response.status().as_u16(), response.cookies().count()),
-            (200, 2),
-            "the same finish with a session"
+            (
+                resp.status().as_u16(),
+                resp.cookies().count(),
+                minted(&pool).await
+            ),
+            (200, 2, (before.0 + 1, before.1 + 1))
         );
-        assert_eq!(minted(&pool).await, (before.0 + 1, before.1 + 1));
 
         let rows: Vec<_> = log
             .recorder()
@@ -3386,24 +3169,21 @@ pub(crate) mod tests {
             .filter(|e| e.kind == LogKind::Login)
             .map(|e| (e.actor, e.success, e.detail))
             .collect();
-        let row = |user: &str, success, detail: Option<&str>| {
-            (Some(user.to_owned()), success, detail.map(str::to_owned))
-        };
+        let r = |u: &str, ok, d: Option<&str>| (Some(u.to_owned()), ok, d.map(str::to_owned));
         assert_eq!(
             rows,
             vec![
-                row("q1bob", true, Some("no session")),
-                row("q1bob", true, Some("no session")),
-                row("q1kim", false, Some("totp code required; no session")),
-                row("q1bob", true, Some("no session")),
-                row("q1kim", false, Some("totp code required; no session")),
-                row("q1kim", false, Some("invalid credentials; no session")),
-                row("q1kim", false, Some("invalid totp; no session")),
-                row("q1bob", false, Some("invalid credentials; no session")),
-                row("q1kim", true, Some("totp; no session")),
-                row("q1bob", true, None),
-            ],
-            "one row per finish, each sessionless one saying so"
+                r("q1bob", true, Some("no session")),
+                r("q1bob", true, Some("no session")),
+                r("q1kim", false, Some("totp code required; no session")),
+                r("q1bob", true, Some("no session")),
+                r("q1kim", false, Some("totp code required; no session")),
+                r("q1kim", false, Some("invalid credentials; no session")),
+                r("q1kim", false, Some("invalid totp; no session")),
+                r("q1bob", false, Some("invalid credentials; no session")),
+                r("q1kim", true, Some("totp; no session")),
+                r("q1bob", true, None),
+            ]
         );
     }
 
@@ -3411,16 +3191,20 @@ pub(crate) mod tests {
 
     impl Drop for DegradedOnThisThread {
         fn drop(&mut self) {
-            lldap_domain_handlers::kerberos::set_thread_kerberos_backend(None);
+            set_thread_kerberos_backend(None);
         }
+    }
+
+    fn degraded_thread() -> DegradedOnThisThread {
+        set_thread_kerberos_backend(Some(std::sync::Arc::new(DegradedKerberos::new(
+            "EXAMPLE.COM".into(),
+            "down".into(),
+        ))));
+        DegradedOnThisThread
     }
 
     #[tokio::test]
     async fn test_a_finish_without_a_session_refused_while_kerberos_is_down_mints_nothing() {
-        use lldap_domain_handlers::kerberos::{
-            ADMINS_ONLY, DegradedKerberos, set_thread_kerberos_backend,
-        };
-        use lldap_test_utils::recording_log::LogGuard;
         const PASS: &str = "q1down-pass-1";
         let _backend = ONE_BACKEND.lock().await;
         let _guard = EnforcementGuard::none();
@@ -3428,21 +3212,16 @@ pub(crate) mod tests {
         let pool = handler.pool().clone();
         let state = app_state(handler);
         let log = LogGuard::install_on_this_thread();
-        let request = login::ClientLoginFinishRequest {
+        let req = login::ClientLoginFinishRequest {
             enrollment_proof: Some(true),
             session: Some(false),
             ..login_finish_request(&state, "q1down", PASS).await
         };
-        let degraded = DegradedKerberos::new("EXAMPLE.COM".to_owned(), "down".to_owned());
-        set_thread_kerberos_backend(Some(std::sync::Arc::new(degraded)));
-        let _restore = DegradedOnThisThread;
+        let _restore = degraded_thread();
         let before = minted(&pool).await;
-        let response = opaque_login_finish_handler(state.clone(), web::Json(request)).await;
-        let status = response.status().as_u16();
-        let cookies = response.cookies().count();
-        let bytes = actix_web::body::to_bytes(response.into_body())
-            .await
-            .unwrap();
+        let resp = opaque_login_finish_handler(state.clone(), web::Json(req)).await;
+        let (status, cookies) = (resp.status().as_u16(), resp.cookies().count());
+        let bytes = actix_web::body::to_bytes(resp.into_body()).await.unwrap();
         let body = String::from_utf8_lossy(&bytes);
         assert_eq!(
             (status, cookies, minted(&pool).await),
@@ -3453,72 +3232,50 @@ pub(crate) mod tests {
             !body.contains("enrollmentProof") && !body.contains("verified"),
             "{body}"
         );
-        let rows: Vec<_> = log
-            .recorder()
-            .take_events()
-            .into_iter()
-            .filter(|e| e.actor.as_deref() == Some("q1down"))
-            .map(|e| (e.kind, e.success, e.detail))
-            .collect();
         assert_eq!(
-            rows,
+            actor_rows(&log, "q1down"),
             vec![(
                 LogKind::AccessDenied,
                 false,
                 Some(format!("{ADMINS_ONLY}; no session"))
-            )],
-            "the refusal is the finish's one row: no login success row"
+            )]
         );
     }
 
     #[tokio::test]
     async fn test_the_session_doors_refuse_a_non_admin_while_kerberos_is_down_with_one_row() {
-        use lldap_domain_handlers::handler::{GroupBackendHandler, UserBackendHandler};
-        use lldap_domain_handlers::kerberos::{
-            ADMINS_ONLY, DegradedKerberos, set_thread_kerberos_backend,
-        };
-        use lldap_test_utils::recording_log::LogGuard;
         const PASS: &str = "b2down-pass-1";
         const ADMIN_PASS: &str = "b2admin-pass-1";
         let _backend = ONE_BACKEND.lock().await;
         let _guard = EnforcementGuard::none();
         let handler = sql_handler_with(&[("b2down", PASS), ("b2admin", ADMIN_PASS)]).await;
-        let admins = handler
-            .create_group(lldap_domain::requests::CreateGroupRequest {
-                display_name: "lldap_admin".into(),
-                ..Default::default()
-            })
-            .await
-            .unwrap();
-        handler
-            .add_user_to_group(&UserId::new("b2admin"), admins)
-            .await
-            .unwrap();
+        create_group_and_add(&handler, "lldap_admin", "b2admin").await;
         let pool = handler.pool().clone();
         let state = app_state(handler);
         let log = LogGuard::install_on_this_thread();
-        let degraded = DegradedKerberos::new("EXAMPLE.COM".to_owned(), "down".to_owned());
-        set_thread_kerberos_backend(Some(std::sync::Arc::new(degraded)));
-        let _restore = DegradedOnThisThread;
-        for (user, password) in [("b2down", PASS), ("b2admin", ADMIN_PASS)] {
+        let _restore = degraded_thread();
+        for (user, pw) in [("b2down", PASS), ("b2admin", ADMIN_PASS)] {
             for door in [LogKind::Login, LogKind::Bind] {
                 let before = minted(&pool).await;
-                let response = match door {
+                let resp = match door {
                     LogKind::Login => {
-                        let request = login_finish_request(&state, user, password).await;
-                        opaque_login_finish_handler(state.clone(), web::Json(request)).await
+                        let req = login_finish_request(&state, user, pw).await;
+                        opaque_login_finish_handler(state.clone(), web::Json(req)).await
                     }
                     _ => {
-                        let request = login::ClientSimpleLoginRequest {
+                        let req = login::ClientSimpleLoginRequest {
                             username: UserId::new(user),
-                            password: password.to_owned().into(),
+                            password: pw.to_owned().into(),
                             enrollment_proof: None,
                         };
-                        simple_login_handler(state.clone(), web::Json(request)).await
+                        simple_login_handler(state.clone(), web::Json(req)).await
                     }
                 };
-                let status = response.status().as_u16();
-                let got = (status, response.cookies().count(), minted(&pool).await);
+                let got = (
+                    resp.status().as_u16(),
+                    resp.cookies().count(),
+                    minted(&pool).await,
+                );
                 let rows: Vec<_> = log
                     .recorder()
                     .take_events()
@@ -3526,54 +3283,32 @@ pub(crate) mod tests {
                     .filter(|e| e.actor.as_deref() == Some(user))
                     .map(|e| (e.kind, e.success, e.target, e.detail))
                     .collect();
-                let (want, row) = match user {
-                    "b2admin" => (
+                let (want, row) = if user == "b2admin" {
+                    (
                         (200, 2, (before.0 + 1, before.1 + 1)),
                         (door, true, None, None),
-                    ),
-                    _ => (
+                    )
+                } else {
+                    (
                         (503, 0, before),
-                        (
-                            LogKind::AccessDenied,
-                            false,
-                            None,
-                            Some(ADMINS_ONLY.to_owned()),
-                        ),
-                    ),
+                        (LogKind::AccessDenied, false, None, opt(ADMINS_ONLY)),
+                    )
                 };
-                assert_eq!(
-                    (got, rows),
-                    (want, vec![row]),
-                    "{door:?} {user}: one row, and no success row for a refusal"
-                );
+                assert_eq!((got, rows), (want, vec![row]), "{door:?} {user}");
             }
         }
     }
 
     fn session_token(key: &Hmac<Sha512>, user: &str) -> String {
-        session_token_in(key, user, &[])
+        sign_jwt(key, user, &[], false)
     }
 
     fn session_token_in(key: &Hmac<Sha512>, user: &str, groups: &[&str]) -> String {
-        let claims = JWTClaims {
-            exp: Utc::now() + chrono::Duration::hours(1),
-            iat: Utc::now(),
-            jti: Uuid::new_v4(),
-            user: user.to_owned(),
-            groups: groups.iter().map(|group| (*group).to_owned()).collect(),
-            password_reset: false,
-        };
-        let header = jwt::Header {
-            algorithm: jwt::AlgorithmType::Hs512,
-            ..Default::default()
-        };
-        let token = jwt::Token::new(header, claims).sign_with_key(key).unwrap();
-        token.as_str().to_owned()
+        sign_jwt(key, user, groups, false)
     }
 
     #[tokio::test]
     async fn test_the_refresh_and_token_routes_refuse_by_policy_with_401_and_one_row() {
-        use lldap_test_utils::recording_log::LogGuard;
         let _backend = ONE_BACKEND.lock().await;
         let log = LogGuard::install_on_this_thread();
         let user = UserId::new("e0http");
@@ -3584,35 +3319,19 @@ pub(crate) mod tests {
                     Some(true) => EnforcementGuard::allowing(&["e0http"], "login-hours"),
                     Some(false) => EnforcementGuard::refusing(&["e0http"], "login-hours"),
                 };
-                let reads = usize::from(allow.is_some());
                 let mut mock = MockTestBackendHandler::new();
                 mock.expect_session_facts()
                     .returning(|_, _| Ok(SessionFacts::default()));
                 mock.expect_bounded_policy_entry()
                     .with(eq(UserId::new("e0http")))
-                    .times(reads)
+                    .times(usize::from(allow.is_some()))
                     .returning(|_| Ok((alice(false), vec![])));
                 mock.expect_mfa_requirement()
                     .returning(|_| Ok(MfaRequirement::None));
                 let state = app_state(mock);
                 let peer = format!("192.0.2.{}", 40 + n);
-                let meta = RequestMeta::http(Some(peer.parse().unwrap()), None);
-                let status = with_request(meta, async {
-                    if door == Door::Refresh {
-                        let request = actix_web::test::TestRequest::get()
-                            .insert_header(("refresh-token", "e0-refresh+e0http"))
-                            .to_http_request();
-                        return get_refresh_handler(state, request).await.status().as_u16();
-                    }
-                    let token = session_token(&state.jwt_key, "e0http");
-                    match check_if_token_is_valid(&state, &token).await {
-                        Ok(_) => 200,
-                        Err(e) => e.as_response_error().status_code().as_u16(),
-                    }
-                })
-                .await;
-                let label = format!("{door:?} {allow:?}");
-                let refused = allow == Some(false);
+                let status = door_check(&state, door, &peer, "e0http", "e0").await;
+                let (label, refused) = (format!("{door:?} {allow:?}"), allow == Some(false));
                 assert_eq!(status, if refused { 401 } else { 200 }, "{label}");
                 let rows: Vec<_> = log
                     .recorder()
@@ -3621,13 +3340,12 @@ pub(crate) mod tests {
                     .filter(|e| e.peer.as_deref() == Some(peer.as_str()))
                     .map(|e| (e.kind, e.success, e.protocol, e.target, e.detail))
                     .collect();
-                let e0http = Some("e0http".to_owned());
                 let expected = match (door, refused) {
                     (_, true) => vec![(
                         door.log_kind(),
                         false,
                         Protocol::Http,
-                        e0http,
+                        Some("e0http".to_owned()),
                         Some("policy: login-hours".to_owned()),
                     )],
                     (Door::Refresh, false) => {
@@ -3640,8 +3358,13 @@ pub(crate) mod tests {
                     "{label}: one row, never a success beside a refusal"
                 );
                 let seen = allow.map(|_| {
-                    let peer = peer.parse::<std::net::IpAddr>().ok();
-                    (user.clone(), door, peer, false, String::new())
+                    (
+                        user.clone(),
+                        door,
+                        peer.parse::<std::net::IpAddr>().ok(),
+                        false,
+                        String::new(),
+                    )
                 });
                 let attempt = |s: SeenAttempt| (s.user, s.door, s.peer, s.second_factor, s.value);
                 assert_eq!(
@@ -3653,8 +3376,7 @@ pub(crate) mod tests {
         }
     }
 
-    fn hours_level() -> lldap_domain_handlers::policies::PolicyLevel {
-        use lldap_domain_handlers::policies::{AttachedPolicy, PolicyId, PolicyLevel};
+    fn hours_level() -> PolicyLevel {
         let items = [("login-hours".to_owned(), "mon 08:00-18:00".to_owned())];
         PolicyLevel {
             ou_key: String::new(),
@@ -3667,11 +3389,10 @@ pub(crate) mod tests {
         }
     }
 
-    /// The real check, judging only `user`, its item on in the cache.
     fn real_hours(user: &str) -> EnforcementGuard {
-        use lldap_domain_handlers::enforcement::{ItemFlags, policy_cache};
-        use lldap_domain_handlers::login_hours::LoginHoursCheck;
-        let check = std::sync::Arc::new(LoginHoursCheck::on(policy_cache()));
+        let check = std::sync::Arc::new(lldap_domain_handlers::login_hours::LoginHoursCheck::on(
+            policy_cache(),
+        ));
         let guard = EnforcementGuard::judging(&[user], check);
         policy_cache().set_item_flags(ItemFlags {
             login_hours: true,
@@ -3686,7 +3407,6 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn test_login_hours_refuse_outside_and_admit_inside_at_the_refresh_and_token_use() {
-        use lldap_test_utils::recording_log::LogGuard;
         let _backend = ONE_BACKEND.lock().await;
         let log = LogGuard::install_on_this_thread();
         let guard = real_hours("h2http");
@@ -3711,21 +3431,7 @@ pub(crate) mod tests {
                     .returning(|_| Ok(MfaRequirement::None));
                 let state = app_state(mock);
                 let peer = format!("192.0.2.{}", 120 + 4 * n + m);
-                let meta = RequestMeta::http(Some(peer.parse().unwrap()), None);
-                let status = with_request(meta, async {
-                    if door == Door::Refresh {
-                        let request = actix_web::test::TestRequest::get()
-                            .insert_header(("refresh-token", "h2-refresh+h2http"))
-                            .to_http_request();
-                        return get_refresh_handler(state, request).await.status().as_u16();
-                    }
-                    let token = session_token(&state.jwt_key, "h2http");
-                    match check_if_token_is_valid(&state, &token).await {
-                        Ok(_) => 200,
-                        Err(e) => e.as_response_error().status_code().as_u16(),
-                    }
-                })
-                .await;
+                let status = door_check(&state, door, &peer, "h2http", "h2").await;
                 let rows: Vec<_> = log
                     .recorder()
                     .take_events()
@@ -3738,8 +3444,11 @@ pub(crate) mod tests {
                     (Door::Refresh, true) => vec![(LogKind::TokenRefresh, true, None)],
                     _ => vec![],
                 };
-                let seen = guard.take_seen().into_iter();
-                let seen: Vec<_> = seen.map(|s| (s.door, s.now)).collect();
+                let seen: Vec<_> = guard
+                    .take_seen()
+                    .into_iter()
+                    .map(|s| (s.door, s.now))
+                    .collect();
                 assert_eq!(
                     (status, rows, seen),
                     (
@@ -3755,72 +3464,44 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn test_outside_the_hours_the_login_routes_answer_a_right_password_as_a_wrong_one() {
-        use lldap_domain_handlers::enforcement::{Entries, policy_cache};
-        use lldap_domain_handlers::policies::{EffectiveItem, PolicyScope};
         const PASSWORD: &str = "h2route-pass-1";
         let _backend = ONE_BACKEND.lock().await;
         let handler = sql_handler_with(&[("h2route", PASSWORD)]).await;
         let guard = real_hours("h2route");
-        let hours = EffectiveItem {
-            key: "login-hours".to_owned(),
-            scope: PolicyScope::User,
-            value: "mon 08:00-18:00".to_owned(),
-            enforced: true,
-            source: None,
-        };
-        policy_cache().replace(Entries {
-            ous_of_users: [(UserId::new("h2route"), "h2ou".to_owned())].into(),
-            items_of_ous: [("h2ou".to_owned(), vec![hours].into())].into(),
-            ..Entries::default()
-        });
+        cache_login_hours("h2route", "h2ou");
         guard.pin_clock(instant("2026-11-16T18:00:00Z"));
         let state = app_state(handler);
-        let answer = async |response: HttpResponse| {
-            let status = response.status().as_u16();
-            let body = actix_web::body::to_bytes(response.into_body()).await;
-            (status, body.unwrap().to_vec())
-        };
-        let simple = async |password: &str| {
-            let request = login::ClientSimpleLoginRequest {
-                username: UserId::new("h2route"),
-                password: password.to_owned().into(),
-                enrollment_proof: None,
-            };
-            answer(simple_login_handler(state.clone(), web::Json(request)).await).await
-        };
         let meta = || RequestMeta::http(Some("192.0.2.140".parse().unwrap()), None);
         let simple = with_request(meta(), async {
-            (simple(PASSWORD).await, simple("h2route-wrong-1").await)
+            (
+                simple_login(&state, "h2route", PASSWORD).await,
+                simple_login(&state, "h2route", "h2route-wrong-1").await,
+            )
         })
         .await;
         let right = with_request(meta(), login_start_answer(&state, "h2route", PASSWORD)).await;
         let judged = guard.take_seen().len();
         guard.pin_clock(instant("2026-11-16T12:00:00Z"));
-        let wrong = login_start_answer(&state, "h2route", "h2route-wrong-1");
-        let wrong = with_request(meta(), wrong).await;
-        assert_eq!(
-            (simple.0.0, right.0, right.2, judged),
-            (401, 200, false, 2),
-            "both refused by the hours, the web login when the sign-in starts"
-        );
+        let wrong = with_request(
+            meta(),
+            login_start_answer(&state, "h2route", "h2route-wrong-1"),
+        )
+        .await;
+        assert_eq!((simple.0.0, right.0, right.2, judged), (401, 200, false, 2));
         assert_eq!(
             (simple.0, right),
             (simple.1, wrong),
-            "the simple login: the right password outside the hours and a wrong one, status and \
-             body alike; the web login: the right password outside the hours fails as a wrong one \
-             inside them does, the start's status and body keys alike"
+            "right outside == wrong"
         );
     }
 
-    async fn idle_after(handler: &lldap_sql_backend_handler::SqlBackendHandler, days: &str) {
-        use lldap_domain_handlers::enforcement::INACTIVITY_DAYS;
-        use lldap_domain_handlers::policies::CreatePolicyRequest;
-        let request = CreatePolicyRequest {
+    async fn idle_after(handler: &SqlBackendHandler, days: &str) {
+        let req = CreatePolicyRequest {
             name: "e6 idle".to_owned(),
             description: String::new(),
             items: [(INACTIVITY_DAYS.to_owned(), days.to_owned())].into(),
         };
-        let id = handler.create_policy(request).await.unwrap();
+        let id = handler.create_policy(req).await.unwrap();
         handler.set_ou_policy("", id).await.unwrap();
     }
 
@@ -3834,128 +3515,96 @@ pub(crate) mod tests {
         let (refresh, _) = handler.create_refresh_token(&user, true).await.unwrap();
         let state = app_state(handler.clone());
         let stored = async || handler.read_activity(Some(&user)).await.unwrap().len();
-        let token = session_token(&state.jwt_key, "e6refresh");
-        let used = check_if_token_is_valid(&state, &token).await.is_ok();
+        let used = token_status(&state, &session_token(&state.jwt_key, "e6refresh")).await == 200;
         let after_use = stored().await;
-        let request = actix_web::test::TestRequest::get()
-            .insert_header(("refresh-token", format!("{refresh}+e6refresh")))
-            .to_http_request();
-        let refreshed = get_refresh_handler(state, request).await.status().as_u16();
+        let refreshed = refresh_status(&state, &format!("{refresh}+e6refresh")).await;
         let after_refresh = stored().await;
         handler.clear_ou_policy("").await.unwrap();
         assert_eq!(
             (used, after_use, refreshed, after_refresh),
-            (true, 0, 200, 1),
-            "a token's use writes nothing; the refresh writes the success"
+            (true, 0, 200, 1)
         );
     }
 
     #[tokio::test]
     async fn test_a_session_made_without_a_code_does_not_refresh_while_its_user_must_give_one() {
-        use lldap_test_utils::recording_log::LogGuard;
         let _backend = ONE_BACKEND.lock().await;
         let _guard = EnforcementGuard::none();
         let (handler, _clock, _code) = doors_directory().await;
         let state = app_state(handler.clone());
         let log = LogGuard::install_on_this_thread();
+        let code_first_rows = || {
+            log.recorder()
+                .take_events()
+                .into_iter()
+                .filter(|e| e.detail.as_deref() == Some(CODE_FIRST))
+                .count()
+        };
         let mut answers = Vec::new();
         for (user, with_code) in [("e3code", true), ("e3code", false), ("e3plain", false)] {
-            let id = UserId::new(user);
-            let (token, _) = handler.create_refresh_token(&id, with_code).await.unwrap();
-            let request = actix_web::test::TestRequest::get()
-                .insert_header(("refresh-token", format!("{token}+{user}")))
-                .to_http_request();
-            let status = get_refresh_handler(state.clone(), request).await.status();
-            answers.push(status.as_u16());
+            let (token, _) = handler
+                .create_refresh_token(&UserId::new(user), with_code)
+                .await
+                .unwrap();
+            answers.push(refresh_status(&state, &format!("{token}+{user}")).await);
         }
-        let events = log.recorder().take_events().into_iter();
-        let refused = events
-            .filter(|e| e.detail.as_deref() == Some(CODE_FIRST))
-            .count();
         assert_eq!(
-            (answers, refused),
+            (answers, code_first_rows()),
             (vec![200, 401, 200], 1),
-            "a user with a factor: made with a code refreshes, made without is refused with one \
-             row; a user without a factor refreshes either way"
+            "factor policy matrix"
         );
-    }
-
-    #[tokio::test]
-    async fn test_a_session_refused_for_want_of_a_code_ends_so_its_refusal_is_said_once() {
-        use lldap_test_utils::recording_log::LogGuard;
-        let _backend = ONE_BACKEND.lock().await;
-        let _guard = EnforcementGuard::none();
-        let (handler, _clock, _code) = doors_directory().await;
-        let state = app_state(handler.clone());
-        let log = LogGuard::install_on_this_thread();
-        let user = UserId::new("e3code");
-        let (token, _) = handler.create_refresh_token(&user, false).await.unwrap();
-        let (mut answers, mut cleared) = (Vec::new(), Vec::new());
+        let (token, _) = handler
+            .create_refresh_token(&UserId::new("e3code"), false)
+            .await
+            .unwrap();
+        let (mut replay, mut cleared) = (Vec::new(), Vec::new());
         for _ in 0..2 {
-            let request = actix_web::test::TestRequest::get()
-                .insert_header(("refresh-token", format!("{token}+e3code")))
-                .to_http_request();
-            let answer = get_refresh_handler(state.clone(), request).await;
+            let answer = refresh_resp(&state, &format!("{token}+e3code")).await;
             let gone = |c: &Cookie| c.name() == "refresh_token" && c.max_age() == Some(0.days());
             cleared.push(answer.cookies().any(|c| gone(&c)));
-            answers.push(answer.status().as_u16());
+            replay.push(answer.status().as_u16());
         }
-        let events = log.recorder().take_events().into_iter();
-        let said = events
-            .filter(|e| e.detail.as_deref() == Some(CODE_FIRST))
-            .count();
         assert_eq!(
-            (answers, cleared, said),
+            (replay, cleared, code_first_rows()),
             (vec![401, 401], vec![true, false], 1),
-            "the first refresh is refused, its token removed and its cookie cleared; the same \
-             token again finds nothing, so the second-factor row is written once"
+            "refused session ends and clears cookie so second-factor refusal is logged once"
         );
     }
 
     #[tokio::test]
     async fn test_a_refresh_token_from_before_0_8_3_reads_as_made_without_a_code() {
-        use sea_orm::ConnectionTrait;
         let mut options = sea_orm::ConnectOptions::new("sqlite::memory:".to_owned());
         options.max_connections(1);
         let pool = sea_orm::Database::connect(options).await.unwrap();
         lldap_sql_backend_handler::sql_tables::init_table(&pool)
             .await
             .unwrap();
-        let before = [
+        for sql in [
             "CREATE TABLE jwt_refresh_storage (refresh_token_hash BIGINT NOT NULL PRIMARY KEY, \
              user_id VARCHAR(255) NOT NULL, expiry_date DATETIME NOT NULL)",
             "INSERT INTO jwt_refresh_storage VALUES (7, 'p2old', '2099-01-01 00:00:00')",
-        ];
-        for statement in before {
-            pool.execute_unprepared(statement).await.unwrap();
+        ] {
+            pool.execute_unprepared(sql).await.unwrap();
         }
         crate::jwt_sql_tables::init_table(&pool).await.unwrap();
-        let key = opaque::server::generate_random_private_key();
-        let handler = lldap_sql_backend_handler::SqlBackendHandler::new(key, pool);
-        let user = UserId::new("p2old");
-        assert_eq!(
-            handler
-                .refresh_with_code(7, &user)
-                .await
-                .unwrap()
-                .map(|(with_code, _)| with_code),
-            Some(false),
-            "a row from before the column reads as made without a code"
-        );
+        let handler = SqlBackendHandler::new(opaque::server::generate_random_private_key(), pool);
+        let read = handler
+            .refresh_with_code(7, &UserId::new("p2old"))
+            .await
+            .unwrap();
+        assert_eq!(read.map(|(with_code, _)| with_code), Some(false));
     }
 
     #[tokio::test]
     async fn test_a_logout_acts_only_on_a_refresh_token_the_server_holds_for_that_user() {
-        use lldap_test_utils::recording_log::LogGuard;
         let _backend = ONE_BACKEND.lock().await;
-        let users = [("o1ann", "o1ann-pass-1"), ("o1ben", "o1ben-pass-1")];
-        let handler = sql_handler_with(&users).await;
-        let state = app_state(handler.clone());
+        let handler =
+            sql_handler_with(&[("o1ann", "o1ann-pass-1"), ("o1ben", "o1ben-pass-1")]).await;
+        let (state, elsewhere) = (app_state(handler.clone()), app_state(handler.clone()));
         let log = LogGuard::install_on_this_thread();
         let _guard = EnforcementGuard::none();
-        let elsewhere = app_state(handler.clone());
         let (ann, ben) = (UserId::new("o1ann"), UserId::new("o1ben"));
-        let rows = [
+        let cases = [
             ("a held token of the user", Some("HELD+o1ann"), 200, true),
             (
                 "a token not held, a known user",
@@ -3971,36 +3620,44 @@ pub(crate) mod tests {
             ),
             ("no token", None, 401, false),
         ];
-        for (label, presented, status, acts) in rows {
+        for (label, presented, status, acts) in cases {
             let (held, _) = handler.create_refresh_token(&ann, true).await.unwrap();
             let (anns_other, _) = handler.create_refresh_token(&ann, true).await.unwrap();
             let (bens, _) = handler.create_refresh_token(&ben, true).await.unwrap();
-            let ann_jwt = create_jwt(&handler, &state.jwt_key, &ann, HashSet::new(), false).await;
-            let ben_jwt = create_jwt(&handler, &state.jwt_key, &ben, HashSet::new(), false).await;
-            let jwts = [ann_jwt, ben_jwt].map(|token| token.unwrap().as_str().to_owned());
+            let jwts = [
+                mint_jwt(&handler, &state.jwt_key, &ann, false).await,
+                mint_jwt(&handler, &state.jwt_key, &ben, false).await,
+            ];
             let _ = log.recorder().take_events();
-            let mut request = actix_web::test::TestRequest::get();
-            if let Some(presented) = presented {
-                let token = presented.replace("HELD", &held);
-                request = request.insert_header(("refresh-token", token));
+            let mut req = TestRequest::get();
+            if let Some(p) = presented {
+                req = req.insert_header(("refresh-token", p.replace("HELD", &held)));
             }
-            let response = get_logout_handler(state.clone(), request.to_http_request()).await;
+            let response = get_logout_handler(state.clone(), req.to_http_request()).await;
             let mut cleared: Vec<_> = response
                 .cookies()
                 .filter(|c| c.value().is_empty() && c.max_age() == Some(0.days()))
                 .map(|c| c.name().to_owned())
                 .collect();
             cleared.sort();
-            let kept = handler.check_token(default_hash(held.as_str()), &ann).await;
-            let anns_other = handler
-                .check_token(default_hash(anns_other.as_str()), &ann)
-                .await;
-            let bens = handler.check_token(default_hash(bens.as_str()), &ben).await;
-            let others = [anns_other.unwrap(), bens.unwrap()];
-            let mut ended = [false; 2];
-            for (n, token) in jwts.iter().enumerate() {
-                ended[n] = check_if_token_is_valid(&elsewhere, token).await.is_err();
-            }
+            let kept = handler
+                .check_token(default_hash(&held), &ann)
+                .await
+                .unwrap();
+            let others = [
+                handler
+                    .check_token(default_hash(&anns_other), &ann)
+                    .await
+                    .unwrap(),
+                handler
+                    .check_token(default_hash(&bens), &ben)
+                    .await
+                    .unwrap(),
+            ];
+            let ended = [
+                check_if_token_is_valid(&elsewhere, &jwts[0]).await.is_err(),
+                check_if_token_is_valid(&elsewhere, &jwts[1]).await.is_err(),
+            ];
             let rows: Vec<_> = log
                 .recorder()
                 .take_events()
@@ -4008,16 +3665,16 @@ pub(crate) mod tests {
                 .filter(|e| e.kind == LogKind::Logout)
                 .map(|e| (e.actor, e.success))
                 .collect();
-            let cookies = match status {
-                200 => vec!["refresh_token".to_owned(), "token".to_owned()],
-                _ => vec![],
+            let cookies = if status == 200 {
+                vec!["refresh_token".to_owned(), "token".to_owned()]
+            } else {
+                vec![]
             };
-            let row = acts.then(|| (Some("o1ann".to_owned()), true));
             assert_eq!(
                 (
                     response.status().as_u16(),
                     cleared,
-                    (kept.unwrap(), others),
+                    (kept, others),
                     ended,
                     rows
                 ),
@@ -4026,19 +3683,15 @@ pub(crate) mod tests {
                     cookies,
                     (!acts, [!acts, true]),
                     [acts, false],
-                    Vec::from_iter(row)
+                    Vec::from_iter(acts.then(|| (Some("o1ann".to_owned()), true)))
                 ),
-                "{label}: the status, the cookies cleared, whether o1ann keeps the refresh token \
-                 and its other one, and o1ben its own (#1541: a logout ends every device's), \
-                 the access tokens of o1ann and o1ben ended in the table and in memory, the \
-                 logout rows"
+                "{label}"
             );
         }
     }
 
     #[tokio::test]
     async fn test_a_reset_token_of_an_inactive_user_is_refused_where_register_start_checks_it() {
-        use lldap_test_utils::recording_log::LogGuard;
         let _backend = ONE_BACKEND.lock().await;
         let log = LogGuard::install_on_this_thread();
         let guard = EnforcementGuard::default_checks();
@@ -4048,31 +3701,28 @@ pub(crate) mod tests {
         let state = app_state(handler.clone());
         let _ = log.recorder().take_events();
         let token = reset_token(&state.jwt_key, "e6reset");
-        let checked = checked_token(&state, &token).await;
-        let status = checked
+        let status = checked_token(&state, &token)
+            .await
             .map(drop)
-            .map_err(|e| e.as_response_error().status_code());
-        let rows: Vec<_> = log
-            .recorder()
-            .take_events()
-            .into_iter()
-            .filter(|e| e.actor.as_deref() == Some("e6reset"))
-            .map(|e| (e.kind, e.success, e.detail))
-            .collect();
+            .map_err(|e| e.as_response_error().status_code().as_u16());
+        let rows = actor_rows(&log, "e6reset");
         handler.clear_ou_policy("").await.unwrap();
         let inactive = Some("policy: inactivity-days (inactive)".to_owned());
         assert_eq!(
-            (status.map_err(|code| code.as_u16()), rows),
-            (Err(401), vec![(LogKind::AccessDenied, false, inactive)]),
-            "a reset mail's token is a token's use: an inactive user is refused before \
-             register/start"
+            (status, rows),
+            (Err(401), vec![(LogKind::AccessDenied, false, inactive)])
         );
     }
 
     async fn answered(response: HttpResponse) -> (u16, Vec<u8>) {
         let status = response.status().as_u16();
-        let bytes = actix_web::body::to_bytes(response.into_body());
-        (status, bytes.await.unwrap().to_vec())
+        (
+            status,
+            actix_web::body::to_bytes(response.into_body())
+                .await
+                .unwrap()
+                .to_vec(),
+        )
     }
 
     #[tokio::test]
@@ -4083,104 +3733,58 @@ pub(crate) mod tests {
         let handler = sql_handler_with(&[("e6http", PASSWORD)]).await;
         idle_after(&handler, "1").await;
         let state = app_state(handler.clone());
-        let simple = async |password: &str| {
-            let request = login::ClientSimpleLoginRequest {
-                username: UserId::new("e6http"),
-                password: password.to_owned().into(),
-                enrollment_proof: None,
-            };
-            answered(simple_login_handler(state.clone(), web::Json(request)).await).await
-        };
-        let active = simple(PASSWORD).await.0;
+        let active = simple_login(&state, "e6http", PASSWORD).await.0;
         let wrong_while_active = login_start_answer(&state, "e6http", "e6http-wrong-1").await;
         guard.pin_clock(Timestamp::now() + days(3));
-        let simple = (simple(PASSWORD).await, simple("e6http-wrong-1").await);
+        let simple = (
+            simple_login(&state, "e6http", PASSWORD).await,
+            simple_login(&state, "e6http", "e6http-wrong-1").await,
+        );
         let right = login_start_answer(&state, "e6http", PASSWORD).await;
         handler.clear_ou_policy("").await.unwrap();
-        assert_eq!(active, 200, "the same password while the user is active");
+        assert_eq!(active, 200);
         assert_eq!(
             simple.0.0,
             401,
             "{:?}",
             String::from_utf8_lossy(&simple.0.1)
         );
-        assert_eq!(
-            simple.0, simple.1,
-            "the simple login: the right password and a wrong one"
-        );
+        assert_eq!(simple.0, simple.1, "simple login: right == wrong");
         assert_eq!((right.0, right.2), (200, false), "{right:?}");
         assert_eq!(
             right, wrong_while_active,
-            "the web login: the right password of the inactive user fails as a wrong one did \
-             while active, the start's status and body keys alike"
+            "web login: right inactive == wrong active"
         );
     }
 
     #[tokio::test]
     async fn test_outside_the_hours_a_totp_users_right_password_gets_a_wrong_ones_body_first() {
-        use lldap_domain_handlers::enforcement::{Entries, policy_cache};
-        use lldap_domain_handlers::policies::{EffectiveItem, PolicyScope};
         const PASSWORD: &str = "q31http-pass-1";
-        struct EnrolmentClock;
-        impl Drop for EnrolmentClock {
-            fn drop(&mut self) {
-                lldap_sql_backend_handler::set_enrollment_clock(None);
-            }
-        }
         let _backend = ONE_BACKEND.lock().await;
         let handler = sql_handler_with(&[("q31http", PASSWORD)])
             .await
-            .with_mfa_policy(lldap_domain_handlers::mfa::MfaPolicy::Enrolled);
-        let now = Utc::now().timestamp();
-        lldap_sql_backend_handler::set_enrollment_clock(Some(now));
-        let _clock = EnrolmentClock;
-        let user = UserId::new("q31http");
-        let proof = handler.seal_enrollment_proof(&user).await.unwrap().unwrap();
-        let start = handler
-            .start_totp_enrollment(&user, None, Some(proof))
-            .await
-            .unwrap();
-        let seed = lldap_mfa::seed_from_base32(&start.secret_base32).unwrap();
-        let spent = lldap_mfa::format_code(lldap_mfa::totp_code(&seed, now as u64).unwrap());
-        handler
-            .finish_totp_enrollment(&user, &start.state, &spent)
-            .await
-            .unwrap();
+            .with_mfa_policy(MfaPolicy::Enrolled);
+        let (_clock, _, _) = enroll_totp(&handler, "q31http").await;
         let guard = real_hours("q31http");
-        let hours = EffectiveItem {
-            key: "login-hours".to_owned(),
-            scope: PolicyScope::User,
-            value: "mon 08:00-18:00".to_owned(),
-            enforced: true,
-            source: None,
-        };
-        policy_cache().replace(Entries {
-            ous_of_users: [(user.clone(), "q31ou".to_owned())].into(),
-            items_of_ous: [("q31ou".to_owned(), vec![hours].into())].into(),
-            ..Entries::default()
-        });
+        cache_login_hours("q31http", "q31ou");
         let state = app_state(handler);
-        let simple = async |password: &str| {
-            let request = login::ClientSimpleLoginRequest {
-                username: UserId::new("q31http"),
-                password: password.to_owned().into(),
-                enrollment_proof: None,
-            };
-            answered(simple_login_handler(state.clone(), web::Json(request)).await).await
-        };
-        let finish = async |request: login::ClientLoginFinishRequest| {
-            answered(opaque_login_finish_handler(state.clone(), web::Json(request)).await).await
-        };
         guard.pin_clock(instant("2026-11-16T12:00:00Z"));
         let asked = (
-            simple(PASSWORD).await,
-            finish(login_finish_request(&state, "q31http", PASSWORD).await).await,
+            simple_login(&state, "q31http", PASSWORD).await,
+            finish_login_ans(
+                &state,
+                login_finish_request(&state, "q31http", PASSWORD).await,
+            )
+            .await,
         );
         let wrong_inside = login_start_answer(&state, "q31http", "q31http-wrong-1").await;
         guard.pin_clock(instant("2026-11-16T18:00:00Z"));
-        let simple = (simple(PASSWORD).await, simple("q31http-wrong-1").await);
+        let simple = (
+            simple_login(&state, "q31http", PASSWORD).await,
+            simple_login(&state, "q31http", "q31http-wrong-1").await,
+        );
         let right = login_start_answer(&state, "q31http", PASSWORD).await;
-        let text = |body: &[u8]| String::from_utf8_lossy(body).into_owned();
+        let text = |b: &[u8]| String::from_utf8_lossy(b).into_owned();
         assert_eq!(
             (
                 asked.0.0,
@@ -4188,25 +3792,17 @@ pub(crate) mod tests {
                 asked.1.0
             ),
             (401, true, 200),
-            "inside the hours: the code step, as today ({})",
+            "inside hours: {}",
             text(&asked.1.1)
         );
         assert_eq!(simple.0.0, 401, "{}", text(&simple.0.1));
-        assert_eq!(
-            simple.0, simple.1,
-            "outside, the simple login: the right password and no code, then a wrong password"
-        );
+        assert_eq!(simple.0, simple.1, "outside simple: right == wrong");
         assert_eq!((right.0, right.2), (200, false), "{right:?}");
-        assert_eq!(
-            right, wrong_inside,
-            "outside, the web login: the right password and no code fails as a wrong password \
-             inside the hours does, the start's status and body keys alike"
-        );
+        assert_eq!(right, wrong_inside, "outside web: right == wrong inside");
     }
 
     #[tokio::test]
     async fn test_an_unreadable_enable_mfa_value_gets_a_wrong_passwords_body_at_the_web_finish() {
-        use lldap_domain_handlers::enforcement::PolicyCache;
         const PASSWORD: &str = "q32http-pass-1";
         let _backend = ONE_BACKEND.lock().await;
         let cache: &'static PolicyCache = Box::leak(Box::new(PolicyCache::new()));
@@ -4218,45 +3814,34 @@ pub(crate) mod tests {
         let mut forged = login_finish_request(&state, "q32http", PASSWORD).await;
         forged.credential_finalization = right.credential_finalization.clone();
         cache.set_mfa_item_unknown();
-        let finish = async |request: login::ClientLoginFinishRequest| {
-            answered(opaque_login_finish_handler(state.clone(), web::Json(request)).await).await
-        };
-        let finished = (finish(right).await, finish(forged).await);
-        let text = |body: &[u8]| String::from_utf8_lossy(body).into_owned();
-        assert_eq!(finished.0.0, 401, "{}", text(&finished.0.1));
+        let finished = (
+            finish_login_ans(&state, right).await,
+            finish_login_ans(&state, forged).await,
+        );
+        assert_eq!(
+            finished.0.0,
+            401,
+            "{}",
+            String::from_utf8_lossy(&finished.0.1)
+        );
         assert_eq!(
             finished.0, finished.1,
-            "the enable-mfa value unreadable only after the starts: the right proof and a proof \
-             that does not verify get the same status and body"
+            "unreadable enable-mfa: right proof == forged proof"
         );
     }
 
     #[tokio::test]
     async fn test_an_attempt_the_items_refuse_never_reaches_the_enrolment_read_at_the_web_finish() {
-        use lldap_domain_handlers::enforcement::{Entries, PolicyCache, policy_cache};
-        use lldap_domain_handlers::policies::{EffectiveItem, PolicyScope};
-        use sea_orm::ConnectionTrait;
         const PASSWORD: &str = "q34http-pass-1";
         let _backend = ONE_BACKEND.lock().await;
         let cache: &'static PolicyCache = Box::leak(Box::new(PolicyCache::new()));
         let handler = sql_handler_with(&[("q34http", PASSWORD)])
             .await
             .with_policy_cache(cache)
-            .with_mfa_policy(lldap_domain_handlers::mfa::MfaPolicy::Enrolled);
+            .with_mfa_policy(MfaPolicy::Enrolled);
         let pool = handler.pool().clone();
         let guard = real_hours("q34http");
-        let hours = EffectiveItem {
-            key: "login-hours".to_owned(),
-            scope: PolicyScope::User,
-            value: "mon 08:00-18:00".to_owned(),
-            enforced: true,
-            source: None,
-        };
-        policy_cache().replace(Entries {
-            ous_of_users: [(UserId::new("q34http"), "q34ou".to_owned())].into(),
-            items_of_ous: [("q34ou".to_owned(), vec![hours].into())].into(),
-            ..Entries::default()
-        });
+        cache_login_hours("q34http", "q34ou");
         let state = app_state(handler);
         guard.pin_clock(instant("2026-11-16T12:00:00Z"));
         let right = login_finish_request(&state, "q34http", PASSWORD).await;
@@ -4266,87 +3851,74 @@ pub(crate) mod tests {
         pool.execute_unprepared("ALTER TABLE users RENAME TO users_away")
             .await
             .unwrap();
-        let finish = async |request: login::ClientLoginFinishRequest| {
-            answered(opaque_login_finish_handler(state.clone(), web::Json(request)).await).await
-        };
         guard.pin_clock(instant("2026-11-16T18:00:00Z"));
-        let refused = (finish(right).await, finish(forged).await);
+        let refused = (
+            finish_login_ans(&state, right).await,
+            finish_login_ans(&state, forged).await,
+        );
         guard.pin_clock(instant("2026-11-16T12:00:00Z"));
-        let outage = finish(admitted).await.0;
+        let outage = finish_login_ans(&state, admitted).await.0;
         pool.execute_unprepared("ALTER TABLE users_away RENAME TO users")
             .await
             .unwrap();
-        let text = |body: &[u8]| String::from_utf8_lossy(body).into_owned();
-        assert_eq!(refused.0.0, 401, "{}", text(&refused.0.1));
+        assert_eq!(
+            refused.0.0,
+            401,
+            "{}",
+            String::from_utf8_lossy(&refused.0.1)
+        );
         assert_eq!(
             refused.0, refused.1,
-            "started inside the hours, finished outside them, the enrolment read failing: the \
-             right proof and a proof that does not verify get the same status and body"
+            "outside hours with broken users table: right == forged"
         );
-        assert_eq!(
-            outage, 500,
-            "inside the hours the items admit, and the failing read is answered as an outage"
-        );
+        assert_eq!(outage, 500, "inside hours: failing read answers 500");
     }
 
     #[tokio::test]
     async fn test_a_policy_read_error_refuses_the_refresh_and_the_token_with_one_row() {
-        use lldap_test_utils::recording_log::LogGuard;
         let _backend = ONE_BACKEND.lock().await;
         let log = LogGuard::install_on_this_thread();
-        let _guard = EnforcementGuard::allowing(&["k2http"], "login-hours");
+        let peer_rows = |peer: &str| {
+            log.recorder()
+                .take_events()
+                .into_iter()
+                .filter(|e| e.peer.as_deref() == Some(peer))
+                .map(|e| (e.kind, e.success, e.target, e.detail))
+                .collect::<Vec<_>>()
+        };
         type Cause = fn() -> DomainError;
         let locked: Cause =
             || DomainError::InternalError("canceling statement due to lock timeout".to_owned());
         let given_up: Cause = || DomainError::NotAnswered;
-        let rows = [(Door::Refresh, locked), (Door::TokenUse, given_up)];
-        for (n, (door, cause)) in rows.into_iter().enumerate() {
-            let mut mock = MockTestBackendHandler::new();
-            mock.expect_session_facts()
-                .returning(|_, _| Ok(SessionFacts::default()));
-            mock.expect_bounded_policy_entry()
-                .with(eq(UserId::new("k2http")))
-                .times(1)
-                .returning(move |_| Err(cause()));
-            let state = app_state(mock);
-            let peer = format!("192.0.2.{}", 80 + n);
-            let meta = RequestMeta::http(Some(peer.parse().unwrap()), None);
-            let status = with_request(meta, async {
-                if door == Door::Refresh {
-                    let request = actix_web::test::TestRequest::get()
-                        .insert_header(("refresh-token", "k2-refresh+k2http"))
-                        .to_http_request();
-                    return get_refresh_handler(state, request).await.status().as_u16();
-                }
-                let token = session_token(&state.jwt_key, "k2http");
-                match check_if_token_is_valid(&state, &token).await {
-                    Ok(_) => 200,
-                    Err(e) => e.as_response_error().status_code().as_u16(),
-                }
-            })
-            .await;
-            let rows: Vec<_> = log
-                .recorder()
-                .take_events()
+        {
+            let _guard = EnforcementGuard::allowing(&["k2http"], "login-hours");
+            for (n, (door, cause)) in [(Door::Refresh, locked), (Door::TokenUse, given_up)]
                 .into_iter()
-                .filter(|e| e.peer.as_deref() == Some(peer.as_str()))
-                .map(|e| (e.kind, e.success, e.target, e.detail))
-                .collect();
-            let refused = (
-                door.log_kind(),
-                false,
-                Some("k2http".to_owned()),
-                Some("policy: unreadable".to_owned()),
-            );
-            assert_eq!((status, rows), (401, vec![refused]), "{door:?}");
+                .enumerate()
+            {
+                let mut mock = MockTestBackendHandler::new();
+                mock.expect_session_facts()
+                    .returning(|_, _| Ok(SessionFacts::default()));
+                mock.expect_bounded_policy_entry()
+                    .with(eq(UserId::new("k2http")))
+                    .times(1)
+                    .returning(move |_| Err(cause()));
+                let state = app_state(mock);
+                let peer = format!("192.0.2.{}", 80 + n);
+                let status = door_check(&state, door, &peer, "k2http", "k2").await;
+                let refused = (
+                    door.log_kind(),
+                    false,
+                    Some("k2http".to_owned()),
+                    Some("policy: unreadable".to_owned()),
+                );
+                assert_eq!(
+                    (status, peer_rows(&peer)),
+                    (401, vec![refused]),
+                    "policy {door:?}"
+                );
+            }
         }
-    }
-
-    #[tokio::test]
-    async fn test_an_unreadable_mfa_value_refuses_the_refresh_and_the_token_with_one_row() {
-        use lldap_test_utils::recording_log::LogGuard;
-        let _backend = ONE_BACKEND.lock().await;
-        let log = LogGuard::install_on_this_thread();
         let _guard = EnforcementGuard::none();
         let user = UserId::new("e2http");
         for (n, door) in [Door::Refresh, Door::TokenUse].into_iter().enumerate() {
@@ -4362,24 +3934,15 @@ pub(crate) mod tests {
             let meta = RequestMeta::http(Some(peer.parse().unwrap()), None);
             let status = with_request(meta, async {
                 if door == Door::Refresh {
-                    let request = actix_web::test::TestRequest::get()
-                        .insert_header(("refresh-token", "e2-refresh+e2http"))
-                        .to_http_request();
-                    return get_refresh_handler(state, request).await.status().as_u16();
-                }
-                match session_mfa(&state, &user).await {
-                    Ok(_) => 200,
-                    Err(e) => e.as_response_error().status_code().as_u16(),
+                    refresh_status(&state, "e2-refresh+e2http").await
+                } else {
+                    match session_mfa(&state, &user).await {
+                        Ok(_) => 200,
+                        Err(e) => e.as_response_error().status_code().as_u16(),
+                    }
                 }
             })
             .await;
-            let rows: Vec<_> = log
-                .recorder()
-                .take_events()
-                .into_iter()
-                .filter(|e| e.peer.as_deref() == Some(peer.as_str()))
-                .map(|e| (e.kind, e.success, e.target, e.detail))
-                .collect();
             let refused = (
                 door.log_kind(),
                 false,
@@ -4387,35 +3950,28 @@ pub(crate) mod tests {
                 Some("policy: unreadable".to_owned()),
             );
             assert_eq!(
-                (status, rows),
+                (status, peer_rows(&peer)),
                 (401, vec![refused]),
-                "{door:?}: a refusal with its one row, not a 500"
+                "mfa {door:?}"
             );
         }
     }
 
     #[test]
     fn test_only_admins_keep_a_session_while_kerberos_is_unavailable() {
+        let bob = UserId::new("bob");
         let cause = || Some("the Kerberos realm did not open".to_owned());
-        let rows = [
+        for (admin, unavailable, expected) in [
             (true, None, None),
             (false, None, None),
             (true, cause(), None),
             (false, cause(), cause()),
-        ];
-        for (admin, unavailable, expected) in rows {
-            let got = refusal_while_degraded(&UserId::new("bob"), admin, unavailable.clone());
+        ] {
+            let got = refusal_while_degraded(&bob, admin, unavailable.clone());
             assert_eq!(got, expected, "admin {admin}, unavailable {unavailable:?}");
         }
-    }
-
-    #[test]
-    fn test_every_user_signs_in_while_the_last_write_is_unsettled() {
-        use lldap_domain_handlers::kerberos::{ANSWER_UNSETTLED, DegradedKerberos, KerberosSync};
-        use lldap_test_utils::recording_kerberos::RecordingKerberos;
         let degraded = DegradedKerberos::new("EXAMPLE.COM".to_owned(), "down".to_owned());
         let unsettled = RecordingKerberos::unsettled(ANSWER_UNSETTLED);
-        let bob = UserId::new("bob");
         assert_eq!(
             (
                 refusal_while_degraded(&bob, false, degraded.unavailable()),
@@ -4427,17 +3983,12 @@ pub(crate) mod tests {
                 None,
                 Some(ANSWER_UNSETTLED.to_owned())
             ),
-            "a degraded realm keeps out all but admins; a held one whose last write is \
-             unsettled keeps no one out"
+            "degraded blocks non-admins; unsettled keeps no one out"
         );
     }
 
     #[tokio::test]
     async fn test_a_read_that_never_answers_is_given_up_at_the_bound_at_each_token_door() {
-        use actix_web::test::TestRequest;
-        use lldap_domain_handlers::policies::POLICY_READ_WAIT;
-        use lldap_test_utils::recording_log::LogGuard;
-        use sea_orm::TransactionTrait;
         let _backend = ONE_BACKEND.lock().await;
         let handler = sql_handler_with(&[("r1door", "r1door-pass-1")]).await;
         let pool = handler.pool().clone();
@@ -4453,7 +4004,7 @@ pub(crate) mod tests {
             tokio::join!(
                 get_refresh_handler(state.clone(), held().to_http_request()),
                 get_logout_handler(state.clone(), held().to_http_request()),
-                check_if_token_is_valid(&state, &token),
+                token_status(&state, &token),
                 get_password_reset_step1_handler(state.clone(), asked.to_http_request()),
                 get_password_reset_step2_handler(state.clone(), reset.to_http_request()),
             )
@@ -4462,24 +4013,28 @@ pub(crate) mod tests {
         let took = clock.elapsed();
         connection.rollback().await.unwrap();
         let (refresh, logout, used, asked, reset) = answers.expect("each door answers");
-        let used = match used {
-            Ok(_) => 200,
-            Err(e) => e.as_response_error().status_code().as_u16(),
-        };
         let mut bodies = Vec::new();
         for response in [refresh, logout, asked, reset] {
             let (status, body) = answered(response).await;
-            let said = String::from_utf8_lossy(&body).contains(NOT_ANSWERED);
-            bodies.push((status, said));
+            bodies.push((
+                status,
+                String::from_utf8_lossy(&body).contains(NOT_ANSWERED),
+            ));
         }
-        let events = log.recorder().take_events().into_iter();
-        let mut rows: Vec<_> = events
+        let mut rows: Vec<_> = log
+            .recorder()
+            .take_events()
+            .into_iter()
             .map(|e| (e.actor, e.kind, e.success, e.detail))
             .collect();
-        rows.sort_by_key(|row| row.0.clone());
+        rows.sort_by_key(|r| r.0.clone());
         let row = |actor: Option<&str>, kind| {
-            let actor = actor.map(str::to_owned);
-            (actor, kind, false, Some(NOT_ANSWERED.to_owned()))
+            (
+                actor.map(str::to_owned),
+                kind,
+                false,
+                Some(NOT_ANSWERED.to_owned()),
+            )
         };
         assert_eq!(
             (bodies, used, took >= POLICY_READ_WAIT, rows),
@@ -4491,10 +4046,7 @@ pub(crate) mod tests {
                     row(None, LogKind::PasswordResetComplete),
                     row(Some("r1door"), LogKind::AccessDenied),
                 ]
-            ),
-            "the one connection held: the refresh, the logout, the reset request and the reset \
-             finish answer 500 in the words of a read given up at its bound, the last with its \
-             row; a token's use its 401 and its row in the same words"
+            )
         );
     }
 
@@ -4505,19 +4057,18 @@ pub(crate) mod tests {
         })
     }
 
-    async fn ended_in_table(
-        handler: &lldap_sql_backend_handler::SqlBackendHandler,
-        user: &UserId,
-        token: &str,
-    ) -> bool {
-        let facts = handler.session_facts(user, Some(default_hash(token))).await;
-        facts.unwrap().ended
+    async fn ended_in_table(handler: &SqlBackendHandler, user: &UserId, token: &str) -> bool {
+        handler
+            .session_facts(user, Some(default_hash(token)))
+            .await
+            .unwrap()
+            .ended
     }
 
     fn in_group(name: &str) -> HashSet<GroupDetails> {
         let epoch = chrono::DateTime::from_timestamp(0, 0).unwrap().naive_utc();
         HashSet::from([GroupDetails {
-            group_id: lldap_domain::types::GroupId(2),
+            group_id: GroupId(2),
             display_name: name.into(),
             creation_date: epoch,
             modified_date: epoch,
@@ -4528,85 +4079,63 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn test_a_failed_read_of_the_disabled_state_is_answered_in_its_own_words() {
-        use lldap_test_utils::recording_log::LogGuard;
         let _backend = ONE_BACKEND.lock().await;
         let log = LogGuard::install_on_this_thread();
         let _guard = EnforcementGuard::none();
         type Groups = fn() -> DomainResult<HashSet<GroupDetails>>;
+        type Answer = (u16, Vec<(LogKind, Option<String>)>);
         let disabled: Groups = || Ok(in_group("lldap_disabled"));
         let given_up: Groups = || Err(DomainError::NotAnswered);
         let failed: Groups = || Err(DomainError::InternalError("down".to_owned()));
-        type Answer = (u16, Vec<(LogKind, Option<String>)>);
-        let refused = |status: u16, kind: LogKind, detail: &str| {
-            (status, vec![(kind, Some(detail.to_owned()))])
-        };
+        let refused = |s, k, d: &str| (s, vec![(k, Some(d.to_owned()))]);
         let (used, refreshed) = (LogKind::AccessDenied, LogKind::TokenRefresh);
-        let rows: [(&str, Groups, Answer, Answer); 3] = [
+        let cases: [(&str, Groups, Answer, Answer); 3] = [
             (
-                "the account is disabled",
+                "disabled",
                 disabled,
                 refused(401, used, "Account disabled"),
                 refused(401, refreshed, "account disabled"),
             ),
             (
-                "the read was given up at its bound",
+                "given up",
                 given_up,
                 refused(401, used, NOT_ANSWERED),
                 (500, vec![]),
             ),
             (
-                "the read failed",
+                "failed",
                 failed,
                 refused(401, used, "groups: unreadable"),
                 (500, vec![]),
             ),
         ];
-        for (n, (label, groups, at_use, at_refresh)) in rows.into_iter().enumerate() {
+        for (n, (label, groups, at_use, at_refresh)) in cases.into_iter().enumerate() {
             let mut mock = MockTestBackendHandler::new();
             mock.expect_session_facts()
                 .returning(move |_, _| facts(groups()));
             let state = app_state(mock);
-            let token = session_token(&state.jwt_key, "e2gone");
             let mut got = Vec::new();
             for door in [Door::TokenUse, Door::Refresh] {
-                let side = usize::from(door == Door::Refresh);
-                let peer = format!("192.0.2.{}", 120 + 2 * n + side);
-                let meta = RequestMeta::http(Some(peer.parse().unwrap()), None);
-                let status = with_request(meta, async {
-                    if door == Door::Refresh {
-                        let request = actix_web::test::TestRequest::get()
-                            .insert_header(("refresh-token", "e2-refresh+e2gone"))
-                            .to_http_request();
-                        let response = get_refresh_handler(state.clone(), request).await;
-                        return response.status().as_u16();
-                    }
-                    match check_if_token_is_valid(&state, &token).await {
-                        Ok(_) => 200,
-                        Err(e) => e.as_response_error().status_code().as_u16(),
-                    }
-                })
-                .await;
-                let events = log.recorder().take_events().into_iter();
-                let rows: Vec<_> = events
+                let peer = format!(
+                    "192.0.2.{}",
+                    120 + 2 * n + usize::from(door == Door::Refresh)
+                );
+                let status = door_check(&state, door, &peer, "e2gone", "e2").await;
+                let rows: Vec<_> = log
+                    .recorder()
+                    .take_events()
+                    .into_iter()
                     .filter(|e| e.peer.as_deref() == Some(peer.as_str()))
                     .map(|e| (e.kind, e.detail))
                     .collect();
                 got.push((status, rows));
             }
-            assert_eq!(
-                got,
-                vec![at_use, at_refresh],
-                "{label}: a token's use refuses with its row in the read's own words; a refresh \
-                 answers a failed read as its other reads, 500 and no row"
-            );
+            assert_eq!(got, vec![at_use, at_refresh], "{label}");
         }
     }
 
     #[tokio::test]
     async fn test_a_reset_finish_answers_a_wrong_token_and_a_failed_read_each_in_its_own_words() {
-        use actix_web::test::TestRequest;
-        use lldap_test_utils::recording_log::LogGuard;
-        use sea_orm::{ConnectionTrait, Statement, TransactionTrait};
         #[derive(Clone, Copy, PartialEq)]
         enum TokenRead {
             Answers,
@@ -4618,83 +4147,82 @@ pub(crate) mod tests {
         let pool = handler.pool().clone();
         let state = app_state(handler);
         let log = LogGuard::install_on_this_thread();
-        let rows = [
-            (
-                "a token the table does not hold",
-                TokenRead::Answers,
-                404,
-                WRONG_RESET_TOKEN,
-            ),
-            (
-                "the read given up at its bound",
-                TokenRead::Held,
-                500,
-                NOT_ANSWERED,
-            ),
-            (
-                "the read failed",
-                TokenRead::Fails,
-                500,
-                RESET_TOKEN_UNREADABLE,
-            ),
+        let cases = [
+            ("unknown token", TokenRead::Answers, 404, WRONG_RESET_TOKEN),
+            ("read timed out", TokenRead::Held, 500, NOT_ANSWERED),
+            ("read failed", TokenRead::Fails, 500, RESET_TOKEN_UNREADABLE),
         ];
         let (mut got, mut want) = (Vec::new(), Vec::new());
-        for (label, read, status, detail) in rows {
+        for (label, read, status, detail) in cases {
             if read == TokenRead::Fails {
-                let backend = pool.get_database_backend();
-                let gone = "DROP TABLE password_reset_tokens".to_owned();
-                pool.execute(Statement::from_string(backend, gone))
-                    .await
-                    .unwrap();
+                let stmt = Statement::from_string(
+                    pool.get_database_backend(),
+                    "DROP TABLE password_reset_tokens".to_owned(),
+                );
+                pool.execute(stmt).await.unwrap();
             }
             let held = match read {
                 TokenRead::Held => Some(pool.begin().await.unwrap()),
                 _ => None,
             };
-            let request = TestRequest::get().param("token", "e2-no-such-token");
-            let request = request.to_http_request();
-            let response = get_password_reset_step2_handler(state.clone(), request).await;
-            if let Some(connection) = held {
-                connection.rollback().await.unwrap();
+            let req = TestRequest::get()
+                .param("token", "e2-no-such-token")
+                .to_http_request();
+            let resp = get_password_reset_step2_handler(state.clone(), req).await;
+            if let Some(conn) = held {
+                conn.rollback().await.unwrap();
             }
-            let (answer, body) = answered(response).await;
-            let said = String::from_utf8_lossy(&body).contains(NOT_ANSWERED);
-            let events = log.recorder().take_events().into_iter();
-            let written: Vec<_> = events.map(|e| (e.kind, e.success, e.detail)).collect();
-            got.push((label, answer, said, written));
-            let kind = LogKind::PasswordResetComplete;
-            let row = (kind, false, Some(detail.to_owned()));
-            want.push((label, status, read == TokenRead::Held, vec![row]));
+            let (answer, body) = answered(resp).await;
+            let written: Vec<_> = log
+                .recorder()
+                .take_events()
+                .into_iter()
+                .map(|e| (e.kind, e.success, e.detail))
+                .collect();
+            got.push((
+                label,
+                answer,
+                String::from_utf8_lossy(&body).contains(NOT_ANSWERED),
+                written,
+            ));
+            want.push((
+                label,
+                status,
+                read == TokenRead::Held,
+                vec![(
+                    LogKind::PasswordResetComplete,
+                    false,
+                    Some(detail.to_owned()),
+                )],
+            ));
         }
         assert_eq!(got, want);
     }
 
     #[tokio::test]
     async fn test_a_refresh_whose_token_is_not_stored_answers_500_with_no_success_row() {
-        use lldap_test_utils::recording_log::LogGuard;
-        use sea_orm::{ConnectionTrait, Statement};
         let _backend = ONE_BACKEND.lock().await;
         let _guard = EnforcementGuard::none();
         let handler = sql_handler_with(&[("r1mint", "r1mint-pass-1")]).await;
-        let user = UserId::new("r1mint");
-        let (refresh, _) = handler.create_refresh_token(&user, true).await.unwrap();
-        let backend = handler.pool().get_database_backend();
-        let gone = Statement::from_string(backend, "DROP TABLE jwt_storage".to_owned());
+        let (refresh, _) = handler
+            .create_refresh_token(&UserId::new("r1mint"), true)
+            .await
+            .unwrap();
+        let gone = Statement::from_string(
+            handler.pool().get_database_backend(),
+            "DROP TABLE jwt_storage".to_owned(),
+        );
         handler.pool().execute(gone).await.unwrap();
         let state = app_state(handler);
         let log = LogGuard::install_on_this_thread();
-        let request = actix_web::test::TestRequest::get()
-            .insert_header(("refresh-token", format!("{refresh}+r1mint")))
-            .to_http_request();
-        let status = get_refresh_handler(state, request).await.status().as_u16();
-        let events = log.recorder().take_events().into_iter();
-        let rows: Vec<_> = events.map(|e| (e.kind, e.success)).collect();
-        assert_eq!(
-            (status, rows),
-            (500, vec![]),
-            "the access token's row cannot be written: an error to the caller, and no row says \
-             the refresh succeeded"
-        );
+        let status = refresh_status(&state, &format!("{refresh}+r1mint")).await;
+        let rows: Vec<_> = log
+            .recorder()
+            .take_events()
+            .into_iter()
+            .map(|e| (e.kind, e.success))
+            .collect();
+        assert_eq!((status, rows), (500, vec![]));
     }
 
     #[tokio::test]
@@ -4705,17 +4233,11 @@ pub(crate) mod tests {
         let (lines, _guard) = Lines::capture();
         let refused = check_if_token_is_valid(&state, "junk").await.is_err();
         let levels: Vec<_> = lines.take().into_iter().map(|line| line.level).collect();
-        assert!(
-            refused && levels.contains(&Level::WARN) && !levels.contains(&Level::ERROR),
-            "{levels:?}"
-        );
+        assert!(refused && levels.contains(&Level::WARN) && !levels.contains(&Level::ERROR));
     }
 
     #[tokio::test]
     async fn test_a_limited_reset_request_answers_as_a_mailed_one_with_one_row_an_interval() {
-        use actix_web::test::TestRequest;
-        use lldap_test_utils::recording_log::LogGuard;
-        use sea_orm::{EntityTrait, PaginatorTrait};
         let _backend = ONE_BACKEND.lock().await;
         let _guard = EnforcementGuard::none();
         let handler = sql_handler_with(&[("p3limit", "p3limit-pass-1")]).await;
@@ -4729,16 +4251,22 @@ pub(crate) mod tests {
         let log = LogGuard::install_on_this_thread();
         let mut answers = Vec::new();
         for _ in 0..3 {
-            let asked = TestRequest::post()
+            let req = TestRequest::post()
                 .param("user_id", "p3limit")
                 .to_http_request();
-            let status = get_password_reset_step1_handler(state.clone(), asked)
-                .await
-                .status();
-            answers.push(status.as_u16());
+            answers.push(
+                get_password_reset_step1_handler(state.clone(), req)
+                    .await
+                    .status()
+                    .as_u16(),
+            );
         }
-        let limited = log.recorder().take_events().into_iter();
-        let limited = limited.filter(|e| e.detail.as_deref() == Some(RESET_LIMITED));
+        let limited = log
+            .recorder()
+            .take_events()
+            .into_iter()
+            .filter(|e| e.detail.as_deref() == Some(RESET_LIMITED))
+            .count();
         let held = tokens().await.unwrap();
         handler
             .release_password_reset(&user, &open, 300)
@@ -4749,15 +4277,12 @@ pub(crate) mod tests {
         assert_eq!(
             (
                 answers,
-                limited.count(),
+                limited,
                 held,
                 released,
                 matches!(again, ResetStart::Token(_))
             ),
-            (vec![200, 200, 200], 1, 1, 0, true),
-            "with a reset link open, requests send nothing: each answered as a mailed one, one \
-             row between them, no new token; a send that failed releases its token and claim, so \
-             the next request takes a new one at once"
+            (vec![200, 200, 200], 1, 1, 0, true)
         );
     }
 
@@ -4767,22 +4292,23 @@ pub(crate) mod tests {
         let _guard = EnforcementGuard::none();
         let handler = sql_handler_with(&[("p1life", "p1life-pass-1")]).await;
         let state = app_state(handler.clone());
-        let mailed = handler
+        let Ok(ResetStart::Token(mailed)) = handler
             .start_password_reset(&UserId::new("p1life"), 300)
-            .await;
-        let Ok(ResetStart::Token(mailed)) = mailed else {
-            panic!("{mailed:?}");
+            .await
+        else {
+            panic!("no reset token");
         };
-        let request = actix_web::test::TestRequest::get().param("token", mailed);
-        let response = get_password_reset_step2_handler(state.clone(), request.to_http_request());
-        let response = response.await;
-        let cookie = response.cookies().find(|c| c.name() == "token");
-        let cookie = cookie.and_then(|c| c.max_age());
-        let (status, body) = answered(response).await;
+        let req = TestRequest::get().param("token", mailed).to_http_request();
+        let resp = get_password_reset_step2_handler(state.clone(), req).await;
+        let cookie = resp
+            .cookies()
+            .find(|c| c.name() == "token")
+            .and_then(|c| c.max_age());
+        let (status, body) = answered(resp).await;
         let sent: password_reset::ServerPasswordResetResponse =
             serde_json::from_slice(&body).unwrap();
         let token: Token<_> = VerifyWithKey::verify_with_key(sent.token.as_str(), &state.jwt_key)
-            .expect("the reset token verifies");
+            .expect("reset token verifies");
         let claims = token.claims();
         assert_eq!(
             (
@@ -4796,60 +4322,55 @@ pub(crate) mod tests {
                 Some(RESET_TOKEN_SECS.seconds()),
                 RESET_TOKEN_SECS,
                 true
-            ),
-            "the token the reset page sets a password with lives as long as its cookie"
+            )
         );
     }
 
-    /// The start route's status and body as `bearer`, for `user`.
-    async fn start_answered<B>(
+    async fn start_answered<B: TcpBackendHandler + BackendHandler + OpaqueHandler + 'static>(
         state: &web::Data<AppState<B>>,
         bearer: &str,
         user: &str,
-    ) -> (u16, String)
-    where
-        B: TcpBackendHandler + BackendHandler + OpaqueHandler + 'static,
-    {
-        let mut rng = rand::rngs::OsRng;
-        let start = opaque::client::registration::start_registration(b"p1-any-pass", &mut rng);
+    ) -> (u16, String) {
+        let start = opaque::client::registration::start_registration(
+            b"p1-any-pass",
+            &mut rand::rngs::OsRng,
+        );
         let body = registration::ClientRegistrationStartRequest {
             username: UserId::new(user),
             registration_start_request: start.unwrap().message,
         };
-        let (request, mut payload) = actix_web::test::TestRequest::post()
+        let (request, mut payload) = TestRequest::post()
             .insert_header(("Authorization", format!("Bearer {bearer}")))
             .set_json(body)
             .to_http_parts();
-        let answer = opaque_register_start(&request, &mut payload, state).await;
-        let answer = answer.map(|_| HttpResponse::Ok().finish());
+        let answer = opaque_register_start(&request, &mut payload, state)
+            .await
+            .map(|_| HttpResponse::Ok().finish());
         let (status, body) = answered(answer.unwrap_or_else(error_to_http_response)).await;
         (status, String::from_utf8(body).unwrap())
     }
 
     #[tokio::test]
     async fn test_a_session_that_owes_a_second_factor_starts_a_password_for_its_own_user_only() {
-        use lldap_domain_handlers::handler::{GroupBackendHandler, UserBackendHandler};
-        use lldap_test_utils::recording_log::LogGuard;
         let _backend = ONE_BACKEND.lock().await;
         let _guard = EnforcementGuard::none();
-        let users = [("c36admin", "c36admin-pass-1"), ("c36bob", "c36bob-pass-1")];
-        let handler = sql_handler_with(&users).await;
-        let handler = handler.with_mfa_policy(MfaPolicy::Always);
-        let admins = lldap_domain::requests::CreateGroupRequest {
-            display_name: "lldap_admin".into(),
-            ..Default::default()
-        };
-        let admins = handler.create_group(admins).await.unwrap();
-        let admin = UserId::new("c36admin");
-        handler.add_user_to_group(&admin, admins).await.unwrap();
+        let handler =
+            sql_handler_with(&[("c36admin", "c36admin-pass-1"), ("c36bob", "c36bob-pass-1")])
+                .await
+                .with_mfa_policy(MfaPolicy::Always);
+        create_group_and_add(&handler, "lldap_admin", "c36admin").await;
         let state = app_state(handler);
         let log = LogGuard::install_on_this_thread();
         let bearer = session_token_in(&state.jwt_key, "c36admin", &["lldap_admin"]);
         let own = start_answered(&state, &bearer, "c36admin").await.0;
         let other = start_answered(&state, &bearer, "c36bob").await.0;
-        let events = log.recorder().take_events().into_iter();
-        let refused = events.filter(|e| !e.success);
-        let refused: Vec<_> = refused.map(|e| (e.kind, e.target, e.detail)).collect();
+        let refused: Vec<_> = log
+            .recorder()
+            .take_events()
+            .into_iter()
+            .filter(|e| !e.success)
+            .map(|e| (e.kind, e.target, e.detail))
+            .collect();
         let row = (
             LogKind::AccessDenied,
             Some("c36bob".to_owned()),
@@ -4858,15 +4379,9 @@ pub(crate) mod tests {
         assert_eq!(
             (own, other, refused),
             (200, 401, vec![row]),
-            "owing a second factor, an admin's session starts its own password and not another's"
+            "owing factor: own only"
         );
-    }
 
-    #[tokio::test]
-    async fn test_an_unreadable_mfa_value_refuses_a_password_start_for_another_user() {
-        use lldap_test_utils::recording_log::LogGuard;
-        let _backend = ONE_BACKEND.lock().await;
-        let _guard = EnforcementGuard::none();
         let mut mock = MockTestBackendHandler::new();
         mock.expect_session_facts()
             .returning(|_, _| facts(Ok(in_group("lldap_admin"))));
@@ -4874,17 +4389,20 @@ pub(crate) mod tests {
             .returning(|_| Ok(in_group("lldap_admin")));
         mock.expect_mfa_mode()
             .returning(|_| Err(DomainError::InternalError("not read yet".to_owned())));
-        let state = app_state(mock);
-        let log = LogGuard::install_on_this_thread();
-        let bearer = session_token_in(&state.jwt_key, "c36admin", &["lldap_admin"]);
-        let status = start_answered(&state, &bearer, "c36bob").await.0;
-        let events = log.recorder().take_events().into_iter();
-        let refused: Vec<_> = events.filter(|e| !e.success).map(|e| e.detail).collect();
+        let mstate = app_state(mock);
+        let mbearer = session_token_in(&mstate.jwt_key, "c36admin", &["lldap_admin"]);
+        let status = start_answered(&mstate, &mbearer, "c36bob").await.0;
+        let mrefused: Vec<_> = log
+            .recorder()
+            .take_events()
+            .into_iter()
+            .filter(|e| !e.success)
+            .map(|e| e.detail)
+            .collect();
         assert_eq!(
-            (status, refused),
+            (status, mrefused),
             (401, vec![Some("policy: unreadable".to_owned())]),
-            "an admin's start for another user: the MFA read failed, and a failed read never \
-             admits"
+            "unreadable MFA refuses start for another user"
         );
     }
 
@@ -4896,17 +4414,16 @@ pub(crate) mod tests {
         let handler = sql_handler_with(&[(ANN, "p1ann-pass-0")]).await;
         let state = app_state(handler.clone());
         let ann = UserId::new(ANN);
-        let mint = async |reset: bool| {
-            let token = create_jwt(&handler, &state.jwt_key, &ann, HashSet::new(), reset);
-            token.await.unwrap().as_str().to_owned()
-        };
-        let (reset, session) = (mint(true).await, mint(false).await);
+        let reset = mint_jwt(&handler, &state.jwt_key, &ann, true).await;
+        let session = mint_jwt(&handler, &state.jwt_key, &ann, false).await;
         let (refresh, _) = handler.create_refresh_token(&ann, true).await.unwrap();
         let refresh = default_hash(&refresh);
         let refreshes = async || handler.check_token(refresh, &ann).await.unwrap();
         let ended = async || {
-            let reset = ended_in_table(&handler, &ann, &reset).await;
-            [reset, ended_in_table(&handler, &ann, &session).await]
+            [
+                ended_in_table(&handler, &ann, &reset).await,
+                ended_in_table(&handler, &ann, &session).await,
+            ]
         };
         let by_session = started(&state, &session, ANN, "p1ann-pass-1").await;
         let refused = finished(&state, Some(&reset), &by_session).await;
@@ -4933,67 +4450,56 @@ pub(crate) mod tests {
                 (unfinishable(), ([false; 2], true)),
                 (200, ([true; 2], false), true),
                 (unauthorized.clone(), unauthorized)
-            ),
-            "a refused finish ends nothing; the finish that sets the password ends its reset \
-             token and every session of the user in the tables, and the user's \
-             refresh token; neither token then starts anything"
+            )
         );
     }
 
     #[tokio::test]
     async fn test_a_reset_token_is_refused_as_an_invalid_one_where_no_password_is_set() {
-        use lldap_test_utils::recording_log::LogGuard;
         let _backend = ONE_BACKEND.lock().await;
         let _guard = EnforcementGuard::none();
         let state = app_state(sql_handler_with(&[("p1use", "p1use-pass-1")]).await);
         let key = &state.jwt_key;
         let denied = |actor: Option<&str>, detail: &str| {
-            let actor = actor.map(str::to_owned);
-            (LogKind::AccessDenied, false, actor, Some(detail.to_owned()))
+            (
+                LogKind::AccessDenied,
+                false,
+                actor.map(str::to_owned),
+                Some(detail.to_owned()),
+            )
         };
         let invalid = Err((401, INVALID_JWT.to_owned()));
-        let rows = [
+        let cases = [
+            ("session token", session_token(key, "p1use"), Ok(()), vec![]),
             (
-                "a session token",
-                session_token(key, "p1use"),
-                Ok(()),
-                vec![],
-            ),
-            (
-                "a reset token",
+                "reset token",
                 reset_token(key, "p1use"),
                 invalid.clone(),
                 vec![denied(Some("p1use"), RESET_TOKEN_ELSEWHERE)],
             ),
             (
-                "a token that does not verify",
+                "unverified",
                 "junk".to_owned(),
                 invalid,
                 vec![denied(None, INVALID_JWT)],
             ),
         ];
         let log = LogGuard::install_on_this_thread();
-        for (label, token, answer, expected) in rows {
-            let used = check_if_token_is_valid(&state, &token).await.map(drop);
-            let used = used.map_err(|e| {
-                let status = e.as_response_error().status_code().as_u16();
-                (status, e.to_string())
-            });
-            let events = log.recorder().take_events().into_iter();
-            let rows: Vec<_> = events
+        for (label, token, answer, expected) in cases {
+            let used = check_if_token_is_valid(&state, &token)
+                .await
+                .map(drop)
+                .map_err(|e| (e.as_response_error().status_code().as_u16(), e.to_string()));
+            let rows: Vec<_> = log
+                .recorder()
+                .take_events()
+                .into_iter()
                 .map(|e| (e.kind, e.success, e.actor, e.detail))
                 .collect();
-            assert_eq!(
-                (used, rows),
-                (answer, expected),
-                "{label}: at a token's use, as GraphQL checks it"
-            );
+            assert_eq!((used, rows), (answer, expected), "{label}");
         }
     }
 
-    // #1541, the session rule: a password set where this server's helpers do not run (another
-    // server, LDAP, kadmin) still ends every session made in an earlier second, at the token and
-    // at the refresh; one made after it is honoured, and the stored date is whole seconds.
     #[tokio::test]
     async fn test_a_session_made_before_its_users_password_was_set_is_refused_and_after_is_not() {
         const ANN: &str = "p2ann";
@@ -5002,48 +4508,35 @@ pub(crate) mod tests {
         let handler = sql_handler_with(&[(ANN, "p2ann-pass-0")]).await;
         let state = app_state(handler.clone());
         let ann = UserId::new(ANN);
-        let session = async || {
-            let token = create_jwt(&handler, &state.jwt_key, &ann, HashSet::new(), false);
-            token.await.unwrap().as_str().to_owned()
-        };
-        let refresh = async || handler.create_refresh_token(&ann, true).await.unwrap().0;
-        let used = async |token: String| check_if_token_is_valid(&state, &token).await.is_ok();
-        let refreshed = async |token: String| {
-            let request = actix_web::test::TestRequest::get()
-                .insert_header(("refresh-token", format!("{token}+{ANN}")))
-                .to_http_request();
-            get_refresh_handler(state.clone(), request)
-                .await
-                .status()
-                .as_u16()
-        };
-        let (before, before_refresh) = (session().await, refresh().await);
+        let before = mint_jwt(&handler, &state.jwt_key, &ann, false).await;
+        let (before_refresh, _) = handler.create_refresh_token(&ann, true).await.unwrap();
         tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
         lldap_domain_handlers::password::register_password(&handler, ann.clone(), b"p2ann-pass-1")
             .await
             .unwrap();
-        let stored = handler
-            .get_user_details(&ann)
+        let stored = UserBackendHandler::get_user_details(&handler, &ann)
             .await
             .unwrap()
             .password_modified_date;
-        let (after, after_refresh) = (session().await, refresh().await);
+        let after = mint_jwt(&handler, &state.jwt_key, &ann, false).await;
+        let (after_refresh, _) = handler.create_refresh_token(&ann, true).await.unwrap();
         assert_eq!(
             (
-                (used(before).await, refreshed(before_refresh).await),
-                (used(after).await, refreshed(after_refresh).await),
+                (
+                    token_status(&state, &before).await == 200,
+                    refresh_status(&state, &format!("{before_refresh}+{ANN}")).await
+                ),
+                (
+                    token_status(&state, &after).await == 200,
+                    refresh_status(&state, &format!("{after_refresh}+{ANN}")).await
+                ),
                 chrono::Timelike::nanosecond(&stored)
             ),
             ((false, 401), (true, 200), 0),
-            "made before the password was set: refused at the token and at the refresh; made \
-             after: honoured; the date is stored in whole seconds"
+            "#1541: sessions made before password set are refused; after are honoured"
         );
-    }
-
-    #[test]
-    fn test_a_session_is_refused_only_when_made_in_an_earlier_second_than_the_change() {
         let at = |s: &str| NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M:%S%.f").unwrap();
-        let rows = [
+        for (label, made, set, refused) in [
             (
                 "an earlier second",
                 "2026-12-02 10:00:04.9",
@@ -5068,66 +4561,51 @@ pub(crate) mod tests {
                 "2026-12-02 10:00:05.2",
                 false,
             ),
-        ];
-        for (label, made, set, refused) in rows {
+        ] {
             assert_eq!(made_before(at(made), at(set)), refused, "{label}");
         }
     }
 
-    // Addition 2 (#1541): a password set at the web door ends its user's sessions here at once, the
-    // one in use included, and its refresh tokens; another user's stay.
     #[tokio::test]
     async fn test_a_password_set_at_the_web_door_ends_its_users_sessions_at_once() {
         let _backend = ONE_BACKEND.lock().await;
         let _guard = EnforcementGuard::none();
-        let users = [("p3ann", "p3ann-pass-0"), ("p3ben", "p3ben-pass-0")];
-        let handler = sql_handler_with(&users).await;
+        let handler =
+            sql_handler_with(&[("p3ann", "p3ann-pass-0"), ("p3ben", "p3ben-pass-0")]).await;
         let state = app_state(handler.clone());
         let (ann, ben) = (UserId::new("p3ann"), UserId::new("p3ben"));
-        let mint = async |user: &UserId| {
-            let token = create_jwt(&handler, &state.jwt_key, user, HashSet::new(), false);
-            token.await.unwrap().as_str().to_owned()
-        };
-        let (own, other) = (mint(&ann).await, mint(&ben).await);
+        let own = mint_jwt(&handler, &state.jwt_key, &ann, false).await;
+        let other = mint_jwt(&handler, &state.jwt_key, &ben, false).await;
         let (refresh, _) = handler.create_refresh_token(&ann, true).await.unwrap();
         let body = started(&state, &own, "p3ann", "p3ann-pass-1").await;
         let taken = finished(&state, Some(&own), &body).await.0;
-        let own = ended_in_table(&handler, &ann, &own).await;
-        let ended = [own, ended_in_table(&handler, &ben, &other).await];
+        let ended = [
+            ended_in_table(&handler, &ann, &own).await,
+            ended_in_table(&handler, &ben, &other).await,
+        ];
         let kept = handler
             .check_token(default_hash(&refresh), &ann)
             .await
             .unwrap();
-        assert_eq!(
-            (taken, ended, kept),
-            (200, [true, false], false),
-            "the finish, the two users' access tokens ended in the table, p3ann's refresh token kept"
-        );
+        assert_eq!((taken, ended, kept), (200, [true, false], false));
     }
 
-    // #1516: a session's rights are its user's groups now, not the token's; a reset token has none.
     #[tokio::test]
     async fn test_a_tokens_rights_follow_the_users_groups_now_and_a_reset_token_has_none() {
         let _backend = ONE_BACKEND.lock().await;
         let _guard = EnforcementGuard::none();
-        let rows: [(&str, bool, &[&str], bool, Permission); 3] = [
-            ("a session, admin now", false, &[], true, Permission::Admin),
+        let cases: [(&str, bool, &[&str], bool, Permission); 3] = [
+            ("session, admin now", false, &[], true, Permission::Admin),
             (
-                "a session, admin in its token only",
+                "session, admin in token only",
                 false,
                 &["lldap_admin"],
                 false,
                 Permission::Regular,
             ),
-            (
-                "an admin's reset token",
-                true,
-                &[],
-                true,
-                Permission::Regular,
-            ),
+            ("admin reset token", true, &[], true, Permission::Regular),
         ];
-        for (label, reset, in_token, admin_now, want) in rows {
+        for (label, reset, in_token, admin_now, want) in cases {
             let mut mock = MockTestBackendHandler::new();
             mock.expect_session_facts().returning(move |_, _| {
                 facts(Ok(if admin_now {
@@ -5137,43 +4615,32 @@ pub(crate) mod tests {
                 }))
             });
             let state = app_state(mock);
-            let token = match reset {
-                true => reset_token(&state.jwt_key, "s3ann"),
-                false => session_token_in(&state.jwt_key, "s3ann", in_token),
+            let token = if reset {
+                reset_token(&state.jwt_key, "s3ann")
+            } else {
+                session_token_in(&state.jwt_key, "s3ann", in_token)
             };
-            let checked = checked_token(&state, &token).await;
-            let permission = checked.map(|(validation, _)| validation.permission);
-            assert_eq!(permission.map_err(|e| e.to_string()), Ok(want), "{label}");
+            let perm = checked_token(&state, &token)
+                .await
+                .map(|(v, _)| v.permission);
+            assert_eq!(perm.map_err(|e| e.to_string()), Ok(want), "{label}");
         }
     }
 
-    // A deleted user's token and refresh token are refused as such, not as a database fault.
     #[tokio::test]
     async fn test_a_deleted_users_token_and_refresh_are_refused_as_user_not_found() {
-        use lldap_domain_handlers::handler::UserBackendHandler;
-        use lldap_test_utils::recording_log::LogGuard;
         const ANN: &str = "g1ann";
         let _backend = ONE_BACKEND.lock().await;
         let _guard = EnforcementGuard::none();
         let handler = sql_handler_with(&[(ANN, "g1ann-pass-0")]).await;
         let state = app_state(handler.clone());
         let ann = UserId::new(ANN);
-        let token = create_jwt(&handler, &state.jwt_key, &ann, HashSet::new(), false).await;
-        let token = token.unwrap().as_str().to_owned();
+        let token = mint_jwt(&handler, &state.jwt_key, &ann, false).await;
         let (refresh, _) = handler.create_refresh_token(&ann, true).await.unwrap();
         handler.delete_user(&ann).await.unwrap();
         let log = LogGuard::install_on_this_thread();
-        let used = check_if_token_is_valid(&state, &token).await;
-        let used = used
-            .map(drop)
-            .map_err(|e| e.as_response_error().status_code().as_u16());
-        let request = actix_web::test::TestRequest::get()
-            .insert_header(("refresh-token", format!("{refresh}+{ANN}")))
-            .to_http_request();
-        let refreshed = get_refresh_handler(state.clone(), request)
-            .await
-            .status()
-            .as_u16();
+        let used = token_status(&state, &token).await;
+        let refreshed = refresh_status(&state, &format!("{refresh}+{ANN}")).await;
         let rows: Vec<_> = log
             .recorder()
             .take_events()
@@ -5184,8 +4651,7 @@ pub(crate) mod tests {
         let gone = Some(SessionRefusal::Gone.detail().to_owned());
         assert_eq!(
             (used, refreshed, rows),
-            (Err(401), 401, vec![(LogKind::AccessDenied, gone)]),
-            "a deleted user's token: 401 and 'user not found'; its refresh token went with the user: 401"
+            (401, 401, vec![(LogKind::AccessDenied, gone)])
         );
     }
 }

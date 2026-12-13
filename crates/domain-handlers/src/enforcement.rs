@@ -1940,6 +1940,22 @@ mod tests {
         Timestamp::from_second(1_700_000_000 + seconds).unwrap()
     }
 
+    fn refusal(item: &'static str, door: Door) -> Refusal {
+        Refusal {
+            item,
+            door,
+            reason: None,
+        }
+    }
+
+    /// A cache with proofs on (600 s windows) and this enable-mfa.
+    fn proving(mfa: MfaPolicy) -> PolicyCache {
+        let cache = PolicyCache::new();
+        cache.set_proofs(Some(ProofSettings::new(600, false, 3600)));
+        cache.set_mfa_policy(Some(mfa));
+        cache
+    }
+
     fn entries(users: &[(&str, &str)], ous: &[(&str, &[EffectiveItem])]) -> Entries {
         Entries {
             ous_of_users: users
@@ -1972,13 +1988,7 @@ mod tests {
             item("login-hours", "mon 08:00-09:00"),
             item("enable-mfa", "always"),
         ];
-        let refused = |item| {
-            Err(Refusal {
-                item,
-                door: Door::LdapBind,
-                reason: None,
-            })
-        };
+        let refused = |item| Err(refusal(item, Door::LdapBind));
         let rows = [
             ("no checks", vec![], Ok(())),
             (
@@ -2185,15 +2195,6 @@ mod tests {
     }
 
     #[test]
-    fn test_an_attempt_at_the_kdc_is_made_at_the_second_the_kdc_gives() {
-        let bob = UserId::new("bob");
-        for now in [0, 1_700_000_000, 2_147_483_648, u32::MAX] {
-            let attempt = Attempt::at_kdc(&bob, Door::KerberosAs, None, now);
-            assert_eq!(attempt.now, at(i64::from(now) - 1_700_000_000), "{now}");
-        }
-    }
-
-    #[test]
     fn test_the_mfa_item_check_refuses_nothing_at_any_door() {
         let bob = UserId::new("bob");
         let items = [item("enable-mfa", "always")];
@@ -2277,11 +2278,7 @@ mod tests {
         };
         counter.seed(&counted, locked);
         let checks = default_item_checks();
-        let refused = Err(Refusal {
-            item: "lockout-threshold",
-            door: Door::KerberosAs,
-            reason: None,
-        });
+        let refused = Err(refusal("lockout-threshold", Door::KerberosAs));
         let rows = [
             ("no threshold anywhere", false, &counted, Ok(()), 0),
             ("a user with no count", true, &clean, Ok(()), 0),
@@ -2298,18 +2295,10 @@ mod tests {
         let attempt = Attempt::at_kdc(&clean, Door::KerberosAs, None, 1_700_000_000);
         assert_eq!(
             admit_at_kdc_with(&cache, &counter, &attempt, &checks),
-            Err(Refusal {
-                item: UNREADABLE,
-                door: Door::KerberosAs,
-                reason: None,
-            }),
+            Err(refusal(UNREADABLE, Door::KerberosAs)),
             "until the policies are read, every user the lockout judges is refused"
         );
-        let refusal = Refusal {
-            item: "lockout-threshold",
-            door: Door::LdapBind,
-            reason: None,
-        };
+        let refusal = refusal("lockout-threshold", Door::LdapBind);
         assert_eq!(refusal.detail(), "locked out");
     }
 
@@ -2386,7 +2375,7 @@ mod tests {
     }
 
     #[test]
-    fn test_an_attempt_at_the_kdc_takes_its_clock_and_peer() {
+    fn test_an_attempt_at_the_kdc_takes_its_clock_and_peer_at_the_second_the_kdc_gives() {
         let bob = UserId::new("bob");
         let peer: IpAddr = "192.0.2.7".parse().unwrap();
         let attempt = Attempt::at_kdc(&bob, Door::KerberosTgs, Some(peer), 1_700_000_000);
@@ -2400,6 +2389,10 @@ mod tests {
                 second_factor: false,
             }
         );
+        for now in [0, 1_700_000_000, 2_147_483_648, u32::MAX] {
+            let attempt = Attempt::at_kdc(&bob, Door::KerberosAs, None, now);
+            assert_eq!(attempt.now, at(i64::from(now) - 1_700_000_000), "{now}");
+        }
     }
 
     #[tokio::test]
@@ -2413,13 +2406,7 @@ mod tests {
         ));
         let all = vec![check("login-hours", |_, value| value.is_empty())];
         let narrow = vec![only("alice", "login-hours")];
-        let refused = |item| {
-            Err(Refusal {
-                item,
-                door: Door::KerberosAs,
-                reason: None,
-            })
-        };
+        let refused = |item| Err(refusal(item, Door::KerberosAs));
         let rows = [
             ("alice", &all, refused("login-hours"), 1_u64, false),
             ("bob", &all, Ok(()), 1, false),
@@ -2653,9 +2640,8 @@ mod tests {
         proof_reads: AtomicU64,
         policy_read: AtomicU8,
         entry_reads: AtomicU64,
-        watching: Mutex<Option<(&'static PolicyCache, &'static Lockout)>>,
+        watching: Mutex<Option<(&'static PolicyCache, &'static Lockout, &'static str)>>,
         verdicts: Mutex<Vec<(bool, std::result::Result<(), Refusal>)>>,
-        watching_idle: Mutex<Option<(&'static PolicyCache, &'static Lockout)>>,
         levels: Vec<PolicyLevel>,
         activity_rows: Mutex<Vec<(UserId, Recorded)>>,
         activity_down: AtomicBool,
@@ -2693,11 +2679,8 @@ mod tests {
 
         fn asking(mut self, value: &str) -> Self {
             self.policies = vec![Policy {
-                id: PolicyId(1),
                 name: "labs".to_owned(),
-                description: String::new(),
-                items: BTreeMap::from([(ENABLE_MFA.to_owned(), value.to_owned())]),
-                linked_ous: vec![LABS.to_owned()],
+                ..linked(ENABLE_MFA, value, &[LABS])
             }];
             self
         }
@@ -2762,21 +2745,12 @@ mod tests {
             if let Some(gate) = &self.gate {
                 let _ = gate.acquire().await;
             }
-            if let Some((cache, counter)) = *self.watching.lock().unwrap() {
-                let late = UserId::new(LATE);
-                let attempt = Attempt::at_kdc(&late, Door::KerberosAs, None, 1_700_000_000);
-                let checks: Vec<Arc<dyn ItemCheck>> = vec![Arc::new(HoursLive)];
-                let verdict = admit_at_kdc_with(cache, counter, &attempt, &checks);
-                let flag = !cache.item_off(LOGIN_HOURS);
-                self.verdicts.lock().unwrap().push((flag, verdict));
-            }
-            if let Some((cache, counter)) = *self.watching_idle.lock().unwrap() {
-                let late = UserId::new(LATE);
-                let attempt = Attempt::at_kdc(&late, Door::KerberosAs, None, 1_700_000_000);
-                let checks: Vec<Arc<dyn ItemCheck>> = vec![Arc::new(InactivityCheck)];
-                let verdict = admit_at_kdc_with(cache, counter, &attempt, &checks);
-                let flag = !cache.item_off(INACTIVITY_DAYS);
-                self.verdicts.lock().unwrap().push((flag, verdict));
+            if let Some((cache, counter, key)) = *self.watching.lock().unwrap() {
+                let verdict = gated_at_kdc(cache, counter, key);
+                self.verdicts
+                    .lock()
+                    .unwrap()
+                    .push((!cache.item_off(key), verdict));
             }
             let writes = self.writes.lock().unwrap().take();
             if let Some(cache) = writes {
@@ -3191,13 +3165,7 @@ mod tests {
     #[test]
     fn test_the_start_warns_once_with_the_ou_count_when_stored_items_now_ask_a_factor() {
         let warning = StartWarning::new();
-        let policy = |value: &str, ous: &[&str]| Policy {
-            id: PolicyId(1),
-            name: "p".to_owned(),
-            description: String::new(),
-            items: BTreeMap::from([(ENABLE_MFA.to_owned(), value.to_owned())]),
-            linked_ous: ous.iter().map(|ou| ou.to_string()).collect(),
-        };
+        let policy = |value, ous: &[&str]| linked(ENABLE_MFA, value, ous);
         let (off, stored) = (
             [policy("off", &["people"])],
             [policy("always", &["a", "b"])],
@@ -3219,12 +3187,10 @@ mod tests {
 
     #[test]
     fn test_the_start_counts_the_ous_that_turn_the_factor_on() {
-        let policy = |id, value: &str, ous: &[&str]| Policy {
+        let policy = |id, value, ous: &[&str]| Policy {
             id: PolicyId(id),
             name: format!("p{id}"),
-            description: String::new(),
-            items: BTreeMap::from([(ENABLE_MFA.to_owned(), value.to_owned())]),
-            linked_ous: ous.iter().map(|ou| ou.to_string()).collect(),
+            ..linked(ENABLE_MFA, value, ous)
         };
         let policies = [
             policy(1, "enabled", &["people", "people\\labs"]),
@@ -3280,9 +3246,7 @@ mod tests {
             ),
         ];
         for (label, server, down, reads, held) in rows {
-            let cache = PolicyCache::new();
-            cache.set_proofs(Some(ProofSettings::new(600, false, 3600)));
-            cache.set_mfa_policy(Some(server));
+            let cache = proving(server);
             let directory = Directory::knowing(&[LATE, OTHER]).listing(&[LATE, OTHER]);
             let mut directory = directory.enrolling(&[LATE]);
             let both = [LATE, OTHER].map(|name| (UserId::new(name), opened()));
@@ -3303,9 +3267,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_a_proof_put_while_the_lock_is_held_is_read_by_the_taker() {
-        let cache = PolicyCache::new();
-        cache.set_proofs(Some(ProofSettings::new(600, false, 3600)));
-        cache.set_mfa_policy(Some(MfaPolicy::Enrolled));
+        let cache = proving(MfaPolicy::Enrolled);
         let directory = Directory::knowing(&[LATE]).listing(&[LATE]);
         let mut directory = directory.enrolling(&[LATE]);
         directory.proof_rows = vec![(UserId::new(LATE), opened())];
@@ -3331,9 +3293,7 @@ mod tests {
     #[tokio::test]
     #[serial_test::serial]
     async fn test_a_written_user_who_needs_a_proof_reads_their_own_windows_again() {
-        let cache = PolicyCache::new();
-        cache.set_proofs(Some(ProofSettings::new(600, false, 3600)));
-        cache.set_mfa_policy(Some(MfaPolicy::Enrolled));
+        let cache = proving(MfaPolicy::Enrolled);
         let mut directory = Directory::knowing(&[LATE, OTHER]).enrolling(&[LATE]);
         let both = [LATE, OTHER].map(|name| (UserId::new(name), opened()));
         directory.proof_rows = both.to_vec();
@@ -3367,56 +3327,41 @@ mod tests {
 
     #[tokio::test]
     #[serial_test::serial]
-    async fn test_a_hook_under_a_held_lock_returns_and_the_fills_own_pass_stores_its_user() {
-        let _judging = Judging::only(&[LATE]);
-        let (cache, directory) = (PolicyCache::new(), Directory::knowing(&[LATE]));
-        let late = UserId::new(LATE);
-        let held = cache.writers.lock().await;
-        assert!(
-            returns(user_written(&directory, &cache, &late)).await,
-            "the hook waited"
-        );
-        assert_eq!(
-            ou_of(&cache, &late),
-            None,
-            "the hook stored nothing while the lock was held"
-        );
-        drop(held);
-        fill_policy_cache(&directory, &cache).await.unwrap();
-        assert_eq!(
-            (ou_of(&cache, &late), cache.marks().users.len()),
-            (Some(LABS.to_owned()), 0),
-            "the fill's listing lacks the user: only its pass over the marks stores it"
-        );
-    }
-
-    #[tokio::test]
-    #[serial_test::serial]
     async fn test_a_mark_left_under_a_held_lock_is_stored_by_the_next_taker() {
         let _judging = Judging::only(&[LATE, OTHER]);
-        let (cache, directory) = (PolicyCache::new(), Directory::knowing(&[LATE, OTHER]));
         let (late, other) = (UserId::new(LATE), UserId::new(OTHER));
-        let held = cache.writers.lock().await;
-        assert!(
-            returns(user_written(&directory, &cache, &late)).await,
-            "the hook waited"
-        );
-        drop(held);
-        assert_eq!(
-            ou_of(&cache, &late),
-            None,
-            "letting the lock go stores nothing"
-        );
-        user_written(&directory, &cache, &other).await;
-        assert_eq!(
+        let rows = [
             (
+                "the fill, whose listing lacks the user: its pass over the marks",
+                true,
+                None,
+            ),
+            ("another user's hook", false, Some(LABS.to_owned())),
+        ];
+        for (label, by_fill, other_ou) in rows {
+            let (cache, directory) = (PolicyCache::new(), Directory::knowing(&[LATE, OTHER]));
+            let held = cache.writers.lock().await;
+            let waited = returns(user_written(&directory, &cache, &late)).await;
+            let under = ou_of(&cache, &late);
+            drop(held);
+            let released = ou_of(&cache, &late);
+            if by_fill {
+                fill_policy_cache(&directory, &cache).await.unwrap();
+            } else {
+                user_written(&directory, &cache, &other).await;
+            }
+            let stored = (
                 ou_of(&cache, &late),
                 ou_of(&cache, &other),
-                cache.marks().users.len()
-            ),
-            (Some(LABS.to_owned()), Some(LABS.to_owned()), 0),
-            "the next taker's pass stores every mark present when it took the lock"
-        );
+                cache.marks().users.len(),
+            );
+            assert_eq!(
+                (waited, under, released, stored),
+                (true, None, None, (Some(LABS.to_owned()), other_ou, 0)),
+                "{label}: the hook waited and stored nothing under the lock or at its release; \
+                 the next taker's pass stores every mark present when it took the lock"
+            );
+        }
     }
 
     #[tokio::test]
@@ -3691,35 +3636,10 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn test_a_fill_of_many_chunks_that_each_answer_in_time_is_not_failed_by_its_length() {
-        let cache = PolicyCache::new();
-        let names: Vec<String> = (0..8_200).map(|n| format!("r1long{n:04}")).collect();
-        let names: Vec<&str> = names.iter().map(String::as_str).collect();
-        let mut directory = Directory::default().listing(&names);
-        directory.listing_takes = POLICY_READ_WAIT - Duration::from_millis(100);
-        let started = tokio::time::Instant::now();
-        let filled = fill_policy_cache(&directory, &cache).await.is_ok();
-        let took = started.elapsed();
-        assert_eq!(
-            (
-                filled,
-                directory.user_lists.load(Ordering::Relaxed),
-                cache.get().ous_of_users().len(),
-                took > Duration::from_secs(30)
-            ),
-            (true, 17, 8_200, true),
-            "17 chunks of 1.9 s each, 32.3 s in all: every chunk answered within its own bound, \
-             and no bound is set on the fill's length"
-        );
-    }
-
-    #[tokio::test(start_paused = true)]
     async fn test_a_chunk_of_a_read_past_its_bound_is_a_read_that_failed_and_the_fill_stands() {
         let late = UserId::new(LATE);
         for (label, activity) in [("the users' activity", true), ("the windows", false)] {
-            let cache = PolicyCache::new();
-            cache.set_proofs(Some(ProofSettings::new(600, false, 3600)));
-            cache.set_mfa_policy(Some(MfaPolicy::Enrolled));
+            let cache = proving(MfaPolicy::Enrolled);
             let directory = Directory::knowing(&[LATE]).listing(&[LATE]);
             let mut directory = directory.enrolling(&[LATE]);
             directory.levels = idle_level("30");
@@ -3824,11 +3744,7 @@ mod tests {
             let took = started.elapsed();
             let bound = (took >= POLICY_READ_WAIT, took < WITHIN);
             got.push((door, answer, answered, sink.take(), reads() - before, bound));
-            let refusal = Refusal {
-                item: UNREADABLE,
-                door,
-                reason: None,
-            };
+            let refusal = refusal(UNREADABLE, door);
             let row = (kind, false, Some("policy: unreadable".to_owned()));
             want.push((door, answer, Err(refusal), vec![row], 1, (waits, true)));
         }
@@ -3888,11 +3804,7 @@ mod tests {
             let attempt = Attempt::at_kdc(&stalled, Door::KerberosAs, None, 1_700_000_000);
             admit_at_kdc_with(cache, &counter, &attempt, &checks)
         };
-        let not_loaded = Err(Refusal {
-            item: NOT_LOADED,
-            door: Door::KerberosAs,
-            reason: None,
-        });
+        let not_loaded = Err(refusal(NOT_LOADED, Door::KerberosAs));
         type Row = (&'static str, u8, bool, bool);
         let rows: [Row; 3] = [
             ("a read that never answers", NO_ANSWER, true, false),
@@ -4006,68 +3918,43 @@ mod tests {
     }
 
     #[test]
-    fn test_a_refusal_names_the_checks_reason_after_the_key() {
+    fn test_a_refusal_names_the_checks_reason_and_a_check_not_judging_at_s4u_is_left_out_there() {
         let bob = UserId::new("bob");
         let items = [item(LOGIN_HOURS, "mon 08:00-09:00")];
         let reasoned: Vec<Arc<dyn ItemCheck>> = vec![Arc::new(Outside)];
         let scripted = vec![check(LOGIN_HOURS, |_, _| false)];
-        let attempt = Attempt::at_kdc(&bob, Door::LdapBind, None, 1_700_000_000);
+        let outside = Some((
+            Some("outside login hours"),
+            "policy: login-hours (outside login hours)",
+        ));
         let rows = [
+            (&reasoned, Door::KerberosS4u, None),
+            (&reasoned, Door::KerberosTgs, outside),
+            (&reasoned, Door::KerberosAs, outside),
+            (&reasoned, Door::LdapBind, outside),
             (
-                &reasoned,
-                Some("outside login hours"),
-                "policy: login-hours (outside login hours)",
+                &scripted,
+                Door::LdapBind,
+                Some((None, "policy: login-hours")),
             ),
-            (&scripted, None, "policy: login-hours"),
+            (
+                &scripted,
+                Door::KerberosS4u,
+                Some((None, "policy: login-hours")),
+            ),
         ];
-        for (checks, reason, detail) in rows {
-            let refused = decide(&attempt, &items, &UserState::default(), checks).unwrap_err();
+        for (checks, door, refused) in rows {
+            let attempt = Attempt::at_kdc(&bob, door, None, 1_700_000_000);
+            let got = decide(&attempt, &items, &UserState::default(), checks).err();
+            let got = got.map(|r| (r.item, r.door, r.reason, r.detail()));
+            let want =
+                refused.map(|(reason, detail)| (LOGIN_HOURS, door, reason, detail.to_owned()));
             assert_eq!(
-                (refused.reason, refused.detail()),
-                (reason, detail.to_owned())
+                got, want,
+                "{door:?}: refused or not, with its reason and detail"
             );
         }
         assert_eq!((LockoutCheck.reason(), MfaItemCheck.reason()), (None, None));
-    }
-
-    #[test]
-    fn test_a_check_that_does_not_judge_at_s4u_is_left_out_there_only() {
-        let bob = UserId::new("bob");
-        let items = [item(LOGIN_HOURS, "mon 08:00-09:00")];
-        let present: Vec<Arc<dyn ItemCheck>> = vec![Arc::new(Outside)];
-        let everywhere = vec![check(LOGIN_HOURS, |_, _| false)];
-        let outside = Some("outside login hours");
-        let refused = |door, reason| {
-            Err(Refusal {
-                item: LOGIN_HOURS,
-                door,
-                reason,
-            })
-        };
-        let rows = [
-            (&present, Door::KerberosS4u, Ok(())),
-            (
-                &present,
-                Door::KerberosTgs,
-                refused(Door::KerberosTgs, outside),
-            ),
-            (
-                &present,
-                Door::KerberosAs,
-                refused(Door::KerberosAs, outside),
-            ),
-            (&present, Door::LdapBind, refused(Door::LdapBind, outside)),
-            (
-                &everywhere,
-                Door::KerberosS4u,
-                refused(Door::KerberosS4u, None),
-            ),
-        ];
-        for (checks, door, expected) in rows {
-            let attempt = Attempt::at_kdc(&bob, door, None, 1_700_000_000);
-            let got = decide(&attempt, &items, &UserState::default(), checks);
-            assert_eq!(got, expected, "{door:?}");
-        }
         assert!(
             LockoutCheck.judges_at_s4u() && MfaItemCheck.judges_at_s4u(),
             "the lockout and enable-mfa judge there"
@@ -4185,33 +4072,54 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn test_a_gated_item_fills_the_cache_before_its_flag_lets_the_kdc_judge() {
-        let cache: &'static PolicyCache = Box::leak(Box::new(PolicyCache::new()));
-        let counter: &'static Lockout = Box::leak(Box::default());
-        let mut directory = Directory::knowing(&[LATE]).listing(&[LATE]);
-        directory.policies = vec![linked(LOGIN_HOURS, "mon-fri 08:00-18:00", &[LABS])];
-        *directory.watching.lock().unwrap() = Some((cache, counter));
-        counter.follow_policies(&directory, cache).await.unwrap();
-        let at_each_fill = directory.verdicts.lock().unwrap().clone();
-        assert_eq!(
-            at_each_fill,
-            vec![(false, Ok(())), (true, Ok(()))],
-            "the flag turns on only after a fill: the KDC never answers `not loaded yet` for a \
-             user it knows"
-        );
+    /// The KDC's verdict on LATE under the one check that judges `key`.
+    fn gated_at_kdc(
+        cache: &PolicyCache,
+        counter: &Lockout,
+        key: &str,
+    ) -> std::result::Result<(), Refusal> {
         let late = UserId::new(LATE);
         let attempt = Attempt::at_kdc(&late, Door::KerberosAs, None, 1_700_000_000);
-        let checks: Vec<Arc<dyn ItemCheck>> = vec![Arc::new(HoursLive)];
-        let reads = cache.reads();
-        assert_eq!(
-            (
-                admit_at_kdc_with(cache, counter, &attempt, &checks),
-                cache.reads() - reads
-            ),
-            (Ok(()), 1),
-            "after the flip the KDC judges the user from memory"
-        );
+        let checks: Vec<Arc<dyn ItemCheck>> = match key {
+            LOGIN_HOURS => vec![Arc::new(HoursLive)],
+            _ => vec![Arc::new(InactivityCheck)],
+        };
+        admit_at_kdc_with(cache, counter, &attempt, &checks)
+    }
+
+    #[tokio::test]
+    async fn test_a_gated_item_is_read_before_its_flag_lets_the_kdc_judge() {
+        let rows = [
+            (LOGIN_HOURS, "mon-fri 08:00-18:00", Vec::new()),
+            (INACTIVITY_DAYS, "30", idle_level("30")),
+        ];
+        for (key, value, levels) in rows {
+            let cache: &'static PolicyCache = Box::leak(Box::new(PolicyCache::new()));
+            let counter: &'static Lockout = Box::leak(Box::default());
+            let mut directory = Directory::knowing(&[LATE]).listing(&[LATE]);
+            directory.policies = vec![linked(key, value, &[LABS])];
+            directory.levels = levels;
+            *directory.watching.lock().unwrap() = Some((cache, counter, key));
+            counter.follow_policies(&directory, cache).await.unwrap();
+            let at_each_fill = directory.verdicts.lock().unwrap().clone();
+            let reads = cache.reads();
+            let after = (gated_at_kdc(cache, counter, key), cache.reads() - reads);
+            assert_eq!(
+                (at_each_fill, after),
+                (vec![(false, Ok(())), (true, Ok(()))], (Ok(()), 1)),
+                "{key}: the flag turns on only after a fill, so the KDC never answers `not loaded \
+                 yet` or `unreadable` for a user it knows; after the flip it judges from memory"
+            );
+            if key == INACTIVITY_DAYS {
+                let read = cache.get().facts_of(&UserId::new(LATE)).map(|f| f.recorded);
+                let reads = directory.activity_reads.load(Ordering::Relaxed);
+                assert_eq!(
+                    (read, reads),
+                    (Some(Some(Recorded::default())), 2),
+                    "each fill reads the activity, the first one with the flag still off"
+                );
+            }
+        }
     }
 
     #[test]
@@ -4442,11 +4350,7 @@ mod tests {
         for (value, refused) in rows {
             let items = [item("login-hours", value)];
             let got = decide(&attempt, &items, &UserState::default(), &checks);
-            let refusal = Refusal {
-                item: refused,
-                door: Door::KerberosTgs,
-                reason: None,
-            };
+            let refusal = refusal(refused, Door::KerberosTgs);
             assert_eq!(got, Err(refusal), "{value}");
         }
     }
@@ -4528,45 +4432,6 @@ mod tests {
             (first, cache.marked(&other)),
             (Some(None), true),
             "a user the cache did not hold has nothing to keep: unread, never as never signed in"
-        );
-    }
-
-    #[tokio::test]
-    async fn test_the_activity_is_read_before_the_inactivity_flag_lets_the_kdc_judge() {
-        let cache: &'static PolicyCache = Box::leak(Box::new(PolicyCache::new()));
-        let counter: &'static Lockout = Box::leak(Box::default());
-        let mut directory = Directory::knowing(&[LATE]).listing(&[LATE]);
-        directory.policies = vec![linked(INACTIVITY_DAYS, "30", &[LABS])];
-        directory.levels = idle_level("30");
-        *directory.watching_idle.lock().unwrap() = Some((cache, counter));
-        counter.follow_policies(&directory, cache).await.unwrap();
-        let at_each_fill = directory.verdicts.lock().unwrap().clone();
-        let read = cache.get().facts_of(&UserId::new(LATE)).map(|f| f.recorded);
-        assert_eq!(
-            (
-                at_each_fill,
-                read,
-                directory.activity_reads.load(Ordering::Relaxed)
-            ),
-            (
-                vec![(false, Ok(())), (true, Ok(()))],
-                Some(Some(Recorded::default())),
-                2
-            ),
-            "each fill reads the activity, the first one with the flag still off: the KDC never \
-             answers `unreadable` for a user it knows"
-        );
-        let late = UserId::new(LATE);
-        let attempt = Attempt::at_kdc(&late, Door::KerberosAs, None, 1_700_000_000);
-        let checks: Vec<Arc<dyn ItemCheck>> = vec![Arc::new(InactivityCheck)];
-        let reads = cache.reads();
-        assert_eq!(
-            (
-                admit_at_kdc_with(cache, counter, &attempt, &checks),
-                cache.reads() - reads
-            ),
-            (Ok(()), 1),
-            "after the flip the KDC judges the user from memory"
         );
     }
 
@@ -4663,13 +4528,7 @@ mod tests {
                 kdc,
             )
         };
-        let refused = |item, door| {
-            Err(Refusal {
-                item,
-                door,
-                reason: None,
-            })
-        };
+        let refused = |item, door| Err(refusal(item, door));
         directory.users_down.store(true, Ordering::Relaxed);
         let failed = counter.follow_policies(&directory, cache).await.is_err();
         let during = verdicts().await;
@@ -4716,11 +4575,7 @@ mod tests {
         directory.users_down.store(false, Ordering::Relaxed);
         let filled = counter.follow_policies(&directory, &cache).await.is_ok();
         let after = (cache.lockout_live(), kdc(&cache));
-        let unread = Err(Refusal {
-            item: UNREADABLE,
-            door: Door::KerberosAs,
-            reason: None,
-        });
+        let unread = Err(refusal(UNREADABLE, Door::KerberosAs));
         assert_eq!(
             (failed, during, filled, after),
             (true, (true, unread), true, (true, Ok(()))),
@@ -4730,7 +4585,8 @@ mod tests {
 
     #[tokio::test]
     #[serial_test::serial]
-    async fn test_inactivity_turning_on_with_a_read_unanswered_refuses_its_users_until_both_read() {
+    async fn test_while_inactivitys_data_is_unread_only_a_user_under_a_limit_is_refused_until_read()
+    {
         let now = Timestamp::now();
         let _idle = Idle::since(now);
         let (cache, counter) = (policy_cache(), Lockout::default());
@@ -4792,25 +4648,12 @@ mod tests {
                  refused at the door and at the KDC; the next follow that reads both judges them"
             );
         }
-    }
-
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn test_while_inactivitys_own_data_is_unread_a_user_under_0_or_no_limit_is_admitted() {
-        let now = Timestamp::now();
-        let _idle = Idle::since(now);
-        let (cache, counter) = (policy_cache(), Lockout::default());
-        let late = UserId::new(LATE);
-        let checks: Vec<Arc<dyn ItemCheck>> = vec![Arc::new(InactivityCheck)];
-        let seconds = u32::try_from(now.as_second()).unwrap();
-        let detail = |verdict: std::result::Result<(), Refusal>| verdict.map_err(|r| r.detail());
-        let unreadable = Err("policy: unreadable".to_owned());
-        let rows = [
+        let limits = [
             ("a limit of 30", idle_level("30"), unreadable),
             ("a limit of 0", idle_level("0"), Ok(())),
             ("no value", Vec::new(), Ok(())),
         ];
-        for (label, levels, expected) in rows {
+        for (label, levels, expected) in limits {
             let mut directory = Directory::knowing(&[LATE]).listing(&[LATE]);
             directory.policies = vec![linked(INACTIVITY_DAYS, "30", &[LABS])];
             directory.levels = levels;
@@ -4927,36 +4770,44 @@ mod tests {
         );
     }
 
+    /// Inactivity's data left unread: by the flip's follow, or by a refill after a good one.
+    const UNREAD: [(&str, bool, bool, bool); 3] = [
+        ("the flip, the users' rows", true, false, false),
+        ("the flip, recording_since", false, true, false),
+        ("a refill, the users' rows", true, false, true),
+    ];
+
+    fn down(directory: &Directory, users: bool, recording: bool) {
+        directory.activity_down.store(users, Ordering::Relaxed);
+        directory.recording_down.store(recording, Ordering::Relaxed);
+    }
+
+    async fn unread_inactivity(
+        users: bool,
+        recording: bool,
+        refill: bool,
+    ) -> (&'static PolicyCache, &'static Lockout, Arc<Directory>) {
+        let cache: &'static PolicyCache = Box::leak(Box::new(PolicyCache::new()));
+        let counter: &'static Lockout = Box::leak(Box::default());
+        let mut directory = Directory::knowing(&[LATE]).listing(&[LATE]);
+        directory.policies = vec![linked(INACTIVITY_DAYS, "30", &[LABS])];
+        directory.levels = idle_level("30");
+        let directory = Arc::new(directory);
+        if refill {
+            counter.follow_policies(&*directory, cache).await.unwrap();
+            down(&directory, users, recording);
+            fill_policy_cache(&*directory, cache).await.unwrap();
+        } else {
+            down(&directory, users, recording);
+            let _ = counter.follow_policies(&*directory, cache).await;
+        }
+        (cache, counter, directory)
+    }
+
     #[tokio::test(start_paused = true)]
     async fn test_while_inactivity_has_a_read_unanswered_the_run_loop_follows_every_second() {
-        let rows = [
-            ("the flip, the users' rows", true, false, false),
-            ("the flip, recording_since", false, true, false),
-            ("a refill, the users' rows", true, false, true),
-        ];
-        for (label, rows_down, recording_down, refill) in rows {
-            let cache: &'static PolicyCache = Box::leak(Box::new(PolicyCache::new()));
-            let counter: &'static Lockout = Box::leak(Box::default());
-            let mut directory = Directory::knowing(&[LATE]).listing(&[LATE]);
-            directory.policies = vec![linked(INACTIVITY_DAYS, "30", &[LABS])];
-            directory.levels = idle_level("30");
-            let directory = Arc::new(directory);
-            let fail = |on: bool| {
-                directory
-                    .activity_down
-                    .store(on && rows_down, Ordering::Relaxed);
-                directory
-                    .recording_down
-                    .store(on && recording_down, Ordering::Relaxed);
-            };
-            if refill {
-                counter.follow_policies(&*directory, cache).await.unwrap();
-                fail(true);
-                fill_policy_cache(&*directory, cache).await.unwrap();
-            } else {
-                fail(true);
-                let _ = counter.follow_policies(&*directory, cache).await;
-            }
+        for (label, users, recording, refill) in UNREAD {
+            let (cache, counter, directory) = unread_inactivity(users, recording, refill).await;
             let state = || {
                 let follows = directory.policy_reads.load(Ordering::Relaxed);
                 (
@@ -4969,7 +4820,7 @@ mod tests {
             let running = counter.run(directory.clone(), cache);
             tokio::time::sleep(Duration::from_millis(3_900)).await;
             let during = state();
-            fail(false);
+            down(&directory, false, false);
             tokio::time::sleep(Duration::from_millis(1_250)).await;
             let healed = state();
             tokio::time::sleep(Duration::from_secs(10)).await;
@@ -4991,30 +4842,8 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn test_inactivitys_unread_follow_waits_five_seconds_after_ten_tries_until_one_reads() {
-        let rows = [
-            ("the flip, the users' rows", true, false, false),
-            ("the flip, recording_since", false, true, false),
-            ("a refill, the users' rows", true, false, true),
-        ];
-        for (label, rows_down, recording_down, refill) in rows {
-            let cache: &'static PolicyCache = Box::leak(Box::new(PolicyCache::new()));
-            let counter: &'static Lockout = Box::leak(Box::default());
-            let mut directory = Directory::knowing(&[LATE]).listing(&[LATE]);
-            directory.policies = vec![linked(INACTIVITY_DAYS, "30", &[LABS])];
-            directory.levels = idle_level("30");
-            let directory = Arc::new(directory);
-            let fail = |users: bool, recording: bool| {
-                directory.activity_down.store(users, Ordering::Relaxed);
-                directory.recording_down.store(recording, Ordering::Relaxed);
-            };
-            if refill {
-                counter.follow_policies(&*directory, cache).await.unwrap();
-                fail(rows_down, recording_down);
-                fill_policy_cache(&*directory, cache).await.unwrap();
-            } else {
-                fail(rows_down, recording_down);
-                let _ = counter.follow_policies(&*directory, cache).await;
-            }
+        for (label, users, recording, refill) in UNREAD {
+            let (cache, counter, directory) = unread_inactivity(users, recording, refill).await;
             let follows = || directory.policy_reads.load(Ordering::Relaxed);
             let (start, mut seen, mut at) = (tokio::time::Instant::now(), follows(), Vec::new());
             let running = counter.run(directory.clone(), cache);
@@ -5027,9 +4856,9 @@ mod tests {
                 seen = follows();
                 at.push(sample.as_millis() - 100);
                 match at.len() {
-                    11 | 13 => fail(false, false),
+                    11 | 13 => down(&directory, false, false),
                     12 => {
-                        fail(true, false);
+                        down(&directory, true, false);
                         fill_policy_cache(&*directory, cache).await.unwrap();
                     }
                     _ => {}
@@ -5249,9 +5078,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     #[serial_test::serial]
     async fn test_a_mark_pass_whose_windows_read_never_answers_leaves_at_the_bound_without_them() {
-        let cache = PolicyCache::new();
-        cache.set_proofs(Some(ProofSettings::new(600, false, 3600)));
-        cache.set_mfa_policy(Some(MfaPolicy::Enrolled));
+        let cache = proving(MfaPolicy::Enrolled);
         let mut directory = Directory::knowing(&[LATE, OTHER]).enrolling(&[LATE, OTHER]);
         let both = [LATE, OTHER].map(|name| (UserId::new(name), opened()));
         directory.proof_rows = both.to_vec();
@@ -5343,12 +5170,28 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn test_reads_of_many_chunks_that_each_answer_in_time_are_not_failed_by_their_length() {
-        let cache = PolicyCache::new();
-        cache.set_proofs(Some(ProofSettings::new(600, false, 3600)));
-        cache.set_mfa_policy(Some(MfaPolicy::Always));
         let names: Vec<String> = (0..8_200).map(|n| format!("r1rows{n:04}")).collect();
         let users: Vec<UserId> = names.iter().map(|name| UserId::new(name)).collect();
         let names: Vec<&str> = names.iter().map(String::as_str).collect();
+        let timed = async |directory: &Directory, cache: &PolicyCache| {
+            let started = tokio::time::Instant::now();
+            let filled = fill_policy_cache(directory, cache).await.is_ok();
+            (filled, started.elapsed())
+        };
+        let (cache, mut directory) = (PolicyCache::new(), Directory::default().listing(&names));
+        directory.listing_takes = POLICY_READ_WAIT - Duration::from_millis(100);
+        let (filled, took) = timed(&directory, &cache).await;
+        let listed = (
+            directory.user_lists.load(Ordering::Relaxed),
+            cache.get().ous_of_users().len(),
+        );
+        assert_eq!(
+            (filled, listed, took > Duration::from_secs(30)),
+            (true, (17, 8_200), true),
+            "the listing, 17 chunks of 1.9 s each, 32.3 s in all: every chunk answered within its \
+             own bound, and no bound is set on the fill's length"
+        );
+        let cache = proving(MfaPolicy::Always);
         let seen = Recorded {
             last_success: Some(at(0)),
             reenabled_at: None,
@@ -5359,9 +5202,7 @@ mod tests {
             Mutex::new(users.iter().map(|user| (user.clone(), seen)).collect());
         directory.proof_rows = users.iter().map(|user| (user.clone(), opened())).collect();
         directory.chunk_takes = POLICY_READ_WAIT - Duration::from_millis(100);
-        let started = tokio::time::Instant::now();
-        let filled = fill_policy_cache(&directory, &cache).await.is_ok();
-        let took = started.elapsed();
+        let (filled, took) = timed(&directory, &cache).await;
         let entries = cache.get();
         let recorded =
             |user: &&UserId| entries.facts_of(user).and_then(|f| f.recorded) == Some(seen);

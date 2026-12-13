@@ -403,7 +403,7 @@ mod tests {
     use super::*;
     use crate::rotate;
     use crate::seam::Host;
-    use krb5_kdc::{AdminFields, KDB_DISALLOW_ALL_TIX};
+    use krb5_kdc::{AdminFields, KDB_DISALLOW_ALL_TIX, SharedDump};
     use lldap_domain_handlers::logging::LogEvent;
     use lldap_test_utils::recording_log::LogGuard;
     use pretty_assertions::assert_eq;
@@ -417,92 +417,113 @@ mod tests {
     }
 
     fn kvnos(keytab: &IssuedKeytab) -> Vec<u32> {
-        let mut kvnos: Vec<u32> = Keytab::parse(&keytab.keytab)
+        let mut ks: Vec<u32> = Keytab::parse(&keytab.keytab)
             .unwrap()
             .entries
             .iter()
             .map(|e| e.kvno)
             .collect();
-        kvnos.sort_unstable();
-        kvnos
+        ks.sort_unstable();
+        ks
     }
 
-    /// Other tests may log into the installed sink meanwhile: only these targets count.
+    fn raw_kvnos(store: &SharedDump, id: &str) -> Option<Vec<u32>> {
+        let g = store.read().unwrap();
+        let p = g.get_raw(&format!("{id}@{REALM}"))?;
+        let mut ks: Vec<u32> = p.keys.iter().map(|k| k.kvno).collect();
+        ks.sort_unstable();
+        Some(ks)
+    }
+
+    fn disabled_raw(store: &SharedDump, id: &str) -> Option<bool> {
+        let g = store.read().unwrap();
+        let p = g.get_raw(&format!("{id}@{REALM}"))?;
+        Some(p.attributes & KDB_DISALLOW_ALL_TIX != 0)
+    }
+
+    fn device_rows(temp: &TempRealm) -> Vec<String> {
+        let rows = temp.host.rows();
+        rows.into_iter()
+            .filter(|r| r.starts_with("device"))
+            .collect()
+    }
+
     fn on(events: Vec<LogEvent>, targets: &[&str]) -> Vec<LogEvent> {
-        events
-            .into_iter()
-            .filter(|e| e.target.as_deref().is_some_and(|t| targets.contains(&t)))
-            .collect()
-    }
-
-    fn kinds(events: &[LogEvent]) -> Vec<(LogKind, Option<String>, bool)> {
-        events
-            .iter()
-            .map(|e| (e.kind, e.target.clone(), e.success))
-            .collect()
+        let keep = |e: &LogEvent| e.target.as_deref().is_some_and(|t| targets.contains(&t));
+        events.into_iter().filter(keep).collect()
     }
 
     #[tokio::test]
     #[serial]
-    async fn test_make_issues_key_version_one_once_and_records_it() {
+    async fn test_device_make_rotate_and_not_ready() {
         let guard = LogGuard::install();
         let temp = TempRealm::new();
-        let (embedded, _store) = temp.embedded();
-        let made = embedded
+        let (e, store) = temp.embedded();
+        guard.recorder().take_events();
+        let made = e
             .create_device("nfs", "nas.example.com", &[], Some("the rack"))
             .await
             .unwrap();
-        let again = embedded.create_device("nfs", "nas.example.com", &[], None);
-        let again = again.await;
-        let host_rows: Vec<String> = temp
-            .host
-            .rows()
+        let again = e
+            .create_device("nfs", "nas.example.com", &[], None)
+            .await
+            .err();
+        let evs = on(guard.recorder().take_events(), &["nfs/nas.example.com"]);
+        let logs: Vec<_> = evs
             .into_iter()
-            .filter(|row| row.starts_with("device"))
+            .map(|ev| (ev.kind, ev.target, ev.success))
             .collect();
+        assert_eq!(made.principal, "nfs/nas.example.com@EXAMPLE.COM");
+        assert_eq!((made.kvno, kvnos(&made)), (1, vec![1]));
+        assert_eq!(made.enctypes, ["aes256-cts-hmac-sha1-96"]);
+        assert_eq!(again.as_deref(), Some(EXISTS));
         assert_eq!(
-            (
-                made.principal.as_str(),
-                made.kvno,
-                kvnos(&made),
-                made.enctypes.clone(),
-                again.err(),
-                host_rows,
-                kinds(&on(
-                    guard.recorder().take_events(),
-                    &["nfs/nas.example.com"]
-                )),
-            ),
-            (
-                "nfs/nas.example.com@EXAMPLE.COM",
-                1,
-                vec![1],
-                vec!["aes256-cts-hmac-sha1-96".to_owned()],
-                Some(EXISTS.to_owned()),
-                vec![
-                    "device nfs/nas.example.com made".to_owned(),
-                    "device nfs/nas.example.com issued key 1".to_owned(),
-                ],
-                vec![(
-                    LogKind::ComputerCreate,
-                    Some("nfs/nas.example.com".to_owned()),
-                    true
-                )],
-            )
+            device_rows(&temp),
+            [
+                "device nfs/nas.example.com made",
+                "device nfs/nas.example.com issued key 1"
+            ]
         );
+        assert_eq!(
+            logs,
+            [(
+                LogKind::ComputerCreate,
+                Some("nfs/nas.example.com".into()),
+                true
+            )]
+        );
+
+        let name = "host/nas.example.com";
+        e.create_device("host", "nas.example.com", &[], None)
+            .await
+            .unwrap();
+        let now = e.rotate_device(name, false).await.unwrap();
+        let routine = e.rotate_device(name, true).await.unwrap();
+        let again = e.rotate_device(name, true).await.unwrap();
+        assert_eq!(
+            (kvnos(&now), kvnos(&routine), kvnos(&again)),
+            (vec![2], vec![2, 3], vec![3, 4])
+        );
+        assert_eq!(raw_kvnos(&store, name), Some(vec![3, 4]));
+
+        e.ready.store(false, Ordering::Relaxed);
+        let nr = e
+            .create_device("host", "other.example.com", &[], None)
+            .await
+            .err();
+        assert_eq!(nr.as_deref(), Some(NOT_READY));
     }
 
     #[tokio::test]
     #[serial]
     async fn test_a_failed_export_turns_no_key_and_marks_nothing_issued() {
         let temp = TempRealm::new();
-        let (embedded, _store) = temp.embedded();
+        let (e, _) = temp.embedded();
         let path = &temp.settings.keycloak_keytab;
         let hosts = ["sso.example.com", "kc2.example.com"].map(str::to_owned);
-        let issued = || temp.host.device_records().unwrap();
         let state = || {
             let keys = std::fs::read(path).map(|b| Keytab::parse(&b).unwrap().entries.len());
-            (keys.ok(), issued())
+            (keys.ok(), temp.host.device_records().unwrap())
         };
         let marked = |k| {
             hosts
@@ -510,76 +531,66 @@ mod tests {
                 .map(|h| (format!("HTTP/{h}"), Some(k), None))
                 .collect()
         };
-        embedded.export_keytab_for_keycloak(&hosts).await.unwrap();
+        e.export_keytab_for_keycloak(&hosts).await.unwrap();
         let first = state();
         std::fs::remove_file(path).unwrap();
         std::fs::create_dir_all(path.join("in-the-way")).unwrap();
-        let failed = embedded.export_keytab_for_keycloak(&hosts).await;
-        let between = issued();
+        let failed = e.export_keytab_for_keycloak(&hosts).await;
+        let between = temp.host.device_records().unwrap();
         std::fs::remove_dir_all(path).unwrap();
-        embedded.export_keytab_for_keycloak(&hosts).await.unwrap();
+        e.export_keytab_for_keycloak(&hosts).await.unwrap();
         assert_eq!(
-            (
-                first,
-                failed.is_err_and(|e| e.contains("while writing")),
-                between,
-                state()
-            ),
-            ((Some(2), marked(1)), true, marked(1), (Some(4), marked(2)))
+            (first, between, state()),
+            ((Some(2), marked(1)), marked(1), (Some(4), marked(2)))
         );
+        assert!(failed.is_err_and(|err| err.contains("while writing")));
     }
 
     #[tokio::test]
     #[serial]
-    async fn test_a_device_of_two_names_is_made_rotated_suspended_and_removed_as_one() {
+    async fn test_device_lifecycle_single_and_two_names() {
         let temp = TempRealm::new();
         let (e, store) = temp.embedded();
+        let name = "HTTP/wiki.example.com";
+        e.create_device("HTTP", "wiki.example.com", &[], None)
+            .await
+            .unwrap();
+        e.rotate_device(name, false).await.unwrap();
+        e.set_device_enabled(name, false).await.unwrap();
+        let suspended = disabled_raw(&store, name);
+        e.set_device_enabled(name, true).await.unwrap();
+        let resumed = disabled_raw(&store, name);
+        e.set_device_note(name, Some("the wiki")).await.unwrap();
+        e.delete_device(name).await.unwrap();
+        let removed = disabled_raw(&store, name);
+        let remade = e
+            .create_device("HTTP", "wiki.example.com", &[], None)
+            .await
+            .unwrap();
+        let steps = "made,issued key 1,issued key 2,note,gone,made,issued key 1";
+        let exp: Vec<String> = steps
+            .split(',')
+            .map(|s| format!("device {name} {s}"))
+            .collect();
+        assert_eq!(
+            (suspended, resumed, removed, remade.kvno),
+            (Some(true), Some(false), None, 1)
+        );
+        assert_eq!(device_rows(&temp), exp);
+        e.delete_device(name).await.unwrap();
+
         let (first, other, o) = ("host/nas.test", "host/nas", ["nas".to_owned()]);
         let made = e.create_device("host", "nas.test", &o, None).await.unwrap();
         let rotated = e.rotate_device(other, false).await.unwrap();
         e.set_device_enabled(first, false).await.unwrap();
-        let off = |id: &str| {
-            let read = store.read().unwrap();
-            read.get_raw(&format!("{id}@{REALM}"))
-                .map(|p| p.attributes & KDB_DISALLOW_ALL_TIX != 0)
-        };
-        let suspended = [off(first), off(other)];
+        let both_off = [disabled_raw(&store, first), disabled_raw(&store, other)];
         e.delete_device(other).await.unwrap();
-        let rows = temp.host.device_records().unwrap();
         assert_eq!(
-            (kvnos(&made), kvnos(&rotated), suspended, off(first), rows),
-            (vec![1, 1], vec![2, 2], [Some(true); 2], None, Vec::new())
+            (kvnos(&made), kvnos(&rotated), both_off),
+            (vec![1, 1], vec![2, 2], [Some(true); 2])
         );
-    }
-
-    #[tokio::test]
-    #[serial]
-    async fn test_rotate_replaces_or_keeps_one_old_key() {
-        let temp = TempRealm::new();
-        let (embedded, store) = temp.embedded();
-        embedded
-            .create_device("host", "nas.example.com", &[], None)
-            .await
-            .unwrap();
-        let name = "host/nas.example.com";
-        let now = embedded.rotate_device(name, false).await.unwrap();
-        let routine = embedded.rotate_device(name, true).await.unwrap();
-        let again = embedded.rotate_device(name, true).await.unwrap();
-        let kept = store
-            .read()
-            .unwrap()
-            .get_raw("host/nas.example.com@EXAMPLE.COM")
-            .map(|p| {
-                let mut kvnos: Vec<u32> = p.keys.iter().map(|k| k.kvno).collect();
-                kvnos.sort_unstable();
-                kvnos
-            });
-        assert_eq!(
-            (kvnos(&now), kvnos(&routine), kvnos(&again), kept),
-            (vec![2], vec![2, 3], vec![3, 4], Some(vec![3, 4])),
-            "replace now drops the old key; routine keeps the one before it, never more, and its \
-             keytab holds both"
-        );
+        assert_eq!(disabled_raw(&store, first), None);
+        assert!(temp.host.device_records().unwrap().is_empty());
     }
 
     #[tokio::test]
@@ -587,29 +598,27 @@ mod tests {
     async fn test_a_refused_name_is_one_access_denied_row_and_no_change() {
         let guard = LogGuard::install();
         let temp = TempRealm::new();
-        let (embedded, store) = temp.embedded();
+        let (e, store) = temp.embedded();
         let (admin, alias, locked) = (
             named("carl/admin"),
             named("host/alias.example.com"),
             named("host/locked.example.com"),
         );
-        in_change(&embedded.own(), |s| {
+        in_change(&e.own(), |s| {
             s.insert_new_randkey(&admin, REALM, &[], "test")?;
             s.create_alias_in(&alias, REALM, &admin, REALM, "test")?;
             s.insert_new_randkey(&locked, REALM, &[], "test")?;
-            let lockdown = AdminFields {
+            let lk = AdminFields {
                 attributes: Some(KDB_LOCKDOWN_KEYS),
                 ..Default::default()
             };
-            s.apply_admin_fields_in(&locked, REALM, lockdown, "test")
+            s.apply_admin_fields_in(&locked, REALM, lk, "test")
         })
         .unwrap();
         let keys = || {
-            let store = store.read().unwrap();
-            let key = |id: &str| store.get_raw(id).map(|p| p.keys.len());
             (
-                key("carl/admin@EXAMPLE.COM"),
-                key("host/locked.example.com@EXAMPLE.COM"),
+                raw_kvnos(&store, "carl/admin"),
+                raw_kvnos(&store, "host/locked.example.com"),
             )
         };
         let before = keys();
@@ -617,175 +626,68 @@ mod tests {
         let mut answers = Vec::new();
         let refused = ["host/alias.example.com", "host/locked.example.com"];
         for name in refused {
-            answers.push(embedded.rotate_device(name, false).await.err());
-            answers.push(embedded.set_device_enabled(name, false).await.err());
-            answers.push(embedded.set_device_note(name, Some("x")).await.err());
-            answers.push(embedded.delete_device(name).await.err());
+            answers.extend([
+                e.rotate_device(name, false).await.err(),
+                e.set_device_enabled(name, false).await.err(),
+                e.set_device_note(name, Some("x")).await.err(),
+                e.delete_device(name).await.err(),
+            ]);
         }
-        let protected = [
-            "K/M",
-            "krbtgt/EXAMPLE.COM",
-            "kadmin/admin",
-            "kadmin/history",
-            "admin/admin",
-            "carl/admin",
-            "alice",
-            "host/admin",
-        ];
-        for name in protected {
-            answers.push(embedded.rotate_device(name, false).await.err());
-            answers.push(embedded.delete_device(name).await.err());
+        let prot_s = "K/M krbtgt/EXAMPLE.COM kadmin/admin kadmin/history admin/admin carl/admin alice host/admin";
+        let protected: Vec<&str> = prot_s.split_whitespace().collect();
+        for &name in &protected {
+            answers.extend([
+                e.rotate_device(name, false).await.err(),
+                e.delete_device(name).await.err(),
+            ]);
         }
         let targets: Vec<&str> = refused.iter().chain(&protected).copied().collect();
         let events = on(guard.recorder().take_events(), &targets);
         let denied = events
             .iter()
-            .filter(|e| e.kind == LogKind::AccessDenied)
+            .filter(|ev| ev.kind == LogKind::AccessDenied)
             .count();
+        let errs = answers.iter().filter(|a| a.is_some()).count();
         assert_eq!(
-            (
-                answers.iter().filter(|a| a.is_some()).count(),
-                denied,
-                events.len(),
-                keys(),
-                temp.host.rows().iter().any(|row| row.starts_with("device")),
-            ),
-            (answers.len(), answers.len(), answers.len(), before, false),
-            "every refusal answers, writes one access_denied row and changes nothing: {answers:?}"
+            (errs, denied, events.len()),
+            (answers.len(), answers.len(), answers.len())
         );
-    }
-
-    #[tokio::test]
-    #[serial]
-    async fn test_suspend_resume_note_remove_and_make_again() {
-        let temp = TempRealm::new();
-        let (embedded, store) = temp.embedded();
-        let name = "HTTP/wiki.example.com";
-        embedded
-            .create_device("HTTP", "wiki.example.com", &[], None)
-            .await
-            .unwrap();
-        embedded.rotate_device(name, false).await.unwrap();
-        let disabled = || {
-            store
-                .read()
-                .unwrap()
-                .get_raw("HTTP/wiki.example.com@EXAMPLE.COM")
-                .map(|p| p.attributes & KDB_DISALLOW_ALL_TIX != 0)
-        };
-        embedded.set_device_enabled(name, false).await.unwrap();
-        let suspended = disabled();
-        embedded.set_device_enabled(name, true).await.unwrap();
-        let resumed = disabled();
-        embedded
-            .set_device_note(name, Some("the wiki"))
-            .await
-            .unwrap();
-        embedded.delete_device(name).await.unwrap();
-        let removed = disabled();
-        let made = embedded
-            .create_device("HTTP", "wiki.example.com", &[], None)
-            .await
-            .unwrap();
-        let rows: Vec<String> = temp
-            .host
-            .rows()
-            .into_iter()
-            .filter(|row| row.starts_with("device"))
-            .collect();
-        assert_eq!(
-            (suspended, resumed, removed, made.kvno, rows),
-            (
-                Some(true),
-                Some(false),
-                None,
-                1,
-                [
-                    "device HTTP/wiki.example.com made",
-                    "device HTTP/wiki.example.com issued key 1",
-                    "device HTTP/wiki.example.com issued key 2",
-                    "device HTTP/wiki.example.com note",
-                    "device HTTP/wiki.example.com gone",
-                    "device HTTP/wiki.example.com made",
-                    "device HTTP/wiki.example.com issued key 1",
-                ]
-                .map(str::to_owned)
-                .to_vec(),
-            )
-        );
-    }
-
-    #[tokio::test]
-    #[serial]
-    async fn test_a_realm_not_ready_changes_no_device() {
-        let temp = TempRealm::new();
-        let (embedded, _store) = temp.embedded();
-        embedded.ready.store(false, Ordering::Relaxed);
-        assert_eq!(
-            embedded
-                .create_device("host", "nas.example.com", &[], None)
-                .await
-                .err(),
-            Some(NOT_READY.to_owned())
-        );
+        assert_eq!((keys(), device_rows(&temp).is_empty()), (before, true));
     }
 
     #[tokio::test]
     #[serial]
     async fn test_the_purge_drops_a_routine_rotations_old_key_after_the_grace() {
         let temp = TempRealm::new();
-        let (embedded, store) = temp.embedded();
+        let (e, store) = temp.embedded();
         for host in ["nas.example.com", "changed.example.com"] {
-            let made = embedded.create_device("host", host, &[], None);
-            made.await.unwrap();
-            let name = format!("host/{host}");
-            embedded.rotate_device(&name, true).await.unwrap();
+            e.create_device("host", host, &[], None).await.unwrap();
+            e.rotate_device(&format!("host/{host}"), true)
+                .await
+                .unwrap();
         }
-        in_change(&embedded.own(), |s| {
-            let changed = named("host/changed.example.com");
-            s.chrand_etypes_keepold_in(&changed, REALM, &[], 1, "test")?;
-            s.insert_new_randkey(&named("host/kadmin-made.example.com"), REALM, &[], "test")?;
-            s.chrand_etypes_keepold_in(
-                &named("host/kadmin-made.example.com"),
-                REALM,
-                &[],
-                1,
-                "test",
-            )
-            .map(drop)
+        in_change(&e.own(), |s| {
+            let kadmin = named("host/kadmin-made.example.com");
+            s.chrand_etypes_keepold_in(&named("host/changed.example.com"), REALM, &[], 1, "test")?;
+            s.insert_new_randkey(&kadmin, REALM, &[], "test")?;
+            s.chrand_etypes_keepold_in(&kadmin, REALM, &[], 1, "test")
+                .map(drop)
         })
         .unwrap();
-        let (grace, host) = (86_400 + 604_800, temp.own());
-        let purge = |now: u64| {
-            let mut store = store.write().unwrap();
-            rotate::purge_old_keys(&mut store, REALM, grace, now, "test", &*host).unwrap()
+        let (grace, host, now) = (86_400 + 604_800, temp.own(), rotate::unix_now());
+        let purge = |at| {
+            let mut s = store.write().unwrap();
+            rotate::purge_old_keys(&mut s, REALM, grace, at, "test", &*host).unwrap()
         };
-        let held = |id: &str| {
-            let store = store.read().unwrap();
-            let mut kvnos: Vec<u32> = store
-                .get_raw(id)
-                .unwrap()
-                .keys
-                .iter()
-                .map(|k| k.kvno)
-                .collect();
-            kvnos.sort_unstable();
-            kvnos
-        };
-        let now = rotate::unix_now();
-        let early = purge(now);
-        let due = purge(now + grace + 60);
+        assert_eq!((purge(now), purge(now + grace + 60)), (0, 1));
+        assert_eq!(raw_kvnos(&store, "host/nas.example.com"), Some(vec![2]));
         assert_eq!(
-            (
-                early,
-                due,
-                held("host/nas.example.com@EXAMPLE.COM"),
-                held("host/changed.example.com@EXAMPLE.COM"),
-                held("host/kadmin-made.example.com@EXAMPLE.COM"),
-            ),
-            (0, 1, vec![2], vec![1, 2, 3], vec![1, 2]),
-            "a device loses its old key after the grace only while its keys are the ones issued \
-             here; keys changed with kadmin since, and a device made with kadmin, keep theirs"
+            raw_kvnos(&store, "host/changed.example.com"),
+            Some(vec![1, 2, 3])
+        );
+        assert_eq!(
+            raw_kvnos(&store, "host/kadmin-made.example.com"),
+            Some(vec![1, 2])
         );
     }
 }

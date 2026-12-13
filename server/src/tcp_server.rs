@@ -394,40 +394,28 @@ mod tests {
 
     #[actix_web::test]
     async fn test_health_names_the_state_and_keeps_the_full_cause_out_of_the_body() {
-        use lldap_domain_handlers::kerberos::{ANSWER_UNSETTLED, CauseClass, REALM_LOST};
-        let full = || "stash /data/kerberos/.k5.EXAMPLE.COM, 3 records".to_owned();
-        let (records, kdc) = (CauseClass::Records, CauseClass::KdcStart);
+        use lldap_domain_handlers::kerberos::{ANSWER_UNSETTLED as UNS, CauseClass, REALM_LOST};
+        let f = || "stash /data/kerberos/.k5.EXAMPLE.COM, 3 records".to_owned();
+        let (rec, kdc) = (CauseClass::Records, CauseClass::KdcStart);
         let rows = [
             (RealmHealth::Disabled, 200, None),
             (RealmHealth::Ready, 200, None),
-            (
-                RealmHealth::Unsettled(ANSWER_UNSETTLED.to_owned()),
-                503,
-                Some(ANSWER_UNSETTLED),
-            ),
-            (RealmHealth::Lost(full()), 503, Some(REALM_LOST)),
-            (
-                RealmHealth::AdminOnly(records, full()),
-                503,
-                Some(records.text()),
-            ),
-            (
-                RealmHealth::DirectoryOnly(kdc, full()),
-                200,
-                Some(kdc.text()),
-            ),
+            (RealmHealth::Unsettled(UNS.to_owned()), 503, Some(UNS)),
+            (RealmHealth::Lost(f()), 503, Some(REALM_LOST)),
+            (RealmHealth::AdminOnly(rec, f()), 503, Some(rec.text())),
+            (RealmHealth::DirectoryOnly(kdc, f()), 200, Some(kdc.text())),
         ];
         for (realm, status, cause) in rows {
-            let state = realm.word();
+            let st = realm.word();
             let body = match cause {
-                Some(cause) => format!(r#"{{"kerberos":"{state}","cause":"{cause}"}}"#),
-                None => format!(r#"{{"kerberos":"{state}"}}"#),
+                Some(c) => format!(r#"{{"kerberos":"{st}","cause":"{c}"}}"#),
+                None => format!(r#"{{"kerberos":"{st}"}}"#),
             };
-            let response = health(&realm);
-            let got_status = response.status().as_u16();
-            let got_body = to_bytes(response.into_body()).await.unwrap();
-            let got_body = String::from_utf8_lossy(&got_body).into_owned();
-            assert_eq!((got_status, got_body), (status, body), "{state}");
+            let resp = health(&realm);
+            let got_st = resp.status().as_u16();
+            let got_body =
+                String::from_utf8_lossy(&to_bytes(resp.into_body()).await.unwrap()).into_owned();
+            assert_eq!((got_st, got_body), (status, body), "{st}");
         }
     }
 
@@ -440,26 +428,23 @@ mod tests {
         let named = async |name: &str| {
             let loaded = load_zone_from(std::path::Path::new(ZONE_FILES), name).unwrap();
             policy_cache().set_login_hours_zone(loaded.zone);
-            let response = get_settings(app_state(MockTestBackendHandler::new())).await;
-            let body = to_bytes(response.into_body()).await.unwrap();
-            let settings: serde_json::Value = serde_json::from_slice(&body).unwrap();
-            settings["login_hours_timezone"].clone()
+            let resp = get_settings(app_state(MockTestBackendHandler::new())).await;
+            let val: serde_json::Value =
+                serde_json::from_slice(&to_bytes(resp.into_body()).await.unwrap()).unwrap();
+            val["login_hours_timezone"].clone()
         };
-        let got = (named("America/Chicago").await, named("utc").await);
         assert_eq!(
-            got,
+            (named("America/Chicago").await, named("utc").await),
             (
                 serde_json::json!("America/Chicago"),
                 serde_json::json!("UTC")
-            ),
-            "the zone the cache holds, by name only"
+            )
         );
         let old = r#"{"password_reset_enabled":false,"mfa_enabled":false,"mfa_required":false,"mfa_server_wide":null,"domain":"example.com"}"#;
         let parsed: lldap_frontend_options::Options = serde_json::from_str(old).unwrap();
         assert_eq!(
             (parsed.domain, parsed.login_hours_timezone),
-            ("example.com".to_owned(), String::new()),
-            "an answer without the field still parses"
+            ("example.com".to_owned(), String::new())
         );
     }
 
@@ -467,21 +452,29 @@ mod tests {
     fn test_an_internal_error_is_said_within_the_budget_where_it_is_answered_and_no_refusal() {
         use lldap_domain_handlers::logging::capture::{BUDGET, Lines};
         type Failure = fn() -> DomainError;
-        let refusal: Failure = || DomainError::AuthenticationError("for bob".to_owned());
-        let fault: Failure = || DomainError::InternalError("the database is away".to_owned());
-        let busy: Failure = || DomainError::Busy("no permit".to_owned());
-        let given_up: Failure = || DomainError::NotAnswered;
-        let rows = [
-            (refusal, 401, 0),
-            (fault, 500, BUDGET),
-            (busy, 503, 0),
-            (given_up, 500, BUDGET),
+        let rows: [(Failure, u16, usize); 4] = [
+            (
+                || DomainError::AuthenticationError("for bob".to_owned()),
+                401,
+                0,
+            ),
+            (
+                || DomainError::InternalError("the database is away".to_owned()),
+                500,
+                BUDGET,
+            ),
+            (|| DomainError::Busy("no permit".to_owned()), 503, 0),
+            (|| DomainError::NotAnswered, 500, BUDGET),
         ];
         for (failure, status, said) in rows {
             let (lines, _guard) = Lines::capture();
             for _ in 0..100 {
-                let response = error_to_http_response(TcpError::DomainError(failure()));
-                assert_eq!(response.status().as_u16(), status);
+                assert_eq!(
+                    error_to_http_response(TcpError::DomainError(failure()))
+                        .status()
+                        .as_u16(),
+                    status
+                );
             }
             assert_eq!(lines.take_loud().len(), said, "{}", failure());
         }

@@ -96,12 +96,13 @@ mod tests {
     #[test]
     fn test_the_request_span_records_the_path_without_the_query_string() {
         let uris = Uris::default();
-        let subscriber = tracing_subscriber::registry().with(uris.clone());
-        let request = actix_web::test::TestRequest::post()
-            .uri("/api/graphql?query=mutation%7BsetPassword%28password%3A%22hunter22%22%29%7D")
+        let sub = tracing_subscriber::registry().with(uris.clone());
+        let uri = "/api/graphql?query=mutation%7BsetPassword%28password%3A%22hunter22%22%29%7D";
+        let req = actix_web::test::TestRequest::post()
+            .uri(uri)
             .to_srv_request();
-        tracing::subscriber::with_default(subscriber, || {
-            let _span = CustomRootSpanBuilder::on_request_start(&request);
+        tracing::subscriber::with_default(sub, || {
+            let _span = CustomRootSpanBuilder::on_request_start(&req);
         });
         assert_eq!(*uris.0.lock().unwrap(), vec!["/api/graphql".to_owned()]);
     }
@@ -110,14 +111,11 @@ mod tests {
     fn test_the_ldap_librarys_decode_errors_show_only_when_verbose() {
         use tracing::{Level, enabled};
         for verbose in [false, true] {
-            let filter = EnvFilter::new(default_filter(verbose));
-            let shown = tracing::subscriber::with_default(
-                tracing_subscriber::registry().with(filter),
-                || {
-                    let library = enabled!(target: "ldap3_proto::proto", Level::ERROR);
-                    (library, enabled!(target: "lldap", Level::ERROR))
-                },
-            );
+            let reg = tracing_subscriber::registry().with(EnvFilter::new(default_filter(verbose)));
+            let shown = tracing::subscriber::with_default(reg, || {
+                let lib = enabled!(target: "ldap3_proto::proto", Level::ERROR);
+                (lib, enabled!(target: "lldap", Level::ERROR))
+            });
             assert_eq!(shown, (verbose, true), "verbose: {verbose}");
         }
     }

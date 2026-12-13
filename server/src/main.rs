@@ -1321,19 +1321,18 @@ mod tests {
 
     #[test]
     fn test_the_realm_engine_follows_its_commits_before_it_takes_requests() {
-        let source = include_str!("main.rs");
-        let production = source.split("#[cfg(test)]").next().unwrap();
-        let at = |needle: &str| {
-            let found = production.find(needle);
-            found.unwrap_or_else(|| panic!("main.rs no longer has `{needle}`"))
+        let prod = include_str!("main.rs")
+            .split("#[cfg(test)]")
+            .next()
+            .unwrap();
+        let at = |s: &str| {
+            prod.find(s)
+                .unwrap_or_else(|| panic!("main.rs no longer has `{s}`"))
         };
         let made = at("CacheFollower::new(backend_handler.clone(), policy_cache())");
         let installed = at("embedded.follow_commits(Arc::new(follower))");
         let serving = at("set_kerberos_backend(embedded.clone())");
-        assert!(
-            made < installed && installed < serving,
-            "the cache's follower is installed before the realm engine takes requests"
-        );
+        assert!(made < installed && installed < serving);
     }
 
     #[test]
@@ -1341,48 +1340,52 @@ mod tests {
         use clap::Parser;
         for ou in ["people\\labs", "(root)", ""] {
             let args = ["lldap", "policy-unlink", "--config-file", "c.toml", ou];
-            let opts = match cli::CLIOpts::try_parse_from(args).unwrap().command {
-                Command::PolicyUnlink(opts) => opts,
-                other => panic!("{ou:?}: {other:?}"),
+            let Command::PolicyUnlink(opts) = cli::CLIOpts::try_parse_from(args).unwrap().command
+            else {
+                panic!("policy-unlink {ou:?}");
             };
-            let config_file = opts.run.general_config.config_file.as_str();
-            assert_eq!((opts.ou.as_str(), config_file), (ou, "c.toml"));
-        }
-    }
-
-    #[test]
-    fn test_healthcheck_takes_the_kerberos_flag() {
-        use clap::Parser;
-        for (flag, kerberos) in [(None, false), (Some("--kerberos"), true)] {
-            let args = ["lldap", "healthcheck", "--config-file", "c.toml"];
-            let args = args.into_iter().chain(flag);
-            let opts = match cli::CLIOpts::try_parse_from(args).unwrap().command {
-                Command::HealthCheck(opts) => opts,
-                other => panic!("{flag:?}: {other:?}"),
-            };
-            let config_file = opts.run.general_config.config_file.as_str();
             assert_eq!(
-                (opts.kerberos, config_file),
-                (kerberos, "c.toml"),
-                "{flag:?}"
+                (
+                    opts.ou.as_str(),
+                    opts.run.general_config.config_file.as_str()
+                ),
+                (ou, "c.toml")
             );
         }
-    }
-
-    #[test]
-    fn test_reenable_takes_one_user() {
-        use clap::Parser;
+        for (flag, kerberos) in [(None, false), (Some("--kerberos"), true)] {
+            let args = ["lldap", "healthcheck", "--config-file", "c.toml"]
+                .into_iter()
+                .chain(flag);
+            let Command::HealthCheck(opts) = cli::CLIOpts::try_parse_from(args).unwrap().command
+            else {
+                panic!("healthcheck {flag:?}");
+            };
+            assert_eq!(
+                (opts.kerberos, opts.run.general_config.config_file.as_str()),
+                (kerberos, "c.toml")
+            );
+        }
         let args = ["lldap", "reenable", "--config-file", "c.toml", "bob"];
-        let opts = match cli::CLIOpts::try_parse_from(args).unwrap().command {
-            Command::Reenable(opts) => opts,
-            other => panic!("{other:?}"),
+        let Command::Reenable(opts) = cli::CLIOpts::try_parse_from(args).unwrap().command else {
+            panic!("reenable");
         };
-        let config_file = opts.run.general_config.config_file.as_str();
-        assert_eq!((opts.user.as_str(), config_file), ("bob", "c.toml"));
-        let two = ["lldap", "reenable", "--config-file", "c.toml", "bob", "ann"];
+        assert_eq!(
+            (
+                opts.user.as_str(),
+                opts.run.general_config.config_file.as_str()
+            ),
+            ("bob", "c.toml")
+        );
         assert!(
-            cli::CLIOpts::try_parse_from(two).is_err(),
-            "one user at a time"
+            cli::CLIOpts::try_parse_from([
+                "lldap",
+                "reenable",
+                "--config-file",
+                "c.toml",
+                "bob",
+                "ann"
+            ])
+            .is_err()
         );
     }
 
@@ -1391,114 +1394,97 @@ mod tests {
         let floor = reset_refused(PasswordChangeError::TooShort(8));
         let nul = reset_refused(PasswordChangeError::HasNul);
         let off = sync_turned_off(KERBEROS_OFF);
-        let rows = [
-            (floor.as_str(), "at least 8 characters"),
+        const TAKE_OUT: &str = "take the forced reset out of the configuration";
+        for (s, part) in [
+            (&floor, "at least 8 characters"),
+            (&floor, TAKE_OUT),
+            (&nul, "cannot take a NUL character (U+0000)"),
+            (&nul, TAKE_OUT),
             (
-                floor.as_str(),
-                "take the forced reset out of the configuration",
-            ),
-            (nul.as_str(), "cannot take a NUL character (U+0000)"),
-            (
-                nul.as_str(),
-                "take the forced reset out of the configuration",
-            ),
-            (
-                off.as_str(),
+                &off,
                 "Kerberos sync turned off by the forced reset of the admin's password",
             ),
             (
-                off.as_str(),
+                &off,
                 "Kerberos is not enabled (kerberos_options.enabled is false)",
             ),
             (
-                off.as_str(),
+                &off,
                 "a principal, if there is one, is removed by the holder's next status pass, \
                  within a minute, or at the next start with Kerberos enabled",
             ),
-        ];
-        for (sentence, part) in rows {
-            assert!(sentence.contains(part), "{part}: {sentence}");
+        ] {
+            assert!(s.contains(part), "{part}: {s}");
         }
     }
 
     #[tokio::test]
     async fn test_each_kerberos_failure_before_serve_leaves_the_reset_to_the_directory() {
         use PasswordSync::{Off, On};
-        let failed = |why: &str| Err(anyhow!("{}", why.to_owned()));
-        let aside = |sync: &str, why: &str| {
-            format!(
-                "aside {sync}: the forced reset with the Kerberos realm EXAMPLE.COM failed: {why}"
-            )
+        let fail = |why: &str| Err(anyhow!("{}", why.to_owned()));
+        let aside = |s: &str, w: &str| {
+            format!("aside {s}: the forced reset with the Kerberos realm EXAMPLE.COM failed: {w}")
         };
-        let calls = |list: &[&str]| list.iter().map(|call| (*call).to_owned()).collect();
+        let calls = |list: &[&str]| list.iter().map(|c| (*c).to_owned()).collect::<Vec<_>>();
+        const PASS_FAIL: &str = "the start pass failed";
+        const BUSY: &str = "a password change is in progress, try again";
+        const LOST: &str = "the realm was lost";
+        const MIN20: &str = "refused by Kerberos: password policy: min_length 20";
+        let (a_busy, a_lost, a_min) = (aside("On", BUSY), aside("Off", LOST), aside("On", MIN20));
         type Row = (
             &'static str,
             Vec<Result<()>>,
             Option<PasswordSync>,
             Result<()>,
-            Option<String>,
+            Option<&'static str>,
             Vec<String>,
             Option<PasswordSync>,
         );
+        let (p, on, off) = ("passes", "with the realm On", "with the realm Off");
         let rows: Vec<Row> = vec![
             (
-                "reconcile or the start pass fails: not usable, the reset still deferred",
-                vec![failed("the start pass failed")],
+                "start pass",
+                vec![fail(PASS_FAIL)],
                 Some(On),
                 Ok(()),
-                Some("the start pass failed".to_owned()),
-                calls(&["passes"]),
+                Some(PASS_FAIL),
+                calls(&[p]),
                 Some(On),
             ),
             (
-                "the reset with the realm fails: it runs without the realm, then the passes again",
+                "realm On",
                 vec![Ok(()), Ok(())],
                 Some(On),
-                failed("a password change is in progress, try again"),
+                fail(BUSY),
                 None,
-                calls(&[
-                    "passes",
-                    "with the realm On",
-                    &aside("On", "a password change is in progress, try again"),
-                    "passes",
-                ]),
+                calls(&[p, on, &a_busy, p]),
                 None,
             ),
             (
-                "the same for an admin without sync",
+                "realm Off",
                 vec![Ok(()), Ok(())],
                 Some(Off),
-                failed("the realm was lost"),
+                fail(LOST),
                 None,
-                calls(&[
-                    "passes",
-                    "with the realm Off",
-                    &aside("Off", "the realm was lost"),
-                    "passes",
-                ]),
+                calls(&[p, off, &a_lost, p]),
                 None,
             ),
             (
-                "the passes after the reset without the realm fail: not usable, no second reset",
-                vec![Ok(()), failed("the start pass failed")],
+                "post-aside",
+                vec![Ok(()), fail(PASS_FAIL)],
                 Some(On),
-                failed("refused by Kerberos: password policy: min_length 20"),
-                Some("the start pass failed".to_owned()),
-                calls(&[
-                    "passes",
-                    "with the realm On",
-                    &aside("On", "refused by Kerberos: password policy: min_length 20"),
-                    "passes",
-                ]),
+                fail(MIN20),
+                Some(PASS_FAIL),
+                calls(&[p, on, &a_min, p]),
                 None,
             ),
             (
-                "the reset with the realm commits: nothing else",
+                "commits",
                 vec![Ok(())],
                 Some(On),
                 Ok(()),
                 None,
-                calls(&["passes", "with the realm On"]),
+                calls(&[p, on]),
                 None,
             ),
             (
@@ -1507,28 +1493,29 @@ mod tests {
                 None,
                 Ok(()),
                 None,
-                calls(&["passes"]),
+                calls(&[p]),
                 None,
             ),
         ];
-        for (label, passes, deferred, answer, unusable, called, left) in rows {
-            let calls = std::cell::RefCell::new(Vec::new());
+        for (label, passes, mut deferred, answer, unusable, called, left) in rows {
+            let log = std::cell::RefCell::new(Vec::new());
             let answers = std::cell::RefCell::new(passes.into_iter());
-            let (log, answers) = (&calls, &answers);
-            let mut deferred = deferred;
+            let (log_r, ans_r) = (&log, &answers);
             let got = before_serve(
                 async || {
-                    log.borrow_mut().push("passes".to_owned());
-                    let next = answers.borrow_mut().next();
-                    next.unwrap_or_else(|| failed("the passes ran once too often"))
+                    log_r.borrow_mut().push("passes".to_owned());
+                    ans_r
+                        .borrow_mut()
+                        .next()
+                        .unwrap_or_else(|| fail("passes ran once too often"))
                 },
                 &mut deferred,
                 async move |sync: PasswordSync| {
-                    log.borrow_mut().push(format!("with the realm {sync:?}"));
+                    log_r.borrow_mut().push(format!("with the realm {sync:?}"));
                     answer
                 },
                 async move |sync: PasswordSync, cause: String| {
-                    log.borrow_mut().push(format!("aside {sync:?}: {cause}"));
+                    log_r.borrow_mut().push(format!("aside {sync:?}: {cause}"));
                     Ok(())
                 },
                 "EXAMPLE.COM",
@@ -1536,44 +1523,43 @@ mod tests {
             .await
             .unwrap();
             assert_eq!(
-                (got.map(|e| e.to_string()), calls.into_inner(), deferred),
-                (unusable, called, left),
+                (got.map(|e| e.to_string()), log.into_inner(), deferred),
+                (unusable.map(str::to_owned), called, left),
                 "{label}"
             );
         }
         let stopped = before_serve(
             async || Ok(()),
             &mut Some(On),
-            async |_: PasswordSync| failed("busy"),
-            async |_: PasswordSync, _: String| failed("the database is gone"),
+            async |_: PasswordSync| fail("busy"),
+            async |_: PasswordSync, _: String| fail("the database is gone"),
             "EXAMPLE.COM",
         )
         .await;
         assert_eq!(
             stopped.map_err(|e| e.to_string()).map(|e| e.is_none()),
-            Err("the database is gone".to_owned()),
-            "only the directory's own failure stops the start"
+            Err("the database is gone".to_owned())
         );
     }
 
     #[test]
     fn test_the_realm_set_aside_comes_back_after_a_panic() {
         let _one = crate::auth_service::tests::ONE_BACKEND.blocking_lock();
-        let held = DegradedKerberos::new("EXAMPLE.COM".to_owned(), "held".to_owned());
-        set_kerberos_backend(Arc::new(held));
+        set_kerberos_backend(Arc::new(DegradedKerberos::new(
+            "EXAMPLE.COM".into(),
+            "held".into(),
+        )));
         let inside = std::panic::catch_unwind(|| {
             let _aside = SetAside::new("EXAMPLE.COM".to_owned());
-            let enabled = kerberos_backend().enabled();
-            assert!(!enabled, "set aside: no realm takes part");
+            assert!(
+                !kerberos_backend().enabled(),
+                "set aside: no realm takes part"
+            );
             panic!("the reset panicked");
         });
         let back = kerberos_backend().unavailable();
         set_kerberos_backend(Arc::new(NoopKerberos::default()));
-        assert_eq!(
-            (inside.is_err(), back),
-            (true, Some("held".to_owned())),
-            "the realm's backend is back after a panic inside the reset"
-        );
+        assert_eq!((inside.is_err(), back), (true, Some("held".to_owned())));
     }
 
     #[test]
@@ -1585,36 +1571,37 @@ mod tests {
             Some(Ok(false)),
             Some(Err("another server holds it")),
         ];
-        let admins = || (DegradedMode::AdminOnly, None);
+        let adm = || (DegradedMode::AdminOnly, None);
         let stays = |why: &str| {
-            let line = format!("{STAYS_ADMIN_ONLY}: {why}");
-            (DegradedMode::AdminOnly, Some(line))
+            (
+                DegradedMode::AdminOnly,
+                Some(format!("{STAYS_ADMIN_ONLY}: {why}")),
+            )
         };
-        let file = || stays(LOCKOUT_FILE_FAULT);
-        let unknown = format!("{HOLD_UNANSWERED}: another server holds it");
-        let entered = (DegradedMode::DirectoryOnly, None);
+        let flt = || stays(LOCKOUT_FILE_FAULT);
+        let unk = format!("{HOLD_UNANSWERED}: another server holds it");
         let rows = [
-            (AdminOnly, false, [admins(), admins(), admins(), admins()]),
-            (AdminOnly, true, [admins(), admins(), admins(), admins()]),
-            (DirectoryOnly, true, [file(), file(), file(), file()]),
+            (AdminOnly, false, [adm(), adm(), adm(), adm()]),
+            (AdminOnly, true, [adm(), adm(), adm(), adm()]),
+            (DirectoryOnly, true, [flt(), flt(), flt(), flt()]),
             (
                 DirectoryOnly,
                 false,
                 [
                     stays(HOLD_UNANSWERED),
-                    entered,
+                    (DegradedMode::DirectoryOnly, None),
                     stays(NO_REALM_ROW),
-                    stays(&unknown),
+                    stays(&unk),
                 ],
             ),
         ];
-        for (configured, lockout_fault, wants) in rows {
-            for (held, want) in held.into_iter().zip(wants) {
-                let answer = held.map(|held| held.map_err(str::to_owned));
+        for (cfg, fault, wants) in rows {
+            for (h, want) in held.into_iter().zip(wants) {
+                let ans = h.map(|r| r.map_err(str::to_owned));
                 assert_eq!(
-                    realm_fallback(configured, lockout_fault, answer),
+                    realm_fallback(cfg, fault, ans),
                     want,
-                    "{configured:?}, lockout-file fault {lockout_fault}, held {held:?}"
+                    "{cfg:?} {fault} {h:?}"
                 );
             }
         }
@@ -1640,25 +1627,28 @@ mod tests {
                 down(),
             ),
         ];
-        for (mode, class, hosts, unavailable, directory_only) in rows {
+        for (mode, class, hosts, unavailable, dir_only) in rows {
             let (mut ldap, mut http) = ("192.0.2.7".to_owned(), "2001:db8::7".to_owned());
-            let cause = (class, "down".to_owned());
-            let admin_only =
-                serve_without_realm((&mut ldap, &mut http), "EXAMPLE.COM", cause, mode);
-            let backend = kerberos_backend();
+            let admin_only = serve_without_realm(
+                (&mut ldap, &mut http),
+                "EXAMPLE.COM",
+                (class, "down".into()),
+                mode,
+            );
+            let b = kerberos_backend();
             set_kerberos_backend(Arc::new(NoopKerberos::default()));
             assert_eq!(
                 (
                     (ldap.as_str(), http.as_str()),
-                    backend.unavailable(),
-                    backend.directory_only(),
-                    backend.cause_class(),
+                    b.unavailable(),
+                    b.directory_only(),
+                    b.cause_class(),
                     admin_only
                 ),
                 (
                     hosts,
                     unavailable,
-                    directory_only,
+                    dir_only,
                     Some(class),
                     matches!(mode, DegradedMode::AdminOnly)
                 ),
@@ -1670,101 +1660,54 @@ mod tests {
     #[test]
     fn test_the_class_is_the_failures_unless_the_holder_says_no_realm_row() {
         use CauseClass::{KdcStart, NoRealm};
-        let rows = [
+        for (held, class) in [
             (None, KdcStart),
             (Some(Ok(true)), KdcStart),
             (Some(Ok(false)), NoRealm),
             (Some(Err("another server holds it".to_owned())), KdcStart),
-        ];
-        for (held, class) in rows {
+        ] {
             assert_eq!(closed_class(KdcStart, held.as_ref()), class, "{held:?}");
         }
         assert_eq!(NO_REALM_ROW, "this database holds no Kerberos realm yet");
     }
 
-    // F6 and Addendum AA: what cannot listen falls back to IPv4; `::` may while `::1` may not.
     #[test]
     fn test_ipv4_stands_in_only_where_ipv6_is_off() {
-        use listen::LOOPBACKS;
-        let rows = [
+        use listen::LOOPBACKS as LB;
+        for (ldap, http, ipv6, wl, wh) in [
             ("::", "::", (false, false), "0.0.0.0", "0.0.0.0"),
-            (LOOPBACKS, "::", (false, false), "127.0.0.1", "0.0.0.0"),
+            (LB, "::", (false, false), "127.0.0.1", "0.0.0.0"),
             ("::", "::", (true, true), "::", "::"),
             ("0.0.0.0", "::1", (false, false), "0.0.0.0", "::1"),
-            (
-                LOOPBACKS,
-                LOOPBACKS,
-                (true, false),
-                "127.0.0.1",
-                "127.0.0.1",
-            ),
-            ("::", LOOPBACKS, (true, false), "::", "127.0.0.1"),
-            (LOOPBACKS, LOOPBACKS, (true, true), LOOPBACKS, LOOPBACKS),
-        ];
-        for (ldap, http, ipv6, want_ldap, want_http) in rows {
+            (LB, LB, (true, false), "127.0.0.1", "127.0.0.1"),
+            ("::", LB, (true, false), "::", "127.0.0.1"),
+            (LB, LB, (true, true), LB, LB),
+        ] {
             let (mut l, mut h) = (ldap.to_owned(), http.to_owned());
             fall_back_to_ipv4(&mut l, &mut h, ipv6);
-            assert_eq!(
-                (l.as_str(), h.as_str()),
-                (want_ldap, want_http),
-                "{ldap} {http} {ipv6:?}"
-            );
+            assert_eq!((l.as_str(), h.as_str()), (wl, wh), "{ldap} {http} {ipv6:?}");
         }
-    }
-
-    #[test]
-    fn test_loopback_for_the_degraded_listeners() {
-        let rows = [
+        for (host, want) in [
             ("0.0.0.0", "127.0.0.1"),
             ("192.0.2.7", "127.0.0.1"),
-            ("::", listen::LOOPBACKS),
+            ("::", LB),
             ("2001:db8::7", "::1"),
             ("lldap.example.com", "127.0.0.1"),
             ("", "127.0.0.1"),
-        ];
-        for (host, expected) in rows {
-            assert_eq!(loopback(host), expected, "{host}");
+        ] {
+            assert_eq!(loopback(host), want, "loopback {host}");
         }
     }
 
     #[test]
     fn test_only_kerberos_disabled_beside_a_realm_marked_open_warns() {
-        let rows = [
+        for (en, open, want) in [
             (true, true, None),
             (true, false, None),
             (false, true, Some(OPEN_REALM_WITH_KERBEROS_OFF)),
             (false, false, None),
-        ];
-        for (enabled, marked_open, expected) in rows {
-            assert_eq!(
-                open_realm_warning(enabled, marked_open),
-                expected,
-                "Kerberos enabled {enabled}, the realm marked open {marked_open}"
-            );
-        }
-    }
-
-    #[test]
-    fn test_the_first_start_counts_the_admin_password_in_characters() {
-        const SHORT: &str =
-            "The admin password in ldap_user_pass is shorter than the minimum of 8 characters";
-        let rows = [
-            ("pässwö", (6, 8), Err(SHORT)),
-            ("pässwör", (7, 9), Err(SHORT)),
-            ("Seven-7", (7, 7), Err(SHORT)),
-            ("", (0, 0), Err(SHORT)),
-            ("pässwört", (8, 10), Ok(())),
-            ("Eight-88", (8, 8), Ok(())),
-        ];
-        for (password, counts, expected) in rows {
-            assert_eq!(
-                (
-                    (password.chars().count(), password.len()),
-                    first_start_floor(password)
-                ),
-                (counts, expected.map_err(str::to_owned)),
-                "{password}"
-            );
+        ] {
+            assert_eq!(open_realm_warning(en, open), want, "{en} {open}");
         }
     }
 
@@ -1776,69 +1719,66 @@ mod tests {
         const UNREAD: &str = "The admin's password-min-length could not be read (Database \
              error: `the policy store is down`): the configuration's password is checked against \
              8 only";
-        const UNANSWERED: &str = "The admin's password-min-length could not be read (the \
+        const UNANS: &str = "The admin's password-min-length could not be read (the \
              database did not answer in time): the configuration's password is checked against \
              8 only";
-        type Row = (
-            &'static str,
-            Result<usize, &'static str>,
-            Option<&'static str>,
-        );
         let down = "Database error: `the policy store is down`";
         let late = lldap_domain_model::error::NOT_ANSWERED;
-        let rows: [Row; 7] = [
+        for (pw, min, want) in [
             ("Nine-9999", Ok(12), Some(SHORT_12)),
             ("pässwörter", Ok(12), Some(SHORT_12)),
             ("Twelve-12chr", Ok(12), None),
             ("Twenty-characters-20", Ok(8), None),
             ("Nine-9999", Err(down), Some(UNREAD)),
             ("Twenty-characters-20", Err(down), Some(UNREAD)),
-            ("Twenty-characters-20", Err(late), Some(UNANSWERED)),
-        ];
-        for (password, min, expected) in rows {
-            let min = min.map_err(str::to_owned);
-            let text = admin_min_length_warning(password, min.clone());
-            assert_eq!(text.as_deref(), expected, "{password} {min:?}");
-            let length = password_length(password).to_string();
-            let named = text.is_some_and(|text| text.contains(&format!(" {length} ")));
-            assert!(!named, "{password}: no text names the password's length");
+            ("Twenty-characters-20", Err(late), Some(UNANS)),
+        ] {
+            let text = admin_min_length_warning(pw, min.map_err(str::to_owned));
+            assert_eq!(text.as_deref(), want, "{pw} {min:?}");
+            let len = password_length(pw).to_string();
+            assert!(
+                !text.is_some_and(|t| t.contains(&format!(" {len} "))),
+                "{pw}"
+            );
         }
     }
 
     #[test]
     fn test_the_start_counts_the_admin_password_as_password_length() {
         use PasswordChangeError::{HasNul, TooShort};
-        type Row = (
-            &'static str,
-            (usize, usize),
-            Result<(), &'static str>,
-            Result<(), PasswordChangeError>,
-        );
-        const SHORT: &str =
+        const S: &str =
             "The admin password in ldap_user_pass is shorter than the minimum of 8 characters";
-        let rows: [Row; 6] = [
-            ("ääää", (4, 8), Err(SHORT), Err(TooShort(8))),
-            ("äääääää", (7, 14), Err(SHORT), Err(TooShort(8))),
+        let rows = [
+            ("pässwö", (6, 8), Err(S), Err(TooShort(8))),
+            ("pässwör", (7, 9), Err(S), Err(TooShort(8))),
+            ("Seven-7", (7, 7), Err(S), Err(TooShort(8))),
+            ("pässwört", (8, 10), Ok(()), Ok(())),
+            ("Eight-88", (8, 8), Ok(()), Ok(())),
+            ("ääää", (4, 8), Err(S), Err(TooShort(8))),
+            ("äääääää", (7, 14), Err(S), Err(TooShort(8))),
             ("e\u{301}e\u{301}e\u{301}e\u{301}", (8, 12), Ok(()), Ok(())),
             ("ääääääää", (8, 16), Ok(()), Ok(())),
-            ("", (0, 0), Err(SHORT), Err(TooShort(8))),
+            ("", (0, 0), Err(S), Err(TooShort(8))),
             ("a\0aaaaaaa", (9, 9), Ok(()), Err(HasNul)),
         ];
-        let got = rows.clone().map(|(text, ..)| {
-            let floor = first_start_floor(text);
-            let rules = password_rules(text, PASSWORD_MIN_LENGTH);
-            (text, (password_length(text), text.len()), floor, rules)
-        });
-        let want = rows.clone().map(|(text, counts, floor, rules)| {
-            (text, counts, floor.map_err(str::to_owned), rules)
-        });
-        assert_eq!(got, want);
-        for (text, _, floor, rules) in rows.into_iter().filter(|row| !row.0.contains('\0')) {
+        for (pw, counts, floor, rules) in rows {
+            let rules_err = rules.is_err();
             assert_eq!(
-                (floor.is_err(), rules.is_err()),
-                (password_length(text) < 8, password_length(text) < 8),
-                "{text:?}: the first start and the forced reset count alike"
+                (
+                    (password_length(pw), pw.len()),
+                    first_start_floor(pw),
+                    password_rules(pw, PASSWORD_MIN_LENGTH)
+                ),
+                (counts, floor.map_err(str::to_owned), rules),
+                "{pw:?}"
             );
+            if !pw.contains('\0') {
+                assert_eq!(
+                    (floor.is_err(), rules_err),
+                    (password_length(pw) < 8, password_length(pw) < 8),
+                    "{pw:?}"
+                );
+            }
         }
     }
 
@@ -1865,48 +1805,53 @@ mod tests {
             "set-password/src/main.rs",
         ];
         fn field_name(line: &str) -> Option<&str> {
-            let line = line.strip_prefix("pub ").unwrap_or(line);
-            let (name, _) = line.strip_suffix(',')?.split_once(": ")?;
-            let plain = name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
-            plain.then_some(name)
+            let (name, _) = line
+                .strip_prefix("pub ")
+                .unwrap_or(line)
+                .strip_suffix(',')?
+                .split_once(": ")?;
+            name.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                .then_some(name)
         }
         fn counts_by_len(line: &str, page: bool) -> bool {
-            let calls = line.match_indices(".len()");
-            calls
+            line.match_indices(".len()")
                 .chain(line.match_indices(".bytes().count()"))
                 .any(|(at, _)| {
-                    let cut = |c: char| c.is_whitespace() || "!&|,{[=".contains(c);
-                    let receiver = line[..at].rsplit(cut).next().unwrap_or_default();
-                    page || receiver.to_ascii_lowercase().contains("pass")
+                    let rec = line[..at]
+                        .rsplit(|c: char| c.is_whitespace() || "!&|,{[=".contains(c))
+                        .next()
+                        .unwrap_or_default();
+                    page || rec.to_ascii_lowercase().contains("pass")
                 })
         }
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
         let (mut counted, mut shaped, mut nul, mut pages) = (vec![], vec![], vec![], vec![]);
         for file in DOORS {
-            let source =
+            let src =
                 std::fs::read_to_string(root.join(file)).unwrap_or_else(|e| panic!("{file}: {e}"));
-            let production = source.split("#[cfg(test)]").next().unwrap_or_default();
+            let prod = src.split("#[cfg(test)]").next().unwrap_or_default();
             let page = file.starts_with("app/src/components/");
-            let calls = production.matches("password_shape(").count();
+            let calls = prod.matches("password_shape(").count();
             if calls > 0 {
                 shaped.push(format!("{file}: {calls}"));
             }
-            let (mut validated, mut attribute) = (None, None);
-            for line in production.lines().map(str::trim) {
+            let (mut validated, mut attr) = (None, None);
+            for line in prod.lines().map(str::trim) {
                 if line.starts_with("#[validate(") {
                     validated = line.contains("length(").then_some(line);
-                    attribute = Some(line);
+                    attr = Some(line);
                 } else if let Some(field) = field_name(line) {
-                    if let Some(attribute) = attribute.take()
+                    if let Some(a) = attr.take()
                         && page
                         && field == "password"
                     {
-                        pages.push(format!("{file}: {attribute}"));
+                        pages.push(format!("{file}: {a}"));
                     }
-                    if let Some(attribute) = validated.take()
+                    if let Some(a) = validated.take()
                         && field.contains("password")
                     {
-                        counted.push(format!("{file}: {attribute}"));
+                        counted.push(format!("{file}: {a}"));
                     }
                 }
                 if line.contains(".chars().count()") || counts_by_len(line, page) {
@@ -1917,64 +1862,50 @@ mod tests {
                 }
             }
         }
+        let vec_of = |s: &[&str]| s.iter().map(|x| (*x).to_owned()).collect::<Vec<_>>();
         assert_eq!(
             (shaped, nul, pages),
             (
-                [
+                vec_of(&[
                     "crates/auth/src/lib.rs: 1",
                     "crates/domain-handlers/src/password.rs: 1",
                     "app/src/infra/opaque.rs: 1",
                     "set-password/src/main.rs: 1",
-                ]
-                .map(str::to_owned)
-                .to_vec(),
-                vec!["crates/auth/src/lib.rs: if password.contains('\\0') {".to_owned()],
-                [
-                    "app/src/components/change_password.rs: \
-                     #[validate(custom(function = \"new_password_at_the_floor\"))]",
-                    "app/src/components/create_user.rs: \
-                     #[validate(custom(function = \"new_user_password_at_the_floor\"))]",
-                    "app/src/components/reset_password_step2.rs: \
-                     #[validate(custom(function = \"new_password_at_the_floor\"))]",
-                ]
-                .map(str::to_owned)
-                .to_vec(),
-            ),
-            "the shared rule's one definition and its callers, its one NUL check, and the pages' \
-             new-password validators, which call it in opaque.rs"
+                ]),
+                vec_of(&["crates/auth/src/lib.rs: if password.contains('\\0') {"]),
+                vec_of(&[
+                    "app/src/components/change_password.rs: #[validate(custom(function = \"new_password_at_the_floor\"))]",
+                    "app/src/components/create_user.rs: #[validate(custom(function = \"new_user_password_at_the_floor\"))]",
+                    "app/src/components/reset_password_step2.rs: #[validate(custom(function = \"new_password_at_the_floor\"))]",
+                ]),
+            )
         );
         assert_eq!(
             counted,
-            [
+            vec_of(&[
                 "crates/auth/src/lib.rs: password.chars().count()",
                 "crates/auth/src/lib.rs: password.len() <= KERBEROS_ENVELOPE_MAX_BYTES",
                 "app/src/components/change_password.rs: if value.is_empty() || value.len() >= 8 {",
-            ]
-            .map(str::to_owned)
-            .to_vec(),
-            "password_length's body, the envelope's byte cap and the old password's presence \
-             check; any other count of a new password here is a door counting by other means"
+            ])
         );
     }
 
     #[test]
     fn test_a_wait_for_the_main_pool_gives_up_after_ten_seconds_on_every_backend() {
-        let urls = [
-            "sqlite://users.db?mode=rwc",
-            "postgres://db.example/lldap",
-            "mysql://db.example/lldap",
-        ];
-        for (url, connections) in urls.into_iter().zip([1, 5, 5]) {
-            let config = crate::configuration::ConfigurationBuilder::default()
+        for (url, conns) in [
+            ("sqlite://users.db?mode=rwc", 1),
+            ("postgres://db.example/lldap", 5),
+            ("mysql://db.example/lldap", 5),
+        ] {
+            let cfg = crate::configuration::ConfigurationBuilder::default()
                 .key_seed(Some("seed".into()))
                 .database_url(DatabaseUrl::from(url))
                 .build()
                 .unwrap();
-            let n = config.database_connections().unwrap();
-            let options = main_pool_options(&config.database_url, n);
+            let opts = main_pool_options(&cfg.database_url, cfg.database_connections().unwrap());
             assert_eq!(
-                (options.get_acquire_timeout(), options.get_max_connections()),
-                (Some(Duration::from_secs(10)), Some(connections)),
+                (opts.get_acquire_timeout(), opts.get_max_connections()),
+                (Some(Duration::from_secs(10)), Some(conns)),
                 "{url}"
             );
         }

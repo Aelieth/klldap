@@ -5,103 +5,61 @@ use lldap_domain_handlers::networks::parse_list;
 use pretty_assertions::assert_eq;
 
 async fn seen() -> HttpResponse {
-    let meta = current_request();
-    HttpResponse::Ok().body(format!(
-        "{:?} {:?} {:?}",
-        meta.peer, meta.forwarded_for, meta.client_address
-    ))
+    let m = current_request();
+    let s = format!("{:?} {:?} {:?}", m.peer, m.forwarded_for, m.client_address);
+    HttpResponse::Ok().body(s)
 }
 
 #[actix_web::test]
 async fn test_the_request_scope_takes_the_forwarded_address_only_from_a_listed_proxy() {
     let _backend = crate::auth_service::tests::ONE_BACKEND.lock().await;
-    let app = App::new()
+    let svc = App::new()
         .wrap(from_fn(log_request_scope))
         .route("/", web::get().to(seen));
-    let app = init_service(app).await;
+    let app = init_service(svc).await;
     let peer: std::net::SocketAddr = "10.9.0.1:40000".parse().unwrap();
-    let rows: [(&str, &str, &[&[u8]], &str); 7] = [
-        (
-            "no trusted proxy: the socket peer",
-            "",
-            &[b"203.0.113.9"],
-            r#"Some(10.9.0.1) Some("203.0.113.9") Some(10.9.0.1)"#,
-        ),
-        (
-            "a listed proxy: the forwarded address",
-            "10.9.0.1/32",
-            &[b"203.0.113.9"],
-            r#"Some(10.9.0.1) Some("203.0.113.9") Some(203.0.113.9)"#,
-        ),
-        (
-            "two header lines are one list, read from the last",
-            "10.9.0.1/32",
-            &[b"198.51.100.4", b"203.0.113.9, 10.9.0.1"],
-            r#"Some(10.9.0.1) Some("198.51.100.4, 203.0.113.9, 10.9.0.1") Some(203.0.113.9)"#,
-        ),
-        (
-            "an unreadable line on the way: unknown",
-            "10.9.0.1/32",
-            &[b"10.9.9.9", b"\xff"],
-            r#"Some(10.9.0.1) Some("10.9.9.9") None"#,
-        ),
-        (
-            "a port on the way: unknown",
-            "10.9.0.1/32",
-            &[b"203.0.113.9:443"],
-            r#"Some(10.9.0.1) Some("203.0.113.9:443") None"#,
-        ),
-        (
-            "a listed proxy with no header is itself the client",
-            "10.9.0.1/32",
-            &[],
-            "Some(10.9.0.1) None Some(10.9.0.1)",
-        ),
-        (
-            "an unlisted peer's header is ignored",
-            "10.9.0.2/32",
-            &[b"203.0.113.9"],
-            r#"Some(10.9.0.1) Some("203.0.113.9") Some(10.9.0.1)"#,
-        ),
+    const X: &str = "x-forwarded-for";
+    const P1: &str = "10.9.0.1/32";
+    const P2: &str = "10.9.0.2/32";
+    const IP: &str = "203.0.113.9";
+    const S1: &str = "10.9.0.1";
+    const B_IP: &[&[u8]] = &[b"203.0.113.9"];
+    const TWO: &[&[u8]] = &[b"198.51.100.4", b"203.0.113.9, 10.9.0.1"];
+    const TWO_S: &str = "198.51.100.4, 203.0.113.9, 10.9.0.1";
+    const BAD: &[&[u8]] = &[b"10.9.9.9", b"\xff"];
+    const PORT: &[&[u8]] = &[b"203.0.113.9:443"];
+    const FWD: &[&[u8]] = &[b"for=203.0.113.9"];
+    type Row = (
+        &'static str,
+        &'static str,
+        &'static str,
+        &'static [&'static [u8]],
+        Option<&'static str>,
+        Option<&'static str>,
+    );
+    let rows: [Row; 8] = [
+        ("no trusted", "", X, B_IP, Some(IP), Some(S1)),
+        ("listed proxy", P1, X, B_IP, Some(IP), Some(IP)),
+        ("two lines", P1, X, TWO, Some(TWO_S), Some(IP)),
+        ("unreadable", P1, X, BAD, Some("10.9.9.9"), None),
+        ("port on way", P1, X, PORT, Some("203.0.113.9:443"), None),
+        ("no header", P1, X, &[], None, Some(S1)),
+        ("unlisted peer", P2, X, B_IP, Some(IP), Some(S1)),
+        ("forwarded hdr", P1, "forwarded", FWD, None, Some(S1)),
     ];
     let mut answers = Vec::new();
-    for (_, trusted, lines, _) in rows {
+    for (_, trusted, hdr, lines, _, _) in rows {
         policy_cache().set_trusted_proxies(parse_list(trusted).unwrap());
-        let mut request = TestRequest::get().uri("/").peer_addr(peer);
+        let mut req = TestRequest::get().uri("/").peer_addr(peer);
         for line in lines {
-            let value = header::HeaderValue::from_bytes(line).unwrap();
-            request = request.append_header(("x-forwarded-for", value));
+            req = req.append_header((hdr, header::HeaderValue::from_bytes(line).unwrap()));
         }
-        let response = call_service(&app, request.to_request()).await;
-        answers.push(String::from_utf8_lossy(&read_body(response).await).into_owned());
+        let body = read_body(call_service(&app, req.to_request()).await).await;
+        answers.push(String::from_utf8_lossy(&body).into_owned());
     }
     policy_cache().set_trusted_proxies(Vec::new());
-    for ((label, _, _, expected), got) in rows.into_iter().zip(answers) {
-        assert_eq!(
-            got, expected,
-            "{label}: the row's peer and header as they came"
-        );
+    for ((label, _, _, _, fwd, cli), got) in rows.into_iter().zip(answers) {
+        let c = cli.map_or_else(|| "None".to_owned(), |ip| format!("Some({ip})"));
+        assert_eq!(got, format!("Some(10.9.0.1) {fwd:?} {c}"), "{label}");
     }
-}
-
-#[actix_web::test]
-async fn test_a_forwarded_header_is_not_read() {
-    let _backend = crate::auth_service::tests::ONE_BACKEND.lock().await;
-    let app = App::new()
-        .wrap(from_fn(log_request_scope))
-        .route("/", web::get().to(seen));
-    let app = init_service(app).await;
-    let peer: std::net::SocketAddr = "10.9.0.1:40000".parse().unwrap();
-    policy_cache().set_trusted_proxies(parse_list("10.9.0.1/32").unwrap());
-    let request = TestRequest::get()
-        .uri("/")
-        .peer_addr(peer)
-        .insert_header(("forwarded", "for=203.0.113.9"));
-    let response = call_service(&app, request.to_request()).await;
-    let got = String::from_utf8_lossy(&read_body(response).await).into_owned();
-    policy_cache().set_trusted_proxies(Vec::new());
-    assert_eq!(
-        got, "Some(10.9.0.1) None Some(10.9.0.1)",
-        "a listed proxy's Forwarded header is not read: the proxy is the client"
-    );
 }

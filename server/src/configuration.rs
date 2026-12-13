@@ -1256,112 +1256,133 @@ mod tests {
 
     mod networks_rows;
 
-    #[test]
-    fn test_loopback_url_detection() {
-        for base in ["http://localhost", "http://127.0.0.1:17170", "http://[::1]"] {
-            assert!(
-                is_loopback_url(&Url::parse(base).unwrap()),
-                "{base} should be loopback"
-            );
-        }
-        for base in ["https://ldap.example.com", "http://10.10.10.100:17170"] {
-            assert!(
-                !is_loopback_url(&Url::parse(base).unwrap()),
-                "{base} should not be loopback"
-            );
-        }
-    }
-
-    #[test]
-    fn check_generated_server_key() {
-        let result = get_server_setup("/doesnt/exist", "key seed", PrivateKeyLocation::Tests);
-        assert!(
-            result.is_ok(),
-            "key_seed path should succeed without a key file"
-        );
-
-        let config = result.unwrap();
-        let serialized = bincode::serialize(&config.server_setup)
-            .expect("ServerSetup must be bincode-serializable");
-
-        assert!(
-            !serialized.is_empty(),
-            "generated server key must not be empty"
-        );
-
-        let _deserialized: ServerSetup =
-            bincode::deserialize(&serialized).expect("ServerSetup must round-trip through bincode");
-
-        let result2 =
-            get_server_setup("/doesnt/exist", "key seed", PrivateKeyLocation::Tests).unwrap();
-        let serialized2 = bincode::serialize(&result2.server_setup).unwrap();
-        assert_eq!(
-            serialized, serialized2,
-            "identical seeds must produce identical ServerSetup bytes"
-        );
-    }
-
     fn default_run_opts() -> RunOpts {
         RunOpts::parse_from::<_, std::ffi::OsString>([])
+    }
+
+    fn in_jail(f: impl FnOnce(&mut Jail) -> figment::error::Result<()>) {
+        Jail::expect_with(|jail| {
+            jail.clear_env();
+            jail.set_env("LLDAP_JWT_SECRET", "secret");
+            f(jail)
+        });
+    }
+
+    fn admin_pass(config: &Configuration) -> Option<&str> {
+        config
+            .keycloak_options
+            .admin_pass
+            .as_ref()
+            .map(SecUtf8::unsecure)
     }
 
     fn put_lifetime(
         jail: &mut Jail,
         key: &str,
-        source: &str,
+        src: &str,
         raw: &str,
     ) -> figment::error::Result<()> {
-        jail.clear_env();
-        jail.set_env("LLDAP_JWT_SECRET", "secret");
-        if source == "env" {
-            let env_name = format!("LLDAP_KERBEROS_OPTIONS__{}", key.to_ascii_uppercase());
-            jail.set_env(env_name, raw);
-            Ok(())
+        if src == "env" {
+            jail.set_env(
+                format!("LLDAP_KERBEROS_OPTIONS__{}", key.to_ascii_uppercase()),
+                raw,
+            );
         } else {
             jail.create_file(
                 "lldap_config.toml",
                 &format!("[kerberos_options]\n{key} = {raw}\n"),
             )?;
-            Ok(())
         }
+        Ok(())
+    }
+
+    fn check_setting_roundtrip(
+        section: &str,
+        key: &str,
+        default: &str,
+        toml: &str,
+        value: &str,
+        env: &str,
+        read: fn(&Configuration) -> String,
+    ) {
+        in_jail(|jail| {
+            assert_eq!(
+                read(&init(default_run_opts()).unwrap()),
+                default,
+                "{key} default"
+            );
+            jail.create_file(
+                "lldap_config.toml",
+                &format!("[{section}]\n{key} = {toml}\n"),
+            )?;
+            assert_eq!(
+                read(&init(default_run_opts()).unwrap()),
+                value,
+                "{key} TOML"
+            );
+            jail.create_file("lldap_config.toml", "")?;
+            jail.set_env(env, value);
+            assert_eq!(read(&init(default_run_opts()).unwrap()), value, "{env}");
+            Ok(())
+        });
     }
 
     fn write_random_key(jail: &Jail, file: &str) {
         use std::io::Write;
         let file = std::fs::File::create(jail.directory().join(file)).unwrap();
-        let mut writer = std::io::BufWriter::new(file);
-        writer
+        std::io::BufWriter::new(file)
             .write_all(&generate_random_private_key().serialize())
             .unwrap();
     }
 
     #[test]
+    fn test_loopback_url_detection() {
+        for (base, want) in [
+            ("http://localhost", true),
+            ("http://127.0.0.1:17170", true),
+            ("http://[::1]", true),
+            ("https://ldap.example.com", false),
+            ("http://10.10.10.100:17170", false),
+        ] {
+            assert_eq!(is_loopback_url(&Url::parse(base).unwrap()), want, "{base}");
+        }
+    }
+
+    #[test]
+    fn check_generated_server_key() {
+        let cfg = get_server_setup("/doesnt/exist", "key seed", PrivateKeyLocation::Tests).unwrap();
+        let ser = bincode::serialize(&cfg.server_setup).expect("bincode-serializable");
+        assert!(!ser.is_empty());
+        let _: ServerSetup = bincode::deserialize(&ser).expect("bincode round-trip");
+        let cfg2 =
+            get_server_setup("/doesnt/exist", "key seed", PrivateKeyLocation::Tests).unwrap();
+        assert_eq!(ser, bincode::serialize(&cfg2.server_setup).unwrap());
+    }
+
+    #[test]
     fn figment_location_extraction_key_file() {
-        Jail::expect_with(|jail| {
+        in_jail(|jail| {
             jail.create_file("lldap_config.toml", r#"key_file = "test""#)?;
-            jail.clear_env();
             jail.set_env("LLDAP_KEY_SEED", "a123");
-            jail.set_env("LLDAP_JWT_SECRET", "secret");
-            let ignore_keys = FILE_PROVIDER_EXEMPT;
-            let figment_config = Figment::from(Serialized::defaults(
+            let fig = Figment::from(Serialized::defaults(
                 ConfigurationBuilder::default()
                     .key_seed(Some(SecUtf8::from(FIGMENT_DUMMY_KEY_SEED)))
                     .build()
                     .unwrap(),
             ))
-            .merge(FileAdapter::wrap(Toml::file("lldap_config.toml")).ignore(&ignore_keys))
-            .merge(FileAdapter::wrap(Env::prefixed("LLDAP_").split("__")).ignore(&ignore_keys));
+            .merge(FileAdapter::wrap(Toml::file("lldap_config.toml")).ignore(&FILE_PROVIDER_EXEMPT))
+            .merge(
+                FileAdapter::wrap(Env::prefixed("LLDAP_").split("__"))
+                    .ignore(&FILE_PROVIDER_EXEMPT),
+            );
+            let path = jail
+                .directory()
+                .join("lldap_config.toml")
+                .to_string_lossy()
+                .into_owned();
             assert_eq!(
-                PrivateKeyLocationOrFigment::Figment(figment_config).for_key_file("path"),
-                PrivateKeyLocation::KeyFile(
-                    ConfigLocation::ConfigFile(
-                        jail.directory()
-                            .join("lldap_config.toml")
-                            .to_string_lossy()
-                            .to_string()
-                    ),
-                    "path".into()
-                )
+                PrivateKeyLocationOrFigment::Figment(fig).for_key_file("path"),
+                PrivateKeyLocation::KeyFile(ConfigLocation::ConfigFile(path), "path".into())
             );
             Ok(())
         });
@@ -1369,11 +1390,9 @@ mod tests {
 
     #[test]
     fn check_server_setup_key_extraction_seed_success_with_nonexistant_file() {
-        Jail::expect_with(|jail| {
+        in_jail(|jail| {
             jail.create_file("lldap_config.toml", r#"key_file = "test""#)?;
-            jail.clear_env();
             jail.set_env("LLDAP_KEY_SEED", "a123");
-            jail.set_env("LLDAP_JWT_SECRET", "secret");
             init_with_private_key(default_run_opts()).unwrap();
             Ok(())
         });
@@ -1381,11 +1400,9 @@ mod tests {
 
     #[test]
     fn check_server_setup_key_extraction_seed_failure_with_existing_file() {
-        Jail::expect_with(|jail| {
+        in_jail(|jail| {
             jail.create_file("lldap_config.toml", r#"key_file = "test""#)?;
-            jail.clear_env();
             jail.set_env("LLDAP_KEY_SEED", "a123");
-            jail.set_env("LLDAP_JWT_SECRET", "secret");
             write_random_key(jail, "test");
             init_with_private_key(default_run_opts()).unwrap_err();
             Ok(())
@@ -1394,17 +1411,12 @@ mod tests {
 
     #[test]
     fn check_server_setup_key_extraction_file_success_with_existing_file() {
-        Jail::expect_with(|jail| {
+        in_jail(|jail| {
             jail.create_file("lldap_config.toml", r#"key_file = "test""#)?;
-            jail.clear_env();
-            jail.set_env("LLDAP_JWT_SECRET", "secret");
-            // Set through the RunOpts override: figment's FileAdapter would treat an env
-            // value as a file path.
             let mut opts = default_run_opts();
             opts.server_key_file = Some("test".to_string());
             write_random_key(jail, "test");
             let config = init_with_private_key(opts).unwrap();
-            // A leaked dummy seed would generate a publicly-known key here instead.
             let file_bytes = std::fs::read(jail.directory().join("test")).unwrap();
             assert_eq!(&config.get_server_setup().serialize()[..], &file_bytes[..]);
             Ok(())
@@ -1413,10 +1425,8 @@ mod tests {
 
     #[test]
     fn check_server_setup_key_extraction_file_success_with_nonexistent_file() {
-        Jail::expect_with(|jail| {
+        in_jail(|jail| {
             jail.create_file("lldap_config.toml", r#"key_file = "test""#)?;
-            jail.clear_env();
-            jail.set_env("LLDAP_JWT_SECRET", "secret");
             init_with_private_key(default_run_opts()).unwrap();
             Ok(())
         });
@@ -1428,20 +1438,16 @@ mod tests {
             ConfigLocation::ConfigFile("lldap_config.toml".into()),
             "test".into(),
         );
-        let k1 = generate_random_private_key();
-        let k2 = generate_random_private_key();
-        let hash = |k: &ServerSetup| {
-            PrivateKeyHash(stable_hash(k.keypair().private().serialize().as_ref()))
+        let mk = || {
+            let k = generate_random_private_key();
+            PrivateKeyInfo {
+                private_key_hash: PrivateKeyHash(stable_hash(
+                    k.keypair().private().serialize().as_ref(),
+                )),
+                private_key_location: loc.clone(),
+            }
         };
-        let info1 = PrivateKeyInfo {
-            private_key_hash: hash(&k1),
-            private_key_location: loc.clone(),
-        };
-        let info2 = PrivateKeyInfo {
-            private_key_hash: hash(&k2),
-            private_key_location: loc,
-        };
-        let err = compare_private_key_hashes(Some(&info1), &info2)
+        let err = compare_private_key_hashes(Some(&mk()), &mk())
             .unwrap_err()
             .to_string();
         assert!(
@@ -1452,19 +1458,17 @@ mod tests {
 
     #[test]
     fn check_server_setup_key_extraction_file_to_seed() {
-        Jail::expect_with(|jail| {
-            jail.clear_env();
-            jail.set_env("LLDAP_JWT_SECRET", "secret");
+        in_jail(|jail| {
             jail.create_file("lldap_config.toml", "")?;
             write_random_key(jail, "server_key");
             init_with_private_key(default_run_opts()).unwrap();
             jail.create_file("lldap_config.toml", r#"key_seed = "test""#)?;
-            let error_message = init_with_private_key(default_run_opts())
+            let err = init_with_private_key(default_run_opts())
                 .unwrap_err()
                 .to_string();
             assert!(
-                error_message.contains("A key_seed was given, but a key file already exists at",),
-                "{error_message}"
+                err.contains("A key_seed was given, but a key file already exists at"),
+                "{err}"
             );
             Ok(())
         });
@@ -1472,23 +1476,21 @@ mod tests {
 
     #[test]
     fn check_server_setup_key_extraction_file_to_seed_removed_file() {
-        Jail::expect_with(|jail| {
-            jail.clear_env();
-            jail.set_env("LLDAP_JWT_SECRET", "secret");
+        in_jail(|jail| {
             jail.create_file("lldap_config.toml", "")?;
             write_random_key(jail, "server_key");
-            let config = init_with_private_key(default_run_opts()).unwrap();
-            let info = config.get_private_key_info();
+            let info = init_with_private_key(default_run_opts())
+                .unwrap()
+                .get_private_key_info();
             std::fs::remove_file(jail.directory().join("server_key")).unwrap();
             jail.create_file("lldap_config.toml", r#"key_seed = "test""#)?;
-            let new_config = init_with_private_key(default_run_opts()).unwrap();
-            let error_message =
-                compare_private_key_hashes(Some(&info), &new_config.get_private_key_info())
-                    .unwrap_err()
-                    .to_string();
+            let new_cfg = init_with_private_key(default_run_opts()).unwrap();
+            let err = compare_private_key_hashes(Some(&info), &new_cfg.get_private_key_info())
+                .unwrap_err()
+                .to_string();
             assert!(
-                error_message.contains("but it used to come from default key file",),
-                "{error_message}"
+                err.contains("but it used to come from default key file"),
+                "{err}"
             );
             Ok(())
         });
@@ -1507,104 +1509,61 @@ mod tests {
         });
     }
 
-    // Defaults, then the file, then the environment, then the CLI, for both the log
-    // options and the MFA knob in one ladder: the two override paths do not interfere.
     #[test]
     fn test_kerberos_options_from_env() {
-        type Expected =
-            Result<(bool, &'static str, &'static str, Option<&'static str>), &'static str>;
-        let rows: [(&[(&str, &str)], Expected); 12] = [
-            (&[], Ok((true, "EXAMPLE.COM", "24h", None))),
+        type Want = Result<(bool, &'static str, &'static str, Option<&'static str>), &'static str>;
+        const TL0: &str = "ticket_lifetime = \"0s\" is refused: zero means no limit to the KDC";
+        const RL0: &str = "renew_lifetime = \"0s\" is not a positive Kerberos duration";
+        const ACL: &str = "/etc/klldap/kadm5.acl";
+        const EX: &str = "EXAMPLE.COM";
+        let rows: [(&[(&str, &str)], Want); 12] = [
+            (&[], Ok((true, EX, "24h", None))),
             (
-                &[
-                    ("LLDAP_KERBEROS_OPTIONS__ENABLED", "true"),
-                    ("LLDAP_KERBEROS_OPTIONS__REALM", "corp.example"),
-                ],
+                &[("ENABLED", "true"), ("REALM", "corp.example")],
                 Ok((true, "CORP.EXAMPLE", "24h", None)),
             ),
+            (&[("TICKET_LIFETIME", "10h")], Ok((true, EX, "10h", None))),
+            (&[("KADMIN_ACL", ACL)], Ok((true, EX, "24h", Some(ACL)))),
+            (&[("TICKET_LIFETIME", "forever")], Err("ticket_lifetime")),
+            (&[("RENEW_LIFETIME", "-1d")], Err("renew_lifetime")),
+            (&[("TICKET_LIFETIME", "0s")], Err(TL0)),
+            (&[("RENEW_LIFETIME", "0s")], Err(RL0)),
             (
-                &[("LLDAP_KERBEROS_OPTIONS__TICKET_LIFETIME", "10h")],
-                Ok((true, "EXAMPLE.COM", "10h", None)),
-            ),
-            (
-                &[(
-                    "LLDAP_KERBEROS_OPTIONS__KADMIN_ACL",
-                    "/etc/klldap/kadm5.acl",
-                )],
-                Ok((true, "EXAMPLE.COM", "24h", Some("/etc/klldap/kadm5.acl"))),
-            ),
-            (
-                &[("LLDAP_KERBEROS_OPTIONS__TICKET_LIFETIME", "forever")],
-                Err("ticket_lifetime"),
-            ),
-            (
-                &[("LLDAP_KERBEROS_OPTIONS__RENEW_LIFETIME", "-1d")],
-                Err("renew_lifetime"),
-            ),
-            (
-                &[("LLDAP_KERBEROS_OPTIONS__TICKET_LIFETIME", "0s")],
-                Err("ticket_lifetime = \"0s\" is refused: zero means no limit to the KDC"),
-            ),
-            (
-                &[("LLDAP_KERBEROS_OPTIONS__RENEW_LIFETIME", "0s")],
-                Err("renew_lifetime = \"0s\" is not a positive Kerberos duration"),
-            ),
-            (
-                &[(
-                    "LLDAP_KERBEROS_OPTIONS__SUPPORTED_ENCTYPES",
-                    "[no-such-enctype]",
-                )],
+                &[("SUPPORTED_ENCTYPES", "[no-such-enctype]")],
                 Err("supported_enctypes"),
             ),
             (
-                &[(
-                    "LLDAP_KERBEROS_OPTIONS__SUPPORTED_ENCTYPES",
-                    "[des3-cbc-sha1]",
-                )],
+                &[("SUPPORTED_ENCTYPES", "[des3-cbc-sha1]")],
                 Err("supported_enctypes"),
             ),
             (
-                &[(
-                    "LLDAP_KERBEROS_OPTIONS__SUPPORTED_ENCTYPES",
-                    "[arcfour-hmac]",
-                )],
+                &[("SUPPORTED_ENCTYPES", "[arcfour-hmac]")],
                 Err("supported_enctypes"),
             ),
             (
-                &[(
-                    "LLDAP_KERBEROS_OPTIONS__SUPPORTED_ENCTYPES",
-                    "[camellia256-cts-cmac]",
-                )],
+                &[("SUPPORTED_ENCTYPES", "[camellia256-cts-cmac]")],
                 Err("supported_enctypes"),
             ),
         ];
         for (env, expected) in rows {
-            Jail::expect_with(|jail| {
-                jail.clear_env();
-                jail.set_env("LLDAP_JWT_SECRET", "secret");
-                for (key, value) in env {
-                    jail.set_env(key, value);
+            in_jail(|jail| {
+                for (k, v) in env {
+                    jail.set_env(format!("LLDAP_KERBEROS_OPTIONS__{k}"), v);
                 }
-                let loaded = init(default_run_opts()).map(|config| {
-                    let options = &config.kerberos_options;
+                let loaded = init(default_run_opts()).map(|c| {
+                    let o = &c.kerberos_options;
                     (
-                        options.enabled,
-                        config.kerberos_realm(),
-                        options.ticket_lifetime.clone(),
-                        options.kadmin_acl.clone(),
+                        o.enabled,
+                        c.kerberos_realm(),
+                        o.ticket_lifetime.clone(),
+                        o.kadmin_acl.clone(),
                     )
                 });
                 match (loaded, expected) {
-                    (Ok(got), Ok((enabled, realm, lifetime, acl))) => assert_eq!(
-                        got,
-                        (
-                            enabled,
-                            realm.to_owned(),
-                            lifetime.to_owned(),
-                            acl.map(PathBuf::from)
-                        ),
-                        "{env:?}"
-                    ),
+                    (Ok(got), Ok((en, r, lt, acl))) => {
+                        let want = (en, r.to_owned(), lt.to_owned(), acl.map(PathBuf::from));
+                        assert_eq!(got, want, "{env:?}");
+                    }
                     (Err(e), Err(field)) => assert!(e.to_string().contains(field), "{env:?}: {e}"),
                     (loaded, _) => panic!("{env:?}: unexpected {loaded:?}"),
                 }
@@ -1615,144 +1574,142 @@ mod tests {
 
     #[test]
     fn test_config_precedence_defaults_file_env_cli() {
-        Jail::expect_with(|jail| {
-            jail.clear_env();
-            jail.set_env("LLDAP_JWT_SECRET", "secret");
-            let config = init(default_run_opts()).unwrap();
-            assert!(config.log_options.persist);
-            assert_eq!(config.log_options.retention_days, 30);
-            assert_eq!(config.log_options.max_entries, 50000);
-            assert_eq!(config.log_options.bind_coalesce_seconds, 300);
-            assert_eq!(config.smtp_options.reset_request_interval_seconds, 300);
-            assert_eq!(config.mfa_policy(), None);
+        in_jail(|jail| {
+            let snap = |c: &Configuration| {
+                let l = &c.log_options;
+                (
+                    l.persist,
+                    l.retention_days,
+                    l.max_entries,
+                    l.bind_coalesce_seconds,
+                    c.mfa_policy(),
+                )
+            };
+            let c = init(default_run_opts()).unwrap();
+            assert_eq!(snap(&c), (true, 30, 50000, 300, None));
+            assert_eq!(c.smtp_options.reset_request_interval_seconds, 300);
 
             jail.create_file(
                 "lldap_config.toml",
                 "enable_mfa = true\n[log_options]\nmax_entries = 7\nretention_days = 5\nbind_coalesce_seconds = 9\n",
             )?;
-            let config = init(default_run_opts()).unwrap();
-            assert_eq!(config.log_options.retention_days, 5);
-            assert_eq!(config.log_options.max_entries, 7);
-            assert_eq!(config.log_options.bind_coalesce_seconds, 9);
-            assert_eq!(config.mfa_policy(), Some(MfaPolicy::Enrolled));
+            assert_eq!(
+                snap(&init(default_run_opts()).unwrap()),
+                (true, 5, 7, 9, Some(MfaPolicy::Enrolled))
+            );
 
             jail.set_env("LLDAP_LOG_OPTIONS__RETENTION_DAYS", "90");
             jail.set_env("LLDAP_ENABLE_MFA", "always");
-            let config = init(default_run_opts()).unwrap();
-            assert_eq!(config.log_options.retention_days, 90);
-            assert_eq!(config.log_options.max_entries, 7);
-            assert_eq!(config.mfa_policy(), Some(MfaPolicy::Always));
+            assert_eq!(
+                snap(&init(default_run_opts()).unwrap()),
+                (true, 90, 7, 9, Some(MfaPolicy::Always))
+            );
 
             let mut opts = default_run_opts();
             opts.log_opts.log_persist = Some(false);
             opts.log_opts.log_bind_coalesce_seconds = Some(0);
             opts.enable_mfa = Some(OffEnabledAlways::Off);
-            let config = init(opts).unwrap();
-            assert!(!config.log_options.persist);
-            assert_eq!(config.log_options.retention_days, 90);
-            assert_eq!(config.log_options.max_entries, 7);
-            assert_eq!(config.log_options.bind_coalesce_seconds, 0);
-            assert_eq!(config.mfa_policy(), Some(MfaPolicy::Disabled));
+            assert_eq!(
+                snap(&init(opts).unwrap()),
+                (false, 90, 7, 0, Some(MfaPolicy::Disabled))
+            );
             Ok(())
         });
+        for (set, want) in [(None, 300), (Some("0"), 0), (Some("60"), 60)] {
+            in_jail(|jail| {
+                if let Some(v) = set {
+                    jail.set_env("LLDAP_SMTP_OPTIONS__RESET_REQUEST_INTERVAL_SECONDS", v);
+                }
+                let got = init(default_run_opts())
+                    .unwrap()
+                    .smtp_options
+                    .reset_request_interval_seconds;
+                assert_eq!(got, want, "reset_request_interval_seconds {set:?}");
+                Ok(())
+            });
+        }
     }
 
     #[test]
     fn test_the_login_hours_zone_is_utc_unless_set_and_the_environment_beats_the_file() {
-        Jail::expect_with(|jail| {
-            jail.clear_env();
-            jail.set_env("LLDAP_JWT_SECRET", "secret");
-            let config = init(default_run_opts()).unwrap();
-            let zone = config.login_hours_zone().unwrap();
+        in_jail(|jail| {
+            let c = init(default_run_opts()).unwrap();
+            let z = c.login_hours_zone().unwrap();
             assert_eq!(
-                (config.login_hours_timezone.as_str(), zone.source.as_str()),
-                ("UTC", "built in"),
-                "the default"
+                (c.login_hours_timezone.as_str(), z.source.as_str()),
+                ("UTC", "built in")
             );
 
             jail.create_file(
                 "lldap_config.toml",
                 "login_hours_timezone = \"America/Nowhere\"\n",
             )?;
-            let config = init(default_run_opts()).unwrap();
-            let refused = config.login_hours_zone().unwrap_err().to_string();
+            let refused = init(default_run_opts())
+                .unwrap()
+                .login_hours_zone()
+                .unwrap_err()
+                .to_string();
             assert!(
                 refused.starts_with("login_hours_timezone \"America/Nowhere\" is refused: "),
-                "an unknown name refuses the start, named: {refused}"
+                "{refused}"
             );
 
             jail.set_env("LLDAP_LOGIN_HOURS_TIMEZONE", "UTC");
-            let config = init(default_run_opts()).unwrap();
             assert_eq!(
-                config.login_hours_timezone, "UTC",
-                "the environment beats the file"
+                init(default_run_opts()).unwrap().login_hours_timezone,
+                "UTC"
             );
 
             let mut opts = default_run_opts();
             opts.login_hours_timezone = Some("Etc/UTC".to_owned());
-            let config = init(opts).unwrap();
-            assert_eq!(
-                config.login_hours_timezone, "Etc/UTC",
-                "the command line beats both"
-            );
+            assert_eq!(init(opts).unwrap().login_hours_timezone, "Etc/UTC");
             Ok(())
         });
-    }
-
-    #[test]
-    fn test_the_zone_never_reads_tz_reads_tzdir_and_refuses_what_is_no_plain_zone_file() {
-        Jail::expect_with(|jail| {
-            jail.clear_env();
-            jail.set_env("LLDAP_JWT_SECRET", "secret");
+        in_jail(|jail| {
             jail.set_env("TZ", "Asia/Tokyo");
             jail.set_env("LLDAP_LOGIN_HOURS_TIMEZONE", "America/Chicago");
-            let config = init(default_run_opts()).unwrap();
-            let zone = config.login_hours_zone().unwrap();
+            let z = init(default_run_opts())
+                .unwrap()
+                .login_hours_zone()
+                .unwrap();
             assert_eq!(
-                (zone.zone.iana_name(), zone.source.as_str()),
+                (z.zone.iana_name(), z.source.as_str()),
                 (
                     Some("America/Chicago"),
                     "/usr/share/zoneinfo/America/Chicago"
                 ),
-                "TZ names another zone and changes nothing"
+                "TZ ignored"
             );
-
             let zones = jail.directory().join("zones");
             std::fs::create_dir_all(zones.join("Test")).unwrap();
             let chicago = std::fs::read("/usr/share/zoneinfo/America/Chicago").unwrap();
             std::fs::write(zones.join("Test/Copied"), chicago).unwrap();
             std::fs::write(zones.join("Test/Text"), "not a zone\n").unwrap();
             jail.set_env("TZDIR", zones.display());
-            let rows = [
-                (
-                    "Test/Copied",
-                    Ok(zones.join("Test/Copied").display().to_string()),
-                ),
-                (
-                    "Test/Text",
-                    Err(zones.join("Test/Text").display().to_string()),
-                ),
-                (
-                    "right/America/Chicago",
-                    Err("not an IANA time zone name".to_owned()),
-                ),
-                (
-                    "posix/America/Chicago",
-                    Err("not an IANA time zone name".to_owned()),
-                ),
-            ];
-            for (name, expected) in rows {
+            let copied = zones.join("Test/Copied").display().to_string();
+            let text_p = zones.join("Test/Text").display().to_string();
+            let not_iana = "not an IANA time zone name".to_owned();
+            for (name, expected) in [
+                ("Test/Copied", Ok(copied)),
+                ("Test/Text", Err(text_p)),
+                ("right/America/Chicago", Err(not_iana.clone())),
+                ("posix/America/Chicago", Err(not_iana)),
+            ] {
                 jail.set_env("LLDAP_LOGIN_HOURS_TIMEZONE", name);
-                let config = init(default_run_opts()).unwrap();
-                let refused = format!("login_hours_timezone \"{name}\" is refused: ");
-                match (config.login_hours_zone(), expected) {
-                    (Ok(zone), Ok(source)) => assert_eq!(zone.source, source, "{name}"),
+                let c = init(default_run_opts()).unwrap();
+                let prefix = format!("login_hours_timezone \"{name}\" is refused: ");
+                match (c.login_hours_zone(), expected) {
+                    (Ok(zone), Ok(src)) => assert_eq!(zone.source, src, "{name}"),
                     (Err(e), Err(named)) => {
-                        let text = e.to_string();
-                        let said = text.strip_prefix(&refused).unwrap_or_default();
-                        assert!(said.starts_with(&named), "{name}: {text}");
+                        let t = e.to_string();
+                        assert!(
+                            t.strip_prefix(&prefix)
+                                .unwrap_or_default()
+                                .starts_with(&named),
+                            "{name}: {t}"
+                        );
                     }
-                    (got, _) => panic!("{name}: {:?}", got.map(|zone| zone.source)),
+                    (got, _) => panic!("{name}: {:?}", got.map(|z| z.source)),
                 }
             }
             Ok(())
@@ -1761,57 +1718,50 @@ mod tests {
 
     #[test]
     fn test_enable_mfa_is_explicit_only_where_written_and_takes_both_spellings() {
-        type Row = (&'static str, Option<&'static str>, Option<MfaPolicy>);
-        let rows: [Row; 12] = [
+        use MfaPolicy::{Always, Disabled, Enrolled};
+        let rows = [
             ("", None, None),
             ("# enable_mfa = false\n", None, None),
-            ("enable_mfa = false\n", None, Some(MfaPolicy::Disabled)),
-            ("enable_mfa = true\n", None, Some(MfaPolicy::Enrolled)),
-            ("enable_mfa = \"always\"\n", None, Some(MfaPolicy::Always)),
-            ("enable_mfa = \"off\"\n", None, Some(MfaPolicy::Disabled)),
-            (
-                "enable_mfa = \"enabled\"\n",
-                None,
-                Some(MfaPolicy::Enrolled),
-            ),
-            ("enable_mfa = \"Always\"\n", None, Some(MfaPolicy::Always)),
-            ("", Some("false"), Some(MfaPolicy::Disabled)),
-            ("", Some("enabled"), Some(MfaPolicy::Enrolled)),
-            ("", Some("off"), Some(MfaPolicy::Disabled)),
-            (
-                "enable_mfa = \"always\"\n",
-                Some("true"),
-                Some(MfaPolicy::Enrolled),
-            ),
+            ("enable_mfa = false\n", None, Some(Disabled)),
+            ("enable_mfa = true\n", None, Some(Enrolled)),
+            ("enable_mfa = \"always\"\n", None, Some(Always)),
+            ("enable_mfa = \"off\"\n", None, Some(Disabled)),
+            ("enable_mfa = \"enabled\"\n", None, Some(Enrolled)),
+            ("enable_mfa = \"Always\"\n", None, Some(Always)),
+            ("", Some("false"), Some(Disabled)),
+            ("", Some("enabled"), Some(Enrolled)),
+            ("", Some("off"), Some(Disabled)),
+            ("enable_mfa = \"always\"\n", Some("true"), Some(Enrolled)),
         ];
         for (file, env, expected) in rows {
-            Jail::expect_with(|jail| {
-                jail.clear_env();
-                jail.set_env("LLDAP_JWT_SECRET", "secret");
+            in_jail(|jail| {
                 jail.create_file("lldap_config.toml", file)?;
                 if let Some(env) = env {
                     jail.set_env("LLDAP_ENABLE_MFA", env);
                 }
-                let config = init(default_run_opts()).unwrap();
-                assert_eq!(config.mfa_policy(), expected, "{file:?} {env:?}");
+                assert_eq!(
+                    init(default_run_opts()).unwrap().mfa_policy(),
+                    expected,
+                    "{file:?} {env:?}"
+                );
                 Ok(())
             });
         }
-        for (flag, expected) in [
-            ("off", MfaPolicy::Disabled),
-            ("false", MfaPolicy::Disabled),
-            ("enabled", MfaPolicy::Enrolled),
-            ("true", MfaPolicy::Enrolled),
-            ("always", MfaPolicy::Always),
+        for (flag, want) in [
+            ("off", Disabled),
+            ("false", Disabled),
+            ("enabled", Enrolled),
+            ("true", Enrolled),
+            ("always", Always),
         ] {
-            let parsed: OffEnabledAlways = flag.parse().unwrap();
             let mut opts = default_run_opts();
-            opts.enable_mfa = Some(parsed);
-            Jail::expect_with(|jail| {
-                jail.clear_env();
-                jail.set_env("LLDAP_JWT_SECRET", "secret");
-                let config = init(opts.clone()).unwrap();
-                assert_eq!(config.mfa_policy(), Some(expected), "--enable-mfa {flag}");
+            opts.enable_mfa = Some(flag.parse().unwrap());
+            in_jail(|_| {
+                assert_eq!(
+                    init(opts.clone()).unwrap().mfa_policy(),
+                    Some(want),
+                    "--enable-mfa {flag}"
+                );
                 Ok(())
             });
         }
@@ -1820,113 +1770,62 @@ mod tests {
 
     #[test]
     fn test_keycloak_options_from_env() {
-        type Env = &'static [(&'static str, &'static str)];
-        type Row = (Env, &'static str, Option<&'static str>);
-        let rows: [Row; 3] = [
+        const CF: &str = "LLDAP_KEYCLOAK_OPTIONS__CONFIG_FILE";
+        const AP: &str = "LLDAP_KEYCLOAK_OPTIONS__ADMIN_PASS";
+        const APF: &str = "LLDAP_KEYCLOAK_OPTIONS__ADMIN_PASS_FILE";
+        type EnvVars = &'static [(&'static str, &'static str)];
+        let rows: [(EnvVars, &str, Option<&str>); 5] = [
             (&[], "keycloak_config.toml", None),
+            (&[(CF, "/data/realm.toml")], "/data/realm.toml", None),
+            (&[(AP, "s3cret")], "keycloak_config.toml", Some("s3cret")),
             (
-                &[("LLDAP_KEYCLOAK_OPTIONS__CONFIG_FILE", "/data/realm.toml")],
-                "/data/realm.toml",
-                None,
+                &[(APF, "secret")],
+                "keycloak_config.toml",
+                Some("from-file"),
             ),
             (
-                &[("LLDAP_KEYCLOAK_OPTIONS__ADMIN_PASS", "s3cret")],
+                &[(APF, "secret"), (AP, "plain")],
                 "keycloak_config.toml",
-                Some("s3cret"),
+                Some("plain"),
             ),
         ];
         for (env, path, pass) in rows {
-            Jail::expect_with(|jail| {
-                jail.clear_env();
-                jail.set_env("LLDAP_JWT_SECRET", "secret");
-                for (key, value) in env {
-                    jail.set_env(key, value);
+            in_jail(|jail| {
+                jail.create_file("secret", "from-file")?;
+                for (k, v) in env {
+                    jail.set_env(k, v);
                 }
-                let config = init(default_run_opts()).unwrap();
+                let c = init(default_run_opts()).unwrap();
                 assert_eq!(
-                    config.keycloak_options.config_file,
-                    std::path::PathBuf::from(path),
+                    c.keycloak_options.config_file,
+                    PathBuf::from(path),
                     "{env:?}"
                 );
-                assert_eq!(
-                    config
-                        .keycloak_options
-                        .admin_pass
-                        .as_ref()
-                        .map(secstr::SecUtf8::unsecure),
-                    pass,
-                    "{env:?}"
-                );
+                assert_eq!(admin_pass(&c), pass, "{env:?}");
                 Ok(())
             });
         }
-
-        Jail::expect_with(|jail| {
-            jail.clear_env();
-            jail.set_env("LLDAP_JWT_SECRET", "secret");
-            jail.create_file("secret", "from-file")?;
-            jail.set_env("LLDAP_KEYCLOAK_OPTIONS__ADMIN_PASS_FILE", "secret");
-            let config = init(default_run_opts()).unwrap();
-            assert_eq!(
-                config
-                    .keycloak_options
-                    .admin_pass
-                    .as_ref()
-                    .map(secstr::SecUtf8::unsecure),
-                Some("from-file")
-            );
-            Ok(())
-        });
-
-        Jail::expect_with(|jail| {
-            jail.clear_env();
-            jail.set_env("LLDAP_JWT_SECRET", "secret");
-            jail.create_file("secret", "from-file")?;
-            jail.set_env("LLDAP_KEYCLOAK_OPTIONS__ADMIN_PASS_FILE", "secret");
-            jail.set_env("LLDAP_KEYCLOAK_OPTIONS__ADMIN_PASS", "plain");
-            let config = init(default_run_opts()).unwrap();
-            assert_eq!(
-                config
-                    .keycloak_options
-                    .admin_pass
-                    .as_ref()
-                    .map(secstr::SecUtf8::unsecure),
-                Some("plain")
-            );
-            Ok(())
-        });
-
-        Jail::expect_with(|jail| {
-            jail.clear_env();
-            jail.set_env("LLDAP_JWT_SECRET", "secret");
+        in_jail(|jail| {
             jail.set_env("LLDAP_KEYCLOAK_ADMIN_PASS", "old");
             jail.set_env("LLDAP_KEYCLOAK_CONFIG", "/tmp/old.toml");
-            jail.set_env("LLDAP_KEYCLOAK_OPTIONS__ADMIN_PASS", "new");
-            let config = init(default_run_opts()).unwrap();
-            assert_eq!(
-                config
-                    .keycloak_options
-                    .admin_pass
-                    .as_ref()
-                    .map(secstr::SecUtf8::unsecure),
-                Some("new")
-            );
+            jail.set_env(AP, "new");
+            assert_eq!(admin_pass(&init(default_run_opts()).unwrap()), Some("new"));
             let names = super::unexpected_env_variables(
-                FileAdapter::wrap(figment::providers::Env::prefixed("LLDAP_").split("__"))
+                FileAdapter::wrap(Env::prefixed("LLDAP_").split("__"))
                     .ignore(&FILE_PROVIDER_EXEMPT),
             );
             assert!(
-                names.iter().any(|name| name == "LLDAP_KEYCLOAK_ADMIN_PASS"),
+                names.iter().any(|n| n == "LLDAP_KEYCLOAK_ADMIN_PASS"),
                 "{names:?}"
             );
             assert!(
-                names.iter().any(|name| name == "LLDAP_KEYCLOAK_CONFIG"),
+                names.iter().any(|n| n == "LLDAP_KEYCLOAK_CONFIG"),
                 "{names:?}"
             );
             assert!(
                 names
                     .iter()
-                    .all(|name| !name.starts_with("LLDAP_KEYCLOAK_OPTIONS__")),
+                    .all(|n| !n.starts_with("LLDAP_KEYCLOAK_OPTIONS__")),
                 "{names:?}"
             );
             Ok(())
@@ -1936,153 +1835,78 @@ mod tests {
     #[test]
     fn test_renamed_kerberos_settings() {
         type Read = fn(&Configuration) -> String;
-        let rows: [(&str, &str, &str, &str, &str, Read); 5] = [
-            (
-                "kerberos_options",
-                "kdc_host",
-                "0.0.0.0",
-                "kdc.example",
-                "LLDAP_KERBEROS_OPTIONS__KDC_HOST",
-                |c| c.kerberos_options.kdc_host.clone(),
-            ),
-            (
-                "kerberos_options",
-                "kadmin_host",
-                "127.0.0.1",
-                "10.0.0.1",
-                "LLDAP_KERBEROS_OPTIONS__KADMIN_HOST",
-                |c| c.kerberos_options.kadmin_host.clone(),
-            ),
-            (
-                "kerberos_options",
-                "kadmin_port",
-                "1749",
-                "1750",
-                "LLDAP_KERBEROS_OPTIONS__KADMIN_PORT",
-                |c| c.kerberos_options.kadmin_port.to_string(),
-            ),
-            (
-                "kerberos_options",
-                "kadmin_acl",
-                "",
-                "/etc/klldap/kadm5.acl",
-                "LLDAP_KERBEROS_OPTIONS__KADMIN_ACL",
-                |c| {
-                    c.kerberos_options
-                        .kadmin_acl
-                        .as_ref()
-                        .map(|p| p.display().to_string())
-                        .unwrap_or_default()
-                },
-            ),
+        let acl: Read = |c| {
+            c.kerberos_options
+                .kadmin_acl
+                .as_ref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_default()
+        };
+        let kt: Read = |c| c.keycloak_options.keytab.display().to_string();
+        const KRB: &str = "kerberos_options";
+        let rows: [(&str, &str, &str, &str, Read); 5] = [
+            (KRB, "kdc_host", "0.0.0.0", "kdc.example", |c| {
+                c.kerberos_options.kdc_host.clone()
+            }),
+            (KRB, "kadmin_host", "127.0.0.1", "10.0.0.1", |c| {
+                c.kerberos_options.kadmin_host.clone()
+            }),
+            (KRB, "kadmin_port", "1749", "1750", |c| {
+                c.kerberos_options.kadmin_port.to_string()
+            }),
+            (KRB, "kadmin_acl", "", "/etc/klldap/kadm5.acl", acl),
             (
                 "keycloak_options",
                 "keytab",
                 "keytab/keycloak-http.keytab",
                 "/data/kc.keytab",
-                "LLDAP_KEYCLOAK_OPTIONS__KEYTAB",
-                |c| c.keycloak_options.keytab.display().to_string(),
+                kt,
             ),
         ];
-        for (section, key, default, value, env, read) in rows {
+        for (sec, key, default, val, read) in rows {
+            let env = format!(
+                "LLDAP_{}__{}",
+                sec.to_ascii_uppercase(),
+                key.to_ascii_uppercase()
+            );
             let toml = if key == "kadmin_port" {
-                value.to_owned()
+                val.to_owned()
             } else {
-                format!("\"{value}\"")
+                format!("\"{val}\"")
             };
-            Jail::expect_with(|jail| {
-                jail.clear_env();
-                jail.set_env("LLDAP_JWT_SECRET", "secret");
-                assert_eq!(
-                    read(&init(default_run_opts()).unwrap()),
-                    default,
-                    "{key} default"
-                );
-                jail.create_file(
-                    "lldap_config.toml",
-                    &format!("[{section}]\n{key} = {toml}\n"),
-                )?;
-                assert_eq!(
-                    read(&init(default_run_opts()).unwrap()),
-                    value,
-                    "{key} in TOML"
-                );
-                jail.create_file("lldap_config.toml", "")?;
-                jail.set_env(env, value);
-                assert_eq!(read(&init(default_run_opts()).unwrap()), value, "{env}");
-                Ok(())
-            });
-        }
-    }
-
-    #[test]
-    fn test_the_reset_request_interval_is_300_seconds_unless_set_and_0_turns_it_off() {
-        for (set, want) in [(None, 300), (Some("0"), 0), (Some("60"), 60)] {
-            Jail::expect_with(|jail| {
-                jail.clear_env();
-                jail.set_env("LLDAP_JWT_SECRET", "secret");
-                if let Some(value) = set {
-                    jail.set_env("LLDAP_SMTP_OPTIONS__RESET_REQUEST_INTERVAL_SECONDS", value);
-                }
-                let config = init(default_run_opts()).unwrap();
-                assert_eq!(
-                    config.smtp_options.reset_request_interval_seconds, want,
-                    "{set:?}"
-                );
-                Ok(())
-            });
+            check_setting_roundtrip(sec, key, default, &toml, val, &env, read);
         }
     }
 
     #[test]
     fn test_the_proof_window_and_the_address_tie() {
         type Want = std::result::Result<Option<(Option<i64>, Option<bool>, i64)>, &'static str>;
-        let week = 7 * 86_400 + 3600;
+        let w = 7 * 86_400 + 3600;
+        let ok = |win, sa, kept| Ok(Some((win, sa, kept)));
+        const PW: &str = "MFA_PROOF_WINDOW";
+        const SA: &str = "MFA_PROOF_SAME_ADDRESS";
         let rows: [(&[(&str, &str)], Want); 11] = [
-            (&[], Ok(Some((None, None, week)))),
-            (
-                &[("MFA_PROOF_WINDOW", "1h")],
-                Ok(Some((Some(3600), None, week))),
-            ),
-            (
-                &[("MFA_PROOF_WINDOW", "90")],
-                Ok(Some((Some(90), None, week))),
-            ),
-            (
-                &[("MFA_PROOF_SAME_ADDRESS", "true")],
-                Ok(Some((None, Some(true), week))),
-            ),
-            (
-                &[("MFA_PROOF_SAME_ADDRESS", "false")],
-                Ok(Some((None, Some(false), week))),
-            ),
-            (
-                &[("RENEW_LIFETIME", "1d")],
-                Ok(Some((None, None, 86_400 + 3600))),
-            ),
+            (&[], ok(None, None, w)),
+            (&[(PW, "1h")], ok(Some(3600), None, w)),
+            (&[(PW, "90")], ok(Some(90), None, w)),
+            (&[(SA, "true")], ok(None, Some(true), w)),
+            (&[(SA, "false")], ok(None, Some(false), w)),
+            (&[("RENEW_LIFETIME", "1d")], ok(None, None, 86_400 + 3600)),
             (&[("ENABLED", "false")], Ok(None)),
             (
                 &[("TICKET_LIFETIME", "10d"), ("RENEW_LIFETIME", "1d")],
-                Ok(Some((None, None, 10 * 86_400 + 3600))),
+                ok(None, None, 10 * 86_400 + 3600),
             ),
-            (
-                &[("MFA_PROOF_WINDOW", "0")],
-                Ok(Some((Some(0), None, week))),
-            ),
-            (
-                &[("MFA_PROOF_WINDOW", "0s")],
-                Ok(Some((Some(0), None, week))),
-            ),
-            (&[("MFA_PROOF_WINDOW", "-1m")], Err("mfa_proof_window")),
+            (&[(PW, "0")], ok(Some(0), None, w)),
+            (&[(PW, "0s")], ok(Some(0), None, w)),
+            (&[(PW, "-1m")], Err("mfa_proof_window")),
         ];
         for (env, expected) in rows {
-            Jail::expect_with(|jail| {
-                jail.clear_env();
-                jail.set_env("LLDAP_JWT_SECRET", "secret");
-                for (key, value) in env {
-                    jail.set_env(format!("LLDAP_KERBEROS_OPTIONS__{key}"), value);
+            in_jail(|jail| {
+                for (k, v) in env {
+                    jail.set_env(format!("LLDAP_KERBEROS_OPTIONS__{k}"), v);
                 }
-                let loaded = init(default_run_opts()).and_then(|config| config.proof_settings());
+                let loaded = init(default_run_opts()).and_then(|c| c.proof_settings());
                 let seen = |s: ProofSettings| (s.window, s.same_address, s.kept);
                 match (loaded, expected) {
                     (Ok(got), Ok(want)) => assert_eq!(got.map(seen), want, "{env:?}"),
@@ -2097,8 +1921,7 @@ mod tests {
     #[test]
     fn test_on_realm_failure_is_directory_only_unless_set_and_takes_two_values() {
         use OnRealmFailure::{AdminOnly, DirectoryOnly};
-        type Row = (&'static str, Option<&'static str>, Option<OnRealmFailure>);
-        let rows: [Row; 8] = [
+        let rows = [
             ("", None, Some(DirectoryOnly)),
             ("\"directory-only\"", None, Some(DirectoryOnly)),
             ("\"admin-only\"", None, Some(AdminOnly)),
@@ -2113,20 +1936,18 @@ mod tests {
             ("1", None, None),
         ];
         for (file, env, expected) in rows {
-            Jail::expect_with(|jail| {
-                jail.clear_env();
-                jail.set_env("LLDAP_JWT_SECRET", "secret");
+            in_jail(|jail| {
                 if !file.is_empty() {
                     jail.create_file(
                         "lldap_config.toml",
                         &format!("[kerberos_options]\non_realm_failure = {file}\n"),
                     )?;
                 }
-                if let Some(value) = env {
-                    jail.set_env("LLDAP_KERBEROS_OPTIONS__ON_REALM_FAILURE", value);
+                if let Some(v) = env {
+                    jail.set_env("LLDAP_KERBEROS_OPTIONS__ON_REALM_FAILURE", v);
                 }
                 let loaded = init(default_run_opts())
-                    .map(|config| config.kerberos_options.on_realm_failure)
+                    .map(|c| c.kerberos_options.on_realm_failure)
                     .map_err(|e| e.to_string());
                 match (loaded, expected) {
                     (Ok(got), Some(want)) => assert_eq!(got, want, "{file:?} {env:?}"),
@@ -2144,7 +1965,7 @@ mod tests {
     #[test]
     fn test_kerberos_lifetimes_and_flags() {
         type Read = fn(&Configuration) -> String;
-        let rows: [(&str, &str, &str, &str, Read); 4] = [
+        let roundtrips: [(&str, &str, &str, &str, Read); 4] = [
             ("ticket_lifetime", "24h", "\"10h\"", "10h", |c| {
                 c.kerberos_options.ticket_lifetime.clone()
             }),
@@ -2158,148 +1979,93 @@ mod tests {
                 c.kerberos_options.client_case_fold.to_string()
             }),
         ];
-        for (key, default, toml, value, read) in rows {
+        for (key, default, toml, value, read) in roundtrips {
             let env = format!("LLDAP_KERBEROS_OPTIONS__{}", key.to_ascii_uppercase());
-            Jail::expect_with(|jail| {
-                jail.clear_env();
-                jail.set_env("LLDAP_JWT_SECRET", "secret");
-                assert_eq!(
-                    read(&init(default_run_opts()).unwrap()),
-                    default,
-                    "{key} default"
-                );
-                jail.create_file(
-                    "lldap_config.toml",
-                    &format!("[kerberos_options]\n{key} = {toml}\n"),
-                )?;
-                assert_eq!(
-                    read(&init(default_run_opts()).unwrap()),
-                    value,
-                    "{key} in TOML"
-                );
-                jail.create_file("lldap_config.toml", "")?;
-                jail.set_env(&env, value);
-                assert_eq!(read(&init(default_run_opts()).unwrap()), value, "{env}");
-                Ok(())
-            });
+            check_setting_roundtrip("kerberos_options", key, default, toml, value, &env, read);
         }
         let fields = ["ticket_lifetime", "renew_lifetime"];
-        let accepted: [(&str, &str, &str); 4] = [
-            ("env", "36000", "36000"),
-            ("toml", "36000", "36000"),
-            ("toml", "\"36000\"", "36000"),
-            ("env", "36000s", "36000s"),
-        ];
         for key in fields {
-            for (source, raw, stored) in accepted {
-                Jail::expect_with(|jail| {
-                    put_lifetime(jail, key, source, raw)?;
-                    let config = init(default_run_opts()).unwrap();
-                    let got = if key == "ticket_lifetime" {
-                        config.kerberos_options.ticket_lifetime.as_str()
+            for (src, raw, stored) in [
+                ("env", "36000", "36000"),
+                ("toml", "36000", "36000"),
+                ("toml", "\"36000\"", "36000"),
+                ("env", "36000s", "36000s"),
+            ] {
+                in_jail(|jail| {
+                    put_lifetime(jail, key, src, raw)?;
+                    let c = init(default_run_opts()).unwrap();
+                    let s = c.kerberos_settings().unwrap();
+                    let (got, parsed) = if key == "ticket_lifetime" {
+                        (
+                            c.kerberos_options.ticket_lifetime.as_str(),
+                            s.ticket_lifetime,
+                        )
                     } else {
-                        config.kerberos_options.renew_lifetime.as_str()
+                        (c.kerberos_options.renew_lifetime.as_str(), s.renew_lifetime)
                     };
-                    assert_eq!(got, stored, "{source} {key} = {raw}");
-                    let settings = config.kerberos_settings().unwrap();
-                    let parsed = if key == "ticket_lifetime" {
-                        settings.ticket_lifetime
-                    } else {
-                        settings.renew_lifetime
-                    };
-                    assert_eq!(parsed, 36000, "{source} {key} = {raw}");
+                    assert_eq!((got, parsed), (stored, 36000), "{src} {key} = {raw}");
                     Ok(())
                 });
             }
         }
-        let refused: [(&str, &str, &str, &str); 6] = [
-            (
-                "env",
-                "0",
-                "ticket_lifetime",
-                "ticket_lifetime = \"0\" is refused: zero means no limit to the KDC",
-            ),
-            (
-                "toml",
-                "0",
-                "ticket_lifetime",
-                "ticket_lifetime = \"0\" is refused: zero means no limit to the KDC",
-            ),
-            (
-                "env",
-                "0",
-                "renew_lifetime",
-                "renew_lifetime = \"0\" is not a positive Kerberos duration",
-            ),
-            (
-                "toml",
-                "0",
-                "renew_lifetime",
-                "renew_lifetime = \"0\" is not a positive Kerberos duration",
-            ),
-            (
-                "toml",
-                "-1",
-                "ticket_lifetime",
-                "ticket_lifetime = \"-1\" is not a positive Kerberos duration",
-            ),
-            (
-                "toml",
-                "-1",
-                "renew_lifetime",
-                "renew_lifetime = \"-1\" is not a positive Kerberos duration",
-            ),
-        ];
-        for (source, raw, key, expect) in refused {
-            Jail::expect_with(|jail| {
-                put_lifetime(jail, key, source, raw)?;
+        const TL0: &str = "ticket_lifetime = \"0\" is refused: zero means no limit to the KDC";
+        const RL0: &str = "renew_lifetime = \"0\" is not a positive Kerberos duration";
+        const TLN: &str = "ticket_lifetime = \"-1\" is not a positive Kerberos duration";
+        const RLN: &str = "renew_lifetime = \"-1\" is not a positive Kerberos duration";
+        for (src, raw, key, expect) in [
+            ("env", "0", "ticket_lifetime", TL0),
+            ("toml", "0", "ticket_lifetime", TL0),
+            ("env", "0", "renew_lifetime", RL0),
+            ("toml", "0", "renew_lifetime", RL0),
+            ("toml", "-1", "ticket_lifetime", TLN),
+            ("toml", "-1", "renew_lifetime", RLN),
+        ] {
+            in_jail(|jail| {
+                put_lifetime(jail, key, src, raw)?;
                 let err = init(default_run_opts()).unwrap_err().to_string();
-                assert!(err.contains(expect), "{source} {key} = {raw}: {err}");
+                assert!(err.contains(expect), "{src} {key} = {raw}: {err}");
                 Ok(())
             });
         }
         for key in fields {
-            for source in ["env", "toml"] {
-                Jail::expect_with(|jail| {
-                    put_lifetime(jail, key, source, "36000.5")?;
+            for src in ["env", "toml"] {
+                in_jail(|jail| {
+                    put_lifetime(jail, key, src, "36000.5")?;
                     let err = init(default_run_opts()).unwrap_err().to_string();
                     assert!(
                         err.contains("invalid type") && err.contains("36000.5"),
-                        "{source} {key}: {err}"
+                        "{src} {key}: {err}"
                     );
                     assert!(
                         !err.contains("is not a positive") && !err.contains("is refused"),
-                        "{source} {key}: {err}"
+                        "{src} {key}: {err}"
                     );
                     Ok(())
                 });
             }
         }
-    }
-
-    #[test]
-    fn test_a_ticket_lifetime_of_ten_minutes_or_less_refuses_the_start() {
-        let short = "is refused: a ticket of ten minutes or less is the armor ticket of a code at \
-                     kinit; set more than \"10m\"";
-        let rows: [(&str, &str, Result<u64, &str>); 7] = [
-            ("env", "10m", Err(short)),
-            ("toml", "600", Err(short)),
-            ("env", "5m", Err(short)),
-            ("toml", "1", Err(short)),
+        const SHORT: &str = "is refused: a ticket of ten minutes or less is the armor ticket of a code at kinit; set more than \"10m\"";
+        let armor: [(&str, &str, Result<u64, &str>); 7] = [
+            ("env", "10m", Err(SHORT)),
+            ("toml", "600", Err(SHORT)),
+            ("env", "5m", Err(SHORT)),
+            ("toml", "1", Err(SHORT)),
             ("env", "601", Ok(601)),
             ("toml", "\"11m\"", Ok(660)),
             ("env", "0", Err("zero means no limit to the KDC")),
         ];
-        for (source, raw, expected) in rows {
-            Jail::expect_with(|jail| {
-                put_lifetime(jail, "ticket_lifetime", source, raw)?;
-                let loaded = init(default_run_opts()).and_then(|c| c.kerberos_settings());
-                match (loaded.map(|settings| settings.ticket_lifetime), expected) {
-                    (Ok(got), Ok(want)) => assert_eq!(got, want, "{source} {raw}"),
-                    (Err(e), Err(want)) => {
-                        assert!(e.to_string().contains(want), "{source} {raw}: {e}")
+        for (src, raw, expected) in armor {
+            in_jail(|jail| {
+                put_lifetime(jail, "ticket_lifetime", src, raw)?;
+                let got = init(default_run_opts())
+                    .and_then(|c| c.kerberos_settings())
+                    .map(|s| s.ticket_lifetime);
+                match (got, expected) {
+                    (Ok(g), Ok(w)) => assert_eq!(g, w, "armor {src} {raw}"),
+                    (Err(e), Err(w)) => {
+                        assert!(e.to_string().contains(w), "armor {src} {raw}: {e}")
                     }
-                    (got, _) => panic!("{source} {raw}: unexpected {got:?}"),
+                    (g, _) => panic!("armor {src} {raw}: unexpected {g:?}"),
                 }
                 Ok(())
             });
@@ -2310,59 +2076,46 @@ mod tests {
     fn test_supported_enctypes_one_name_per_item() {
         type Row<'a> = (&'a str, &'a str, Result<&'a [&'a str], &'a str>);
         let aes = ["aes128-cts-hmac-sha1-96", "aes256-cts-hmac-sha1-96"];
+        const ENV_AES: &str = "[aes128-cts-hmac-sha1-96, aes256-cts-hmac-sha1-96]";
+        const TOML_AES: &str = "[\"aes128-cts-hmac-sha1-96\", \"aes256-cts-hmac-sha1-96\"]";
+        const BAD: &str = "is not an encryption type name";
         let rows: [Row; 5] = [
-            (
-                "env",
-                "[aes128-cts-hmac-sha1-96, aes256-cts-hmac-sha1-96]",
-                Ok(&aes),
-            ),
-            (
-                "toml",
-                "[\"aes128-cts-hmac-sha1-96\", \"aes256-cts-hmac-sha1-96\"]",
-                Ok(&aes),
-            ),
+            ("env", ENV_AES, Ok(&aes)),
+            ("toml", TOML_AES, Ok(&aes)),
             (
                 "env",
                 "[aes]",
                 Err("\"aes\" is not an encryption type name"),
             ),
-            (
-                "toml",
-                "[\"aes256-cts aes128-cts\"]",
-                Err("is not an encryption type name"),
-            ),
+            ("toml", "[\"aes256-cts aes128-cts\"]", Err(BAD)),
             (
                 "toml",
                 "[\"-des3\"]",
                 Err("\"-des3\" is not an encryption type name"),
             ),
         ];
-        for (form, value, expected) in rows {
-            Jail::expect_with(|jail| {
-                jail.clear_env();
-                jail.set_env("LLDAP_JWT_SECRET", "secret");
+        for (form, val, expected) in rows {
+            in_jail(|jail| {
                 if form == "env" {
-                    jail.set_env("LLDAP_KERBEROS_OPTIONS__SUPPORTED_ENCTYPES", value);
+                    jail.set_env("LLDAP_KERBEROS_OPTIONS__SUPPORTED_ENCTYPES", val);
                 } else {
-                    jail.create_file(
-                        "lldap_config.toml",
-                        &format!("[kerberos_options]\nsupported_enctypes = {value}\n"),
-                    )?;
+                    let s = format!("[kerberos_options]\nsupported_enctypes = {val}\n");
+                    jail.create_file("lldap_config.toml", &s)?;
                 }
-                let loaded = init(default_run_opts()).and_then(|c| c.kerberos_settings());
-                let names = |settings: RealmSettings| -> Vec<String> {
-                    settings
-                        .supported_enctypes
-                        .iter()
-                        .map(|e| e.to_mit_name().to_owned())
-                        .collect()
-                };
-                match (loaded.map(names), expected) {
-                    (Ok(got), Ok(want)) => assert_eq!(got, want, "{form} {value}"),
-                    (Err(e), Err(want)) => {
-                        assert!(format!("{e:#}").contains(want), "{form} {value}: {e:#}")
+                let got = init(default_run_opts())
+                    .and_then(|c| c.kerberos_settings())
+                    .map(|s| {
+                        s.supported_enctypes
+                            .iter()
+                            .map(|e| e.to_mit_name().to_owned())
+                            .collect::<Vec<_>>()
+                    });
+                match (got, expected) {
+                    (Ok(g), Ok(w)) => assert_eq!(g, w, "{form} {val}"),
+                    (Err(e), Err(w)) => {
+                        assert!(format!("{e:#}").contains(w), "{form} {val}: {e:#}")
                     }
-                    (got, _) => panic!("{form} {value}: unexpected {got:?}"),
+                    (g, _) => panic!("{form} {val}: unexpected {g:?}"),
                 }
                 Ok(())
             });
@@ -2373,13 +2126,15 @@ mod tests {
     fn test_path_keys_refuse_the_file_form() {
         let mut rows: Vec<(String, bool)> = PATH_KEYS
             .iter()
-            .map(|(section, key)| {
-                let env = format!(
-                    "LLDAP_{}__{}_FILE",
-                    section.to_ascii_uppercase(),
-                    key.to_ascii_uppercase()
-                );
-                (env, true)
+            .map(|(s, k)| {
+                (
+                    format!(
+                        "LLDAP_{}__{}_FILE",
+                        s.to_ascii_uppercase(),
+                        k.to_ascii_uppercase()
+                    ),
+                    true,
+                )
             })
             .collect();
         rows.push((
@@ -2387,9 +2142,7 @@ mod tests {
             false,
         ));
         for (name, env) in rows {
-            Jail::expect_with(|jail| {
-                jail.clear_env();
-                jail.set_env("LLDAP_JWT_SECRET", "secret");
+            in_jail(|jail| {
                 jail.create_file("acl", "admin/admin@EXAMPLE.COM *\n")?;
                 if env {
                     jail.set_env(&name, "acl");
@@ -2408,27 +2161,16 @@ mod tests {
 
     #[test]
     fn test_smtp_root_file_refuses_start() {
-        Jail::expect_with(|jail| {
-            jail.clear_env();
-            jail.set_env("LLDAP_JWT_SECRET", "secret");
-            jail.set_env(
-                "LLDAP_SMTP_OPTIONS__TLS_ROOT_CERT_FILE",
-                "no-such-smtp-root.pem",
-            );
-            let missing = format!("{:#}", init(default_run_opts()).unwrap_err());
-            assert!(
-                missing.contains("smtp_options.tls_root_cert_file"),
-                "{missing}"
-            );
-            assert!(missing.contains("no-such-smtp-root.pem"), "{missing}");
+        in_jail(|jail| {
             jail.create_file("empty-smtp-root.pem", "")?;
-            jail.set_env(
-                "LLDAP_SMTP_OPTIONS__TLS_ROOT_CERT_FILE",
-                "empty-smtp-root.pem",
-            );
-            let empty = format!("{:#}", init(default_run_opts()).unwrap_err());
-            assert!(empty.contains("smtp_options.tls_root_cert_file"), "{empty}");
-            assert!(empty.contains("empty-smtp-root.pem"), "{empty}");
+            for path in ["no-such-smtp-root.pem", "empty-smtp-root.pem"] {
+                jail.set_env("LLDAP_SMTP_OPTIONS__TLS_ROOT_CERT_FILE", path);
+                let err = format!("{:#}", init(default_run_opts()).unwrap_err());
+                assert!(
+                    err.contains("smtp_options.tls_root_cert_file") && err.contains(path),
+                    "{err}"
+                );
+            }
             Ok(())
         });
     }
@@ -2459,35 +2201,35 @@ mod tests {
 
     #[test]
     fn test_keycloak_missing_config_file_uses_defaults() {
-        fn assert_defaults(config: &Configuration) {
-            assert_eq!(config.ldap_port, 3890);
-            assert_eq!(config.ldap_base_dn, "dc=example,dc=com");
-            assert_eq!(config.shutdown_grace_seconds, 5);
+        fn assert_defaults(c: &Configuration) {
             assert_eq!(
-                config.keycloak_options.config_file,
-                std::path::PathBuf::from("keycloak_config.toml")
+                (
+                    c.ldap_port,
+                    c.ldap_base_dn.as_str(),
+                    c.shutdown_grace_seconds
+                ),
+                (3890, "dc=example,dc=com", 5)
             );
-            assert!(config.keycloak_options.admin_pass.is_none());
+            assert_eq!(
+                c.keycloak_options.config_file,
+                PathBuf::from("keycloak_config.toml")
+            );
+            assert!(c.keycloak_options.admin_pass.is_none());
         }
         let missing = "/no/such/kco-lldap-config.toml";
-        Jail::expect_with(|jail| {
-            jail.clear_env();
-            jail.set_env("LLDAP_JWT_SECRET", "secret");
+        in_jail(|jail| {
             jail.set_env("LLDAP_CONFIG_FILE", missing);
-            let config = init(RunOpts::parse_from::<_, std::ffi::OsString>([])).unwrap();
-            assert_defaults(&config);
+            assert_defaults(&init(default_run_opts()).unwrap());
             jail.set_env("LLDAP_SHUTDOWN_GRACE_SECONDS", "12");
-            let c12 = init(RunOpts::parse_from::<_, std::ffi::OsString>([])).unwrap();
-            assert_eq!(c12.shutdown_grace_seconds, 12);
+            assert_eq!(init(default_run_opts()).unwrap().shutdown_grace_seconds, 12);
             jail.set_env("LLDAP_SHUTDOWN_GRACE_SECONDS", "0");
-            assert!(init(RunOpts::parse_from::<_, std::ffi::OsString>([])).is_err());
+            assert!(init(default_run_opts()).is_err());
             Ok(())
         });
-        Jail::expect_with(|jail| {
-            jail.clear_env();
-            jail.set_env("LLDAP_JWT_SECRET", "secret");
-            let config = init(RunOpts::parse_from(["lldap", "--config-file", missing])).unwrap();
-            assert_defaults(&config);
+        in_jail(|_| {
+            assert_defaults(
+                &init(RunOpts::parse_from(["lldap", "--config-file", missing])).unwrap(),
+            );
             Ok(())
         });
     }

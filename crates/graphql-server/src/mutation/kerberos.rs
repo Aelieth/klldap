@@ -229,7 +229,7 @@ mod tests {
     use lldap_domain_handlers::kerberos::{DeviceRecord, KEYCLOAK_PURPOSE, PrincipalListing};
     use lldap_domain_handlers::kerberos_settings::{KerberosSettingsValues, SavedKerberosSettings};
     use lldap_test_utils::MockTestBackendHandler;
-    use lldap_test_utils::recording_kerberos::RecordingGuard;
+    use lldap_test_utils::recording_kerberos::{DegradedGuard, RecordingGuard};
     use pretty_assertions::assert_eq;
     use serde_json::json;
 
@@ -401,6 +401,34 @@ mod tests {
                 json!({ "saved": true, "version": 4, "errors": [] }),
             ],
             "a check alone saves nothing, a moved version is named by its key, and a save names its saver"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_a_closed_realm_shows_the_saved_settings_it_laid_at_its_start() {
+        let refused = "version 3 was not used: the kdc port is taken";
+        let _backend = DegradedGuard::install_laid((Some(2), Some(refused.to_owned())));
+        let mut mock = MockTestBackendHandler::new();
+        mock.expect_list_kerberos_principals()
+            .returning(|| Ok(Vec::new()));
+        mock.expect_list_admin_rights().returning(|| Ok(Vec::new()));
+        mock.expect_saved_kerberos_settings().returning(|| Ok(None));
+        let context = signed_in(mock, Permission::Admin);
+        let request = r#"{ kerberosOverview {
+            holdsRealm settingsInEffectVersion settingsProblem inEffect { kdcPort }
+        } }"#;
+        let answered = execute(request, None, &schema(), &Variables::new(), &context).await;
+        let (data, errors) = answered.unwrap();
+        assert!(errors.is_empty(), "{errors:?}");
+        assert_eq!(
+            serde_json::to_value(&data).unwrap()["kerberosOverview"],
+            json!({
+                "holdsRealm": false,
+                "settingsInEffectVersion": 2,
+                "settingsProblem": refused,
+                "inEffect": null,
+            }),
+            "a closed realm has no settings in effect, but says what it laid and why"
         );
     }
 

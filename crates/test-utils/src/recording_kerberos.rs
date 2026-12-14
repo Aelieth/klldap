@@ -1,7 +1,7 @@
 use async_trait::async_trait;
 use lldap_domain::types::UserId;
 use lldap_domain_handlers::kerberos::{
-    CauseClass, CommitError, DegradedKerberos, DegradedMode, Held, HostRow, KerberosSync,
+    CauseClass, CommitError, DegradedKerberos, DegradedMode, Held, HostRow, KerberosSync, Laid,
     PasswordCommit, UserChange, set_thread_kerberos_backend,
 };
 use lldap_domain_handlers::password::record_commit_failure;
@@ -277,17 +277,23 @@ pub struct DegradedGuard;
 
 impl DegradedGuard {
     pub fn install() -> Self {
-        Self::installed(DegradedMode::AdminOnly)
+        Self::installed(DegradedMode::AdminOnly, Laid::default())
     }
 
     pub fn install_directory_only() -> Self {
-        Self::installed(DegradedMode::DirectoryOnly)
+        Self::installed(DegradedMode::DirectoryOnly, Laid::default())
     }
 
-    fn installed(mode: DegradedMode) -> Self {
+    /// A closed realm that laid `laid` at its start, as the server installs one.
+    pub fn install_laid(laid: Laid) -> Self {
+        Self::installed(DegradedMode::AdminOnly, laid)
+    }
+
+    fn installed(mode: DegradedMode, laid: Laid) -> Self {
         let degraded =
             DegradedKerberos::with_mode(RECORDER_REALM.to_owned(), DEGRADED_CAUSE.to_owned(), mode);
-        set_thread_kerberos_backend(Some(Arc::new(degraded.closed_by(DEGRADED_CLASS))));
+        let closed = degraded.closed_by(DEGRADED_CLASS).with_laid(laid);
+        set_thread_kerberos_backend(Some(Arc::new(closed)));
         Self
     }
 }

@@ -1,4 +1,6 @@
-use crate::components::{delete_ou::outcome_lines, status_modal::StatusModal};
+use crate::components::{
+    delete_ou::outcome_lines, modal_dialog::ModalDialog, status_modal::StatusModal,
+};
 use crate::infra::{
     common_component::{CommonComponent, CommonComponentParts},
     modal::ModalHandle,
@@ -159,49 +161,19 @@ impl DeleteGroup {
         let count = ctx.props().selected_groups.len();
 
         html! {
-          <div
-            class="modal fade"
+          <ModalDialog
             id="deleteGroupsModal"
-            tabindex="-1"
-            aria-labelledby="deleteGroupsModalLabel"
-            aria-hidden="true"
-            ref={self.modal.node_ref()}>
-            <div class="modal-dialog">
-              <div class="modal-content">
-                <div class="modal-header">
-                  <h5 class="modal-title" id="deleteGroupsModalLabel">{format!("Delete {} groups?", count)}</h5>
-                  <button
-                    type="button"
-                    class="btn-close"
-                    aria-label="Close"
-                    onclick={link.callback(|_| Msg::DismissModal)} />
-                </div>
-                <div class="modal-body">
-                  <span>
-                    {"Are you sure you want to permanently delete "}
-                    <b>{count}</b>{" selected groups? This action cannot be undone."}
-                  </span>
-                </div>
-                <div class="modal-footer">
-                  <button
-                    type="button"
-                    class="btn btn-secondary"
-                    onclick={link.callback(|_| Msg::DismissModal)}>
-                    <i class="bi-x-circle me-2"></i>
-                    {"Cancel"}
-                  </button>
-                  <button
-                    type="button"
-                    onclick={link.callback(|_| Msg::ConfirmDeleteGroup)}
-                    class="btn btn-danger"
-                    disabled={self.common.is_task_running()}>
-                    <i class="bi-check-circle me-2"></i>
-                    {"Yes, delete them"}
-                  </button>
-                </div>
-              </div>
-            </div>
-          </div>
+            node_ref={self.modal.node_ref()}
+            title={format!("Delete {} groups?", count)}
+            on_close={link.callback(|_| Msg::DismissModal)}
+            confirm_label="Yes, delete them"
+            confirm_disabled={self.common.is_task_running()}
+            on_confirm={link.callback(|_| Msg::ConfirmDeleteGroup)}>
+            <span>
+              {"Are you sure you want to permanently delete "}
+              <b>{count}</b>{" selected groups? This action cannot be undone."}
+            </span>
+          </ModalDialog>
         }
     }
 }

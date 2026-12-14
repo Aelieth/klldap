@@ -2,6 +2,7 @@ use crate::{
     components::{
         create_user::{GetKerberosInfo, get_kerberos_info},
         delete_ou::outcome_lines,
+        modal_dialog::ModalDialog,
         status_modal::StatusModal,
     },
     infra::{
@@ -257,41 +258,31 @@ impl DeleteUser {
     }
 
     fn show_modal(&self, ctx: &Context<Self>) -> Html {
+        let link = ctx.link();
         let (title, body, footer) = match self.asking.first() {
             Some(user_id) => (
                 format!("Delete {user_id}?"),
                 self.ask_by_name(ctx, user_id),
-                self.footer_by_name(ctx, user_id),
+                Some(self.footer_by_name(ctx, user_id)),
             ),
             None => (
                 format!("Delete {} users?", ctx.props().selected_users.len()),
                 self.ask_all(ctx),
-                self.footer_all(ctx),
+                None,
             ),
         };
         html! {
-          <div
-            class="modal fade"
+          <ModalDialog
             id="deleteUsersModal"
-            tabindex="-1"
-            aria-labelledby="deleteUsersModalLabel"
-            aria-hidden="true"
-            ref={self.modal.node_ref()}>
-            <div class="modal-dialog">
-              <div class="modal-content">
-                <div class="modal-header">
-                  <h5 class="modal-title" id="deleteUsersModalLabel">{title}</h5>
-                  <button
-                    type="button"
-                    class="btn-close"
-                    aria-label="Close"
-                    onclick={ctx.link().callback(|_| Msg::DismissModal)} />
-                </div>
-                <div class="modal-body">{body}</div>
-                <div class="modal-footer">{footer}</div>
-              </div>
-            </div>
-          </div>
+            node_ref={self.modal.node_ref()}
+            {title}
+            on_close={link.callback(|_| Msg::DismissModal)}
+            confirm_label="Yes, delete them"
+            confirm_disabled={self.common.is_task_running()}
+            on_confirm={link.callback(|_| Msg::ConfirmDeleteUser)}
+            {footer}>
+            {body}
+          </ModalDialog>
         }
     }
 
@@ -336,29 +327,6 @@ impl DeleteUser {
                 let input: HtmlInputElement = e.target_unchecked_into();
                 Msg::TypedName(input.value())
               })} />
-          </>
-        }
-    }
-
-    fn footer_all(&self, ctx: &Context<Self>) -> Html {
-        let link = ctx.link();
-        html! {
-          <>
-            <button
-              type="button"
-              class="btn btn-secondary"
-              onclick={link.callback(|_| Msg::DismissModal)}>
-              <i class="bi-x-circle me-2"></i>
-              {"Cancel"}
-            </button>
-            <button
-              type="button"
-              onclick={link.callback(|_| Msg::ConfirmDeleteUser)}
-              class="btn btn-danger"
-              disabled={self.common.is_task_running()}>
-              <i class="bi-check-circle me-2"></i>
-              {"Yes, delete them"}
-            </button>
           </>
         }
     }

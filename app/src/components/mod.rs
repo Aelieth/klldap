@@ -30,6 +30,7 @@ pub mod keycloak_settings;
 pub mod keytab_panel;
 pub mod login;
 pub mod logout;
+pub mod modal_dialog;
 pub mod ou_dropdown;
 pub mod ou_selector;
 pub mod ou_tree;

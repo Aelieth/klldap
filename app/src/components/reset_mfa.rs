@@ -1,3 +1,4 @@
+use crate::components::modal_dialog::ModalDialog;
 use crate::infra::{
     common_component::{CommonComponent, CommonComponentParts},
     modal::ModalHandle,
@@ -117,50 +118,21 @@ impl ResetMfa {
     fn show_modal(&self, ctx: &Context<Self>) -> Html {
         let link = &ctx.link();
         html! {
-          <div
-            class="modal fade"
-            id={"resetMfaModal".to_string() + &ctx.props().username}
-            tabindex="-1"
-            aria-labelledby="resetMfaModalLabel"
-            aria-hidden="true"
-            ref={self.modal.node_ref()}>
-            <div class="modal-dialog">
-              <div class="modal-content">
-                <div class="modal-header">
-                  <h5 class="modal-title" id="resetMfaModalLabel">{"Reset two-factor authentication?"}</h5>
-                  <button
-                    type="button"
-                    class="btn-close"
-                    aria-label="Close"
-                    onclick={link.callback(|_| Msg::DismissModal)} />
-                </div>
-                <div class="modal-body">
-                <span>
-                  {"User "}
-                  <b>{&ctx.props().username}</b>
-                  {" will sign in with their password alone until they enroll again."}
-                </span>
-                </div>
-                <div class="modal-footer">
-                  <button
-                    type="button"
-                    class="btn btn-secondary"
-                    onclick={link.callback(|_| Msg::DismissModal)}>
-                    <i class="bi-x-circle me-2"></i>
-                    {"Cancel"}
-                  </button>
-                  <button
-                    type="button"
-                    onclick={link.callback(|_| Msg::ConfirmResetMfa)}
-                    class="btn btn-danger"
-                    disabled={self.common.is_task_running()}>
-                    <i class="bi-check-circle me-2"></i>
-                    {"Yes, I'm sure"}
-                  </button>
-                </div>
-              </div>
-            </div>
-          </div>
+          <ModalDialog
+            id={format!("resetMfaModal{}", ctx.props().username)}
+            label_id="resetMfaModalLabel"
+            node_ref={self.modal.node_ref()}
+            title="Reset two-factor authentication?"
+            on_close={link.callback(|_| Msg::DismissModal)}
+            confirm_label="Yes, I'm sure"
+            confirm_disabled={self.common.is_task_running()}
+            on_confirm={link.callback(|_| Msg::ConfirmResetMfa)}>
+            <span>
+              {"User "}
+              <b>{&ctx.props().username}</b>
+              {" will sign in with their password alone until they enroll again."}
+            </span>
+          </ModalDialog>
         }
     }
 }

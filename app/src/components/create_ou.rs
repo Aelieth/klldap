@@ -1,5 +1,6 @@
-use crate::components::ou_selector::OuSelector;
-use crate::components::status_modal::StatusModal;
+use crate::components::{
+    modal_dialog::ModalDialog, ou_selector::OuSelector, status_modal::StatusModal,
+};
 use crate::infra::form_utils::input_value;
 use crate::infra::{
     common_component::{CommonComponent, CommonComponentParts},
@@ -280,53 +281,24 @@ impl CreateOu {
         };
 
         html! {
-          <div
-            class="modal fade"
+          <ModalDialog
             id="createOuModal"
-            tabindex="-1"
-            aria-labelledby="createOuModalLabel"
-            aria-hidden="true"
-            ref={self.modal.node_ref()}>
-            <div class="modal-dialog">
-              <div class="modal-content">
-                <div class="modal-header">
-                  <h5 class="modal-title" id="createOuModalLabel">{"Create New Organizational Unit"}</h5>
-                  <button
-                    type="button"
-                    class="btn-close"
-                    aria-label="Close"
-                    onclick={link.callback(|_| Msg::DismissModal)} />
-                </div>
-                <div class="modal-body">
-                  {mode_selector}
-                  {primary_selector}
-                  <label class="form-label" for="co-name">
-                    {if self.is_primary { "Primary OU name" } else { "Secondary OU name" }}
-                  </label>
-                  {name_input}
-                </div>
-                <div class="modal-footer">
-                  <button
-                    type="button"
-                    class="btn btn-secondary"
-                    onclick={link.callback(|_| Msg::DismissModal)}>
-                    <i class="bi-x-circle me-2"></i>
-                    {"Cancel"}
-                  </button>
-                  <button
-                    type="button"
-                    onclick={link.callback(|_| Msg::ConfirmCreateOu)}
-                    class="btn btn-primary"
-                    disabled={self.common.is_task_running() ||
-                              (self.is_primary && self.selected_primary.trim().is_empty()) ||
-                              (!self.is_primary && (self.selected_primary.trim().is_empty() || self.secondary_name.trim().is_empty()))}>
-                    <i class="bi-check-circle me-2"></i>
-                    {"Create OU"}
-                  </button>
-                </div>
-              </div>
-            </div>
-          </div>
+            node_ref={self.modal.node_ref()}
+            title="Create New Organizational Unit"
+            on_close={link.callback(|_| Msg::DismissModal)}
+            confirm_label="Create OU"
+            confirm_class="btn btn-primary"
+            confirm_disabled={self.common.is_task_running()
+              || self.selected_primary.trim().is_empty()
+              || (!self.is_primary && self.secondary_name.trim().is_empty())}
+            on_confirm={link.callback(|_| Msg::ConfirmCreateOu)}>
+            {mode_selector}
+            {primary_selector}
+            <label class="form-label" for="co-name">
+              {if self.is_primary { "Primary OU name" } else { "Secondary OU name" }}
+            </label>
+            {name_input}
+          </ModalDialog>
         }
     }
 }

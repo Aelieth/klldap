@@ -1,0 +1,62 @@
+use yew::{prelude::*, virtual_dom::AttrValue};
+
+#[derive(Properties, PartialEq)]
+pub struct ModalDialogProps {
+    pub id: AttrValue,
+    #[prop_or_default]
+    pub label_id: Option<AttrValue>,
+    pub node_ref: NodeRef,
+    pub title: AttrValue,
+    pub on_close: Callback<()>,
+    #[prop_or(AttrValue::Static(""))]
+    pub confirm_label: AttrValue,
+    #[prop_or(AttrValue::Static("btn btn-danger"))]
+    pub confirm_class: AttrValue,
+    #[prop_or_default]
+    pub confirm_disabled: bool,
+    #[prop_or_default]
+    pub on_confirm: Callback<()>,
+    #[prop_or_default]
+    pub footer: Option<Html>,
+    #[prop_or_default]
+    pub children: Children,
+}
+
+#[function_component(ModalDialog)]
+pub fn modal_dialog(props: &ModalDialogProps) -> Html {
+    let label_id = props
+        .label_id
+        .clone()
+        .unwrap_or_else(|| format!("{}Label", props.id).into());
+    let footer = props.footer.clone().unwrap_or_else(|| {
+        html! {
+            <>
+              <button type="button" class="btn btn-secondary" onclick={props.on_close.reform(|_| ())}>
+                <i class="bi-x-circle me-2"></i>
+                {"Cancel"}
+              </button>
+              <button type="button" class={props.confirm_class.to_string()}
+                disabled={props.confirm_disabled} onclick={props.on_confirm.reform(|_| ())}>
+                <i class="bi-check-circle me-2"></i>
+                {&props.confirm_label}
+              </button>
+            </>
+        }
+    });
+    html! {
+        <div class="modal fade" id={props.id.clone()} tabindex="-1"
+          aria-labelledby={label_id.clone()} aria-hidden="true" ref={props.node_ref.clone()}>
+          <div class="modal-dialog">
+            <div class="modal-content">
+              <div class="modal-header">
+                <h5 class="modal-title" id={label_id}>{&props.title}</h5>
+                <button type="button" class="btn-close" aria-label="Close"
+                  onclick={props.on_close.reform(|_| ())} />
+              </div>
+              <div class="modal-body">{ for props.children.iter() }</div>
+              <div class="modal-footer">{footer}</div>
+            </div>
+          </div>
+        </div>
+    }
+}

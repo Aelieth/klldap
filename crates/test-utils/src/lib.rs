@@ -23,6 +23,7 @@ use lldap_domain_handlers::handler::{
 };
 use lldap_domain_handlers::instant::Timestamp;
 use lldap_domain_handlers::kerberos::PrincipalListing;
+use lldap_domain_handlers::kerberos_settings::{KerberosSettingsValues, SavedKerberosSettings};
 use lldap_domain_handlers::logging::{
     LogActivity, LogBucket, LogCursor, LogDimension, LogFilter, LogKind, LogRecord,
 };
@@ -188,6 +189,8 @@ mockall::mock! {
         async fn get_kerberos_principal(&self, name: &str) -> Result<Option<PrincipalListing>>;
         async fn list_admin_rights(&self) -> Result<Vec<RightsVersion>>;
         async fn save_admin_rights(&self, text: &str, expected: i64, by: &str) -> Result<Option<i64>>;
+        async fn saved_kerberos_settings(&self) -> Result<Option<SavedKerberosSettings>>;
+        async fn save_kerberos_settings(&self, values: &KerberosSettingsValues, expected: i64, by: &str) -> Result<Option<i64>>;
     }
     #[async_trait]
     impl lldap_domain_handlers::handler::SessionFactsBackendHandler for TestBackendHandler {

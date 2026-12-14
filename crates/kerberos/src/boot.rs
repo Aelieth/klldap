@@ -9,6 +9,7 @@ use krb5_kdc::{Acl, AdminSpec, Error as StoreError, PrincipalStore, SharedDump};
 use krb5_types::PrincipalName;
 use lldap_domain_handlers::admin_rights::{built_in_line, text_problems};
 use lldap_domain_handlers::kerberos::{CauseClass, Classed};
+use lldap_domain_handlers::kerberos_settings::KerberosSettingsValues;
 use lldap_domain_handlers::logging::{LogKind, record_failure};
 use minijinja::{Environment, context};
 use std::fs;
@@ -44,6 +45,31 @@ pub struct RealmSettings {
     pub keycloak_keytab: PathBuf,
     pub client_config: PathBuf,
     pub client_case_fold: bool,
+    /// The saved settings' version these values come from; none: the config file's.
+    pub settings_in_effect: Option<i64>,
+    pub settings_problem: Option<String>,
+}
+
+impl RealmSettings {
+    pub fn values(&self) -> KerberosSettingsValues {
+        KerberosSettingsValues {
+            ticket_lifetime: self.ticket_lifetime,
+            renew_lifetime: self.renew_lifetime,
+            forwardable: self.forwardable,
+            key_types: self
+                .supported_enctypes
+                .iter()
+                .map(|e| e.to_mit_name().to_owned())
+                .collect(),
+            kdc_host: self.kdc_host.clone(),
+            kdc_port: self.kdc_port,
+            kadmin_host: self.kadmin_host.clone(),
+            kadmin_port: self.kadmin_port,
+            kpasswd_enabled: self.enable_kpasswd,
+            kpasswd_host: self.kpasswd_host.clone(),
+            kpasswd_port: self.kpasswd_port,
+        }
+    }
 }
 
 const DEPRECATED: [EncryptionType; 2] = [EncryptionType::Des3CbcSha1, EncryptionType::Rc4Hmac];

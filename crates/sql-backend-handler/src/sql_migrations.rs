@@ -272,6 +272,25 @@ pub(crate) enum KerberosAdminRights {
 }
 
 #[derive(DeriveIden, Clone, Copy)]
+pub(crate) enum KerberosSettings {
+    Table,
+    Version,
+    TicketLifetime,
+    RenewLifetime,
+    Forwardable,
+    KeyTypes,
+    KdcHost,
+    KdcPort,
+    KadminHost,
+    KadminPort,
+    KpasswdEnabled,
+    KpasswdHost,
+    KpasswdPort,
+    SavedBy,
+    SavedAt,
+}
+
+#[derive(DeriveIden, Clone, Copy)]
 pub(crate) enum KerberosDevices {
     Table,
     Name,
@@ -2156,6 +2175,7 @@ pub(crate) async fn ensure_v13_additions(pool: &DbConnection) -> Result<(), DbEr
     ensure_kerberos_devices(&transaction, backend).await?;
     ensure_device_first_names(&transaction, backend).await?;
     ensure_kerberos_admin_rights(&transaction, backend).await?;
+    ensure_kerberos_settings(&transaction, backend).await?;
     ensure_posix_number_marks(&transaction, backend).await?;
     ensure_login_lockout_sources(&transaction, backend).await?;
     transaction.commit().await
@@ -2753,6 +2773,42 @@ async fn ensure_kerberos_admin_rights(
                         fractional_time(ColumnDef::new(KerberosAdminRights::SavedAt), backend)
                             .not_null(),
                     ),
+            ),
+        )
+        .await?;
+    Ok(())
+}
+
+/// The krb5.conf values saved from the Kerberos page, in one row; the realm opens on them.
+async fn ensure_kerberos_settings(
+    transaction: &DatabaseTransaction,
+    backend: sea_orm::DbBackend,
+) -> Result<(), DbErr> {
+    use KerberosSettings as S;
+    if !relation_missing(transaction, backend, S::Table.into_iden()).await? {
+        return Ok(());
+    }
+    let column = |name: S| ColumnDef::new(name).not_null().to_owned();
+    transaction
+        .execute(
+            backend.build(
+                Table::create()
+                    .table(S::Table)
+                    .if_not_exists()
+                    .col(column(S::Version).big_integer().primary_key())
+                    .col(column(S::TicketLifetime).big_integer())
+                    .col(column(S::RenewLifetime).big_integer())
+                    .col(column(S::Forwardable).boolean())
+                    .col(column(S::KeyTypes).string_len(255))
+                    .col(column(S::KdcHost).string_len(255))
+                    .col(column(S::KdcPort).integer())
+                    .col(column(S::KadminHost).string_len(255))
+                    .col(column(S::KadminPort).integer())
+                    .col(column(S::KpasswdEnabled).boolean())
+                    .col(column(S::KpasswdHost).string_len(255))
+                    .col(column(S::KpasswdPort).integer())
+                    .col(column(S::SavedBy).string_len(255))
+                    .col(fractional_time(ColumnDef::new(S::SavedAt), backend).not_null()),
             ),
         )
         .await?;

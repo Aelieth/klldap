@@ -1,4 +1,5 @@
 use crate::api::{Context, FullHandler, field_error_callback};
+use crate::query::kerberos_settings::{GraphQLSettingsValues, version};
 use chrono::{DateTime, NaiveDateTime, Utc};
 use juniper::{FieldResult, GraphQLEnum, GraphQLObject};
 use lldap_domain_handlers::handler::KerberosBackendHandler;
@@ -6,6 +7,7 @@ use lldap_domain_handlers::kerberos::{
     KEYCLOAK_PURPOSE, PrincipalClass, PrincipalListing, device_parts, kerberos_backend,
     principal_class, realm_health,
 };
+use lldap_domain_handlers::kerberos_settings::KEY_TYPE_CHOICES;
 use lldap_keycloak::KeycloakConfig;
 use std::collections::HashMap;
 use tracing::{Instrument, debug_span, warn};
@@ -77,6 +79,21 @@ pub struct KerberosOverview {
     pub admin_rights_version: i32,
     pub admin_rights_saved_by: Option<String>,
     pub admin_rights_saved_at: Option<DateTime<Utc>>,
+    /// The saved settings; none: never saved, and the config file's values serve.
+    pub settings: Option<GraphQLSettingsValues>,
+    /// Where the values in effect come from: "database" or "file".
+    pub settings_source: String,
+    /// The saved settings' version; 0: never saved.
+    pub settings_version: i32,
+    /// The saved version the realm opened on; none: the config file's values.
+    pub settings_in_effect_version: Option<i32>,
+    /// Why the realm did not open on all of the newest saved settings.
+    pub settings_problem: Option<String>,
+    pub settings_saved_by: Option<String>,
+    pub settings_saved_at: Option<DateTime<Utc>>,
+    /// The values the realm opened on; none: no realm serves here.
+    pub in_effect: Option<GraphQLSettingsValues>,
+    pub key_type_choices: Vec<String>,
     pub users: i32,
     pub devices: i32,
     pub admin_names: i32,
@@ -242,6 +259,9 @@ pub(super) async fn kerberos_overview<Handler: FullHandler>(
     let (realm, health) = (backend.realm().to_owned(), realm_health());
     let facts = backend.facts();
     let holds_realm = facts.is_some() && backend.unavailable().is_none();
+    let in_effect = facts
+        .as_ref()
+        .map(|f| GraphQLSettingsValues::from(f.settings.clone()));
     let facts = facts.unwrap_or_default();
     let rows = match backend.enabled() {
         true => handler.list_kerberos_principals().instrument(span).await?,
@@ -249,6 +269,7 @@ pub(super) async fn kerberos_overview<Handler: FullHandler>(
     };
     let saved = handler.list_admin_rights().await?;
     let newest = saved.first();
+    let settings = handler.saved_kerberos_settings().await?;
     let classes: Vec<PrincipalClass> = rows
         .iter()
         .map(|r| {
@@ -276,6 +297,18 @@ pub(super) async fn kerberos_overview<Handler: FullHandler>(
         admin_rights_version: newest.map_or(0, |v| i32::try_from(v.version).unwrap_or(i32::MAX)),
         admin_rights_saved_by: newest.map(|v| v.saved_by.clone()),
         admin_rights_saved_at: newest.map(|v| v.saved_at.and_utc()),
+        settings_source: facts
+            .settings_in_effect
+            .map_or("file", |_| "database")
+            .to_owned(),
+        settings_version: settings.as_ref().map_or(0, |s| version(s.version)),
+        settings_in_effect_version: facts.settings_in_effect.map(version),
+        settings_problem: facts.settings_problem,
+        settings_saved_by: settings.as_ref().map(|s| s.saved_by.clone()),
+        settings_saved_at: settings.as_ref().map(|s| s.saved_at.and_utc()),
+        settings: settings.map(|s| s.values.into()),
+        in_effect,
+        key_type_choices: KEY_TYPE_CHOICES.map(str::to_owned).to_vec(),
         users: of(&[PrincipalClass::User]),
         devices: of(&[PrincipalClass::Device]),
         admin_names: of(&[PrincipalClass::AdminName]),

@@ -63,6 +63,7 @@ enum LogKind {
   COMPUTER_DELETE
   KEYTAB_ROTATE
   KERBEROS_ACL_CHANGE
+  KERBEROS_SETTINGS_CHANGE
 }
 
 enum LogProtocol {
@@ -168,6 +169,20 @@ input CreateUserInput {
 input EqualityConstraint {
   field: String!
   value: String!
+}
+
+input KerberosSettingsInput {
+  ticketLifetimeSeconds: Int!
+  renewLifetimeSeconds: Int!
+  forwardable: Boolean!
+  keyTypes: [String!]!
+  kdcHost: String!
+  kdcPort: Int!
+  kadminHost: String!
+  kadminPort: Int!
+  kpasswdEnabled: Boolean!
+  kpasswdHost: String!
+  kpasswdPort: Int!
 }
 
 """
@@ -426,6 +441,21 @@ type KerberosOverview {
   adminRightsVersion: Int!
   adminRightsSavedBy: String
   adminRightsSavedAt: DateTime
+  "The saved settings; none: never saved, and the config file's values serve."
+  settings: KerberosSettingsValues
+  "Where the values in effect come from: \"database\" or \"file\"."
+  settingsSource: String!
+  "The saved settings' version; 0: never saved."
+  settingsVersion: Int!
+  "The saved version the realm opened on; none: the config file's values."
+  settingsInEffectVersion: Int
+  "Why the realm did not open on all of the newest saved settings."
+  settingsProblem: String
+  settingsSavedBy: String
+  settingsSavedAt: DateTime
+  "The values the realm opened on; none: no realm serves here."
+  inEffect: KerberosSettingsValues
+  keyTypeChoices: [String!]!
   users: Int!
   devices: Int!
   adminNames: Int!
@@ -456,6 +486,31 @@ type KerberosPrincipal {
   keycloak: Boolean!
   "A device's names, its first name first; any other principal's own name alone."
   names: [String!]!
+}
+
+type KerberosSettingsAnswer {
+  "False after a check alone, and after a refused save."
+  saved: Boolean!
+  "The saved settings' version after the call; 0: never saved."
+  version: Int!
+  errors: [SettingLine!]!
+  warnings: [SettingLine!]!
+  "The principals left without a key of the listed types; none: not counted."
+  principalsWithoutKey: Int
+}
+
+type KerberosSettingsValues {
+  ticketLifetimeSeconds: Int!
+  renewLifetimeSeconds: Int!
+  forwardable: Boolean!
+  keyTypes: [String!]!
+  kdcHost: String!
+  kdcPort: Int!
+  kadminHost: String!
+  kadminPort: Int!
+  kpasswdEnabled: Boolean!
+  kpasswdHost: String!
+  kpasswdPort: Int!
 }
 
 type KeycloakConfigResponse {
@@ -564,6 +619,11 @@ type Mutation {
   deleteKerberosDevice(name: String!, confirmName: String!): Success!
   "Saves the rights as the next version, if `expected_version` is still the newest."
   saveKerberosAdminRights(text: String!, expectedVersion: Int!): RightsSaved!
+  """
+    Checks the Kerberos settings, and saves them as the next version unless `checkOnly` or
+    an error; they apply at the realm's next start.
+  """
+  saveKerberosSettings(input: KerberosSettingsInput!, expectedVersion: Int!, checkOnly: Boolean!): KerberosSettingsAnswer!
   testKeycloakConnection(input: TestKeycloakConnectionInput!): TestKeycloakConnectionResponse!
   saveKeycloakConfig(input: SaveKeycloakConfigInput!): SaveKeycloakConfigResponse!
   pushRealmToKeycloak(input: PushRealmToKeycloakInput!): PushRealmResponse!
@@ -754,6 +814,12 @@ type Schema {
   userSchema: AttributeList!
   groupSchema: AttributeList!
   systemSchema: AttributeList!
+}
+
+type SettingLine {
+  "The input field it is about, or `expectedVersion`."
+  key: String!
+  message: String!
 }
 
 "Whether the doors refuse a user now (admins only)."

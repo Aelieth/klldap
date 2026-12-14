@@ -8,6 +8,7 @@ pub mod instant;
 pub mod kdc_code;
 pub mod kdc_proof;
 pub mod kerberos;
+pub mod kerberos_settings;
 pub mod lockout;
 pub mod logging;
 pub mod login_hours;

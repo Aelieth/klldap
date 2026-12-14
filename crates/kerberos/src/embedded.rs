@@ -26,7 +26,7 @@ use lldap_domain_handlers::kdc_code::{CODE_KEY, CODE_OFFER};
 use lldap_domain_handlers::kerberos::{
     CommitError, DeviceChange, Held, HostRow, IssuedKeytab, KEYCLOAK_PURPOSE, KerberosFacts,
     KerberosSync, PasswordCommit, SYNC_CHANGED, SyncedStatus, UNREAD_AFTER_COMMIT,
-    USER_GONE as NO_USER_ROW, UserChange, UserStep, validate_kerberos_username,
+    USER_GONE as NO_USER_ROW, UserChange, UserStep, device_parts, validate_kerberos_username,
     validate_keytab_hostname,
 };
 use lldap_domain_handlers::logging::{
@@ -274,6 +274,9 @@ impl EmbeddedKerberos {
                 admin_rights_problem: None,
                 admin_rights_live: false,
                 admin_rights_file_text: None,
+                settings: settings.values(),
+                settings_in_effect: settings.settings_in_effect,
+                settings_problem: settings.settings_problem.clone(),
             },
             rights: LiveRights::new(&settings.realm, host_rights, &RightsServing::default()),
         };
@@ -323,9 +326,9 @@ impl EmbeddedKerberos {
         }
     }
 
-    /// Brings krbtgt and every listed principal up to the realm's lifetimes, and the users to
-    /// required pre-authentication. Returns how many were written and how many users have no
-    /// principal; one that already matches is not written.
+    /// Brings krbtgt, the devices and every listed principal up to the realm's lifetimes, and the
+    /// users to required pre-authentication. Returns how many were written and how many users
+    /// have no principal; one that already matches is not written.
     pub async fn reconcile(&self, users: Vec<UserId>) -> Result<(usize, usize)> {
         let own = self.own();
         let max_life = u64::from(self.max_life);
@@ -333,6 +336,12 @@ impl EmbeddedKerberos {
         let serial = self.writes.clone().lock_owned().await;
         tokio::task::spawn_blocking(move || {
             let _serial = serial;
+            let devices = own.host.device_records().unwrap_or_else(|e| {
+                warn!(
+                    "The device records were not read; their lifetimes wait for the next start: {e}"
+                );
+                Vec::new()
+            });
             let mut store = own
                 .store
                 .write()
@@ -341,7 +350,14 @@ impl EmbeddedKerberos {
             let users = users
                 .iter()
                 .filter(|u| alias_of(&store, &own.realm, u).is_none());
-            let names = std::iter::once(tgs).chain(users.map(|u| (user_principal(u), true)));
+            let devices = devices.iter().filter_map(|(row, _, _)| {
+                let (name, in_realm) = krb5_types::principal_from_unparsed(row, &own.realm).ok()?;
+                let device = in_realm == own.realm && device_parts(row, &own.realm).is_ok();
+                device.then_some((name, false))
+            });
+            let names = std::iter::once(tgs)
+                .chain(users.map(|u| (user_principal(u), true)))
+                .chain(devices);
             let (mut stale, mut missing) = (Vec::new(), 0);
             for (name, user) in names {
                 let Some(principal) = store
@@ -2434,6 +2450,8 @@ pub(crate) mod tests {
                     keycloak_keytab: dir.join("keycloak.keytab"),
                     client_config: dir.join("krb5.conf"),
                     client_case_fold: false,
+                    settings_in_effect: None,
+                    settings_problem: None,
                 },
             }
         }

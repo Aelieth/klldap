@@ -455,6 +455,23 @@ mod tests {
 
     #[tokio::test]
     #[serial]
+    async fn test_reconcile_brings_a_device_to_the_realm_lifetimes() {
+        let mut temp = TempRealm::new();
+        let (e, _) = temp.embedded();
+        e.create_device("nfs", "nas.example.com", &[], None)
+            .await
+            .unwrap();
+        drop(e);
+        temp.settings.ticket_lifetime = 36_000;
+        let (e, store) = temp.embedded();
+        let (written, _) = e.reconcile(Vec::new()).await.unwrap();
+        let name = format!("nfs/nas.example.com@{REALM}");
+        let device = store.read().unwrap().get_raw(&name).map(|p| p.max_life);
+        assert_eq!((written, device), (2, Some(36_000)));
+    }
+
+    #[tokio::test]
+    #[serial]
     async fn test_device_make_rotate_and_not_ready() {
         let guard = LogGuard::install();
         let temp = TempRealm::new();

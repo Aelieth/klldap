@@ -4549,3 +4549,25 @@ async fn test_mysql_a_profile_change_and_its_password_are_whole_or_not_at_all() 
     };
     set_with_password_lane(&pool).await;
 }
+
+#[tokio::test]
+#[ignore = "needs a scratch Postgres via KLLDAP_TEST_DATABASE_URL (gate postgres lane)"]
+async fn test_postgres_the_kerberos_settings_row_moves_by_its_counter() {
+    let _lane = PG_LANE_LOCK.lock().await;
+    let Some(pool) = connect_scratch_postgres().await else {
+        return;
+    };
+    init_table(&pool).await.expect("fresh init");
+    crate::sql_kerberos_settings::tests::the_settings_row_moves_by_its_counter(pool).await;
+}
+
+#[tokio::test]
+#[ignore = "needs a scratch MySQL via KLLDAP_TEST_DATABASE_URL (mysql lane)"]
+async fn test_mysql_the_kerberos_settings_row_moves_by_its_counter() {
+    let _lane = MYSQL_LANE_LOCK.lock().await;
+    let Some(pool) = connect_scratch_mysql().await else {
+        return;
+    };
+    init_table(&pool).await.expect("fresh init");
+    crate::sql_kerberos_settings::tests::the_settings_row_moves_by_its_counter(pool).await;
+}

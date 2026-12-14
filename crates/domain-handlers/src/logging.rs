@@ -89,6 +89,7 @@ pub enum LogKind {
     ComputerDelete,
     KeytabRotate,
     KerberosAclChange,
+    KerberosSettingsChange,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]

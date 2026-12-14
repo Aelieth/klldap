@@ -5,6 +5,7 @@ use lldap_domain_handlers::admin_rights::RightsVersion;
 use lldap_domain_handlers::handler::KerberosBackendHandler;
 use lldap_domain_handlers::instant::to_naive;
 use lldap_domain_handlers::kerberos::{DeviceChange, DeviceRecord, DeviceRows, PrincipalListing};
+use lldap_domain_handlers::kerberos_settings::{KerberosSettingsValues, SavedKerberosSettings};
 use lldap_domain_model::error::Result as DomainResult;
 use sea_orm::sea_query::{Alias, Expr, OnConflict, Order, Query, SelectStatement};
 use sea_orm::{ConnectionTrait, DbErr, QueryResult, Value};
@@ -254,6 +255,19 @@ impl KerberosBackendHandler for SqlBackendHandler {
         by: &str,
     ) -> DomainResult<Option<i64>> {
         Ok(self.save_rights(text, expected, by).await?)
+    }
+
+    async fn saved_kerberos_settings(&self) -> DomainResult<Option<SavedKerberosSettings>> {
+        Ok(crate::sql_kerberos_settings::newest(&self.read_pool).await?)
+    }
+
+    async fn save_kerberos_settings(
+        &self,
+        values: &KerberosSettingsValues,
+        expected: i64,
+        by: &str,
+    ) -> DomainResult<Option<i64>> {
+        Ok(self.save_settings(values, expected, by).await?)
     }
 }
 

@@ -22,6 +22,7 @@ use lldap_domain_handlers::{
     kdc_code::ARMOR_ASK,
     kdc_proof::ProofSettings,
     kerberos::{domain_from_base_dn, realm_from},
+    kerberos_settings::KerberosSettingsValues,
     mfa::MfaPolicy,
     networks::{Net, parse_trusted},
 };
@@ -237,6 +238,20 @@ impl std::default::Default for KeycloakOptions {
 }
 
 impl KerberosOptions {
+    pub fn lay(&mut self, values: &KerberosSettingsValues) {
+        self.ticket_lifetime = values.ticket_lifetime.to_string();
+        self.renew_lifetime = values.renew_lifetime.to_string();
+        self.forwardable = values.forwardable;
+        self.supported_enctypes = values.key_types.clone();
+        self.kdc_host = values.kdc_host.clone();
+        self.kdc_port = values.kdc_port;
+        self.kadmin_host = values.kadmin_host.clone();
+        self.kadmin_port = values.kadmin_port;
+        self.enable_kpasswd = values.kpasswd_enabled;
+        self.kpasswd_host = values.kpasswd_host.clone();
+        self.kpasswd_port = values.kpasswd_port;
+    }
+
     fn realm_settings(
         &self,
         realm: String,
@@ -264,6 +279,8 @@ impl KerberosOptions {
             keycloak_keytab,
             client_config: self.client_config.clone(),
             client_case_fold: self.client_case_fold,
+            settings_in_effect: None,
+            settings_problem: None,
         })
     }
 }
@@ -1258,6 +1275,31 @@ mod tests {
 
     fn default_run_opts() -> RunOpts {
         RunOpts::parse_from::<_, std::ffi::OsString>([])
+    }
+
+    #[test]
+    fn test_values_the_save_check_lets_through_are_the_values_the_realm_opens_on() {
+        use lldap_domain_handlers::kerberos_settings::{KEY_TYPE_CHOICES, errors};
+        let open = |o: &KerberosOptions| {
+            o.realm_settings("EXAMPLE.COM".into(), "example.com".into(), PathBuf::new())
+        };
+        let file = open(&KerberosOptions::default()).unwrap().values();
+        type Change = fn(&mut KerberosSettingsValues);
+        let rows: [Change; 5] = [
+            |v| v.key_types = KEY_TYPE_CHOICES.map(str::to_owned).to_vec(),
+            |v| (v.kpasswd_enabled, v.kpasswd_host, v.kpasswd_port) = (false, "".into(), 0),
+            |v| v.kdc_host = "not an address".to_owned(),
+            |v| (v.ticket_lifetime, v.renew_lifetime) = (86_400, 601),
+            |v| (v.ticket_lifetime, v.renew_lifetime) = (2_147_483_647, 2_147_483_647),
+        ];
+        for change in rows {
+            let mut values = file.clone();
+            change(&mut values);
+            assert_eq!(errors(&values, &[]), vec![], "{values:?}");
+            let mut options = KerberosOptions::default();
+            options.lay(&values);
+            assert_eq!(open(&options).unwrap().values(), values, "{values:?}");
+        }
     }
 
     fn in_jail(f: impl FnOnce(&mut Jail) -> figment::error::Result<()>) {

@@ -13,4 +13,14 @@ pub trait KerberosBackendHandler: Send + Sync {
     async fn list_admin_rights(&self) -> Result<Vec<crate::admin_rights::RightsVersion>>;
     /// The next version if `expected` is still the newest (0: never saved); None: it is not.
     async fn save_admin_rights(&self, text: &str, expected: i64, by: &str) -> Result<Option<i64>>;
+    async fn saved_kerberos_settings(
+        &self,
+    ) -> Result<Option<crate::kerberos_settings::SavedKerberosSettings>>;
+    /// The next version if `expected` is still the saved one (0: never saved); None: it is not.
+    async fn save_kerberos_settings(
+        &self,
+        values: &crate::kerberos_settings::KerberosSettingsValues,
+        expected: i64,
+        by: &str,
+    ) -> Result<Option<i64>>;
 }

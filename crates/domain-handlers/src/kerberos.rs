@@ -347,6 +347,10 @@ pub struct KerberosFacts {
     pub admin_rights_problem: Option<String>,
     pub admin_rights_live: bool,
     pub admin_rights_file_text: Option<String>,
+    pub settings: crate::kerberos_settings::KerberosSettingsValues,
+    pub settings_in_effect: Option<i64>,
+    /// Why the realm did not open on all of the newest saved settings.
+    pub settings_problem: Option<String>,
 }
 
 const NOT_REGISTERED: &str = "Kerberos backend not registered";

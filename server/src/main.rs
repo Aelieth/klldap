@@ -57,6 +57,7 @@ use lldap_domain_handlers::kerberos::{
     CauseClass, DegradedKerberos, DegradedMode, KerberosSync, NoopKerberos, kerberos_backend,
     kerberos_store, set_kerberos_backend,
 };
+use lldap_domain_handlers::kerberos_settings;
 use lldap_domain_handlers::lockout::{UNLOCKED_BY_TOOL, lock_clock, lockout, start_lockout};
 use lldap_domain_handlers::logging::{self as rows, LogKind, event, record};
 use lldap_domain_handlers::password::{
@@ -67,8 +68,9 @@ use lldap_kerberos::boot::{RealmSettings, cause_class, client_address, lockout_f
 use lldap_kerberos::embedded::{EmbeddedKerberos, FOLLOW_EVERY, Opened, RealmThreads, Records};
 
 use lldap_domain_handlers::handler::{
-    GroupBackendHandler, GroupListerBackendHandler, GroupRequestFilter, MfaBackendHandler,
-    PolicyBackendHandler, UserBackendHandler, UserListerBackendHandler, UserRequestFilter,
+    GroupBackendHandler, GroupListerBackendHandler, GroupRequestFilter, KerberosBackendHandler,
+    MfaBackendHandler, PolicyBackendHandler, UserBackendHandler, UserListerBackendHandler,
+    UserRequestFilter,
 };
 use lldap_domain_handlers::mfa::{MfaPolicy, MfaResetReason};
 
@@ -562,8 +564,9 @@ async fn set_up_server(
     let backend_handler =
         SqlBackendHandler::new(config.get_server_setup().clone(), sql_pool.clone())
             .with_read_pool(setup_read_pool(&config.database_url, &sql_pool).await?)
-            .with_mfa_setting(config.mfa_policy())
-            .with_proofs(config.proof_settings()?);
+            .with_mfa_setting(config.mfa_policy());
+    let laid = lay_saved_settings(&backend_handler, &mut config).await?;
+    let backend_handler = backend_handler.with_proofs(config.proof_settings()?);
     // Every sealed TOTP secret was keyed from the old private key.
     if key_rotated {
         backend_handler.clear_all_mfa().await?;
@@ -639,7 +642,8 @@ async fn set_up_server(
     let (realm_threads, embedded) = match config.kerberos_options.enabled {
         false => (None, None),
         true => {
-            let settings = config.kerberos_settings()?;
+            let mut settings = config.kerberos_settings()?;
+            (settings.settings_in_effect, settings.settings_problem) = laid;
             let durable = warn_database_durability(&sql_pool)
                 .await
                 .context(CauseClass::Durability.said("while reading database durability"));
@@ -948,6 +952,39 @@ fn loopback(host: &str) -> String {
     }
 }
 
+/// Lays the saved Kerberos settings over the config file's unless they fail the save's own
+/// checks: the version laid, and why the newest was not.
+async fn lay_saved_settings(
+    handler: &SqlBackendHandler,
+    config: &mut Configuration,
+) -> Result<(Option<i64>, Option<String>)> {
+    let mut ports = vec![("LDAP", config.ldap_port), ("HTTP", config.http_port)];
+    if config.ldaps_options.enabled {
+        ports.push(("LDAPS", config.ldaps_options.port));
+    }
+    kerberos_settings::set_server_ports(ports);
+    if !config.kerberos_options.enabled {
+        return Ok((None, None));
+    }
+    let Some(saved) = handler.saved_kerberos_settings().await? else {
+        return Ok((None, None));
+    };
+    let version = saved.version;
+    let refused = kerberos_settings::errors(&saved.values, &kerberos_settings::server_ports());
+    if let Some(refused) = refused.first() {
+        let why = format!(
+            "The saved Kerberos settings of version {version} were not used ({}: {}); the realm \
+             opens on the config file's values",
+            refused.key, refused.message
+        );
+        warn!("{why}");
+        return Ok((None, Some(why)));
+    }
+    config.kerberos_options.lay(&saved.values);
+    info!("🎟️ The saved Kerberos settings of version {version} are laid over the config file's");
+    Ok((Some(version), None))
+}
+
 async fn reconcile_principals(
     handler: &SqlBackendHandler,
     embedded: &EmbeddedKerberos,
@@ -1181,7 +1218,8 @@ async fn run_healthcheck(opts: HealthCommandOpts) -> Result<()> {
         let state = api.as_ref().ok().and_then(|read| read.as_deref().ok());
         let kdc = match healthcheck::asks_the_kdc(options.enabled, state) {
             true => {
-                let address = client_address(&options.kdc_host, options.kdc_port);
+                let address = healthcheck::kdc_in_effect(&options.client_config)
+                    .unwrap_or_else(|| client_address(&options.kdc_host, options.kdc_port));
                 let leg = healthcheck::check_kerberos(&address, &options.admin_keytab);
                 timeout(delay, leg).await
             }

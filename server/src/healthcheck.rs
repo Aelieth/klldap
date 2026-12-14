@@ -216,6 +216,16 @@ pub fn asks_the_kdc(enabled: bool, state: Option<&str>) -> bool {
     enabled && state == Some(RealmHealth::Ready.word())
 }
 
+/// The KDC address the server wrote to its client config when its realm opened; none before
+/// that file exists.
+pub fn kdc_in_effect(client_config: &Path) -> Option<String> {
+    let text = std::fs::read_to_string(client_config).ok()?;
+    let kdc = text
+        .lines()
+        .find_map(|line| line.trim().strip_prefix("kdc = "));
+    kdc.map(str::to_owned)
+}
+
 const FAILED: &str = "Healthcheck failed";
 
 /// `--kerberos` refuses every state but ready, by the server's word and never by the KDC's.
@@ -283,6 +293,17 @@ mod tests {
         assert!(any_failed([elapsed]));
         assert!(any_failed([Ok(Err(anyhow!("down")))]));
         assert!(!any_failed([Ok(Ok(())), Ok(Ok(()))]));
+    }
+
+    #[test]
+    fn test_the_kdc_asked_is_the_one_the_client_config_names() {
+        let file = std::env::temp_dir().join(format!("lldap-health-{}.conf", std::process::id()));
+        let template = include_str!("../../kerberos/krb5.template.conf");
+        std::fs::write(&file, template.replace("{{ KDC }}", "127.0.0.1:1089")).unwrap();
+        assert_eq!(kdc_in_effect(&file.with_extension("none")), None);
+        let found = kdc_in_effect(&file);
+        std::fs::remove_file(&file).unwrap();
+        assert_eq!(found.as_deref(), Some("127.0.0.1:1089"));
     }
 
     #[test]

@@ -766,6 +766,23 @@ impl<Handler: FullHandler + OpaqueHandler> Mutation<Handler> {
             .await
     }
 
+    /// Checks the Kerberos settings, and saves them as the next version unless `checkOnly` or
+    /// an error; they apply at the realm's next start.
+    async fn save_kerberos_settings(
+        context: &Context<Handler>,
+        input: crate::query::kerberos_settings::SettingsInput,
+        expected_version: i32,
+        check_only: bool,
+    ) -> FieldResult<crate::query::kerberos_settings::KerberosSettingsAnswer> {
+        crate::query::kerberos_settings::save_kerberos_settings(
+            context,
+            input,
+            expected_version,
+            check_only,
+        )
+        .await
+    }
+
     async fn test_keycloak_connection(
         context: &Context<Handler>,
         input: TestKeycloakConnectionInput,

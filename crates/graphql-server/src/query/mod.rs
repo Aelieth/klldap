@@ -4,6 +4,7 @@ pub mod delete_outcome;
 pub mod filters;
 pub mod group;
 pub mod kerberos;
+pub mod kerberos_settings;
 pub mod logs;
 pub mod policy;
 pub mod schema;

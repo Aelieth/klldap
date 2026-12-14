@@ -69,6 +69,7 @@ pub enum GraphQLLogKind {
     ComputerDelete,
     KeytabRotate,
     KerberosAclChange,
+    KerberosSettingsChange,
 }
 
 #[derive(

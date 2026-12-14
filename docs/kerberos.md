@@ -138,6 +138,8 @@ stays admin-only: …" with the reason:
 - LDAP, LDAPS and the web interface listen on loopback only (`127.0.0.1`, or
   `::1` when the configured host is IPv6), so a fix for a bad saved address is
   saved from the host itself. The KDC and kadmin do not listen.
+- Until the first save, a closed realm whose settings were never saved is fixed
+  in the config file.
 - Only members of `lldap_admin` can sign in. Another user with the right
   password is refused with LDAP result 52 (unavailable) or HTTP 503; a wrong
   password is still invalid credentials (49, 401). Other users' existing

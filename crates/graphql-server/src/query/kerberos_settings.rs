@@ -113,6 +113,36 @@ impl From<SettingLine> for GraphQLSettingLine {
     }
 }
 
+fn key_type_warning(
+    without: Option<usize>,
+    previous: Option<&[String]>,
+    next: &[String],
+) -> Option<SettingLine> {
+    let message = match without {
+        Some(0) => return None,
+        Some(1) => "1 principal has no key of the listed types; it will need a password change \
+             or key rotation after restart"
+            .to_owned(),
+        Some(n) => format!(
+            "{n} principals have no key of the listed types; they will need a password change \
+             or key rotation after restart"
+        ),
+        None => {
+            let removed = previous.is_none_or(|prev| prev.iter().any(|k| !next.contains(k)));
+            if !removed {
+                return None;
+            }
+            "this server does not hold the realm, so principals without a listed key type cannot \
+             be counted"
+                .to_owned()
+        }
+    };
+    Some(SettingLine {
+        key: "keyTypes".to_owned(),
+        message,
+    })
+}
+
 pub(crate) async fn save_kerberos_settings<Handler: FullHandler>(
     context: &Context<Handler>,
     input: SettingsInput,
@@ -132,8 +162,19 @@ pub(crate) async fn save_kerberos_settings<Handler: FullHandler>(
     }
     let values = KerberosSettingsValues::from(input);
     let mut check = check(&values, &server_ports());
-    let saved = handler.saved_kerberos_settings().await?;
-    let current = saved.map_or(0, |s| s.version);
+    let saved_row = handler.saved_kerberos_settings().await?;
+    let current = saved_row.as_ref().map_or(0, |s| s.version);
+    let without = match check.errors.iter().any(|e| e.key == "keyTypes") {
+        true => None,
+        false => {
+            let count = backend.principals_without_key(&values.key_types);
+            let prev = saved_row.as_ref().map(|s| s.values.key_types.as_slice());
+            if let Some(warning) = key_type_warning(count, prev, &values.key_types) {
+                check.warnings.push(warning);
+            }
+            count
+        }
+    };
     let moved = || SettingLine {
         key: "expectedVersion".to_owned(),
         message: VERSION_MOVED.to_owned(),
@@ -158,6 +199,6 @@ pub(crate) async fn save_kerberos_settings<Handler: FullHandler>(
         version: version(saved.unwrap_or(current)),
         errors: check.errors.into_iter().map(Into::into).collect(),
         warnings: check.warnings.into_iter().map(Into::into).collect(),
-        principals_without_key: None,
+        principals_without_key: without.map(|n| i32::try_from(n).unwrap_or(i32::MAX)),
     })
 }

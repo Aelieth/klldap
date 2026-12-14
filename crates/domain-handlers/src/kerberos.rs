@@ -335,6 +335,10 @@ pub trait KerberosSync: Send + Sync {
     async fn delete_device(&self, _name: &str) -> Result<(), String> {
         Err(NOT_REGISTERED.to_owned())
     }
+    /// Principals whose active key version has none of `key_types`; None: no held realm.
+    fn principals_without_key(&self, _key_types: &[String]) -> Option<usize> {
+        None
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]

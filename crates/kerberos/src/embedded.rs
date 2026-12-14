@@ -11,7 +11,7 @@ use krb5_admin::{
     Programs, ServeLimits, Services, TracingAdmin,
 };
 use krb5_config::KadmindListen;
-use krb5_crypto::KeySalt;
+use krb5_crypto::{EncryptionType, KeySalt};
 use krb5_kdc::host::{HostChange, KerberosStoreError};
 use krb5_kdc::{
     AdminEnt, AdminFields, Error as StoreError, KDB_DISALLOW_ALL_TIX, KDB_REQUIRES_PRE_AUTH,
@@ -793,6 +793,19 @@ impl KerberosSync for EmbeddedKerberos {
     }
     async fn delete_device(&self, name: &str) -> Result<(), String> {
         self.remove_device(name).await
+    }
+    fn principals_without_key(&self, key_types: &[String]) -> Option<usize> {
+        if !self.ready() {
+            return None;
+        }
+        let permitted = boot::parse_enctypes(key_types).ok()?;
+        let (store, fresh) = krb5_kdc::read_fresh(&self.store);
+        fresh.ok()?;
+        Some(count_principals_without_key(
+            &store,
+            &self.realm,
+            &permitted,
+        ))
     }
     /// New keys commit with the old kept, and are marked issued only once the file holds them.
     async fn export_keytab_for_keycloak(&self, hosts: &[String]) -> Result<String, String> {
@@ -2040,6 +2053,42 @@ fn alias_rows(store: &PrincipalStore, realm: &str) -> Vec<(String, String)> {
         .collect()
 }
 
+fn is_realm_internal(name: &PrincipalName, realm: &str) -> bool {
+    match name.name_string.as_slice() {
+        [a, b] => {
+            let (a, b): (&[u8], &[u8]) = (a.as_ref(), b.as_ref());
+            (a == b"K" && b == b"M")
+                || (a == b"krbtgt" && b == realm.as_bytes())
+                || (a == b"kadmin" && matches!(b, b"admin" | b"changepw" | b"history"))
+        }
+        _ => false,
+    }
+}
+
+/// Counts in-realm non-alias, non-internal principals whose active key version has none of
+/// `permitted`. Inspects only `kvno` and `etype` metadata; never opens or decrypts keys.
+fn count_principals_without_key(
+    store: &PrincipalStore,
+    realm: &str,
+    permitted: &[EncryptionType],
+) -> usize {
+    store
+        .ids()
+        .iter()
+        .filter_map(|id| store.get_raw(id))
+        .filter(|p| {
+            p.realm == realm && p.alias_target().is_none() && !is_realm_internal(&p.name, realm)
+        })
+        .filter(|p| {
+            p.top_kvno().is_some_and(|top| {
+                !p.keys_in_order()
+                    .iter()
+                    .any(|k| k.kvno == top && permitted.contains(&k.etype))
+            })
+        })
+        .count()
+}
+
 /// The principal that `user`'s own name is an alias record of, read unresolved.
 pub(crate) fn alias_of(store: &PrincipalStore, realm: &str, user: &UserId) -> Option<String> {
     let id = lookup_principal_id(&user_principal(user), realm)?;
@@ -2105,7 +2154,6 @@ async fn logged<T: Send + 'static>(
 pub(crate) mod tests {
     use super::*;
     use crate::seam::{Verdict, verdict};
-    use krb5_crypto::EncryptionType;
     use krb5_kdc::KDB_DISALLOW_ALL_TIX;
     use krb5_kdc::host::{
         Denial, HostChange, KerberosStore, KerberosStoreError, LoadedRealm, MemoryRealm, Operation,
@@ -5122,5 +5170,26 @@ pub(crate) mod tests {
                 "{path}"
             );
         }
+    }
+
+    #[test]
+    fn test_principals_without_key() {
+        use EncryptionType::{Aes128CtsHmacSha196 as A128, Aes256CtsHmacSha196 as A256};
+        let temp = TempRealm::new();
+        let (krb, _) = temp.embedded();
+        let up = |u| user_principal(&uid(u));
+        unmarked(&krb, "drop", false);
+        unmarked(&krb, "nokey", false);
+        in_change(&krb.own(), |s| {
+            for u in ["kept", "rot"] {
+                s.insert_new_randkey(&up(u), "EXAMPLE.COM", &[A128.into()], "test")?;
+            }
+            s.chrand_keepold_n(&up("rot"), 1)?;
+            s.purgekeys(&up("nokey"), i32::MAX)
+        })
+        .unwrap();
+        add_alias(&krb, "ally", "kept");
+        let got = [A128, A256].map(|e| krb.principals_without_key(&[e.to_mit_name().to_owned()]));
+        assert_eq!(got, [Some(3), Some(1)]);
     }
 }

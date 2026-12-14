@@ -81,11 +81,22 @@ seconds. The rule's key and the stored value are unchanged.
 
 Beside the `login-hours` rule the editor shows the zone it is judged in (*judged in UTC*, from
 `/settings`); beside `allowed-networks` it shows the address the server sees you as (*The server
-sees you as 172.17.0.1*, or *unknown*): check it before you save a list. A save's `warnings` show
-under its success line; when the page's next request is then refused, one line says so and names
-`lldap policy-unlink` on the host as the way back. Only `allowed-networks` is checked against you at
-a save: a `login-hours` value that applies to you and leaves out the present moment gives no
-warning, and refuses your next request. An `inactivity-days` of 0 shows as *off*.
+sees you as 172.17.0.1*, or *unknown*): check it before you save a list. An `inactivity-days` of
+0 shows as *off*.
+
+Saving a policy, attaching or changing one, detaching one, turning **Block rules from above**
+on or off, or deleting a policy asks, before it writes, whether that change would lock an admin
+out. If it would not, the save goes through with no extra prompt. If it would, the page opens
+**Warning: potential lock-out**. The dialog lists the reasons: `allowed-networks` leaving out the
+address the server sees, `login-hours` shut right now or a zone that is not loaded,
+`inactivity-days`, a newly required `enable-mfa` you are not enrolled for, or a check that timed
+out or could not be read. When every member of `lldap_admin` would lose access it says *All
+admins in lldap_admin would lose access under this change.* It shows
+`lldap policy-unlink --config-file <config> '<ou>'` as recovery on the host. Tick *I understand
+this change may lock me out and want to save anyway* to enable **Save anyway**. **Cancel**
+writes nothing. The tick always lets the save through; the dialog is not a block. After the
+save, `warnings` still show under the success line, and a refused next request still names
+`lldap policy-unlink`.
 
 On a user's page an admin sees whether the doors refuse that user now, from the admin-only GraphQL
 field `User.signInState`, answered under `user(userId)` only (null in a list of users, and for

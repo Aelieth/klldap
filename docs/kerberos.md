@@ -794,6 +794,17 @@ and a save asks for a tick beside every warning:
   comment's `#` must be the line's first character;
 - a field starting with **`#` after the letters**: it is read as the target.
 
+The check also warns, with no line number, when the draft would take kadmin access from your own
+`<user>/admin` principal (*Your own kadmin principal (<user>/admin) would lose kadmin access
+under these rules*) or leave no non-built-in `/admin` principal with it (*No non-built-in /admin
+principal would keep kadmin access (only the built-in admin/admin line would remain)*). A check
+that times out says *Impact check timed out: could not verify non-built-in admin principals*.
+One that cannot list them says *Impact check could not verify non-built-in admin principals;
+proceed with care*. They show in **Explained**, **Text** and **Review and save**. In **Review
+and save** each is a tick, and **Save** stays off until every tick is set.
+Setting them lets the save through; they are not a block. The locked first line still cannot be
+removed.
+
 **Review and save** shows the difference from what is saved, with each added or removed line in
 words, and saves the text as a new version. If another admin saved in the meantime the save is
 refused; the page keeps the text and offers to reload what they saved. A save writes one

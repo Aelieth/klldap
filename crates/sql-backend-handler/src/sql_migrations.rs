@@ -291,6 +291,19 @@ pub(crate) enum KerberosSettings {
 }
 
 #[derive(DeriveIden, Clone, Copy)]
+pub(crate) enum KeycloakConfig {
+    Table,
+    Id,
+    Version,
+    Url,
+    Realm,
+    AdminUser,
+    Hosts,
+    SavedBy,
+    SavedAt,
+}
+
+#[derive(DeriveIden, Clone, Copy)]
 pub(crate) enum KerberosDevices {
     Table,
     Name,
@@ -2176,6 +2189,7 @@ pub(crate) async fn ensure_v13_additions(pool: &DbConnection) -> Result<(), DbEr
     ensure_device_first_names(&transaction, backend).await?;
     ensure_kerberos_admin_rights(&transaction, backend).await?;
     ensure_kerberos_settings(&transaction, backend).await?;
+    ensure_keycloak_config(&transaction, backend).await?;
     ensure_posix_number_marks(&transaction, backend).await?;
     ensure_login_lockout_sources(&transaction, backend).await?;
     transaction.commit().await
@@ -2809,6 +2823,36 @@ async fn ensure_kerberos_settings(
                     .col(column(S::KpasswdPort).integer())
                     .col(column(S::SavedBy).string_len(255))
                     .col(fractional_time(ColumnDef::new(S::SavedAt), backend).not_null()),
+            ),
+        )
+        .await?;
+    Ok(())
+}
+
+/// Keycloak federation settings saved from the Federation tab, in one row (id = 1).
+async fn ensure_keycloak_config(
+    transaction: &DatabaseTransaction,
+    backend: sea_orm::DbBackend,
+) -> Result<(), DbErr> {
+    use KeycloakConfig as K;
+    if !relation_missing(transaction, backend, K::Table.into_iden()).await? {
+        return Ok(());
+    }
+    let column = |name: K| ColumnDef::new(name).not_null().to_owned();
+    transaction
+        .execute(
+            backend.build(
+                Table::create()
+                    .table(K::Table)
+                    .if_not_exists()
+                    .col(column(K::Id).integer().primary_key())
+                    .col(column(K::Version).big_integer())
+                    .col(column(K::Url).string_len(2048))
+                    .col(column(K::Realm).string_len(255))
+                    .col(column(K::AdminUser).string_len(255))
+                    .col(column(K::Hosts).text())
+                    .col(column(K::SavedBy).string_len(255))
+                    .col(fractional_time(ColumnDef::new(K::SavedAt), backend).not_null()),
             ),
         )
         .await?;

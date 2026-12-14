@@ -144,6 +144,7 @@ pub struct KeycloakSettings {
     admin_username: String,
     admin_password: String,
     hosts: String,
+    version: i64,
     loaded_from_toml: bool,
     connection: Connection,
     /// The server's answer to the last test, for the badge's tooltip.
@@ -268,6 +269,7 @@ impl CommonComponent<KeycloakSettings> for KeycloakSettings {
                             .filter(|host| !host.is_empty())
                             .map(str::to_owned)
                             .collect(),
+                        expected_version: self.version,
                     },
                 };
                 self.common.call_graphql::<SaveKeycloakConfig, _>(
@@ -386,6 +388,7 @@ impl CommonComponent<KeycloakSettings> for KeycloakSettings {
             }
             Msg::ConfigResponse(Ok(data)) => {
                 let cfg = data.keycloak_config;
+                self.version = cfg.version;
                 if !self.loaded_from_toml {
                     self.keycloak_url = cfg.url;
                     self.realm = cfg.realm;
@@ -420,7 +423,9 @@ impl CommonComponent<KeycloakSettings> for KeycloakSettings {
             | Msg::SuggestedResponse(Err(e))
             | Msg::ConfigResponse(Err(e)) => self.connection_failed(e),
             Msg::SaveResponse(Ok(data)) => {
-                self.save_note = Note::said(data.save_keycloak_config.message);
+                let answer = data.save_keycloak_config;
+                self.version = answer.version;
+                self.save_note = Note::said(answer.message);
             }
             Msg::SaveResponse(Err(e)) => self.save_note = Note::failed(e),
             Msg::PushResponse(Ok(data), dry_run) => {
@@ -469,6 +474,7 @@ impl Component for KeycloakSettings {
             admin_username: "admin".to_string(),
             admin_password: "".to_string(),
             hosts: "".to_string(),
+            version: 0,
             loaded_from_toml: false,
             connection: Connection::NotTested,
             connection_message: String::new(),

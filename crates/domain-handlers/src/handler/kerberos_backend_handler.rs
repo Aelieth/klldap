@@ -1,6 +1,22 @@
 use async_trait::async_trait;
 use lldap_domain_model::error::Result;
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct KeycloakConfigValues {
+    pub url: String,
+    pub realm: String,
+    pub admin_user: String,
+    pub hosts: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SavedKeycloakConfig {
+    pub version: i64,
+    pub values: KeycloakConfigValues,
+    pub saved_by: String,
+    pub saved_at: chrono::NaiveDateTime,
+}
+
 #[async_trait]
 pub trait KerberosBackendHandler: Send + Sync {
     /// Every principal by name, read in bounded pages, each with its device record if any.
@@ -20,6 +36,14 @@ pub trait KerberosBackendHandler: Send + Sync {
     async fn save_kerberos_settings(
         &self,
         values: &crate::kerberos_settings::KerberosSettingsValues,
+        expected: i64,
+        by: &str,
+    ) -> Result<Option<i64>>;
+    async fn saved_keycloak_config(&self) -> Result<Option<SavedKeycloakConfig>>;
+    /// The next version if `expected` is still the saved one (0: never saved); None: it is not.
+    async fn save_keycloak_config(
+        &self,
+        values: &KeycloakConfigValues,
         expected: i64,
         by: &str,
     ) -> Result<Option<i64>>;

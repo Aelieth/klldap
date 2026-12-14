@@ -78,6 +78,7 @@ pub struct KeycloakConfigResponse {
     #[graphql(name = "adminUser")]
     pub admin_user: String,
     pub hosts: Vec<String>,
+    pub version: i32,
 }
 
 #[derive(GraphQLObject, Default)]
@@ -323,23 +324,21 @@ impl<Handler: FullHandler + OpaqueHandler> Query<Handler> {
 
     async fn keycloak_config(context: &Context<Handler>) -> FieldResult<KeycloakConfigResponse> {
         let span = debug_span!("[GraphQL query] keycloak_config");
-        context
+        let handler = context
             .get_admin_handler()
             .ok_or_else(field_error_callback(
                 &span,
                 "Unauthorized to read Keycloak config",
             ))?;
-        let cfg = KeycloakConfig::load(
-            &context.keycloak.base_dn,
-            kerberos_backend().realm(),
-            &context.keycloak.config_file,
-        )
-        .map_err(|e| anyhow!("Could not read the Keycloak config: {e:#}"))?;
+        let (cfg, ver) = kerberos::saved_target(context, handler)
+            .await
+            .map_err(|e| anyhow!("Could not read the Keycloak config: {e:#}"))?;
         Ok(KeycloakConfigResponse {
             url: cfg.url,
             realm: cfg.realm,
             admin_user: cfg.admin_user,
             hosts: cfg.hosts,
+            version: kerberos_settings::version(ver),
         })
     }
 

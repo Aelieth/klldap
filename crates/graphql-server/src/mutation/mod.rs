@@ -1313,7 +1313,8 @@ mod tests {
         }
     }
 
-    fn admin_context(mock: MockTestBackendHandler) -> Context<MockTestBackendHandler> {
+    fn admin_context(mut mock: MockTestBackendHandler) -> Context<MockTestBackendHandler> {
+        mock.expect_saved_keycloak_config().returning(|| Ok(None));
         Context::<MockTestBackendHandler>::new_for_tests(
             mock,
             ValidationResults {

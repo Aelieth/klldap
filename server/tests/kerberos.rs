@@ -99,9 +99,11 @@ fn client() -> Client {
 }
 
 fn export_to(client: &Client, base: &str, token: &str, host: &str) -> Value {
-    let save = "mutation($h: String!) { saveKeycloakConfig(input: {url: \"http://kc.test\", \
-                realm: \"r\", adminUser: \"a\", hosts: [$h]}) { ok message } }";
-    let saved = gql(client, base, token, save, json!({"h": host}));
+    let q = "{ keycloakConfig { version } }";
+    let ver = &gql(client, base, token, q, json!({}))["data"]["keycloakConfig"]["version"];
+    let save = "mutation($h: String!, $v: Int!) { saveKeycloakConfig(input: {url: \"http://kc.test\", \
+                realm: \"r\", adminUser: \"a\", hosts: [$h], expectedVersion: $v}) { ok message } }";
+    let saved = gql(client, base, token, save, json!({"h": host, "v": ver}));
     assert_eq!(saved["data"]["saveKeycloakConfig"]["ok"], true, "{saved}");
     let export = "mutation { exportKeytabForKeycloak { ok path errorMsg } }";
     gql(client, base, token, export, json!({}))

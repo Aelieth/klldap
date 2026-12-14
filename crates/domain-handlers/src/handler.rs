@@ -16,7 +16,9 @@ mod user_lister_backend_handler;
 
 pub use group_backend_handler::GroupBackendHandler;
 pub use group_lister_backend_handler::GroupListerBackendHandler;
-pub use kerberos_backend_handler::KerberosBackendHandler;
+pub use kerberos_backend_handler::{
+    KerberosBackendHandler, KeycloakConfigValues, SavedKeycloakConfig,
+};
 pub use lockout_backend_handler::{LockoutBackendHandler, SignInState};
 pub use log_backend_handler::LogBackendHandler;
 pub use login_handler::LoginHandler;

@@ -2,7 +2,9 @@ use crate::sql_backend_handler::SqlBackendHandler;
 use crate::sql_migrations::{KerberosDevices, KerberosPrincipals};
 use async_trait::async_trait;
 use lldap_domain_handlers::admin_rights::RightsVersion;
-use lldap_domain_handlers::handler::KerberosBackendHandler;
+use lldap_domain_handlers::handler::{
+    KerberosBackendHandler, KeycloakConfigValues, SavedKeycloakConfig,
+};
 use lldap_domain_handlers::instant::to_naive;
 use lldap_domain_handlers::kerberos::{DeviceChange, DeviceRecord, DeviceRows, PrincipalListing};
 use lldap_domain_handlers::kerberos_settings::{KerberosSettingsValues, SavedKerberosSettings};
@@ -268,6 +270,19 @@ impl KerberosBackendHandler for SqlBackendHandler {
         by: &str,
     ) -> DomainResult<Option<i64>> {
         Ok(self.save_settings(values, expected, by).await?)
+    }
+
+    async fn saved_keycloak_config(&self) -> DomainResult<Option<SavedKeycloakConfig>> {
+        Ok(crate::sql_keycloak_config::load(&self.read_pool).await?)
+    }
+
+    async fn save_keycloak_config(
+        &self,
+        values: &KeycloakConfigValues,
+        expected: i64,
+        by: &str,
+    ) -> DomainResult<Option<i64>> {
+        Ok(self.save_keycloak(values, expected, by).await?)
     }
 }
 

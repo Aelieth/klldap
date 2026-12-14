@@ -566,6 +566,13 @@ async fn set_up_server(
             .with_read_pool(setup_read_pool(&config.database_url, &sql_pool).await?)
             .with_mfa_setting(config.mfa_policy());
     let laid = lay_saved_settings(&backend_handler, &mut config).await?;
+    if let Some(saved) = backend_handler.saved_keycloak_config().await? {
+        info!(
+            "Keycloak settings of version {} are served from the database; {} is no longer read",
+            saved.version,
+            config.keycloak_options.config_file.display(),
+        );
+    }
     let backend_handler = backend_handler.with_proofs(config.proof_settings()?);
     // Every sealed TOTP secret was keyed from the old private key.
     if key_rotated {

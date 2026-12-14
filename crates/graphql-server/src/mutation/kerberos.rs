@@ -22,11 +22,11 @@ pub(super) async fn export_keytab_for_keycloak<Handler: FullHandler + OpaqueHand
     context: &Context<Handler>,
 ) -> FieldResult<ExportKeytabForKeycloakResponse> {
     let span = debug_span!("[GraphQL mutation] export_keytab_for_keycloak");
-    context
+    let handler = context
         .get_admin_handler()
         .ok_or_else(field_error_callback(&span, "Unauthorized keytab export"))?;
-    let exported = match saved_target(context) {
-        Ok(target) => {
+    let exported = match saved_target(context, handler).await {
+        Ok((target, _)) => {
             kerberos_backend()
                 .export_keytab_for_keycloak(&target.hosts)
                 .await
@@ -111,13 +111,13 @@ pub(super) async fn create_kerberos_device<Handler: FullHandler + OpaqueHandler>
 ) -> FieldResult<IssuedKeytabResponse> {
     let span = debug_span!("[GraphQL mutation] create_kerberos_device");
     span.in_scope(|| debug!(%service, %host));
-    context
+    let handler = context
         .get_admin_handler()
         .ok_or_else(field_error_callback(&span, "Unauthorized device change"))?;
     kerberos_enabled()?;
     let note = bounded_note(note)?;
     let others = other_hosts.unwrap_or_default();
-    let keycloak = keycloak_names(context);
+    let keycloak = keycloak_names(context, handler).await;
     for name in std::iter::once(&host)
         .chain(&others)
         .map(|h| format!("{service}/{h}"))
@@ -145,7 +145,7 @@ pub(super) async fn rotate_kerberos_device_keys<Handler: FullHandler + OpaqueHan
         .get_admin_handler()
         .ok_or_else(field_error_callback(&span, "Unauthorized device change"))?;
     kerberos_enabled()?;
-    let keycloak = keycloak_names(context);
+    let keycloak = keycloak_names(context, handler).await;
     let row = handler.get_kerberos_principal(&name).await?;
     if keycloak.contains(&name) || row.is_some_and(|row| is_keycloak(&row, &keycloak)) {
         return Err(keycloak_only(&name, "rotate"));
@@ -327,6 +327,7 @@ mod tests {
             }),
         };
         let mut mock = MockTestBackendHandler::new();
+        mock.expect_saved_keycloak_config().returning(|| Ok(None));
         mock.expect_get_kerberos_principal().returning(move |name| {
             Ok(match name {
                 "HTTP/kc2.example.com" => Some(listing(name, Some(KEYCLOAK_PURPOSE))),

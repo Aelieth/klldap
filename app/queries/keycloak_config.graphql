@@ -4,5 +4,6 @@ query KeycloakConfig {
     realm
     adminUser
     hosts
+    version
   }
 }

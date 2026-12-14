@@ -4558,6 +4558,7 @@ async fn test_postgres_the_kerberos_settings_row_moves_by_its_counter() {
         return;
     };
     init_table(&pool).await.expect("fresh init");
+    crate::sql_keycloak_config::tests::moves_by_version(&pool).await;
     crate::sql_kerberos_settings::tests::the_settings_row_moves_by_its_counter(pool).await;
 }
 
@@ -4569,5 +4570,6 @@ async fn test_mysql_the_kerberos_settings_row_moves_by_its_counter() {
         return;
     };
     init_table(&pool).await.expect("fresh init");
+    crate::sql_keycloak_config::tests::moves_by_version(&pool).await;
     crate::sql_kerberos_settings::tests::the_settings_row_moves_by_its_counter(pool).await;
 }

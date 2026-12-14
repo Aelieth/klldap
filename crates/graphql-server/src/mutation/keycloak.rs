@@ -1,10 +1,11 @@
 use crate::api::{Context, FullHandler, field_error_callback};
 use crate::query::kerberos::saved_target;
+use crate::query::kerberos_settings::version;
 use juniper::FieldResult;
+use lldap_domain_handlers::admin_rights::VERSION_MOVED;
+use lldap_domain_handlers::handler::{KerberosBackendHandler, KeycloakConfigValues};
 use lldap_domain_handlers::logging::{self, LogKind};
-use lldap_keycloak::{
-    KeycloakClient, KeycloakConfig, PushSettings, checked_hosts, web_client_address,
-};
+use lldap_keycloak::{KeycloakClient, PushSettings, checked_hosts, web_client_address};
 use lldap_opaque_handler::OpaqueHandler;
 use tracing::debug_span;
 
@@ -28,12 +29,14 @@ pub(super) struct SaveKeycloakConfigInput {
     realm: String,
     admin_user: String,
     hosts: Vec<String>,
+    expected_version: i32,
 }
 
 #[derive(juniper::GraphQLObject)]
 pub(super) struct SaveKeycloakConfigResponse {
     ok: bool,
     message: String,
+    version: i32,
 }
 
 #[derive(juniper::GraphQLObject)]
@@ -98,7 +101,7 @@ pub(super) async fn save_keycloak_config<Handler: FullHandler + OpaqueHandler>(
     input: SaveKeycloakConfigInput,
 ) -> FieldResult<SaveKeycloakConfigResponse> {
     let span = debug_span!("[GraphQL mutation] save_keycloak_config");
-    context
+    let handler = context
         .get_admin_handler()
         .ok_or_else(field_error_callback(
             &span,
@@ -106,30 +109,43 @@ pub(super) async fn save_keycloak_config<Handler: FullHandler + OpaqueHandler>(
         ))?;
     lldap_keycloak::validate_keycloak_url(&input.url)?;
     let hosts = checked_hosts(&input.hosts).map_err(|e| format!("{e:#}"))?;
-    let config = KeycloakConfig {
+    let values = KeycloakConfigValues {
         url: input.url,
         realm: input.realm,
         admin_user: input.admin_user,
         hosts,
     };
-    let result = config.save(&context.keycloak.config_file);
+    let by = context.validation_result.user.to_string();
+    let result = handler
+        .save_keycloak_config(&values, i64::from(input.expected_version), &by)
+        .await;
     logging::record_outcome(
         LogKind::KeycloakChange,
-        Some(&config.url),
-        result.is_ok(),
+        Some(&values.url),
+        matches!(result, Ok(Some(_))),
         Some("save config"),
     );
     match result {
-        Ok(path) => Ok(SaveKeycloakConfigResponse {
+        Ok(Some(saved)) => Ok(SaveKeycloakConfigResponse {
             ok: true,
-            message: format!(
-                "✅ Keycloak settings saved to {} (the admin password is not written to this file)",
-                path.display()
-            ),
+            message: "✅ Keycloak settings saved (the admin password is not saved)".to_owned(),
+            version: version(saved),
         }),
+        Ok(None) => {
+            let current = handler
+                .saved_keycloak_config()
+                .await?
+                .map_or(0, |s| s.version);
+            Ok(SaveKeycloakConfigResponse {
+                ok: false,
+                message: format!("❌ {VERSION_MOVED}"),
+                version: version(current),
+            })
+        }
         Err(e) => Ok(SaveKeycloakConfigResponse {
             ok: false,
             message: format!("❌ Failed to save config: {e:#}"),
+            version: input.expected_version,
         }),
     }
 }
@@ -139,7 +155,7 @@ pub(super) async fn push_realm_to_keycloak<Handler: FullHandler + OpaqueHandler>
     input: PushRealmToKeycloakInput,
 ) -> FieldResult<PushRealmResponse> {
     let span = debug_span!("[GraphQL mutation] push_realm_to_keycloak");
-    context
+    let handler = context
         .get_admin_handler()
         .ok_or_else(field_error_callback(
             &span,
@@ -158,7 +174,7 @@ pub(super) async fn push_realm_to_keycloak<Handler: FullHandler + OpaqueHandler>
     let result = async {
         let wanted = input.web_client.unwrap_or(false);
         let web_client = web_client_address(&context.keycloak.public_url, wanted)?;
-        let target = saved_target(context)?;
+        let (target, _) = saved_target(context, handler).await?;
         let settings = PushSettings {
             base_dn: &context.keycloak.base_dn,
             ldap_url: &input.lldap_url,

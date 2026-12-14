@@ -116,19 +116,38 @@ pub(crate) fn row_name(name: &str) -> String {
     name.strip_suffix(&suffix).unwrap_or(name).to_owned()
 }
 
-pub(crate) fn saved_target<Handler: FullHandler>(
+pub(crate) async fn saved_target<Handler: FullHandler>(
     context: &Context<Handler>,
-) -> anyhow::Result<KeycloakConfig> {
+    handler: &impl KerberosBackendHandler,
+) -> anyhow::Result<(KeycloakConfig, i64)> {
+    if let Some(saved) = handler.saved_keycloak_config().await? {
+        return Ok((
+            KeycloakConfig {
+                url: saved.values.url,
+                realm: saved.values.realm,
+                admin_user: saved.values.admin_user,
+                hosts: saved.values.hosts,
+            },
+            saved.version,
+        ));
+    }
     let k = &context.keycloak;
-    KeycloakConfig::load(&k.base_dn, kerberos_backend().realm(), &k.config_file)
+    let cfg = KeycloakConfig::load(&k.base_dn, kerberos_backend().realm(), &k.config_file)?;
+    Ok((cfg, 0))
 }
 
 /// An unreadable target names the suggested host.
-pub(crate) fn keycloak_names<Handler: FullHandler>(context: &Context<Handler>) -> Vec<String> {
-    let target = saved_target(context).unwrap_or_else(|e| {
-        warn!("The Keycloak target was not read, so the suggested host names Keycloak: {e:#}");
-        KeycloakConfig::suggested(&context.keycloak.base_dn, kerberos_backend().realm())
-    });
+pub(crate) async fn keycloak_names<Handler: FullHandler>(
+    context: &Context<Handler>,
+    handler: &impl KerberosBackendHandler,
+) -> Vec<String> {
+    let target = match saved_target(context, handler).await {
+        Ok((target, _)) => target,
+        Err(e) => {
+            warn!("The Keycloak target was not read, so the suggested host names Keycloak: {e:#}");
+            KeycloakConfig::suggested(&context.keycloak.base_dn, kerberos_backend().realm())
+        }
+    };
     target
         .hosts
         .iter()
@@ -217,7 +236,7 @@ pub(super) async fn kerberos_principals<Handler: FullHandler>(
         ))?;
     let (realm, keycloak) = (
         kerberos_backend().realm().to_owned(),
-        keycloak_names(context),
+        keycloak_names(context, handler).await,
     );
     let rows = handler.list_kerberos_principals().instrument(span).await?;
     let mut listed = principals(rows, &realm, &keycloak);
@@ -238,7 +257,7 @@ pub(super) async fn kerberos_device<Handler: FullHandler>(
         ))?;
     let (realm, keycloak) = (
         kerberos_backend().realm().to_owned(),
-        keycloak_names(context),
+        keycloak_names(context, handler).await,
     );
     let rows = handler.list_kerberos_principals().instrument(span).await?;
     let name = row_name(&name);

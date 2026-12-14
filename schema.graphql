@@ -262,6 +262,7 @@ input SaveKeycloakConfigInput {
   realm: String!
   adminUser: String!
   hosts: [String!]!
+  expectedVersion: Int!
 }
 
 input TestKeycloakConnectionInput {
@@ -521,6 +522,7 @@ type KeycloakConfigResponse {
   realm: String!
   adminUser: String!
   hosts: [String!]!
+  version: Int!
 }
 
 type KeycloakSuggestedConfig {
@@ -811,6 +813,7 @@ type RightsSaved {
 type SaveKeycloakConfigResponse {
   ok: Boolean!
   message: String!
+  version: Int!
 }
 
 type Schema {

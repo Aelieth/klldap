@@ -10,6 +10,7 @@ pub(crate) mod sql_kerberos_committer;
 pub(crate) mod sql_kerberos_devices;
 pub(crate) mod sql_kerberos_handler;
 pub(crate) mod sql_kerberos_settings;
+pub(crate) mod sql_keycloak_config;
 pub(crate) mod sql_lockout_handler;
 pub(crate) mod sql_log_handler;
 pub(crate) mod sql_mfa_handler;

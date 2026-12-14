@@ -9,6 +9,8 @@ pub struct ModalDialogProps {
     pub node_ref: NodeRef,
     #[prop_or_default]
     pub open: bool,
+    #[prop_or_default]
+    pub locked: bool,
     pub title: AttrValue,
     #[prop_or(AttrValue::Static("modal-dialog"))]
     pub dialog_class: AttrValue,
@@ -48,23 +50,33 @@ pub fn modal_dialog(props: &ModalDialogProps) -> Html {
             </>
         }
     });
+    let close = if props.locked {
+        html! {}
+    } else {
+        html! {
+          <button type="button" class="btn-close" aria-label="Close"
+            onclick={props.on_close.reform(|_| ())} />
+        }
+    };
     let inner = html! {
         <div class={props.dialog_class.to_string()}>
           <div class="modal-content">
             <div class="modal-header">
               <h5 class="modal-title" id={label_id.clone()}>{&props.title}</h5>
-              <button type="button" class="btn-close" aria-label="Close"
-                onclick={props.on_close.reform(|_| ())} />
+              {close}
             </div>
             <div class="modal-body">{ for props.children.iter() }</div>
             <div class="modal-footer">{footer}</div>
           </div>
         </div>
     };
+    let backdrop = props.locked.then_some("static");
+    let keyboard = props.locked.then_some("false");
     if props.open {
         html! {
           <div class="modal fade show d-block pt-dialog" id={props.id.clone()} tabindex="-1"
             role="dialog" aria-modal="true" aria-labelledby={label_id}
+            data-bs-backdrop={backdrop} data-bs-keyboard={keyboard}
             ref={props.node_ref.clone()}>
             {inner}
           </div>
@@ -72,7 +84,9 @@ pub fn modal_dialog(props: &ModalDialogProps) -> Html {
     } else {
         html! {
           <div class="modal fade" id={props.id.clone()} tabindex="-1"
-            aria-labelledby={label_id} aria-hidden="true" ref={props.node_ref.clone()}>
+            aria-labelledby={label_id} aria-hidden="true"
+            data-bs-backdrop={backdrop} data-bs-keyboard={keyboard}
+            ref={props.node_ref.clone()}>
             {inner}
           </div>
         }

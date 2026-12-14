@@ -1,6 +1,7 @@
 use crate::{
     components::{
         form::submit::Submit,
+        modal_dialog::ModalDialog,
         router::{AppRoute, Link},
         user_details::offers_enrolment,
     },
@@ -717,40 +718,29 @@ impl RegisterMfa {
     }
 
     fn expiry_modal(&self, ctx: &Context<Self>) -> Html {
-        let link = &ctx.link();
+        let link = ctx.link();
+        let footer = html! {
+          <button
+            type="button"
+            class="btn btn-primary"
+            disabled={self.common.is_task_running()}
+            onclick={link.callback(|_| Msg::ExpiredLogoutRequested)}>
+            <i class="bi-box-arrow-right me-2"></i>
+            {"Log in again"}
+          </button>
+        };
         html! {
-          <div
-            class="modal fade"
+          <ModalDialog
             id="mfaEnrollmentExpiredModal"
-            tabindex="-1"
-            aria-labelledby="mfaEnrollmentExpiredModalLabel"
-            aria-hidden="true"
-            data-bs-backdrop="static"
-            data-bs-keyboard="false"
-            ref={self.modal.node_ref()}>
-            <div class="modal-dialog">
-              <div class="modal-content">
-                <div class="modal-header">
-                  <h5 class="modal-title" id="mfaEnrollmentExpiredModalLabel">{"Enrollment session expired"}</h5>
-                </div>
-                <div class="modal-body">
-                  <span>
-                    {"This page has expired. Log in again to continue setting up two-factor authentication."}
-                  </span>
-                </div>
-                <div class="modal-footer">
-                  <button
-                    type="button"
-                    class="btn btn-primary"
-                    disabled={self.common.is_task_running()}
-                    onclick={link.callback(|_| Msg::ExpiredLogoutRequested)}>
-                    <i class="bi-box-arrow-right me-2"></i>
-                    {"Log in again"}
-                  </button>
-                </div>
-              </div>
-            </div>
-          </div>
+            node_ref={self.modal.node_ref()}
+            locked={true}
+            title="Enrollment session expired"
+            on_close={link.callback(|_| Msg::ExpiredLogoutRequested)}
+            footer={Some(footer)}>
+            <span>
+              {"This page has expired. Log in again to continue setting up two-factor authentication."}
+            </span>
+          </ModalDialog>
         }
     }
 }

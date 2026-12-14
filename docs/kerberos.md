@@ -248,9 +248,9 @@ port to accept connections and the admin keytab to exist; see
 to false to run without a realm: no principals are synced.
 
 `admin/admin@REALM *` is always granted, as the first line of the kadmin rights. Further lines come
-from the **Admin rights** tab of the web interface's Kerberos page once an admin has saved them
+from the **Access** tab of the web interface's Kerberos page once an admin has saved them
 there, and until then from the file `kadmin_acl` names, if any. See
-[Admin rights](#admin-rights).
+[Access](#access).
 
 ## Principals
 
@@ -623,7 +623,7 @@ protocol `kadmin`, the client's address, and the kadmin client as their actor. A
 are each stored. A user's refusals on its own principal coalesce like other
 refusals: past the first 8, into `access_denied_flood` rows (see
 [logging.md](logging.md)). A principal that KLLDAP has not marked, such as `HTTP/<host>`, takes kadmin commands as usual,
-within the name rules above. When its name is a device's ([Devices](#devices)), a kadmin client's
+within the name rules above. When its name is a device's ([Principals](#principals)), a kadmin client's
 `addprinc`, `delprinc`, `randkey`, `setkey` and `cpw` that are carried out write the same log rows
 the Kerberos page writes: `computer_create`, `computer_delete` and `keytab_rotate`, with the detail
 `kadmin <operation> by <client>`, protocol `kadmin`, and the client as the actor. A change to
@@ -644,15 +644,17 @@ Make these changes in the directory instead:
 ## The Kerberos page
 
 Admins (members of `lldap_admin`) have a **Kerberos** page in the web interface, beside
-Federation. It has three tabs. **Overview** is read-only: the realm and its state, where the KDC
-and kadmin listen, the key types and ticket lifetimes, how many principals there are of each
-kind, where the kadmin rights come from, and the five newest log rows about devices and keytabs.
-**Devices** and **Admin rights** are described below. Every call the page makes is refused for a
+Federation. It has three tabs. **Principals** lists every principal and changes devices.
+**Access** shows and changes who may administer the realm with kadmin. **Overview** is
+read-only: the realm and its state, where the KDC and kadmin listen, the key types and ticket
+lifetimes, how many principals there are of each kind, where the kadmin rights come from, and
+the five newest log rows about devices and keytabs. Principals and Access are described below.
+Every call the page makes is refused for a
 user who is not an admin, and for a session that still owes a second factor.
 
 With `enabled = false` each tab says that Kerberos is disabled and shows nothing else.
 
-### Devices
+### Principals
 
 A device is a host or a service that signs in to Kerberos with a keytab, not with a password a
 person types. Its principal is `host/<host name>` or `<service>/<host name>` in this realm:
@@ -751,9 +753,9 @@ Scripts use the same calls as the page: the GraphQL queries `kerberosOverview`,
 `rotateKerberosDeviceKeys`, `setKerberosDeviceEnabled`, `setKerberosDeviceNote` and
 `deleteKerberosDevice`. The two that issue a keytab answer it once, base64-encoded.
 
-### Admin rights
+### Access
 
-The **Admin rights** tab shows and changes who may administer the realm with kadmin: the rights
+The **Access** tab shows and changes who may administer the realm with kadmin: the rights
 MIT calls `kadm5.acl`, in the same syntax
 ([kadm5.acl](https://web.mit.edu/kerberos/krb5-latest/doc/admin/conf_files/kadm5_acl.html)).
 
@@ -1070,8 +1072,8 @@ when missing, in `keycloak_options.keytab` (default `keytab/keycloak-http.keytab
 
 If the file cannot be written, Keycloak's present file and its keys keep working, and the next
 export goes again. The hourly cleanup drops the older keys once the newest is marked issued and
-`ticket_lifetime` plus `renew_lifetime` have passed, as for a device's routine change. The principals are listed on the Kerberos page's Devices tab, marked
-as Keycloak's; their keys change only through this export ([Devices](#devices)).
+`ticket_lifetime` plus `renew_lifetime` have passed, as for a device's routine change. The principals are listed on the Kerberos page's Principals tab, marked
+as Keycloak's; their keys change only through this export ([Principals](#principals)).
 
 Mount that directory read-only into Keycloak; **Push To Keycloak** creates a realm with KLLDAP
 as an LDAP + Kerberos user-federation provider, with the host's principal as its Kerberos
@@ -1131,8 +1133,8 @@ option off, names match exactly.
 `keycloak_options.keytab` and `keycloak_options.config_file` take the path
 itself. Their `_FILE` forms, in the environment or the file, stop the start
 and name the key.
-`kadmin_acl` is read only until kadmin rights are saved from the Kerberos page's Admin rights
-tab; from then on the rights come from the database ([Admin rights](#admin-rights)).
+`kadmin_acl` is read only until kadmin rights are saved from the Kerberos page's Access
+tab; from then on the rights come from the database ([Access](#access)).
 
 `mfa_proof_window` and `mfa_proof_same_address`, where set, apply to every user and override
 the OUs' items ([policies.md](policies.md#second-factor)); unset, each user's OU decides.
@@ -1386,7 +1388,7 @@ Podman follows the steps below. Those steps are what the script does.
    written again from its key. Each key keeps the bytes it had in MIT's dump,
    still encrypted in the master key, so a later dump of the database carries
    the same key bytes as MIT's. A dump the master key cannot open is refused,
-   and nothing is moved. What does not carry over: grants in `kadm5.acl` beyond the admin line (save them on the Kerberos page's Admin rights tab,
+   and nothing is moved. What does not carry over: grants in `kadm5.acl` beyond the admin line (save them on the Kerberos page's Access tab,
 or name them in `kadmin_acl`), and MIT's logs.
 
    At each start, KLLDAP takes the principal of each user with `kerberosSync`

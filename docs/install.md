@@ -342,7 +342,7 @@ Also changed:
   sends nothing. Tell a helpdesk that asks a user to "request it again" to wait five minutes, or
   set the option; `0` turns the limit off.
 - **`kerberos_options.kadmin_acl`** is read as before until an admin saves kadmin rights on the
-  Kerberos page's Admin rights tab. From that first save the rights come from the database and
+  Kerberos page's Access tab. From that first save the rights come from the database and
   the file is no longer read; the start says so in its log. To move to the page, open the tab,
   which shows the file's lines, and save.
 - **`kerberos_options.mfa_proof_window` and `mfa_proof_same_address`** are now optional. A

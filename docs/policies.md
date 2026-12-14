@@ -60,27 +60,24 @@ mutation { setOuPolicyInheritance(ou: "people", blocked: true) { ok } }
 
 ## Pages
 
-Admin navbar **Policies** — one workbench page at `/policies`. The left pane is the OU
-tree (root shown as the uppercase domain from `/settings`, e.g. `EXAMPLE.COM`; `All` if
-the field is empty), with the same branch glyphs as the users/groups OU selector. Each
-row carries at most one chip: a **solid** colored chip is the policy set on that OU, a
-**dashed** faded `↓ Name` chip is the governing policy inherited from above, and a red
-stop icon marks an OU that blocks inheritance. Chip colors are per policy, so OUs
-sharing one match at a glance.
+Admin navbar **Policies** — one page. It has two tabs, **Policy Tree** and **Policy
+Editor**. A save's message sits above the tabs.
 
-The right pane inspects the selected OU. **Rules above blocked/inherited** is the block
-toggle (not on the root). An OU with its own policy shows it as a tinted card with
-Edit / Swap / Remove; one without shows where its rules flow in from and an **Attach a
-policy** button opening the picker (attach = replace — an OU holds one policy). Picking
-also offers **Make a new policy and attach it here**. The editor edits name,
-description and the catalog rules as tick-to-set rows; editing a policy linked to
-several OUs warns that changes apply to all of them, and **Delete this policy
-everywhere** confirms before deleting (OUs fall back to inherited policies). Switching
-OUs discards an unsaved draft.
+**Policy Tree.** The directory is on the left. A row's chip is the policy set on that
+OU, a dashed `↓ inherited` chip is the policy it inherits, and a stop icon marks an OU
+that blocks inheritance. Create OU and Delete OU sit under that list. The right side
+names the OU you picked. **Block rules from above** is a switch, and it is not on the
+root. An OU with its own policy shows that policy, with Edit, Change and Detach. An OU
+without one says what it inherits, or that defaults apply, and offers **Attach a
+policy**. **Effective rules** lists each rule by its plain name, the value, and where
+the value comes from. **Hide defaults** leaves out the rows that are only the built-in
+default. One policy per OU. Rules flow down; the closest OU that sets a rule wins.
 
-**Current OU policy** always lists every catalog item with its resolved value and
-source (`Policy · OU`, or `built-in default`) straight from `effectivePolicyItems` —
-the page never recomputes closest-wins values client-side.
+**Policy Editor.** The left list is every policy, with how many OUs use it, or an
+`unused` badge, and **New policy**. The right side shows the policy you picked, with
+Edit and Delete, the OUs it is used on, and its rules. Edit turns those into the form.
+A length of time is typed in seconds, minutes, hours or days, and the server stores
+seconds. The rule's key and the stored value are unchanged.
 
 Beside the `login-hours` rule the editor shows the zone it is judged in (*judged in UTC*, from
 `/settings`); beside `allowed-networks` it shows the address the server sees you as (*The server

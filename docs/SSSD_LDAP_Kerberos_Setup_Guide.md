@@ -312,7 +312,7 @@ dereference at all when any user or group search base carries a filter
 `krb5_validate = true` needs a keytab for this host. sssd-krb5(5) describes the option: "Verify
 with the help of krb5_keytab that the TGT obtained has not been spoofed."
 
-Make the host's principal and keytab on KLLDAP's Kerberos page ([kerberos.md](kerberos.md#devices)):
+Make the host's principal and keytab on KLLDAP's Kerberos page ([kerberos.md](kerberos.md#principals)):
 
 1. Sign in to the web interface as an admin, over HTTPS, and open **Kerberos**, then **Devices**.
 2. **Add device**: kind **Host**, and the host's full name as its clients and the KDC know it
@@ -669,7 +669,7 @@ klist
 - Use dedicated, low-privilege bind accounts.
 - Keep `enumerate = false` for performance.
 - Rotate service keytabs from the Kerberos page's Devices tab, and install each new keytab at
-  once ([kerberos.md](kerberos.md#devices)).
+  once ([kerberos.md](kerberos.md#principals)).
 - Document your custom LDAP port usage clearly.
 - Prefer `access_provider = ldap` over `permit` when possible for better access
   control.

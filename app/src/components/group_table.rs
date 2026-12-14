@@ -201,7 +201,7 @@ impl GroupTable {
     }
 
     fn get_ou(group: &Group) -> String {
-        Self::get_attribute_value(group, "ou").unwrap_or_default()
+        Self::get_attribute_value(group, "ou").unwrap_or_else(|| "groups".to_string())
     }
 
     fn get_creation_date_str(group: &Group) -> String {

@@ -27,7 +27,7 @@ krb5-types = { workspace = true }
 minijinja = "2.0"
 tokio = { workspace = true }
 tracing = { workspace = true }
-zeroize = "1"
+zeroize = { workspace = true }
 
 [dependencies.lldap_domain]
 path = "../domain"

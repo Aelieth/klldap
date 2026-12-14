@@ -15,9 +15,6 @@ chrono = { workspace = true }
 mockall = { workspace = true }
 lldap_schema = { workspace = true }
 
-[dependencies.lldap_access_control]
-path = "../access-control"
-
 [dependencies.lldap_domain]
 path = "../domain"
 

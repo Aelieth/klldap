@@ -18,13 +18,11 @@ kill-points = ["lldap_domain_handlers/kill-points"]
 test-admission = ["lldap-kerberos/test-admission"]
 
 [dependencies]
-actix = "0.13"
 actix-files = "0.7"
 actix-http = "3"
 actix-rt = "2"
 actix-server = "2"
 actix-service = "2"
-actix-tls = { version = "3", features = ["default", "rustls-0_23"] }
 actix-web = { version = "4.12.1", default-features = false, features = ["macros", "cookies", "unicode", "compat", "ws", "rustls-0_23"] }
 actix-web-httpauth = "0.8"
 anyhow = { workspace = true }
@@ -46,12 +44,10 @@ krb5-types = { workspace = true }
 ldap3_proto = { workspace = true }
 lettre = { version = "0.11.19", features = ["builder", "serde", "smtp-transport", "tokio1-rustls-tls"], default-features = false }
 log = { workspace = true }
-opaque-ke = { workspace = true }
 rand = { workspace = true }
 rand_chacha = "0.3"
 reqwest = { workspace = true, features = ["rustls-tls-webpki-roots"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "logging", "std", "tls12"] }
-rustls-pki-types = "1"
 sea-orm = { workspace = true }
 secstr = { workspace = true }
 serde = { workspace = true }
@@ -68,11 +64,10 @@ tokio-util = "0.7"
 tracing = { workspace = true }
 tracing-actix-web = "0.7"
 tracing-forest = { version = "0.3", features = ["smallvec", "chrono", "tokio"] }
-tracing-log = { workspace = true }
 tracing-subscriber = { workspace = true }
 url = { version = "2", features = ["serde"] }
 uuid = { workspace = true, features = ["v1", "v3", "v4", "serde"] }
-zeroize = "1"
+zeroize = { workspace = true }
 
 [dependencies.lldap_access_control]
 path = "../crates/access-control"
@@ -110,9 +105,6 @@ path = "../crates/opaque-handler"
 
 [dependencies.lldap_sql_backend_handler]
 path = "../crates/sql-backend-handler"
-
-[dependencies.lldap_validation]
-path = "../crates/validation"
 
 [dev-dependencies]
 assert_cmd = "2"

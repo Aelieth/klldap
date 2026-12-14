@@ -3,31 +3,6 @@
 version = 4
 
 [[package]]
-name = "actix"
-version = "0.13.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "de7fa236829ba0841304542f7614c42b80fca007455315c45c785ccfa873a85b"
-dependencies = [
- "actix-macros",
- "actix-rt",
- "actix_derive",
- "bitflags 2.11.1",
- "bytes",
- "crossbeam-channel",
- "futures-core",
- "futures-sink",
- "futures-task",
- "futures-util",
- "log",
- "once_cell",
- "parking_lot",
- "pin-project-lite",
- "smallvec",
- "tokio",
- "tokio-util",
-]
-
-[[package]]
 name = "actix-codec"
 version = "0.5.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -264,17 +239,6 @@ dependencies = [
  "futures-util",
  "log",
  "pin-project-lite",
-]
-
-[[package]]
-name = "actix_derive"
-version = "0.6.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b6ac1e58cded18cb28ddc17143c4dea5345b3ad575e14f32f66e4054a56eb271"
-dependencies = [
- "proc-macro2",
- "quote",
- "syn 2.0.117",
 ]
 
 [[package]]
@@ -1075,15 +1039,6 @@ dependencies = [
  "once_cell",
  "phf",
  "winnow",
-]
-
-[[package]]
-name = "crossbeam-channel"
-version = "0.5.15"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "82b8f8f868b36967f9606790d1903570de9ceaf870a7bf9fbbd3016d636a2cb2"
-dependencies = [
- "crossbeam-utils",
 ]
 
 [[package]]
@@ -3300,13 +3255,11 @@ checksum = "11d3d7f243d5c5a8b9bb5d6dd2b1602c0cb0b9db1621bafc7ed66e35ff9fe092"
 name = "lldap"
 version = "0.8.5"
 dependencies = [
- "actix",
  "actix-files",
  "actix-http",
  "actix-rt",
  "actix-server",
  "actix-service",
- "actix-tls",
  "actix-web",
  "actix-web-httpauth",
  "anyhow",
@@ -3346,18 +3299,15 @@ dependencies = [
  "lldap_opaque_handler",
  "lldap_sql_backend_handler",
  "lldap_test_utils",
- "lldap_validation",
  "log",
  "mockall",
  "nix",
- "opaque-ke",
  "pretty_assertions",
  "rand 0.8.6",
  "rand_chacha",
  "reqwest",
  "rsa 0.10.0",
  "rustls",
- "rustls-pki-types",
  "sea-orm",
  "secstr",
  "serde",
@@ -3375,7 +3325,6 @@ dependencies = [
  "tracing",
  "tracing-actix-web",
  "tracing-forest",
- "tracing-log",
  "tracing-subscriber",
  "url",
  "uuid",
@@ -3471,7 +3420,6 @@ dependencies = [
  "anyhow",
  "base64 0.22.1",
  "chrono",
- "curve25519-dalek 4.1.3",
  "derive_more",
  "digest 0.10.7",
  "generic-array",
@@ -3513,7 +3461,6 @@ name = "lldap_domain_handlers"
 version = "0.1.1"
 dependencies = [
  "async-trait",
- "base64 0.22.1",
  "chrono",
  "jiff",
  "ldap3_proto",
@@ -3610,10 +3557,7 @@ dependencies = [
 name = "lldap_ldap"
 version = "0.8.5"
 dependencies = [
- "anyhow",
- "base64 0.22.1",
  "chrono",
- "itertools 0.14.0",
  "ldap3_proto",
  "lldap_access_control",
  "lldap_auth",
@@ -3715,7 +3659,6 @@ dependencies = [
  "bincode",
  "chrono",
  "itertools 0.14.0",
- "lldap_access_control",
  "lldap_auth",
  "lldap_domain",
  "lldap_domain_handlers",
@@ -3746,7 +3689,6 @@ version = "0.1.1"
 dependencies = [
  "async-trait",
  "chrono",
- "lldap_access_control",
  "lldap_domain",
  "lldap_domain_handlers",
  "lldap_domain_model",

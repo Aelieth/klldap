@@ -13,7 +13,7 @@ rust-version.workspace = true
 async-trait = { workspace = true }
 rand = { workspace = true }
 tokio = { workspace = true }
-zeroize = "1"
+zeroize = { workspace = true }
 
 [dependencies.lldap_auth]
 path = "../auth"

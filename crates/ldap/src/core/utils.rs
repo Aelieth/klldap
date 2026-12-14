@@ -1,5 +1,4 @@
 use crate::core::error::{LdapError, LdapResult};
-use itertools::join;
 use ldap3_proto::LdapResultCode;
 use lldap_domain::{
     deserialize::deserialize_attribute_value,
@@ -39,7 +38,11 @@ impl LdapInfo {
         ignored_group_attributes: Vec<AttributeName>,
     ) -> LdapResult<Self> {
         let base_dn = crate::dn::parse_distinguished_name(&base_dn.to_ascii_lowercase())?;
-        let base_dn_str = join(base_dn.iter().map(|(k, v)| format!("{k}={v}")), ",");
+        let base_dn_str = base_dn
+            .iter()
+            .map(|(k, v)| format!("{k}={v}"))
+            .collect::<Vec<_>>()
+            .join(",");
         Ok(Self {
             base_dn,
             base_dn_str,

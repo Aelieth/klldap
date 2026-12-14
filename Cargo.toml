@@ -189,9 +189,6 @@ features = ["full"]
 [workspace.dependencies.tracing]
 version = "0"
 
-[workspace.dependencies.tracing-log]
-version = "0"
-
 [workspace.dependencies.tracing-subscriber]
 version = "0.3"
 features = ["env-filter", "tracing-log"]
@@ -202,6 +199,9 @@ version = "2"
 [workspace.dependencies.uuid]
 version = "1.18.1"
 features = ["js", "serde", "v1", "v3", "v4", "v5"]
+
+[workspace.dependencies.zeroize]
+version = "1"
 
 [workspace.dependencies.lldap-kerberos]
 path = "crates/kerberos"

@@ -1178,11 +1178,7 @@ async fn run_server_command(opts: RunOpts) -> (Result<()>, Duration) {
         budget.run("log writer", writer.shutdown()).await;
     }
     budget
-        .run("database pool", async {
-            if let Err(e) = sql_pool.close().await {
-                error!("Error closing database connection pool: {}", e);
-            }
-        })
+        .run("database pool", close_database_pool(sql_pool))
         .await;
     (result, budget.remaining())
 }
@@ -1247,15 +1243,19 @@ async fn run_healthcheck(opts: HealthCommandOpts) -> Result<()> {
     healthcheck::verdict(kerberos, state.as_deref(), legs_failed).map_err(|line| anyhow!(line))
 }
 
+async fn close_database_pool(sql_pool: DatabaseConnection) {
+    if let Err(e) = sql_pool.close().await {
+        error!("Error closing database connection pool: {}", e);
+    }
+}
+
 async fn create_schema_command(opts: RunOpts) -> Result<()> {
     debug!("CLI: {:#?}", &opts);
     let config = configuration::init(opts)?;
     logging::init(&config)?;
     let sql_pool = setup_sql_tables(&config).await?;
     info!("Schema created successfully.");
-    if let Err(e) = sql_pool.close().await {
-        error!("Error closing database connection pool: {}", e);
-    }
+    close_database_pool(sql_pool).await;
     Ok(())
 }
 
@@ -1272,9 +1272,7 @@ async fn unlock_command(opts: UnlockOpts) -> Result<()> {
         Some(UNLOCKED_BY_TOOL),
     );
     let unlocked = unlock_login_on(&sql_pool, &user, lock_clock(), row.clone()).await;
-    if let Err(e) = sql_pool.close().await {
-        error!("Error closing database connection pool: {}", e);
-    }
+    close_database_pool(sql_pool).await;
     unlocked.with_context(|| format!("while unlocking {user}"))?;
     rows::print(&row);
     println!("Unlocked {user}; a running server sees it within 30 seconds.");
@@ -1294,9 +1292,7 @@ async fn reenable_command(opts: ReenableOpts) -> Result<()> {
         Some(REENABLED_BY_TOOL),
     );
     let reenabled = reenable_user_on(&sql_pool, &user, lock_clock(), row.clone()).await;
-    if let Err(e) = sql_pool.close().await {
-        error!("Error closing database connection pool: {}", e);
-    }
+    close_database_pool(sql_pool).await;
     reenabled.with_context(|| format!("while re-enabling {user}"))?;
     rows::print(&row);
     println!("Re-enabled {user}; a running server sees it within 30 seconds.");
@@ -1310,9 +1306,7 @@ async fn policy_unlink_command(opts: PolicyUnlinkOpts) -> Result<()> {
     logging::init(&config)?;
     let sql_pool = setup_sql_tables(&config).await?;
     let unlinked = unlink_ou_policy_on(&sql_pool, &ou).await;
-    if let Err(e) = sql_pool.close().await {
-        error!("Error closing database connection pool: {}", e);
-    }
+    close_database_pool(sql_pool).await;
     let row = unlinked.with_context(|| format!("while removing the policy link of {ou:?}"))?;
     rows::print(&row);
     let target = row.target.as_deref().unwrap_or_default();

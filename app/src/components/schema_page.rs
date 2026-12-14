@@ -1,6 +1,7 @@
 use crate::{
     components::{
         fragments::attribute_schema::{friendly_name, render_attribute_name},
+        modal_dialog::ModalDialog,
         router::{AppRoute, Link},
         search::SearchControls,
         status_modal::StatusModal,
@@ -536,43 +537,22 @@ impl SchemaPage {
             _ => ("attributes", "Yes, delete them"),
         };
         html! {
-          <div class="modal fade" id="deleteAttributesModal" tabindex="-1"
-            aria-labelledby="deleteAttributesModalLabel" aria-hidden="true"
-            ref={self.modal.node_ref()}>
-            <div class="modal-dialog">
-              <div class="modal-content">
-                <div class="modal-header">
-                  <h5 class="modal-title" id="deleteAttributesModalLabel">
-                    {format!("Delete {count} {noun} {many}?")}
-                  </h5>
-                  <button type="button" class="btn-close" aria-label="Close"
-                    onclick={link.callback(|_| Msg::DismissModal)} />
-                </div>
-                <div class="modal-body">
-                  <span>
-                    {"Are you sure you want to permanently delete "}
-                    <b>{count}</b>
-                    {format!(" selected {noun} {many}? This action cannot be undone.")}
-                  </span>
-                  <ul class="mt-2 mb-0">
-                    { for self.selection.selected.iter().map(|name| html! { <li>{name}</li> }) }
-                  </ul>
-                </div>
-                <div class="modal-footer">
-                  <button type="button" class="btn btn-secondary"
-                    onclick={link.callback(|_| Msg::DismissModal)}>
-                    <i class="bi-x-circle me-2" aria-hidden="true"></i>
-                    {"Cancel"}
-                  </button>
-                  <button type="button" class="btn btn-danger"
-                    onclick={link.callback(|_| Msg::ConfirmDelete)}>
-                    <i class="bi-check-circle me-2" aria-hidden="true"></i>
-                    {yes}
-                  </button>
-                </div>
-              </div>
-            </div>
-          </div>
+          <ModalDialog
+            id="deleteAttributesModal"
+            node_ref={self.modal.node_ref()}
+            title={format!("Delete {count} {noun} {many}?")}
+            on_close={link.callback(|_| Msg::DismissModal)}
+            confirm_label={yes}
+            on_confirm={link.callback(|_| Msg::ConfirmDelete)}>
+            <span>
+              {"Are you sure you want to permanently delete "}
+              <b>{count}</b>
+              {format!(" selected {noun} {many}? This action cannot be undone.")}
+            </span>
+            <ul class="mt-2 mb-0">
+              { for self.selection.selected.iter().map(|name| html! { <li>{name}</li> }) }
+            </ul>
+          </ModalDialog>
         }
     }
 }

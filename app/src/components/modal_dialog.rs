@@ -5,7 +5,10 @@ pub struct ModalDialogProps {
     pub id: AttrValue,
     #[prop_or_default]
     pub label_id: Option<AttrValue>,
+    #[prop_or_default]
     pub node_ref: NodeRef,
+    #[prop_or_default]
+    pub open: bool,
     pub title: AttrValue,
     #[prop_or(AttrValue::Static("modal-dialog"))]
     pub dialog_class: AttrValue,
@@ -45,20 +48,33 @@ pub fn modal_dialog(props: &ModalDialogProps) -> Html {
             </>
         }
     });
-    html! {
-        <div class="modal fade" id={props.id.clone()} tabindex="-1"
-          aria-labelledby={label_id.clone()} aria-hidden="true" ref={props.node_ref.clone()}>
-          <div class={props.dialog_class.to_string()}>
-            <div class="modal-content">
-              <div class="modal-header">
-                <h5 class="modal-title" id={label_id}>{&props.title}</h5>
-                <button type="button" class="btn-close" aria-label="Close"
-                  onclick={props.on_close.reform(|_| ())} />
-              </div>
-              <div class="modal-body">{ for props.children.iter() }</div>
-              <div class="modal-footer">{footer}</div>
+    let inner = html! {
+        <div class={props.dialog_class.to_string()}>
+          <div class="modal-content">
+            <div class="modal-header">
+              <h5 class="modal-title" id={label_id.clone()}>{&props.title}</h5>
+              <button type="button" class="btn-close" aria-label="Close"
+                onclick={props.on_close.reform(|_| ())} />
             </div>
+            <div class="modal-body">{ for props.children.iter() }</div>
+            <div class="modal-footer">{footer}</div>
           </div>
         </div>
+    };
+    if props.open {
+        html! {
+          <div class="modal fade show d-block pt-dialog" id={props.id.clone()} tabindex="-1"
+            role="dialog" aria-modal="true" aria-labelledby={label_id}
+            ref={props.node_ref.clone()}>
+            {inner}
+          </div>
+        }
+    } else {
+        html! {
+          <div class="modal fade" id={props.id.clone()} tabindex="-1"
+            aria-labelledby={label_id} aria-hidden="true" ref={props.node_ref.clone()}>
+            {inner}
+          </div>
+        }
     }
 }

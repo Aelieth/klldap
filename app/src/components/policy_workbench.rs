@@ -8,6 +8,7 @@ use crate::{
         create_ou::CreateOu,
         delete_ou::DeleteOu,
         info_tip::InfoTip,
+        modal_dialog::ModalDialog,
         ou_dropdown::ou_buttons,
         ou_tree::{OuTree, filter_of},
         toolbar::{page_title, tab_button, tab_row},
@@ -1960,27 +1961,23 @@ impl PolicyWorkbench {
         }
     }
 
-    /// A dialog drawn by the page while it is open, over a dimmed page.
-    fn view_dialog(
+    fn view_open(
         &self,
         ctx: &Context<Self>,
         id: &'static str,
         title: String,
         body: Html,
+        footer: Html,
     ) -> Html {
-        let label = format!("{id}Label");
         html! {
-          <div class="modal fade show d-block pt-dialog" id={id} tabindex="-1" role="dialog"
-            aria-modal="true" aria-labelledby={label.clone()}>
-            <div class="modal-dialog"><div class="modal-content">
-              <div class="modal-header">
-                <h5 class="modal-title" id={label}>{title}</h5>
-                <button type="button" class="btn-close" aria-label="Close"
-                  onclick={ctx.link().callback(|_| Msg::CloseDialog)} />
-              </div>
-              {body}
-            </div></div>
-          </div>
+          <ModalDialog
+            id={id}
+            open={true}
+            title={title}
+            on_close={ctx.link().callback(|_| Msg::CloseDialog)}
+            footer={Some(footer)}>
+            {body}
+          </ModalDialog>
         }
     }
 
@@ -2017,29 +2014,29 @@ impl PolicyWorkbench {
             }
         };
         let body = html! {
-          <>
-            <div class="list-group list-group-flush">
-              { for policies.iter().map(item) }
-              { if policies.is_empty() {
-                  html! { <div class="list-group-item text-muted">{"No policies yet."}</div> }
-              } else { html! {} }}
-            </div>
-            <div class="modal-footer justify-content-between">
-              <button type="button" class="btn btn-outline-secondary" disabled={task}
-                onclick={link.callback(move |_| Msg::StartEditor {
-                    policy_id: None, attach_to: Some(attach_to.clone()), back: true,
-                })}>
-                <i class="bi-plus-circle me-2" aria-hidden="true"></i>{"New policy"}
-              </button>
-              <button type="button" class="btn btn-secondary"
-                onclick={link.callback(|_| Msg::CloseDialog)}>
-                {"Cancel"}
-              </button>
-            </div>
-          </>
+          <div class="list-group list-group-flush">
+            { for policies.iter().map(item) }
+            { if policies.is_empty() {
+                html! { <div class="list-group-item text-muted">{"No policies yet."}</div> }
+            } else { html! {} }}
+          </div>
+        };
+        let footer = html! {
+          <div class="d-flex justify-content-between w-100">
+            <button type="button" class="btn btn-outline-secondary" disabled={task}
+              onclick={link.callback(move |_| Msg::StartEditor {
+                  policy_id: None, attach_to: Some(attach_to.clone()), back: true,
+              })}>
+              <i class="bi-plus-circle me-2" aria-hidden="true"></i>{"New policy"}
+            </button>
+            <button type="button" class="btn btn-secondary"
+              onclick={link.callback(|_| Msg::CloseDialog)}>
+              {"Cancel"}
+            </button>
+          </div>
         };
         let title = format!("Policy for {}", ou_display_name(&self.selected, domain));
-        self.view_dialog(ctx, "pickPolicyModal", title, body)
+        self.view_open(ctx, "pickPolicyModal", title, body, footer)
     }
 
     fn view_confirm(
@@ -2050,22 +2047,20 @@ impl PolicyWorkbench {
         confirm: Callback<MouseEvent>,
     ) -> Html {
         let link = ctx.link();
-        let body = html! {
+        let body = html! { <p class="mb-0">{words}</p> };
+        let footer = html! {
           <>
-            <div class="modal-body"><p class="mb-0">{words}</p></div>
-            <div class="modal-footer">
-              <button type="button" class="btn btn-secondary"
-                onclick={link.callback(|_| Msg::CloseDialog)}>
-                {"Cancel"}
-              </button>
-              <button type="button" class="btn btn-danger" disabled={self.common.is_task_running()}
-                onclick={confirm}>
-                <i class="bi-check-circle me-2" aria-hidden="true"></i>{action}
-              </button>
-            </div>
+            <button type="button" class="btn btn-secondary"
+              onclick={link.callback(|_| Msg::CloseDialog)}>
+              {"Cancel"}
+            </button>
+            <button type="button" class="btn btn-danger" disabled={self.common.is_task_running()}
+              onclick={confirm}>
+              <i class="bi-check-circle me-2" aria-hidden="true"></i>{action}
+            </button>
           </>
         };
-        self.view_dialog(ctx, id, title, body)
+        self.view_open(ctx, id, title, body, footer)
     }
 
     fn view_detach_dialog(&self, ctx: &Context<Self>) -> Html {
@@ -2116,7 +2111,6 @@ impl PolicyWorkbench {
         let (link, imp) = (ctx.link(), &warning.impact);
         let body = html! {
           <>
-            <div class="modal-body">
               { for imp.last_admin_blocked.then(|| html! {
                 <div class="alert alert-danger py-2 small mb-2">
                   {"All admins in lldap_admin would lose access under this change."}
@@ -2138,23 +2132,25 @@ impl PolicyWorkbench {
                   {"I understand this change may lock me out and want to save anyway"}
                 </label>
               </div>
-            </div>
-            <div class="modal-footer">
-              <button type="button" class="btn btn-secondary"
-                onclick={link.callback(|_| Msg::CloseDialog)}>{"Cancel"}</button>
-              <button type="button" class="btn btn-danger"
-                disabled={!warning.acknowledged || self.common.is_task_running()}
-                onclick={link.callback(|_| Msg::ConfirmLockout)}>
-                <i class="bi-check-circle me-2" aria-hidden="true"></i>{"Save anyway"}
-              </button>
-            </div>
           </>
         };
-        self.view_dialog(
+        let footer = html! {
+          <>
+            <button type="button" class="btn btn-secondary"
+              onclick={link.callback(|_| Msg::CloseDialog)}>{"Cancel"}</button>
+            <button type="button" class="btn btn-danger"
+              disabled={!warning.acknowledged || self.common.is_task_running()}
+              onclick={link.callback(|_| Msg::ConfirmLockout)}>
+              <i class="bi-check-circle me-2" aria-hidden="true"></i>{"Save anyway"}
+            </button>
+          </>
+        };
+        self.view_open(
             ctx,
             "lockoutWarningModal",
             "Warning: potential lock-out".to_owned(),
             body,
+            footer,
         )
     }
 }

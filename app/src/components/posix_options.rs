@@ -1,4 +1,4 @@
-use crate::components::info_tip::InfoTip;
+use crate::components::{info_tip::InfoTip, modal_dialog::ModalDialog};
 use crate::infra::common_component::{CommonComponent, CommonComponentParts};
 use crate::infra::form_utils::{input_checked, input_value};
 use crate::infra::queries::{GetPosixConfig, get_posix_config};
@@ -691,24 +691,17 @@ impl Component for PosixOptions {
                                 ReassignAction::GroupGidNumbers => format!("This will reassign the gidNumber of every group, KLLDAP's own included, using the configured range. {ON_DISK}"),
                             };
                             html! {
-                                <div class="modal fade show" style="display: block; background: rgba(0,0,0,0.5);" tabindex="-1">
-                                    <div class="modal-dialog">
-                                        <div class="modal-content">
-                                            <div class="modal-header">
-                                                <h5 class="modal-title">{ "Confirm Reassign" }</h5>
-                                                <button type="button" class="btn-close" onclick={link.callback(|_| Msg::CancelReassign)}></button>
-                                            </div>
-                                            <div class="modal-body">
-                                                <p>{ message }</p>
-                                                <p class="text-danger fw-bold">{ "This action affects the entire database and cannot be undone." }</p>
-                                            </div>
-                                            <div class="modal-footer">
-                                                <button type="button" class="btn btn-secondary" onclick={link.callback(|_| Msg::CancelReassign)}>{ "Cancel" }</button>
-                                                <button type="button" class="btn btn-warning" onclick={link.callback(|_| Msg::ConfirmReassign)}>{ "Confirm Reassign" }</button>
-                                            </div>
-                                        </div>
-                                    </div>
-                                </div>
+                                <ModalDialog
+                                    id="posixReassignModal"
+                                    open={true}
+                                    title="Confirm Reassign"
+                                    on_close={link.callback(|_| Msg::CancelReassign)}
+                                    confirm_label="Confirm Reassign"
+                                    confirm_class="btn btn-warning"
+                                    on_confirm={link.callback(|_| Msg::ConfirmReassign)}>
+                                    <p>{ message }</p>
+                                    <p class="text-danger fw-bold">{ "This action affects the entire database and cannot be undone." }</p>
+                                </ModalDialog>
                             }
                         } else { html! {} }}
             </div>

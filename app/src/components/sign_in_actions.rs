@@ -1,3 +1,4 @@
+use crate::components::modal_dialog::ModalDialog;
 use crate::infra::{
     common_component::{CommonComponent, CommonComponentParts},
     modal::ModalHandle,
@@ -251,46 +252,18 @@ impl SignInActions {
         let link = &ctx.link();
         let user = &ctx.props().username;
         html! {
-          <div
-            class="modal fade"
-            id={"reenableModal".to_string() + user}
-            tabindex="-1"
-            aria-labelledby="reenableModalLabel"
-            aria-hidden="true"
-            ref={self.modal.node_ref()}>
-            <div class="modal-dialog">
-              <div class="modal-content">
-                <div class="modal-header">
-                  <h5 class="modal-title" id="reenableModalLabel">{format!("Re-enable {user}?")}</h5>
-                  <button
-                    type="button"
-                    class="btn-close"
-                    aria-label="Close"
-                    onclick={link.callback(|_| Msg::DismissModal)} />
-                </div>
-                <div class="modal-body">
-                  <span>{REENABLE_CONFIRM}</span>
-                </div>
-                <div class="modal-footer">
-                  <button
-                    type="button"
-                    class="btn btn-secondary"
-                    onclick={link.callback(|_| Msg::DismissModal)}>
-                    <i class="bi-x-circle me-2"></i>
-                    {"Cancel"}
-                  </button>
-                  <button
-                    type="button"
-                    onclick={link.callback(|_| Msg::ConfirmReenable)}
-                    class="btn btn-primary"
-                    disabled={self.common.is_task_running()}>
-                    <i class="bi-check-circle me-2"></i>
-                    {"Yes, re-enable"}
-                  </button>
-                </div>
-              </div>
-            </div>
-          </div>
+          <ModalDialog
+            id={format!("reenableModal{user}")}
+            label_id={Some("reenableModalLabel")}
+            node_ref={self.modal.node_ref()}
+            title={format!("Re-enable {user}?")}
+            on_close={link.callback(|_| Msg::DismissModal)}
+            confirm_label="Yes, re-enable"
+            confirm_class="btn btn-primary"
+            confirm_disabled={self.common.is_task_running()}
+            on_confirm={link.callback(|_| Msg::ConfirmReenable)}>
+            <span>{REENABLE_CONFIRM}</span>
+          </ModalDialog>
         }
     }
 }

@@ -397,10 +397,15 @@ impl App {
                     is_self={is_self(user_id)}
                     mfa_enabled={mfa_enabled.unwrap_or(false)} />
             },
-            // Only an admin changes another user's password; anyone else goes to that user's page.
-            AppRoute::ChangePassword { user_id } if !is_admin && !is_self(user_id) => html! {
-                <Redirect to={AppRoute::UserDetails { user_id: user_id.clone() }} />
-            },
+            // Only an admin changes another user's password; anyone else goes to their own page.
+            AppRoute::ChangePassword { user_id } if !is_admin && !is_self(user_id) => {
+                match logged_in_user {
+                    Some(user) => html! {
+                        <Redirect to={AppRoute::UserDetails { user_id: user.to_owned() }} />
+                    },
+                    None => html! { <Redirect to={AppRoute::Login} /> },
+                }
+            }
             AppRoute::ChangePassword { user_id } => {
                 let own = is_self(user_id);
                 html! {

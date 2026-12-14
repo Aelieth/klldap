@@ -1072,6 +1072,8 @@ configurations.
 
 ## Keycloak
 
+The Federation tab saves its settings to the database, and the config file is only the seed until the first save.
+
 The Federation tab's **Host Names** are the names browsers reach Keycloak at. They are saved
 with the tab's other settings; a file saved before 0.8.5 has none, and reads as
 `keycloak.<domain>`.

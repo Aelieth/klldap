@@ -23,7 +23,7 @@ actix-http = "3"
 actix-rt = "2"
 actix-server = "2"
 actix-service = "2"
-actix-web = { version = "4.12.1", default-features = false, features = ["macros", "cookies", "unicode", "compat", "ws", "rustls-0_23"] }
+actix-web = { version = "4.23.1", default-features = false, features = ["macros", "cookies-0_18", "unicode", "compat", "ws", "rustls-0_23"] }
 actix-web-httpauth = "0.8"
 anyhow = { workspace = true }
 async-trait = { workspace = true }

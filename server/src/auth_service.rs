@@ -4,7 +4,7 @@ use crate::{
 };
 use actix_web::{
     HttpRequest, HttpResponse,
-    cookie::{Cookie, SameSite},
+    cookie_0_18::{Cookie, SameSite},
     dev::{Service, ServiceRequest, ServiceResponse, Transform},
     error::{ErrorBadRequest, ErrorServiceUnavailable, ErrorUnauthorized},
     web,
@@ -125,7 +125,7 @@ fn parse_refresh_token(token: &str) -> TcpResult<(u64, UserId)> {
 
 fn get_refresh_token(request: HttpRequest) -> TcpResult<(u64, UserId)> {
     match (
-        request.cookie("refresh_token"),
+        request.cookie_0_18("refresh_token"),
         request.headers().get("refresh-token"),
     ) {
         (Some(c), _) => parse_refresh_token(c.value()),
@@ -236,13 +236,13 @@ where
     logging::record_as(Some(&user), LogKind::TokenRefresh, None, true, None);
     handler.note_sign_in(&user).await;
     Ok(HttpResponse::Ok()
-        .cookie(
-            Cookie::build("token", token.as_str())
+        .cookie_0_18(
+            Cookie::build(("token", token.as_str()))
                 .max_age(1.days())
                 .path(&path)
                 .http_only(true)
                 .same_site(SameSite::Strict)
-                .finish(),
+                .build(),
         )
         .json(&login::ServerLoginResponse {
             token: token.as_str().to_owned(),
@@ -432,14 +432,14 @@ where
         path.push('/');
     };
     Ok(HttpResponse::Ok()
-        .cookie(
-            Cookie::build("token", token.as_str())
+        .cookie_0_18(
+            Cookie::build(("token", token.as_str()))
                 .max_age(RESET_TOKEN_SECS.seconds())
                 // Cookie is only valid to reset the password.
                 .path(format!("{path}auth"))
                 .http_only(true)
                 .same_site(SameSite::Strict)
-                .finish(),
+                .build(),
         )
         .json(&password_reset::ServerPasswordResetResponse {
             user_id: user_id.to_string(),
@@ -504,21 +504,21 @@ where
         path.push('/');
     };
     Ok(HttpResponse::Ok()
-        .cookie(
-            Cookie::build("token", "")
+        .cookie_0_18(
+            Cookie::build(("token", ""))
                 .max_age(0.days())
                 .path(&path)
                 .http_only(true)
                 .same_site(SameSite::Strict)
-                .finish(),
+                .build(),
         )
-        .cookie(
-            Cookie::build("refresh_token", "")
+        .cookie_0_18(
+            Cookie::build(("refresh_token", ""))
                 .max_age(0.days())
                 .path(format!("{path}auth"))
                 .http_only(true)
                 .same_site(SameSite::Strict)
-                .finish(),
+                .build(),
         )
         .finish())
 }
@@ -612,21 +612,21 @@ where
         path.push('/');
     };
     Ok(HttpResponse::Ok()
-        .cookie(
-            Cookie::build("token", token.as_str())
+        .cookie_0_18(
+            Cookie::build(("token", token.as_str()))
                 .max_age(1.days())
                 .path(&path)
                 .http_only(true)
                 .same_site(SameSite::Strict)
-                .finish(),
+                .build(),
         )
-        .cookie(
-            Cookie::build("refresh_token", refresh_token_plus_name.clone())
+        .cookie_0_18(
+            Cookie::build(("refresh_token", refresh_token_plus_name.clone()))
                 .max_age(max_age.num_days().days())
                 .path(format!("{path}auth"))
                 .http_only(true)
                 .same_site(SameSite::Strict)
-                .finish(),
+                .build(),
         )
         .json(&login::ServerLoginResponse {
             token: token.as_str().to_owned(),
@@ -1143,7 +1143,7 @@ where
     }
 
     fn call(&self, mut req: ServiceRequest) -> Self::Future {
-        if let Some(token_cookie) = req.cookie("token") {
+        if let Some(token_cookie) = req.cookie_0_18("token") {
             if let Ok(header_value) = actix_http::header::HeaderValue::from_str(&format!(
                 "Bearer {}",
                 token_cookie.value()
@@ -1270,13 +1270,13 @@ async fn ended_for_a_code<Backend: TcpBackendHandler>(
         warn!("A refresh refused for want of a code could not end its token: {e}");
     }
     let mut answer = error_to_http_response(refresh_refused(user));
-    let gone = Cookie::build("refresh_token", "")
+    let gone = Cookie::build(("refresh_token", ""))
         .max_age(0.days())
         .path(format!("{path}auth"))
         .http_only(true)
         .same_site(SameSite::Strict)
-        .finish();
-    if let Err(e) = answer.add_cookie(&gone) {
+        .build();
+    if let Err(e) = answer.add_cookie_0_18(&gone) {
         warn!("A refresh refused for want of a code could not clear its cookie: {e}");
     }
     answer
@@ -2897,7 +2897,7 @@ pub(crate) mod tests {
             };
             let resp = simple_login_handler(door.clone(), web::Json(req)).await;
             let got_status = resp.status().as_u16();
-            let cookies = resp.cookies().count();
+            let cookies = resp.cookies_0_18().count();
             let bytes = actix_web::body::to_bytes(resp.into_body()).await.unwrap();
             let got_body = match got_status {
                 200 => "<session>".to_owned(),
@@ -3129,7 +3129,7 @@ pub(crate) mod tests {
             req.mfa_reset_proof = rp.then_some(true);
             let before = minted(&pool).await;
             let resp = opaque_login_finish_handler(state.clone(), web::Json(req)).await;
-            let (got, cookies) = (resp.status().as_u16(), resp.cookies().count());
+            let (got, cookies) = (resp.status().as_u16(), resp.cookies_0_18().count());
             let bytes = actix_web::body::to_bytes(resp.into_body()).await.unwrap();
             let mut body: serde_json::Value = serde_json::from_slice(&bytes).unwrap_or_default();
             for p in ["enrollmentProof", "mfaResetProof"] {
@@ -3156,7 +3156,7 @@ pub(crate) mod tests {
         assert_eq!(
             (
                 resp.status().as_u16(),
-                resp.cookies().count(),
+                resp.cookies_0_18().count(),
                 minted(&pool).await
             ),
             (200, 2, (before.0 + 1, before.1 + 1))
@@ -3220,7 +3220,7 @@ pub(crate) mod tests {
         let _restore = degraded_thread();
         let before = minted(&pool).await;
         let resp = opaque_login_finish_handler(state.clone(), web::Json(req)).await;
-        let (status, cookies) = (resp.status().as_u16(), resp.cookies().count());
+        let (status, cookies) = (resp.status().as_u16(), resp.cookies_0_18().count());
         let bytes = actix_web::body::to_bytes(resp.into_body()).await.unwrap();
         let body = String::from_utf8_lossy(&bytes);
         assert_eq!(
@@ -3273,7 +3273,7 @@ pub(crate) mod tests {
                 };
                 let got = (
                     resp.status().as_u16(),
-                    resp.cookies().count(),
+                    resp.cookies_0_18().count(),
                     minted(&pool).await,
                 );
                 let rows: Vec<_> = log
@@ -3561,7 +3561,7 @@ pub(crate) mod tests {
         for _ in 0..2 {
             let answer = refresh_resp(&state, &format!("{token}+e3code")).await;
             let gone = |c: &Cookie| c.name() == "refresh_token" && c.max_age() == Some(0.days());
-            cleared.push(answer.cookies().any(|c| gone(&c)));
+            cleared.push(answer.cookies_0_18().any(|c| gone(&c)));
             replay.push(answer.status().as_u16());
         }
         assert_eq!(
@@ -3635,7 +3635,7 @@ pub(crate) mod tests {
             }
             let response = get_logout_handler(state.clone(), req.to_http_request()).await;
             let mut cleared: Vec<_> = response
-                .cookies()
+                .cookies_0_18()
                 .filter(|c| c.value().is_empty() && c.max_age() == Some(0.days()))
                 .map(|c| c.name().to_owned())
                 .collect();
@@ -4301,7 +4301,7 @@ pub(crate) mod tests {
         let req = TestRequest::get().param("token", mailed).to_http_request();
         let resp = get_password_reset_step2_handler(state.clone(), req).await;
         let cookie = resp
-            .cookies()
+            .cookies_0_18()
             .find(|c| c.name() == "token")
             .and_then(|c| c.max_age());
         let (status, body) = answered(resp).await;

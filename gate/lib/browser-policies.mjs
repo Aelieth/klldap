@@ -606,6 +606,9 @@ async function saveWarning() {
   await fill('input[placeholder="e.g. Front Desk"]', warnPolicy);
   await setRule("allowed-networks", "text", "192.0.2.0/24");
   await clickNamed("#pe-main", "Save");
+  await waitFor(`!!document.querySelector("#lockoutWarningModal")`, "#lockoutWarningModal");
+  await evalValue(`document.querySelector("#lockout-ack").click()`);
+  await clickNamed("#lockoutWarningModal", "Save anyway");
   const saved = `Policy ${warnPolicy} set on ${warnOu}`;
   const warned = "allowed-networks: the list that now applies to you does not contain the address " +
     `the server sees you as (${seen ?? "unknown"}). The way back, on the host: lldap policy-unlink ` +

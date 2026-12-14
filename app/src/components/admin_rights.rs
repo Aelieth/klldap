@@ -200,6 +200,13 @@ fn whole_text_errors<'a>(errors: impl IntoIterator<Item = (i64, &'a str)>) -> Ve
     whole.map(|(_, message)| message).collect()
 }
 
+pub fn warning_label(line: i64, message: &str) -> String {
+    match line {
+        0 => message.to_owned(),
+        n => format!("Line {n}: {message}"),
+    }
+}
+
 pub fn saved_words(version: i64, holds: bool, live: bool) -> String {
     let when = match (holds, live) {
         (_, false) => "It serves from the next start of the server that holds the realm.",
@@ -1073,6 +1080,11 @@ impl AdminRights {
         let whole = self
             .fresh()
             .map(|c| whole_text_errors(c.errors.iter().map(|e| (e.line, e.message.as_str()))));
+        let whole_warnings = (self.mode == Mode::Explained).then(|| {
+            self.fresh()
+                .map(|c| whole_text_errors(c.warnings.iter().map(|w| (w.line, w.message.as_str()))))
+                .unwrap_or_default()
+        });
         let can_review = self.reviewable()
             && self.worth_saving()
             && self.editing.is_none()
@@ -1084,6 +1096,7 @@ impl AdminRights {
                 None => html! {},
             }}
             { for whole.unwrap_or_default().into_iter().map(|m| html! { <div class="text-danger small mb-2">{"✖ "}{m}</div> }) }
+            { for whole_warnings.unwrap_or_default().into_iter().map(|m| html! { <div class="text-warning small mb-2">{"⚠ "}{m}</div> }) }
             { match self.mode {
                 Mode::Explained => self.view_explained(ctx, rights),
                 Mode::Text => self.view_text(ctx),
@@ -1500,7 +1513,7 @@ impl AdminRights {
                 html! { <div class="text-danger small">{format!("✖ Line {}: {}", e.line, e.message)}</div> }
             });
             let warnings = checked.warnings.iter().map(|w| {
-                html! { <div class="text-warning small">{format!("⚠ Line {}: {}", w.line, w.message)}</div> }
+                html! { <div class="text-warning small">{format!("⚠ {}", warning_label(w.line, &w.message))}</div> }
             });
             errors.chain(warnings).collect::<Html>()
         });
@@ -1650,7 +1663,7 @@ impl AdminRights {
                         checked={self.ticked.contains(&at)}
                         onchange={link.callback(move |e: Event| Msg::Tick(at, input_checked(&e)))} />
                       <label class="form-check-label" for={format!("tick-{at}")}>
-                        {format!("Line {}: {}", w.line, w.message)}
+                        {warning_label(w.line, &w.message)}
                       </label>
                     </div>
                   })}
@@ -1796,6 +1809,13 @@ mod tests {
         assert_eq!(
             whole_text_errors(errors),
             ["the text is too long", "no parser"]
+        );
+        assert_eq!(
+            [
+                warning_label(0, "lost access"),
+                warning_label(3, "grants e")
+            ],
+            ["lost access".to_owned(), "Line 3: grants e".to_owned()]
         );
     }
 

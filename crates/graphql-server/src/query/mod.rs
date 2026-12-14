@@ -383,6 +383,14 @@ impl<Handler: FullHandler + OpaqueHandler> Query<Handler> {
         policy::ou_policy_states(context).await
     }
 
+    /// Read-only preview of whether a policy change would lock out the caller or all admins.
+    async fn check_policy_change(
+        context: &Context<Handler>,
+        change: policy::PolicyChangeInput,
+    ) -> FieldResult<policy::GraphQLPolicyChangeImpact> {
+        policy::check_policy_change(context, change).await
+    }
+
     async fn posix_settings(context: &Context<Handler>) -> FieldResult<PosixSettings> {
         let span = debug_span!("[GraphQL query] posix_settings");
         let handler = context

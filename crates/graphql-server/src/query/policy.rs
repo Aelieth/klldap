@@ -1,18 +1,28 @@
 use crate::api::{Context, FullHandler, field_error_callback};
-use crate::mutation::policy::require_registered_ou;
+use crate::mutation::policy::{PolicyItemInput, require_registered_ou};
 use anyhow::anyhow;
-use juniper::{FieldResult, GraphQLObject};
-use lldap_access_control::PolicyReadBackendHandler;
-use lldap_domain_handlers::enforcement::policy_cache;
+use juniper::{FieldResult, GraphQLEnum, GraphQLInputObject, GraphQLObject};
+use lldap_access_control::{PolicyReadBackendHandler, ReadonlyBackendHandler};
+use lldap_domain::types::{UserId, user_ou};
+use lldap_domain_handlers::enforcement::{
+    INACTIVITY_DAYS, UserFacts, door_clock, item_checks, policy_cache,
+};
+use lldap_domain_handlers::handler::{PolicyBackendHandler, UserRequestFilter};
+use lldap_domain_handlers::inactivity::Recorded;
 use lldap_domain_handlers::kdc_proof::{PROOF_ADDRESS, PROOF_WINDOW, ProofSettings};
+use lldap_domain_handlers::logging::current_request;
 use lldap_domain_handlers::mfa::{ENABLE_MFA, MfaPolicy};
 use lldap_domain_handlers::policies::{
     EffectiveItem, OuPolicyState, POLICY_ITEM_CATALOG, Policy, PolicyId, PolicyItemSpec,
-    PolicyScope, canonical_ou_key, lockout_warnings, resolve_effective_items,
+    PolicyScope, canonical_ou_key, lockout_warnings, resolve_effective_items, validate_items,
+};
+use lldap_domain_handlers::policy_impact::{
+    AdminSnapshot, ImpactEnv, PolicyChange, assess_policy_change, within_policy_wait,
 };
 use lldap_opaque_handler::OpaqueHandler;
+use std::collections::HashMap;
 use std::str::FromStr;
-use tracing::{Instrument, debug, debug_span};
+use tracing::{Instrument, debug, debug_span, warn};
 
 #[derive(
     Clone,
@@ -296,6 +306,169 @@ pub(super) async fn ou_policy_states<Handler: FullHandler + OpaqueHandler>(
         .collect())
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, GraphQLEnum)]
+#[graphql(name = "PolicyChangeKind")]
+pub enum GraphQLPolicyChangeKind {
+    UpdatePolicy,
+    SetOuPolicy,
+    ClearOuPolicy,
+    SetOuPolicyInheritance,
+    DeletePolicy,
+}
+
+#[derive(GraphQLInputObject)]
+#[graphql(name = "PolicyChangeInput")]
+pub struct PolicyChangeInput {
+    pub kind: GraphQLPolicyChangeKind,
+    pub policy_id: Option<i32>,
+    pub ou: Option<String>,
+    pub blocked: Option<bool>,
+    pub items: Option<Vec<PolicyItemInput>>,
+}
+
+#[derive(Default, GraphQLObject)]
+#[graphql(name = "PolicyChangeImpact")]
+pub struct GraphQLPolicyChangeImpact {
+    pub caller_blocked: Vec<String>,
+    pub last_admin_blocked: bool,
+    pub recovery_command: Option<String>,
+}
+
+fn impact_note(msg: &str) -> GraphQLPolicyChangeImpact {
+    GraphQLPolicyChangeImpact {
+        caller_blocked: vec![msg.to_owned()],
+        ..Default::default()
+    }
+}
+
+fn parse_change(input: PolicyChangeInput) -> FieldResult<PolicyChange> {
+    use {GraphQLPolicyChangeKind as K, PolicyChange as C};
+    let id = |v: Option<i32>| -> FieldResult<PolicyId> {
+        v.map(PolicyId).ok_or_else(|| "policyId is required".into())
+    };
+    let ou = |v: Option<String>| -> FieldResult<String> {
+        v.map(|s| canonical_ou_key(&s))
+            .ok_or_else(|| "ou is required".into())
+    };
+    let items = input
+        .items
+        .map(|l| l.into_iter().map(|i| (i.key, i.value)).collect());
+    match input.kind {
+        K::UpdatePolicy => Ok(C::UpdatePolicy(id(input.policy_id)?, items)),
+        K::SetOuPolicy => {
+            if input.policy_id.is_none() && items.is_none() {
+                return Err("policyId or items is required".into());
+            }
+            Ok(C::SetOuPolicy(
+                ou(input.ou)?,
+                input.policy_id.map(PolicyId),
+                items,
+            ))
+        }
+        K::ClearOuPolicy => Ok(C::ClearOuPolicy(ou(input.ou)?)),
+        K::SetOuPolicyInheritance => Ok(C::SetOuPolicyInheritance(
+            ou(input.ou)?,
+            input.blocked.ok_or("blocked is required")?,
+        )),
+        K::DeletePolicy => Ok(C::DeletePolicy(id(input.policy_id)?)),
+    }
+}
+
+pub(super) async fn check_policy_change<Handler: FullHandler + OpaqueHandler>(
+    context: &Context<Handler>,
+    change: PolicyChangeInput,
+) -> FieldResult<GraphQLPolicyChangeImpact> {
+    let span = debug_span!("[GraphQL query] check_policy_change");
+    let handler = context
+        .get_admin_handler()
+        .ok_or_else(field_error_callback(
+            &span,
+            "Unauthorized to check policy impact",
+        ))?;
+    let change = parse_change(change)?;
+    if let PolicyChange::UpdatePolicy(_, Some(m)) | PolicyChange::SetOuPolicy(_, _, Some(m)) =
+        &change
+        && validate_items(m).is_err()
+    {
+        return Ok(GraphQLPolicyChangeImpact::default());
+    }
+    let cache = policy_cache();
+    let inactivity_off = cache.item_off(INACTIVITY_DAYS);
+    let read = async {
+        let states = handler.list_ou_policy_states().await?;
+        let policies = handler.list_policies().await?;
+        let admin_users = handler
+            .list_users(
+                Some(UserRequestFilter::MemberOf("lldap_admin".into())),
+                true,
+            )
+            .await?;
+        let activity: HashMap<UserId, Recorded> = if inactivity_off {
+            HashMap::new()
+        } else {
+            handler.read_activity(None).await?.into_iter().collect()
+        };
+        Ok::<_, lldap_domain_model::error::DomainError>((states, policies, admin_users, activity))
+    };
+    let (states, policies, admin_users, activity) =
+        match within_policy_wait(read.instrument(span)).await {
+            Some(Ok(data)) => data,
+            Some(Err(e)) => {
+                warn!("Policy impact check failed to read state: {e}");
+                return Ok(impact_note(
+                    "Impact check could not read current state; proceed with care",
+                ));
+            }
+            None => {
+                warn!("Policy impact check timed out");
+                return Ok(impact_note(
+                    "Impact check timed out: could not verify whether this change locks you out",
+                ));
+            }
+        };
+    let admins: Vec<AdminSnapshot> = admin_users
+        .into_iter()
+        .map(|entry| {
+            let mut facts = UserFacts::of(
+                &entry.user,
+                entry.groups.iter().flatten().map(|g| &g.display_name),
+            );
+            facts.recorded = Some(
+                activity
+                    .get(&entry.user.user_id)
+                    .copied()
+                    .unwrap_or_default(),
+            );
+            AdminSnapshot {
+                ou: user_ou(&entry.user.attributes),
+                user_id: entry.user.user_id,
+                facts,
+            }
+        })
+        .collect();
+    let env = ImpactEnv {
+        address: current_request().client_address,
+        now: door_clock(),
+        recording: cache.recording(),
+        inactivity_off,
+        server_mfa: cache.mfa_policy(),
+    };
+    let (caller_blocked, last_admin_blocked, recovery_command) = assess_policy_change(
+        &context.validation_result.user,
+        &admins,
+        &states,
+        &policies,
+        &change,
+        &env,
+        &item_checks(),
+    );
+    Ok(GraphQLPolicyChangeImpact {
+        caller_blocked,
+        last_admin_blocked,
+        recovery_command,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -334,5 +507,42 @@ mod tests {
             GraphQLPolicyScope::iter().count(),
             PolicyScope::iter().count()
         );
+    }
+
+    #[tokio::test]
+    async fn test_check_policy_change_gates_non_admins_and_fails_open() {
+        use lldap_auth::access_control::{Permission, ValidationResults};
+        use lldap_domain_model::error::DomainError;
+        use lldap_test_utils::MockTestBackendHandler as Mock;
+
+        let inp = || PolicyChangeInput {
+            kind: GraphQLPolicyChangeKind::DeletePolicy,
+            policy_id: Some(1),
+            ou: None,
+            blocked: None,
+            items: None,
+        };
+        let ctx = |mock, user, permission| {
+            Context::new_for_tests(
+                mock,
+                ValidationResults {
+                    user: UserId::new(user),
+                    permission,
+                },
+            )
+        };
+        let err = check_policy_change(&ctx(Mock::new(), "bob", Permission::Regular), inp())
+            .await
+            .err()
+            .unwrap();
+        assert!(err.message().contains("Unauthorized"));
+
+        let mut mock = Mock::new();
+        mock.expect_list_ou_policy_states()
+            .returning(|| Err(DomainError::NotAnswered));
+        let impact = check_policy_change(&ctx(mock, "ann", Permission::Admin), inp())
+            .await
+            .unwrap();
+        assert!(impact.caller_blocked[0].contains("Impact check could not read"));
     }
 }

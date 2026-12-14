@@ -2,13 +2,14 @@ use crate::api::{Context, FullHandler, field_error_callback};
 use chrono::{DateTime, Utc};
 use juniper::{FieldResult, GraphQLEnum, GraphQLObject};
 use lldap_domain_handlers::admin_rights::{
-    DiffLine, LineKind, LineView, RightsOp, RightsProblem, VERSION_MOVED, admin_rights_parser,
-    built_in_line, line_diff,
+    AdminRightsParser, DiffLine, LineKind, LineView, RightsOp, RightsProblem, VERSION_MOVED,
+    admin_rights_parser, built_in_line, line_diff,
 };
 use lldap_domain_handlers::handler::KerberosBackendHandler;
-use lldap_domain_handlers::kerberos::kerberos_backend;
+use lldap_domain_handlers::kerberos::{PrincipalClass, kerberos_backend, principal_class};
+use lldap_domain_handlers::policy_impact::within_policy_wait;
 use std::collections::HashMap;
-use tracing::{Instrument, debug_span};
+use tracing::{Instrument, debug_span, warn};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, GraphQLEnum)]
 #[graphql(name = "RightsOperation")]
@@ -194,6 +195,80 @@ pub(crate) async fn kerberos_admin_rights<Handler: FullHandler>(
     })
 }
 
+fn has_kadmin_access(parser: &dyn AdminRightsParser, text: &str, realm: &str, actor: &str) -> bool {
+    use RightsOp as O;
+    [O::Create, O::Delete, O::Modify, O::List]
+        .into_iter()
+        .any(|op| {
+            parser
+                .decide(text, realm, actor, op, None)
+                .is_ok_and(|d| d.allowed)
+        })
+}
+
+async fn access_loss_warnings(
+    handler: &impl KerberosBackendHandler,
+    parser: &dyn AdminRightsParser,
+    caller: &str,
+    realm: &str,
+    before: &str,
+    after: &str,
+) -> Vec<RightsProblem> {
+    let mut found = Vec::new();
+    let note = |message: String| RightsProblem { line: 0, message };
+    let caller_princ = format!("{caller}/admin");
+    if has_kadmin_access(parser, before, realm, &caller_princ)
+        && !has_kadmin_access(parser, after, realm, &caller_princ)
+    {
+        found.push(note(format!(
+            "Your own kadmin principal ({caller_princ}) would lose kadmin access under these rules"
+        )));
+    }
+    match within_policy_wait(handler.list_kerberos_principals()).await {
+        Some(Ok(rows)) => {
+            let suffix = format!("@{realm}");
+            let admins: Vec<&str> = rows
+                .iter()
+                .filter(|r| {
+                    let local = r.name.strip_suffix(&suffix).unwrap_or(&r.name);
+                    principal_class(
+                        &r.name,
+                        realm,
+                        r.user_id.is_some(),
+                        r.alias_target.is_some(),
+                    ) == PrincipalClass::AdminName
+                        && !local.eq_ignore_ascii_case("admin/admin")
+                })
+                .map(|r| r.name.as_str())
+                .collect();
+            let any_on = |text| {
+                admins
+                    .iter()
+                    .any(|n| has_kadmin_access(parser, text, realm, n))
+            };
+            if any_on(before) && !any_on(after) {
+                found.push(note(
+                    "No non-built-in /admin principal would keep kadmin access (only the built-in admin/admin line would remain)".to_owned(),
+                ));
+            }
+        }
+        Some(Err(e)) => {
+            warn!("Could not list Kerberos principals for admin rights impact check: {e}");
+            found.push(note(
+                "Impact check could not verify non-built-in admin principals; proceed with care"
+                    .to_owned(),
+            ));
+        }
+        None => {
+            warn!("Kerberos admin rights impact check timed out");
+            found.push(note(
+                "Impact check timed out: could not verify non-built-in admin principals".to_owned(),
+            ));
+        }
+    }
+    found
+}
+
 pub(crate) async fn check_kerberos_admin_rights<Handler: FullHandler>(
     context: &Context<Handler>,
     text: String,
@@ -207,8 +282,22 @@ pub(crate) async fn check_kerberos_admin_rights<Handler: FullHandler>(
         ))?;
     let (_, current) = current_text(handler).instrument(span).await?;
     let realm = kerberos_backend().realm().to_owned();
-    let check = admin_rights_parser().check(&text, &realm);
-    let before = admin_rights_parser().check(&current, &realm);
+    let parser = admin_rights_parser();
+    let mut check = parser.check(&text, &realm);
+    let before = parser.check(&current, &realm);
+    if check.errors.is_empty() && before.errors.is_empty() {
+        check.warnings.extend(
+            access_loss_warnings(
+                handler,
+                &*parser,
+                context.validation_result.user.as_str(),
+                &realm,
+                &current,
+                &text,
+            )
+            .await,
+        );
+    }
     // Each added or removed rule line with its reading, from the text it belongs to.
     let read = |text: &str, views: &[LineView]| -> HashMap<String, LineView> {
         let pairs = text.split('\n').zip(views.iter().cloned());
@@ -354,15 +443,16 @@ mod tests {
         }
         fn decide(
             &self,
+            text: &str,
             _: &str,
-            _: &str,
-            _: &str,
+            actor: &str,
             _: RightsOp,
             _: Option<&str>,
         ) -> Result<Decision, String> {
+            let allowed = text.contains(actor);
             Ok(Decision {
-                allowed: true,
-                line: Some(1),
+                allowed,
+                line: allowed.then_some(1),
             })
         }
     }
@@ -421,5 +511,39 @@ mod tests {
             ],
             "a text the check refuses never reaches the database; the saver is the session's user"
         );
+    }
+
+    #[tokio::test]
+    async fn test_access_loss_warnings_flags_caller_last_admin_and_read_error() {
+        use lldap_domain_handlers::kerberos::PrincipalListing;
+        use lldap_domain_model::error::DomainError;
+        let mut mock = MockTestBackendHandler::new();
+        mock.expect_list_kerberos_principals().once().returning(|| {
+            Ok(vec![PrincipalListing {
+                name: "ann/admin".to_owned(),
+                user_id: None,
+                has_keys: true,
+                disabled: false,
+                kvno: 1,
+                policy: None,
+                modified_date: chrono::DateTime::UNIX_EPOCH.naive_utc(),
+                expiration: None,
+                alias_target: None,
+                device: None,
+            }])
+        });
+        mock.expect_list_kerberos_principals()
+            .once()
+            .returning(|| Err(DomainError::NotAnswered));
+        let run = |b, a| access_loss_warnings(&mock, &Stub, "ann", "EXAMPLE.COM", b, a);
+        let got = run("ann/admin *", "helpdesk l").await;
+        assert_eq!(got.len(), 2);
+        assert!(got.iter().all(|w| w.line == 0));
+        assert!(
+            got[0].message.contains("ann/admin") && got[1].message.contains("non-built-in /admin")
+        );
+        let err = run("helpdesk l", "helpdesk l").await;
+        assert_eq!(err.len(), 1);
+        assert!(err[0].line == 0 && err[0].message.contains("could not verify"));
     }
 }

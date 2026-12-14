@@ -132,6 +132,15 @@ pub struct SetOuPolicyInheritanceQuery;
 )]
 pub struct GetClientAddress;
 
+#[derive(GraphQLQuery)]
+#[graphql(
+    schema_path = "../schema.graphql",
+    query_path = "queries/check_policy_change.graphql",
+    response_derives = "Debug",
+    custom_scalars_module = "crate::infra::graphql"
+)]
+pub struct CheckPolicyChange;
+
 pub type Policy = get_policy_list::GetPolicyListPolicies;
 type PolicyItem = get_policy_list::GetPolicyListPoliciesItems;
 type CatalogRow = get_policy_item_catalog::GetPolicyItemCatalogPolicyItemCatalog;
@@ -192,11 +201,66 @@ impl PolicyDraft {
     }
 }
 
+#[derive(Clone)]
 struct PendingUpdate {
     id: i64,
     name: String,
     description: String,
     items: Vec<(String, String)>,
+}
+
+enum PendingAction {
+    Create(String, String, Vec<(String, String)>, Option<String>),
+    Update(PendingUpdate),
+    SetOu(String, i64, String),
+    ClearOu(String),
+    SetInheritance(String, bool),
+    DeletePolicy(i64),
+}
+
+impl PendingAction {
+    fn change_input(&self) -> Option<check_policy_change::PolicyChangeInput> {
+        use check_policy_change::{
+            PolicyChangeInput as In, PolicyChangeKind as K, PolicyItemInput,
+        };
+        let (kind, policy_id, ou, blocked, items) = match self {
+            Self::Create(_, _, v, Some(ou)) => {
+                (K::SET_OU_POLICY, None, Some(&ou[..]), None, Some(&v[..]))
+            }
+            Self::Create(_, _, _, None) => return None,
+            Self::Update(u) => (K::UPDATE_POLICY, Some(u.id), None, None, Some(&u.items[..])),
+            Self::SetOu(ou, id, _) => (K::SET_OU_POLICY, Some(*id), Some(&ou[..]), None, None),
+            Self::ClearOu(ou) => (K::CLEAR_OU_POLICY, None, Some(&ou[..]), None, None),
+            Self::SetInheritance(ou, b) => (
+                K::SET_OU_POLICY_INHERITANCE,
+                None,
+                Some(&ou[..]),
+                Some(*b),
+                None,
+            ),
+            Self::DeletePolicy(id) => (K::DELETE_POLICY, Some(*id), None, None, None),
+        };
+        Some(In {
+            kind,
+            policy_id,
+            ou: ou.map(str::to_owned),
+            blocked,
+            items: items.map(|v| {
+                v.iter()
+                    .map(|(k, v)| PolicyItemInput {
+                        key: k.clone(),
+                        value: v.clone(),
+                    })
+                    .collect()
+            }),
+        })
+    }
+}
+
+struct LockoutWarning {
+    action: PendingAction,
+    impact: check_policy_change::CheckPolicyChangeCheckPolicyChange,
+    acknowledged: bool,
 }
 
 #[derive(Properties, PartialEq)]
@@ -266,6 +330,8 @@ pub struct PolicyWorkbench {
     hide_defaults: bool,
     draft: Option<PolicyDraft>,
     pending_update: Option<PendingUpdate>,
+    pending_action: Option<PendingAction>,
+    lockout: Option<LockoutWarning>,
     created_warnings: Vec<String>,
     saved: Vec<(&'static str, String)>,
     client_address: Option<Option<String>>,
@@ -325,6 +391,9 @@ pub enum Msg {
     ),
     ConfirmDeletePolicy(i64),
     DeleteResponse(i64, Result<delete_policy_query::ResponseData>),
+    ImpactChecked(Result<check_policy_change::ResponseData>),
+    ToggleLockoutAck(bool),
+    ConfirmLockout,
     AskCreateOu,
     AskDeleteOu,
     OuCreated(String),
@@ -350,6 +419,7 @@ impl Msg {
                 | Msg::ConfirmDetach
                 | Msg::ToggleBlock(..)
                 | Msg::ConfirmDeletePolicy(..)
+                | Msg::ConfirmLockout
                 | Msg::OuCreated(..)
                 | Msg::OuDeleted(..)
         )
@@ -441,6 +511,7 @@ impl CommonComponent<PolicyWorkbench> for PolicyWorkbench {
             }
             Msg::CloseDialog => {
                 self.dialog = Dialog::None;
+                self.lockout = None;
                 Ok(true)
             }
             Msg::StartEditor {
@@ -569,15 +640,7 @@ impl CommonComponent<PolicyWorkbench> for PolicyWorkbench {
                 };
                 self.dialog = Dialog::None;
                 let ou = self.selected.clone();
-                let callback_ou = ou.clone();
-                self.common.call_graphql::<SetOuPolicyQuery, _>(
-                    ctx,
-                    set_ou_policy_query::Variables { ou, policy_id: id },
-                    move |response| {
-                        Msg::SetResponse(callback_ou.clone(), id, name.clone(), response)
-                    },
-                    "Error trying to set OU policy",
-                );
+                self.check_and_run(ctx, PendingAction::SetOu(ou, id, name));
                 Ok(true)
             }
             Msg::SetResponse(ou, id, name, response) => {
@@ -596,13 +659,7 @@ impl CommonComponent<PolicyWorkbench> for PolicyWorkbench {
             Msg::ConfirmDetach => {
                 self.dialog = Dialog::None;
                 let ou = self.selected.clone();
-                let callback_ou = ou.clone();
-                self.common.call_graphql::<ClearOuPolicyQuery, _>(
-                    ctx,
-                    clear_ou_policy_query::Variables { ou },
-                    move |response| Msg::ClearResponse(callback_ou.clone(), response),
-                    "Error trying to clear OU policy",
-                );
+                self.check_and_run(ctx, PendingAction::ClearOu(ou));
                 Ok(true)
             }
             Msg::ClearResponse(ou, response) => {
@@ -622,13 +679,7 @@ impl CommonComponent<PolicyWorkbench> for PolicyWorkbench {
             }
             Msg::ToggleBlock(blocked) => {
                 let ou = self.selected.clone();
-                let callback_ou = ou.clone();
-                self.common.call_graphql::<SetOuPolicyInheritanceQuery, _>(
-                    ctx,
-                    set_ou_policy_inheritance_query::Variables { ou, blocked },
-                    move |response| Msg::BlockResponse(callback_ou.clone(), blocked, response),
-                    "Error trying to set inheritance",
-                );
+                self.check_and_run(ctx, PendingAction::SetInheritance(ou, blocked));
                 Ok(true)
             }
             Msg::BlockResponse(ou, blocked, response) => {
@@ -646,12 +697,45 @@ impl CommonComponent<PolicyWorkbench> for PolicyWorkbench {
             }
             Msg::ConfirmDeletePolicy(id) => {
                 self.dialog = Dialog::None;
-                self.common.call_graphql::<DeletePolicyQuery, _>(
-                    ctx,
-                    delete_policy_query::Variables { policy_id: id },
-                    move |response| Msg::DeleteResponse(id, response),
-                    "Error trying to delete policy",
-                );
+                self.check_and_run(ctx, PendingAction::DeletePolicy(id));
+                Ok(true)
+            }
+            Msg::ImpactChecked(response) => {
+                let Some(action) = self.pending_action.take() else {
+                    return Ok(false);
+                };
+                let impact = response.map(|d| d.check_policy_change).unwrap_or_else(|_| {
+                    check_policy_change::CheckPolicyChangeCheckPolicyChange {
+                        caller_blocked: vec![
+                            "Impact check could not run; proceed with care".to_owned(),
+                        ],
+                        last_admin_blocked: false,
+                        recovery_command: None,
+                    }
+                });
+                if impact.caller_blocked.is_empty() && !impact.last_admin_blocked {
+                    self.execute_action(ctx, action);
+                } else {
+                    self.lockout = Some(LockoutWarning {
+                        action,
+                        impact,
+                        acknowledged: false,
+                    });
+                }
+                Ok(true)
+            }
+            Msg::ToggleLockoutAck(on) => {
+                if let Some(warning) = &mut self.lockout {
+                    warning.acknowledged = on;
+                }
+                Ok(true)
+            }
+            Msg::ConfirmLockout => {
+                if self.lockout.as_ref().is_some_and(|w| w.acknowledged)
+                    && let Some(warning) = self.lockout.take()
+                {
+                    self.execute_action(ctx, warning.action);
+                }
                 Ok(true)
             }
             Msg::DeleteResponse(id, response) => {
@@ -729,6 +813,8 @@ impl Component for PolicyWorkbench {
             hide_defaults: false,
             draft: None,
             pending_update: None,
+            pending_action: None,
+            lockout: None,
             created_warnings: Vec::new(),
             saved: Vec::new(),
             client_address: None,
@@ -868,6 +954,7 @@ impl Component for PolicyWorkbench {
                 Dialog::Detach => self.view_detach_dialog(ctx),
                 Dialog::Delete(id) => self.view_delete_dialog(ctx, id),
             } }
+            { self.view_lockout_dialog(ctx) }
             // Last on the page, and there whichever tab shows: a dialog outlives the button
             // that opened it.
             <CreateOu
@@ -1105,6 +1192,96 @@ impl PolicyWorkbench {
         entries
     }
 
+    fn check_and_run(&mut self, ctx: &Context<Self>, action: PendingAction) {
+        match action.change_input() {
+            Some(change) => {
+                self.pending_action = Some(action);
+                self.common.call_graphql::<CheckPolicyChange, _>(
+                    ctx,
+                    check_policy_change::Variables { change },
+                    Msg::ImpactChecked,
+                    "Error trying to check policy impact",
+                );
+            }
+            None => self.execute_action(ctx, action),
+        }
+    }
+
+    fn execute_action(&mut self, ctx: &Context<Self>, action: PendingAction) {
+        match action {
+            PendingAction::Create(name, description, items, _) => {
+                self.common.call_graphql::<CreatePolicy, _>(
+                    ctx,
+                    create_policy::Variables {
+                        name,
+                        description: Some(description),
+                        items: Some(
+                            items
+                                .into_iter()
+                                .map(|(key, value)| create_policy::PolicyItemInput { key, value })
+                                .collect(),
+                        ),
+                    },
+                    Msg::CreateResponse,
+                    "Error trying to create policy",
+                )
+            }
+            PendingAction::Update(u) => {
+                let id = u.id;
+                self.pending_update = Some(u.clone());
+                self.common.call_graphql::<UpdatePolicy, _>(
+                    ctx,
+                    update_policy::Variables {
+                        policy_id: id,
+                        name: Some(u.name),
+                        description: Some(u.description),
+                        items: Some(
+                            u.items
+                                .into_iter()
+                                .map(|(key, value)| update_policy::PolicyItemInput { key, value })
+                                .collect(),
+                        ),
+                    },
+                    move |r| Msg::UpdateResponse(id, r),
+                    "Error trying to update policy",
+                );
+            }
+            PendingAction::SetOu(ou, policy_id, name) => {
+                let cb_ou = ou.clone();
+                self.common.call_graphql::<SetOuPolicyQuery, _>(
+                    ctx,
+                    set_ou_policy_query::Variables { ou, policy_id },
+                    move |r| Msg::SetResponse(cb_ou.clone(), policy_id, name.clone(), r),
+                    "Error trying to set OU policy",
+                );
+            }
+            PendingAction::ClearOu(ou) => {
+                let cb_ou = ou.clone();
+                self.common.call_graphql::<ClearOuPolicyQuery, _>(
+                    ctx,
+                    clear_ou_policy_query::Variables { ou },
+                    move |r| Msg::ClearResponse(cb_ou.clone(), r),
+                    "Error trying to clear OU policy",
+                );
+            }
+            PendingAction::SetInheritance(ou, blocked) => {
+                let cb_ou = ou.clone();
+                self.common.call_graphql::<SetOuPolicyInheritanceQuery, _>(
+                    ctx,
+                    set_ou_policy_inheritance_query::Variables { ou, blocked },
+                    move |r| Msg::BlockResponse(cb_ou.clone(), blocked, r),
+                    "Error trying to set inheritance",
+                );
+            }
+            PendingAction::DeletePolicy(id) => self.common.call_graphql::<DeletePolicyQuery, _>(
+                ctx,
+                delete_policy_query::Variables { policy_id: id },
+                move |r| Msg::DeleteResponse(id, r),
+                "Error trying to delete policy",
+            ),
+        }
+    }
+
     fn submit_draft(&mut self, ctx: &Context<Self>) -> Result<bool> {
         let entries = self.draft_entries();
         let Some(draft) = &mut self.draft else {
@@ -1117,48 +1294,17 @@ impl PolicyWorkbench {
             }
             Ok(items) => items,
         };
-        let name = draft.name.trim().to_owned();
-        let description = draft.description.clone();
-        if let Some(id) = draft.id {
-            self.pending_update = Some(PendingUpdate {
+        let (name, description) = (draft.name.trim().to_owned(), draft.description.clone());
+        let action = match draft.id {
+            Some(id) => PendingAction::Update(PendingUpdate {
                 id,
-                name: name.clone(),
-                description: description.clone(),
-                items: items.clone(),
-            });
-            self.common.call_graphql::<UpdatePolicy, _>(
-                ctx,
-                update_policy::Variables {
-                    policy_id: id,
-                    name: Some(name),
-                    description: Some(description),
-                    items: Some(
-                        items
-                            .into_iter()
-                            .map(|(key, value)| update_policy::PolicyItemInput { key, value })
-                            .collect(),
-                    ),
-                },
-                move |response| Msg::UpdateResponse(id, response),
-                "Error trying to update policy",
-            );
-        } else {
-            self.common.call_graphql::<CreatePolicy, _>(
-                ctx,
-                create_policy::Variables {
-                    name,
-                    description: Some(description),
-                    items: Some(
-                        items
-                            .into_iter()
-                            .map(|(key, value)| create_policy::PolicyItemInput { key, value })
-                            .collect(),
-                    ),
-                },
-                Msg::CreateResponse,
-                "Error trying to create policy",
-            );
-        }
+                name,
+                description,
+                items,
+            }),
+            None => PendingAction::Create(name, description, items, draft.attach_to.clone()),
+        };
+        self.check_and_run(ctx, action);
         Ok(true)
     }
 
@@ -1961,6 +2107,55 @@ impl PolicyWorkbench {
         );
         let confirm = ctx.link().callback(move |_| Msg::ConfirmDeletePolicy(id));
         self.view_confirm(ctx, "deletePolicyModal", words, confirm)
+    }
+
+    fn view_lockout_dialog(&self, ctx: &Context<Self>) -> Html {
+        let Some(warning) = &self.lockout else {
+            return html! {};
+        };
+        let (link, imp) = (ctx.link(), &warning.impact);
+        let body = html! {
+          <>
+            <div class="modal-body">
+              { for imp.last_admin_blocked.then(|| html! {
+                <div class="alert alert-danger py-2 small mb-2">
+                  {"All admins in lldap_admin would lose access under this change."}
+                </div>
+              }) }
+              { for (!imp.caller_blocked.is_empty()).then(|| html! {
+                <ul class="small mb-2">
+                  { for imp.caller_blocked.iter().map(|r| html! { <li>{r}</li> }) }
+                </ul>
+              }) }
+              { for imp.recovery_command.as_ref().map(|cmd| html! {
+                <p class="small text-muted mb-3">{"Recovery on the host: "}<code>{cmd}</code></p>
+              }) }
+              <div class="form-check">
+                <input class="form-check-input" type="checkbox" id="lockout-ack"
+                  checked={warning.acknowledged}
+                  onchange={link.callback(|e: Event| Msg::ToggleLockoutAck(input_checked(&e)))} />
+                <label class="form-check-label small" for="lockout-ack">
+                  {"I understand this change may lock me out and want to save anyway"}
+                </label>
+              </div>
+            </div>
+            <div class="modal-footer">
+              <button type="button" class="btn btn-secondary"
+                onclick={link.callback(|_| Msg::CloseDialog)}>{"Cancel"}</button>
+              <button type="button" class="btn btn-danger"
+                disabled={!warning.acknowledged || self.common.is_task_running()}
+                onclick={link.callback(|_| Msg::ConfirmLockout)}>
+                <i class="bi-check-circle me-2" aria-hidden="true"></i>{"Save anyway"}
+              </button>
+            </div>
+          </>
+        };
+        self.view_dialog(
+            ctx,
+            "lockoutWarningModal",
+            "Warning: potential lock-out".to_owned(),
+            body,
+        )
     }
 }
 

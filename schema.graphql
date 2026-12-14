@@ -80,6 +80,14 @@ enum OuMembers {
   "Refuse the delete while the OU holds any." REFUSE
 }
 
+enum PolicyChangeKind {
+  UPDATE_POLICY
+  SET_OU_POLICY
+  CLEAR_OU_POLICY
+  SET_OU_POLICY_INHERITANCE
+  DELETE_POLICY
+}
+
 enum PolicyScope {
   USER
   GROUP
@@ -177,6 +185,14 @@ input LogFilter {
   until: DateTime
   memberOf: String
   memberOfId: Int
+}
+
+input PolicyChangeInput {
+  kind: PolicyChangeKind!
+  policyId: Int
+  ou: String
+  blocked: Boolean
+  items: [PolicyItemInput!]
 }
 
 input PolicyItemInput {
@@ -602,6 +618,12 @@ type PolicyCatalogItem {
   serverWide: String
 }
 
+type PolicyChangeImpact {
+  callerBlocked: [String!]!
+  lastAdminBlocked: Boolean!
+  recoveryCommand: String
+}
+
 type PolicyItem {
   key: String!
   value: String!
@@ -666,6 +688,8 @@ type Query {
   policyItemCatalog: [PolicyCatalogItem!]!
   effectivePolicyItems(ou: String!): [EffectivePolicyItem!]!
   ouPolicyStates: [OuPolicyState!]!
+  "Read-only preview of whether a policy change would lock out the caller or all admins."
+  checkPolicyChange(change: PolicyChangeInput!): PolicyChangeImpact!
   posixSettings: PosixSettings!
   "Newest first; `beforeId` pages back, `afterId` pages forward oldest first."
   logs(filter: LogFilter, limit: Int, beforeId: ID, afterId: ID): [LogEntry!]!

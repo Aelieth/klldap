@@ -107,6 +107,11 @@ pub fn offers_enrolment(mfa_mode: Option<&str>) -> bool {
     matches!(mfa_mode, Some("enabled" | "always"))
 }
 
+/// One's own code at kinit also needs one's own mode on: the server refuses it otherwise.
+pub fn offers_code_at_kinit(is_self: bool, mfa_mode: Option<&str>) -> bool {
+    !is_self || offers_enrolment(mfa_mode)
+}
+
 /// Beside the factor: the user's own switch, a value an admin reads, or nothing.
 #[derive(Debug, PartialEq, Eq)]
 pub enum CodeAtKinit {
@@ -339,6 +344,9 @@ impl Component for UserDetails {
                 // Under "always" an account may not be left without a factor.
                 let own_reset_blocked =
                     blocks_own_reset(ctx.props().is_self, u.mfa_mode.as_deref());
+                let kinit_factor = ctx.props().mfa_enabled
+                    && mfa_enrolled
+                    && offers_code_at_kinit(ctx.props().is_self, u.mfa_mode.as_deref());
 
                 let link = ctx.link();
 
@@ -436,7 +444,7 @@ impl Component for UserDetails {
                     }
                   } else { html! {} }}
                   </div>
-                  { self.view_code_at_kinit(ctx, u, ctx.props().mfa_enabled && mfa_enrolled) }
+                  { self.view_code_at_kinit(ctx, u, kinit_factor) }
 
                   <UserDetailsForm
                   user={u.clone()}
@@ -655,5 +663,8 @@ mod tests {
                 "{is_self} {mode:?}"
             );
         }
+        assert!(!offers_code_at_kinit(true, Some("off")));
+        assert!(offers_code_at_kinit(true, Some("enabled")));
+        assert!(offers_code_at_kinit(false, None));
     }
 }

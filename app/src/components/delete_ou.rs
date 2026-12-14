@@ -56,12 +56,15 @@ pub fn lines_html(lines: &[String]) -> Html {
 pub const FIXED_OUS: [&str; 3] = ["", "people", "groups"];
 
 /// What the dialog says under the tree: before an OU is picked, then with or without members.
-pub fn delete_note(picked: bool, has_members: bool, reassign_to: &str) -> String {
+/// The server moves a deleted OU's users to `people` and its groups to `groups`.
+pub fn delete_note(picked: bool, has_members: bool) -> String {
     match (picked, has_members) {
         (false, _) => "Pick the organizational unit to delete.".to_owned(),
-        (true, true) => {
-            format!("Its members will be moved to {reassign_to} first. This cannot be undone.")
-        }
+        (true, true) => concat!(
+            "Its users will be moved to 'people' and its groups to 'groups' first. ",
+            "This cannot be undone."
+        )
+        .to_owned(),
         (true, false) => "It holds no users or groups. This cannot be undone.".to_owned(),
     }
 }
@@ -86,8 +89,6 @@ pub struct DeleteOuProps {
     pub ous: Vec<String>,
     #[prop_or_default]
     pub domain: Option<String>,
-    /// Where the members go, as the dialog says it: "'people'", "'groups'" or both.
-    pub reassign_to: String,
     pub on_ou_deleted: Callback<String>,
     pub on_error: Callback<Error>,
     /// The dialog has no button of its own: it opens each time this number changes.
@@ -304,7 +305,7 @@ impl DeleteOu {
         let known = self.outcome_known();
         let note = match (&self.picked, known) {
             (Some(_), false) => "Reading what the delete would do...".to_owned(),
-            (picked, _) => delete_note(picked.is_some(), self.has_members, &props.reassign_to),
+            (picked, _) => delete_note(picked.is_some(), self.has_members),
         };
 
         html! {
@@ -352,15 +353,15 @@ mod tests {
     #[test]
     fn test_the_dialog_asks_for_an_ou_before_it_says_what_a_delete_does() {
         assert_eq!(
-            delete_note(false, false, "'people'"),
+            delete_note(false, false),
             "Pick the organizational unit to delete."
         );
         assert_eq!(
-            delete_note(true, true, "'people'"),
-            "Its members will be moved to 'people' first. This cannot be undone."
+            delete_note(true, true),
+            "Its users will be moved to 'people' and its groups to 'groups' first. This cannot be undone."
         );
         assert_eq!(
-            delete_note(true, false, "'groups'"),
+            delete_note(true, false),
             "It holds no users or groups. This cannot be undone."
         );
         assert!(FIXED_OUS.contains(&""));

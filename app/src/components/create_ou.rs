@@ -23,6 +23,8 @@ pub struct CreateOu {
     common: CommonComponentParts<Self>,
     modal: ModalHandle,
     is_primary: bool,
+    primary_name: String,
+    /// The primary OU a new secondary goes under.
     selected_primary: String,
     secondary_name: String,
     status_message: Option<(String, bool)>,
@@ -47,6 +49,7 @@ pub enum Msg {
     CreateOuResponse(Result<create_ou_query::ResponseData>),
     ToggleMode(bool),
     PrimarySelected(String),
+    PrimaryNameChanged(String),
     SecondaryNameChanged(String),
     ShowStatus(String, bool),
     DismissStatus,
@@ -62,6 +65,7 @@ impl CommonComponent<CreateOu> for CreateOu {
             Msg::ClickedCreateOu => {
                 self.common.error = None;
                 self.is_primary = true;
+                self.primary_name = String::new();
                 self.selected_primary = ctx.props().default_primary.clone();
                 self.secondary_name = String::new();
                 self.status_message = None;
@@ -69,11 +73,7 @@ impl CommonComponent<CreateOu> for CreateOu {
                 Ok(true)
             }
             Msg::ConfirmCreateOu => {
-                let final_name = if self.is_primary {
-                    self.selected_primary.clone()
-                } else {
-                    format!("{}\\{}", self.selected_primary, self.secondary_name)
-                };
+                let final_name = self.new_ou();
                 if final_name.trim().is_empty() {
                     return Ok(true);
                 }
@@ -94,11 +94,7 @@ impl CommonComponent<CreateOu> for CreateOu {
             Msg::CreateOuResponse(response) => {
                 match response {
                     Ok(_) => {
-                        let final_name = if self.is_primary {
-                            self.selected_primary.clone()
-                        } else {
-                            format!("{}\\{}", self.selected_primary, self.secondary_name)
-                        };
+                        let final_name = self.new_ou();
                         let msg = format!("Successfully created OU: {}", final_name);
                         ctx.props().on_ou_created.emit(final_name);
                         ctx.link().send_message(Msg::ShowStatus(msg, true));
@@ -121,6 +117,10 @@ impl CommonComponent<CreateOu> for CreateOu {
             }
             Msg::PrimarySelected(ou) => {
                 self.selected_primary = ou;
+                Ok(true)
+            }
+            Msg::PrimaryNameChanged(name) => {
+                self.primary_name = name;
                 Ok(true)
             }
             Msg::SecondaryNameChanged(name) => {
@@ -152,6 +152,7 @@ impl Component for CreateOu {
             common: CommonComponentParts::<Self>::create(),
             modal: ModalHandle::new(),
             is_primary: true,
+            primary_name: String::new(),
             selected_primary: ctx.props().default_primary.clone(),
             secondary_name: String::new(),
             status_message: None,
@@ -200,6 +201,23 @@ impl Component for CreateOu {
 }
 
 impl CreateOu {
+    /// The OU the dialog creates: a primary by its own name, or a secondary under its primary.
+    fn new_ou(&self) -> String {
+        if self.is_primary {
+            self.primary_name.clone()
+        } else {
+            format!("{}\\{}", self.selected_primary, self.secondary_name)
+        }
+    }
+
+    fn missing_name(&self) -> bool {
+        if self.is_primary {
+            self.primary_name.trim().is_empty()
+        } else {
+            self.selected_primary.trim().is_empty() || self.secondary_name.trim().is_empty()
+        }
+    }
+
     fn show_create_modal(&self, ctx: &Context<Self>) -> Html {
         let link = &ctx.link();
 
@@ -259,10 +277,10 @@ impl CreateOu {
                     class="form-control"
                     id="co-name"
                     placeholder="Enter primary OU name (e.g. office)"
-                    value={self.selected_primary.clone()}
+                    value={self.primary_name.clone()}
                     oninput={link.callback(|e: InputEvent| {
                         let value = input_value(&e);
-                        Msg::PrimarySelected(value)
+                        Msg::PrimaryNameChanged(value)
                     })} />
             }
         } else {
@@ -288,9 +306,7 @@ impl CreateOu {
             on_close={link.callback(|_| Msg::DismissModal)}
             confirm_label="Create OU"
             confirm_class="btn btn-primary"
-            confirm_disabled={self.common.is_task_running()
-              || self.selected_primary.trim().is_empty()
-              || (!self.is_primary && self.secondary_name.trim().is_empty())}
+            confirm_disabled={self.common.is_task_running() || self.missing_name()}
             on_confirm={link.callback(|_| Msg::ConfirmCreateOu)}>
             {mode_selector}
             {primary_selector}

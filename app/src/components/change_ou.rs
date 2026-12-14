@@ -2,6 +2,7 @@ use crate::components::{modal_dialog::ModalDialog, ou_tree::OuTree, status_modal
 use crate::infra::{
     common_component::{CommonComponent, CommonComponentParts},
     modal::ModalHandle,
+    ou_policy::flatten_ou_rows,
 };
 use anyhow::{Error, Result};
 use graphql_client::GraphQLQuery;
@@ -56,6 +57,24 @@ pub enum Msg {
     ShowStatus(String, bool),
     DismissStatus,
     ChangeOuResponse(Result<()>),
+}
+
+/// The rows the tree turns off: the realm, and for groups every row that reads as users.
+fn turned_off(kind: &OuChangeKind, ous: &[String]) -> Vec<String> {
+    match kind {
+        OuChangeKind::Users(_) => vec![String::new()],
+        OuChangeKind::Groups(_) => flatten_ou_rows(ous)
+            .into_iter()
+            .map(|row| row.key)
+            .filter(|key| reads_as_users(key))
+            .collect(),
+    }
+}
+
+/// As the server reads an OU, where it refuses a group: the realm, `people` and every OU under it.
+fn reads_as_users(ou: &str) -> bool {
+    let top = ou.split('\\').map(str::trim).find(|part| !part.is_empty());
+    top.is_none_or(|top| top.eq_ignore_ascii_case("people"))
 }
 
 impl CommonComponent<ChangeOu> for ChangeOu {
@@ -259,9 +278,22 @@ impl ChangeOu {
                 domain={ctx.props().domain.clone()}
                 selected={Some(self.selected_ou.clone())}
                 on_pick={link.callback(Msg::NewOuSelected)}
-                off={vec![String::new()]} />
+                off={turned_off(&ctx.props().kind, &ctx.props().ous)} />
             </div>
           </ModalDialog>
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_a_group_cannot_be_moved_into_people_or_under_it() {
+        let ous = ["people\\labs", "groups", "servers"].map(str::to_owned);
+        let groups = turned_off(&OuChangeKind::Groups(Vec::new()), &ous);
+        assert_eq!(groups, ["", "people", "people\\labs"]);
+        assert_eq!(turned_off(&OuChangeKind::Users(Vec::new()), &ous), [""]);
     }
 }

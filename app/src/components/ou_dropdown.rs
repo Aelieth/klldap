@@ -130,7 +130,6 @@ pub fn ou_dropdown(props: &OuDropdownProps) -> Html {
           ou={props.current.clone()}
           ous={props.ous.clone()}
           domain={props.domain.clone()}
-          reassign_to={format!("'{}'", props.default_primary)}
           open={*delete}
           trailing={trailing}
           on_ou_deleted={props.on_ou_deleted.clone()}

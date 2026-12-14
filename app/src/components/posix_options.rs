@@ -333,7 +333,7 @@ impl CommonComponent<PosixOptions> for PosixOptions {
                 );
                 self.status = "Saving...".to_string();
                 self.status_class = "bg-info".to_string();
-                Ok(false)
+                Ok(true)
             }
             Msg::SaveResponse(Ok(data)) => {
                 // sync saved states to current after successful save
@@ -436,7 +436,8 @@ impl CommonComponent<PosixOptions> for PosixOptions {
                     self.status = "Reassigning...".to_string();
                     self.status_class = "bg-info".to_string();
                 }
-                Ok(false)
+                // Drawn now: the dialog closes, and the status shows while the task runs.
+                Ok(true)
             }
             Msg::CancelReassign => {
                 self.pending_reassign = None;

@@ -968,7 +968,6 @@ impl Component for PolicyWorkbench {
               ou={filter_of(&self.selected)}
               ous={self.ous.clone().unwrap_or_default()}
               domain={ctx.props().domain.clone()}
-              reassign_to="'people' and 'groups'"
               open={self.delete_ou}
               trailing={self.chips()}
               blocked={self.blocked.clone()}

@@ -1,11 +1,12 @@
 use crate::components::{
+    kerberos_settings_edit::{Done, KerberosSettingsEdit, Part, settings_notice},
     router::{AppRoute, Link},
     search::SearchControls,
     table_sort::{Sort, compare_text, sort_header},
 };
 use crate::infra::{
     form_utils::select_value,
-    functional::{LoadableResult, use_graphql_call},
+    functional::{LoadableResult, use_graphql_call, use_graphql_reload},
 };
 use graphql_client::GraphQLQuery;
 use serde::{Deserialize, Serialize};
@@ -156,12 +157,17 @@ use kerberos_overview_query::LogKind;
 type LogRow = kerberos_overview_query::KerberosOverviewQueryLogs;
 
 /// The changes the overview lists, with the words and the icon each is shown by.
-const CHANGES: [(LogKind, &str, &str); 5] = [
+const CHANGES: [(LogKind, &str, &str); 6] = [
     (LogKind::COMPUTER_CREATE, "Device added", "bi-plus-circle"),
     (LogKind::COMPUTER_UPDATE, "Device changed", "bi-pencil"),
     (LogKind::COMPUTER_DELETE, "Device removed", "bi-x-circle"),
     (LogKind::KEYTAB_ROTATE, "Keys rotated", "bi-arrow-repeat"),
     (LogKind::KEYTAB_EXPORT, "Keytab exported", "bi-download"),
+    (
+        LogKind::KERBEROS_SETTINGS_CHANGE,
+        "Settings changed",
+        "bi-sliders",
+    ),
 ];
 const ALL_CHANGES: &str = "All changes";
 const LOG_FIELDS: [&str; 4] = ["Principal", "Change", "By", "When"];
@@ -243,11 +249,13 @@ pub fn kerberos_overview() -> Html {
     let field = use_state(|| LOG_FIELDS[0].to_owned());
     let term = use_state(String::new);
     let sort = use_state(|| Sort::descending(LogColumn::When));
-    let overview =
-        use_graphql_call::<KerberosOverviewQuery>(Some(kerberos_overview_query::Variables {
-            recent: recent_kinds(only.as_deref()),
-            limit: *limit,
-        }));
+    let reload = use_state(|| 0_u32);
+    let editing = use_state(|| None::<Part>);
+    let variables = kerberos_overview_query::Variables {
+        recent: recent_kinds(only.as_deref()),
+        limit: *limit,
+    };
+    let overview = use_graphql_reload::<KerberosOverviewQuery>(Some(variables), *reload);
     let on_only = {
         let (only, limit) = (only.clone(), limit.clone());
         Callback::from(move |e: Event| {
@@ -262,6 +270,21 @@ pub fn kerberos_overview() -> Html {
     let on_sort = {
         let sort = sort.clone();
         Callback::from(move |column: LogColumn| sort.set(sort.clicked(column)))
+    };
+    let on_edit = {
+        let editing = editing.clone();
+        Callback::from(move |part: Part| editing.set(Some(part)))
+    };
+    let on_done = {
+        let (editing, reload) = (editing.clone(), reload.clone());
+        Callback::from(move |done: Done| {
+            if done != Done::Reload {
+                editing.set(None);
+            }
+            if done != Done::Cancelled {
+                reload.set(*reload + 1);
+            }
+        })
     };
     let (controls, body) = match &*overview {
         LoadableResult::Loading => (html! {}, html! { {"Loading..."} }),
@@ -293,7 +316,10 @@ pub fn kerberos_overview() -> Html {
               </>
             };
             let log = view_log(data, &field, &term, *sort, &on_sort, &on_older);
-            (controls, view_overview(data, log))
+            (
+                controls,
+                view_overview(data, log, *editing, &on_edit, &on_done),
+            )
         }
     };
     html! {
@@ -409,7 +435,13 @@ pub fn rights_summary(version: i64, saved: Option<(&str, String)>, file: bool) -
     }
 }
 
-fn view_overview(data: &kerberos_overview_query::ResponseData, log: Html) -> Html {
+fn view_overview(
+    data: &kerberos_overview_query::ResponseData,
+    log: Html,
+    editing: Option<Part>,
+    on_edit: &Callback<Part>,
+    on_done: &Callback<Done>,
+) -> Html {
     let o = &data.kerberos_overview;
     let saved = match (&o.admin_rights_saved_by, &o.admin_rights_saved_at) {
         (Some(by), Some(at)) => Some((
@@ -428,6 +460,48 @@ fn view_overview(data: &kerberos_overview_query::ResponseData, log: Html) -> Htm
         }
     };
     let listens = |addresses: &[String]| html! { <code>{addresses.join(", ")}</code> };
+    let prefill = o.settings.as_ref().or(o.in_effect.as_ref());
+    let held_elsewhere = o.in_effect.is_some() && !o.holds_realm;
+    let notice = settings_notice(
+        o.settings_version,
+        o.settings_in_effect_version,
+        o.settings_problem.as_deref(),
+        held_elsewhere,
+    );
+    let kpasswd = match &o.in_effect {
+        Some(v) if v.kpasswd_enabled => {
+            html! { <code>{format!("{}:{}", v.kpasswd_host, v.kpasswd_port)}</code> }
+        }
+        Some(_) => html! { <span>{"off"}</span> },
+        None => html! { <span>{"-"}</span> },
+    };
+    let forwardable = match &o.in_effect {
+        Some(v) if v.forwardable => "yes",
+        Some(_) => "no",
+        None => "-",
+    };
+    let edit_button = |part: Part| {
+        let on_edit = on_edit.clone();
+        match prefill {
+            Some(_) => html! {
+              <button type="button" class="btn btn-sm btn-outline-secondary"
+                disabled={editing.is_some()}
+                onclick={Callback::from(move |_: MouseEvent| on_edit.emit(part))}>
+                <i class="bi-pencil me-1" aria-hidden="true"></i>
+                {"Edit"}
+              </button>
+            },
+            None => html! {},
+        }
+    };
+    let editor = |part: Part| match prefill {
+        Some(values) => html! {
+          <KerberosSettingsEdit part={part} values={values.clone()} version={o.settings_version}
+            key_type_choices={o.key_type_choices.clone()} held_elsewhere={held_elsewhere}
+            on_done={on_done.clone()} />
+        },
+        None => html! {},
+    };
     let tile = |count: i64, label: &'static str, show: &'static str| {
         html! {
           <ShowLink classes="count-tile" to={AppRoute::KerberosDevices}
@@ -454,21 +528,51 @@ fn view_overview(data: &kerberos_overview_query::ResponseData, log: Html) -> Htm
                 <span class="big-figure" id="kerberos-realm">{&o.realm}</span>
                 <span class={classes!("text-nowrap", state_class(&o.state))} id="kerberos-state">{"● "}{&o.state}</span>
               </div>
-              <div class="text-muted small mb-2">
-                { if o.holds_realm { "This server holds the realm." } else { "" } }
+              <div class="d-flex justify-content-between align-items-center gap-2 mb-2">
+                <span class="text-muted small">
+                  { if o.holds_realm { "This server holds the realm." } else { "" } }
+                </span>
+                {edit_button(Part::Realm)}
               </div>
-              {row("KDC listens", listens(&o.kdc_listen))}
-              {row("kadmin listens", listens(&o.kadmin_listen))}
+              { match editing == Some(Part::Realm) {
+                  true => editor(Part::Realm),
+                  false => html! {
+                    <>
+                      {row("KDC listens", listens(&o.kdc_listen))}
+                      {row("kadmin listens", listens(&o.kadmin_listen))}
+                      {row("kpasswd", kpasswd)}
+                    </>
+                  },
+              }}
+              { match &notice {
+                  Some(text) => html! {
+                    <div class="alert alert-warning small mt-2 mb-0" id="kerberos-settings-notice">
+                      {text}
+                    </div>
+                  },
+                  None => html! {},
+              }}
             </div></div>
             <div class="card"><div class="card-body p-3">
-              <h6 class="text-muted mb-2 text-decoration-underline">{"Tickets"}</h6>
-              {row("Lifetime", html! { <span>{hours(o.ticket_lifetime_seconds)}</span> })}
-              {row("Renewable", html! { <span>{hours(o.renew_lifetime_seconds)}</span> })}
-              {row("Key types", html! {
-                <span class="text-end">
-                  { for o.enctypes.iter().map(|enctype| html! { <code class="d-block">{enctype}</code> }) }
-                </span>
-              })}
+              <div class="d-flex justify-content-between align-items-center mb-2">
+                <h6 class="text-muted mb-0 text-decoration-underline">{"Tickets"}</h6>
+                {edit_button(Part::Tickets)}
+              </div>
+              { match editing == Some(Part::Tickets) {
+                  true => editor(Part::Tickets),
+                  false => html! {
+                    <>
+                      {row("Lifetime", html! { <span>{hours(o.ticket_lifetime_seconds)}</span> })}
+                      {row("Renewable", html! { <span>{hours(o.renew_lifetime_seconds)}</span> })}
+                      {row("Forwardable", html! { <span>{forwardable}</span> })}
+                      {row("Key types", html! {
+                        <span class="text-end">
+                          { for o.enctypes.iter().map(|enctype| html! { <code class="d-block">{enctype}</code> }) }
+                        </span>
+                      })}
+                    </>
+                  },
+              }}
             </div></div>
             <div class="card"><div class="card-body p-3">
               <h6 class="text-muted mb-2 text-decoration-underline">{"Principals"}</h6>
@@ -518,7 +622,7 @@ mod tests {
                 kinds(Some("Keytab exported")),
                 kinds(Some("x"))
             ],
-            [Some(5), Some(1), Some(0)]
+            [Some(6), Some(1), Some(0)]
         );
         assert_eq!(
             [

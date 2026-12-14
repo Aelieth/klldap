@@ -54,7 +54,7 @@ use lldap_domain_handlers::enforcement::{
 };
 use lldap_domain_handlers::inactivity::REENABLED_BY_TOOL;
 use lldap_domain_handlers::kerberos::{
-    CauseClass, DegradedKerberos, DegradedMode, KerberosSync, NoopKerberos, kerberos_backend,
+    CauseClass, DegradedKerberos, DegradedMode, KerberosSync, Laid, NoopKerberos, kerberos_backend,
     kerberos_store, set_kerberos_backend,
 };
 use lldap_domain_handlers::kerberos_settings;
@@ -643,7 +643,7 @@ async fn set_up_server(
         false => (None, None),
         true => {
             let mut settings = config.kerberos_settings()?;
-            (settings.settings_in_effect, settings.settings_problem) = laid;
+            (settings.settings_in_effect, settings.settings_problem) = laid.clone();
             let durable = warn_database_durability(&sql_pool)
                 .await
                 .context(CauseClass::Durability.said("while reading database durability"));
@@ -723,7 +723,7 @@ async fn set_up_server(
                         warn!("{why}");
                     }
                     let hosts = (&mut config.ldap_host, &mut config.http_host);
-                    admin_only = serve_without_realm(hosts, &realm, (class, cause), mode);
+                    admin_only = serve_without_realm(hosts, &realm, (class, cause), mode, laid);
                     (None, None)
                 }
             }
@@ -797,9 +797,10 @@ fn serve_without_realm(
     realm: &str,
     (class, cause): (CauseClass, String),
     mode: DegradedMode,
+    laid: Laid,
 ) -> bool {
     let degraded = DegradedKerberos::with_mode(realm.to_owned(), cause.clone(), mode);
-    set_kerberos_backend(Arc::new(degraded.closed_by(class)));
+    set_kerberos_backend(Arc::new(degraded.closed_by(class).with_laid(laid)));
     match mode {
         DegradedMode::AdminOnly => {
             *ldap_host = loopback(ldap_host);
@@ -1666,6 +1667,7 @@ mod tests {
                 "EXAMPLE.COM",
                 (class, "down".into()),
                 mode,
+                Laid::default(),
             );
             let b = kerberos_backend();
             set_kerberos_backend(Arc::new(NoopKerberos::default()));

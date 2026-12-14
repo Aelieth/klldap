@@ -14,6 +14,16 @@ query KerberosOverviewQuery($recent: LogFilter!, $limit: Int!) {
     adminRightsVersion
     adminRightsSavedBy
     adminRightsSavedAt
+    settings {
+      ...KerberosSettingsFields
+    }
+    settingsVersion
+    settingsInEffectVersion
+    settingsProblem
+    inEffect {
+      ...KerberosSettingsFields
+    }
+    keyTypeChoices
     users
     devices
     adminNames
@@ -31,4 +41,18 @@ query KerberosOverviewQuery($recent: LogFilter!, $limit: Int!) {
   logSummary(filter: $recent) {
     count
   }
+}
+
+fragment KerberosSettingsFields on KerberosSettingsValues {
+  ticketLifetimeSeconds
+  renewLifetimeSeconds
+  forwardable
+  keyTypes
+  kdcHost
+  kdcPort
+  kadminHost
+  kadminPort
+  kpasswdEnabled
+  kpasswdHost
+  kpasswdPort
 }

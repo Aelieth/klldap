@@ -36,12 +36,25 @@ where
     <QueryType as graphql_client::GraphQLQuery>::Variables: std::cmp::PartialEq + Clone,
     <QueryType as graphql_client::GraphQLQuery>::ResponseData: std::cmp::PartialEq,
 {
+    use_graphql_reload::<QueryType>(variables, 0)
+}
+
+/// `use_graphql_call`, which also runs the query again each time `reload` changes.
+pub fn use_graphql_reload<QueryType>(
+    variables: Option<QueryType::Variables>,
+    reload: u32,
+) -> UseStateHandle<LoadableResult<QueryType::ResponseData>>
+where
+    QueryType: GraphQLQuery + 'static,
+    <QueryType as graphql_client::GraphQLQuery>::Variables: std::cmp::PartialEq + Clone,
+    <QueryType as graphql_client::GraphQLQuery>::ResponseData: std::cmp::PartialEq,
+{
     let loadable_result: UseStateHandle<LoadableResult<QueryType::ResponseData>> =
         use_state_eq(|| LoadableResult::Loading);
     {
         let loadable_result = loadable_result.clone();
         use_effect_with_deps(
-            move |variables: &Option<QueryType::Variables>| {
+            move |(variables, _): &(Option<QueryType::Variables>, u32)| {
                 match variables {
                     Some(variables) => {
                         let task = HostService::graphql_query::<QueryType>(
@@ -58,7 +71,7 @@ where
 
                 || ()
             },
-            variables,
+            (variables, reload),
         )
     }
     loadable_result.clone()

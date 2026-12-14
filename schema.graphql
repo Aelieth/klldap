@@ -447,7 +447,10 @@ type KerberosOverview {
   settingsSource: String!
   "The saved settings' version; 0: never saved."
   settingsVersion: Int!
-  "The saved version the realm opened on; none: the config file's values."
+  """
+    The saved version this server laid at its start, its realm open or closed; none: the
+    config file's values.
+  """
   settingsInEffectVersion: Int
   "Why the realm did not open on all of the newest saved settings."
   settingsProblem: String

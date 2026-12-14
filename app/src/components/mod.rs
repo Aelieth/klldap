@@ -25,6 +25,7 @@ pub mod kerberos_device;
 pub mod kerberos_devices;
 pub mod kerberos_notice;
 pub mod kerberos_page;
+pub mod kerberos_settings_edit;
 pub mod kerberos_switch;
 pub mod keycloak_settings;
 pub mod keytab_panel;

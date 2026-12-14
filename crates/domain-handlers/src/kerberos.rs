@@ -307,6 +307,11 @@ pub trait KerberosSync: Send + Sync {
     fn facts(&self) -> Option<KerberosFacts> {
         None
     }
+    /// The saved settings a closed realm was to open on, and why the newest was refused; an
+    /// open realm gives both in `facts()`.
+    fn settings_laid(&self) -> Laid {
+        Laid::default()
+    }
     fn rights_saved(&self) {}
     async fn create_device(
         &self,
@@ -352,6 +357,9 @@ pub struct KerberosFacts {
     /// Why the realm did not open on all of the newest saved settings.
     pub settings_problem: Option<String>,
 }
+
+/// The saved settings version laid at the start, and why the newest was not.
+pub type Laid = (Option<i64>, Option<String>);
 
 const NOT_REGISTERED: &str = "Kerberos backend not registered";
 const NO_COMMIT: &str = "this Kerberos backend cannot commit a password";
@@ -652,6 +660,7 @@ pub struct DegradedKerberos {
     cause: String,
     mode: DegradedMode,
     class: CauseClass,
+    laid: Laid,
 }
 
 impl DegradedKerberos {
@@ -667,11 +676,17 @@ impl DegradedKerberos {
             cause,
             mode,
             class,
+            laid: Laid::default(),
         }
     }
 
     pub fn closed_by(self, class: CauseClass) -> Self {
         Self { class, ..self }
+    }
+
+    /// The saved settings this server laid at its start, for the Kerberos page.
+    pub fn with_laid(self, laid: Laid) -> Self {
+        Self { laid, ..self }
     }
 
     fn cause_in(&self, mode: DegradedMode) -> Option<String> {
@@ -692,6 +707,9 @@ impl KerberosSync for DegradedKerberos {
     }
     fn cause_class(&self) -> Option<CauseClass> {
         Some(self.class)
+    }
+    fn settings_laid(&self) -> Laid {
+        self.laid.clone()
     }
     fn realm(&self) -> &str {
         &self.realm

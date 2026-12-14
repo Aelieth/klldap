@@ -4,8 +4,8 @@ use chrono::{DateTime, NaiveDateTime, Utc};
 use juniper::{FieldResult, GraphQLEnum, GraphQLObject};
 use lldap_domain_handlers::handler::KerberosBackendHandler;
 use lldap_domain_handlers::kerberos::{
-    KEYCLOAK_PURPOSE, PrincipalClass, PrincipalListing, device_parts, kerberos_backend,
-    principal_class, realm_health,
+    KEYCLOAK_PURPOSE, KerberosFacts, PrincipalClass, PrincipalListing, device_parts,
+    kerberos_backend, principal_class, realm_health,
 };
 use lldap_domain_handlers::kerberos_settings::KEY_TYPE_CHOICES;
 use lldap_keycloak::KeycloakConfig;
@@ -85,7 +85,8 @@ pub struct KerberosOverview {
     pub settings_source: String,
     /// The saved settings' version; 0: never saved.
     pub settings_version: i32,
-    /// The saved version the realm opened on; none: the config file's values.
+    /// The saved version this server laid at its start, its realm open or closed; none: the
+    /// config file's values.
     pub settings_in_effect_version: Option<i32>,
     /// Why the realm did not open on all of the newest saved settings.
     pub settings_problem: Option<String>,
@@ -262,7 +263,14 @@ pub(super) async fn kerberos_overview<Handler: FullHandler>(
     let in_effect = facts
         .as_ref()
         .map(|f| GraphQLSettingsValues::from(f.settings.clone()));
-    let facts = facts.unwrap_or_default();
+    let facts = facts.unwrap_or_else(|| {
+        let (settings_in_effect, settings_problem) = backend.settings_laid();
+        KerberosFacts {
+            settings_in_effect,
+            settings_problem,
+            ..KerberosFacts::default()
+        }
+    });
     let rows = match backend.enabled() {
         true => handler.list_kerberos_principals().instrument(span).await?,
         false => Vec::new(),

@@ -227,9 +227,11 @@ mod tests {
     use lldap_auth::access_control::{Permission, ValidationResults};
     use lldap_domain::types::UserId;
     use lldap_domain_handlers::kerberos::{DeviceRecord, KEYCLOAK_PURPOSE, PrincipalListing};
+    use lldap_domain_handlers::kerberos_settings::{KerberosSettingsValues, SavedKerberosSettings};
     use lldap_test_utils::MockTestBackendHandler;
     use lldap_test_utils::recording_kerberos::RecordingGuard;
     use pretty_assertions::assert_eq;
+    use serde_json::json;
 
     type Schema = RootNode<
         Query<MockTestBackendHandler>,
@@ -240,6 +242,21 @@ mod tests {
     fn schema() -> Schema {
         RootNode::new(Query::new(), Mutation::default(), EmptySubscription::new())
     }
+
+    /// Settings every check of the save lets through.
+    const SETTINGS: &str = r#"{
+        ticketLifetimeSeconds: 86400
+        renewLifetimeSeconds: 604800
+        forwardable: true
+        keyTypes: ["aes256-cts-hmac-sha1-96"]
+        kdcHost: "0.0.0.0"
+        kdcPort: 1088
+        kadminHost: "127.0.0.1"
+        kadminPort: 1749
+        kpasswdEnabled: true
+        kpasswdHost: "0.0.0.0"
+        kpasswdPort: 1464
+    }"#;
 
     fn signed_in(
         mock: MockTestBackendHandler,
@@ -280,6 +297,7 @@ mod tests {
             r#"{ checkKerberosAdminRights(text: "a l") { errors { line } } }"#.to_owned(),
             r#"{ whoMayDoWhat(actor: "a", operation: LIST) { allowed } }"#.to_owned(),
             r#"mutation { saveKerberosAdminRights(text: "a l", expectedVersion: 0) { version } }"#.to_owned(),
+            format!(r#"mutation {{ saveKerberosSettings(input: {SETTINGS}, expectedVersion: 0, checkOnly: true) {{ saved }} }}"#),
         ];
         for call in calls {
             let refused = errors(&call, &context).await;
@@ -340,6 +358,49 @@ mod tests {
             got,
             [true, true, true, true, false, true],
             "by its record, with or without @REALM, and by the fixed name; another device is let through"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_a_settings_save_checks_alone_or_saves_and_names_a_moved_version() {
+        let _backend = RecordingGuard::install();
+        let mut mock = MockTestBackendHandler::new();
+        mock.expect_saved_kerberos_settings().returning(|| {
+            Ok(Some(SavedKerberosSettings {
+                version: 3,
+                values: KerberosSettingsValues::default(),
+                saved_by: "bob".to_owned(),
+                saved_at: chrono::DateTime::UNIX_EPOCH.naive_utc(),
+            }))
+        });
+        mock.expect_save_kerberos_settings()
+            .once()
+            .returning(|_, expected, by| {
+                assert_eq!(by, "ann");
+                Ok(Some(expected + 1))
+            });
+        let context = signed_in(mock, Permission::Admin);
+        let save = |expected: i32, check_only: bool| {
+            format!(
+                r#"mutation {{ saveKerberosSettings(input: {SETTINGS}, expectedVersion: {expected}, checkOnly: {check_only}) {{ saved version errors {{ key }} }} }}"#
+            )
+        };
+        let mut got = Vec::new();
+        for (expected, check_only) in [(3, true), (2, false), (3, false)] {
+            let request = save(expected, check_only);
+            let answered = execute(&request, None, &schema(), &Variables::new(), &context).await;
+            let (data, errors) = answered.unwrap();
+            assert!(errors.is_empty(), "{errors:?}");
+            got.push(serde_json::to_value(&data).unwrap()["saveKerberosSettings"].clone());
+        }
+        assert_eq!(
+            got,
+            [
+                json!({ "saved": false, "version": 3, "errors": [] }),
+                json!({ "saved": false, "version": 3, "errors": [{ "key": "expectedVersion" }] }),
+                json!({ "saved": true, "version": 4, "errors": [] }),
+            ],
+            "a check alone saves nothing, a moved version is named by its key, and a save names its saver"
         );
     }
 

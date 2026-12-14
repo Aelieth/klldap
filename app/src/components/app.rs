@@ -4,10 +4,9 @@ use crate::{
         admin_rights::AdminRights,
         banner::Banner,
         change_password::ChangePasswordForm,
+        create_attribute::{AttributeKind, CreateAttributeForm},
         create_group::CreateGroupForm,
-        create_group_attribute::CreateGroupAttributeForm,
         create_user::CreateUserForm,
-        create_user_attribute::CreateUserAttributeForm,
         federation::Federation,
         group_details::GroupDetails,
         group_table::GroupTable,
@@ -335,10 +334,10 @@ impl App {
                 <CreateGroupForm/>
             },
             AppRoute::CreateUserAttribute => html! {
-                <CreateUserAttributeForm/>
+                <CreateAttributeForm kind={AttributeKind::User} />
             },
             AppRoute::CreateGroupAttribute => html! {
-                <CreateGroupAttributeForm/>
+                <CreateAttributeForm kind={AttributeKind::Group} />
             },
             AppRoute::ListGroups => {
                 html! {

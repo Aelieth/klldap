@@ -1,5 +1,6 @@
 use crate::components::{
     kerberos_page::{DISABLED, KerberosHeading, KerberosTab, ShowQuery, not_ready},
+    modal_dialog::ModalDialog,
     router::{AppRoute, Link},
     search::SearchControls,
     table_bulk_selection::TableBulkSelection,
@@ -619,48 +620,41 @@ impl Component for DeleteDevice {
               {label}
             </button>
             }}}
-            <div class="modal fade" id="deleteDevicesModal" tabindex="-1"
-              aria-labelledby="deleteDevicesModalLabel" aria-hidden="true"
-              ref={self.modal.node_ref()}>
-              <div class="modal-dialog">
-                <div class="modal-content">
-                  <div class="modal-header">
-                    <h5 class="modal-title" id="deleteDevicesModalLabel">{format!("Remove {name}?")}</h5>
-                    <button type="button" class="btn-close" aria-label="Close"
-                      onclick={link.callback(|_| DeleteMsg::Dismiss)} />
-                  </div>
-                  <div class="modal-body">
-                    <p>
-                      {"The principal is deleted with its keys. Tickets already issued for it run out \
-                        on their own; delete the keytab on the device."}
-                    </p>
-                    { if keycloak { html! {
-                      <div class="alert alert-warning">
-                        {"This is the Keycloak principal: Keycloak's Kerberos sign-in stops until a \
-                          keytab is exported again on the Federation page."}
-                      </div>
-                    }} else { html! {} }}
-                    <label for="deleteDeviceName" class="form-label">{"Type the device's name to confirm"}</label>
-                    <input id="deleteDeviceName" class="form-control" type="text" autocomplete="off"
-                      value={self.typed.clone()}
-                      oninput={link.callback(|e: InputEvent| {
-                          let input: HtmlInputElement = e.target_unchecked_into();
-                          DeleteMsg::Typed(input.value())
-                      })} />
-                  </div>
-                  <div class="modal-footer">
-                    <button type="button" class="btn btn-secondary"
-                      onclick={link.callback(|_| DeleteMsg::Keep)}>{"Keep this device"}</button>
-                    <button type="button" class="btn btn-danger"
-                      disabled={!confirms_device(&self.typed, &name, &props.realm)}
-                      onclick={link.callback(|_| DeleteMsg::Confirm)}>
-                      <i class="bi-check-circle me-2"></i>
-                      {format!("Remove {name}")}
-                    </button>
-                  </div>
+            <ModalDialog
+              id="deleteDevicesModal"
+              node_ref={self.modal.node_ref()}
+              title={format!("Remove {name}?")}
+              on_close={link.callback(|_| DeleteMsg::Dismiss)}
+              footer={Some(html! {
+                <>
+                  <button type="button" class="btn btn-secondary"
+                    onclick={link.callback(|_| DeleteMsg::Keep)}>{"Keep this device"}</button>
+                  <button type="button" class="btn btn-danger"
+                    disabled={!confirms_device(&self.typed, &name, &props.realm)}
+                    onclick={link.callback(|_| DeleteMsg::Confirm)}>
+                    <i class="bi-check-circle me-2"></i>
+                    {format!("Remove {name}")}
+                  </button>
+                </>
+              })}>
+              <p>
+                {"The principal is deleted with its keys. Tickets already issued for it run out \
+                  on their own; delete the keytab on the device."}
+              </p>
+              { if keycloak { html! {
+                <div class="alert alert-warning">
+                  {"This is the Keycloak principal: Keycloak's Kerberos sign-in stops until a \
+                    keytab is exported again on the Federation page."}
                 </div>
-              </div>
-            </div>
+              }} else { html! {} }}
+              <label for="deleteDeviceName" class="form-label">{"Type the device's name to confirm"}</label>
+              <input id="deleteDeviceName" class="form-control" type="text" autocomplete="off"
+                value={self.typed.clone()}
+                oninput={link.callback(|e: InputEvent| {
+                    let input: HtmlInputElement = e.target_unchecked_into();
+                    DeleteMsg::Typed(input.value())
+                })} />
+            </ModalDialog>
           </>
         }
     }

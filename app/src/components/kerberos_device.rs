@@ -3,6 +3,7 @@ use crate::components::{
     kerberos_devices::{DeleteDevice, keytab_text},
     kerberos_page::{DISABLED, KerberosHeading, KerberosTab, hours, not_https_warning, not_ready},
     keytab_panel::{IssuedKeytab, KeytabPanel},
+    modal_dialog::ModalDialog,
     router::{AppRoute, Link},
 };
 use crate::infra::{
@@ -477,26 +478,16 @@ impl KerberosDeviceDetails {
             }
         };
         html! {
-          <div class="modal fade" id="deviceModal" tabindex="-1" aria-labelledby="deviceModalLabel"
-            aria-hidden="true" ref={self.modal.node_ref()}>
-            <div class="modal-dialog">
-              <div class="modal-content">
-                <div class="modal-header">
-                  <h5 class="modal-title" id="deviceModalLabel">{title}</h5>
-                  <button type="button" class="btn-close" aria-label="Close"
-                    onclick={link.callback(|_| Msg::Dismiss)} />
-                </div>
-                <div class="modal-body">{body}</div>
-                <div class="modal-footer">
-                  <button type="button" class="btn btn-secondary"
-                    onclick={link.callback(|_| Msg::Dismiss)}>{"Cancel"}</button>
-                  <button type="button" class="btn btn-danger"
-                    disabled={!ready || self.common.is_task_running()}
-                    onclick={link.callback(|_| Msg::Confirm)}>{"Confirm"}</button>
-                </div>
-              </div>
-            </div>
-          </div>
+          <ModalDialog
+            id="deviceModal"
+            node_ref={self.modal.node_ref()}
+            title={title}
+            on_close={link.callback(|_| Msg::Dismiss)}
+            confirm_label="Confirm"
+            confirm_disabled={!ready || self.common.is_task_running()}
+            on_confirm={link.callback(|_| Msg::Confirm)}>
+            {body}
+          </ModalDialog>
         }
     }
 }

@@ -1,6 +1,7 @@
 use crate::components::{
     kerberos_devices::{ListKerberosPrincipals, list_kerberos_principals},
     kerberos_page::{DISABLED, KerberosHeading, KerberosTab},
+    modal_dialog::ModalDialog,
     search::SearchControls,
     table_sort::{Sort, compare_text, sort_header},
 };
@@ -1630,15 +1631,16 @@ impl AdminRights {
             .as_ref()
             .map_or("", |r| review_words(r.holds_realm, r.applies_live));
         html! {
-          <div class="modal fade" id="reviewRightsModal" tabindex="-1" aria-labelledby="reviewRightsModalLabel"
-            aria-hidden="true" ref={self.modal.node_ref()}>
-            <div class="modal-dialog modal-lg">
-              <div class="modal-content">
-                <div class="modal-header">
-                  <h5 class="modal-title" id="reviewRightsModalLabel">{"Review and save the access rules"}</h5>
-                  <button type="button" class="btn-close" aria-label="Close" onclick={link.callback(|_| Msg::Dismiss)} />
-                </div>
-                <div class="modal-body">
+          <ModalDialog
+            id="reviewRightsModal"
+            dialog_class="modal-dialog modal-lg"
+            node_ref={self.modal.node_ref()}
+            title="Review and save the access rules"
+            on_close={link.callback(|_| Msg::Dismiss)}
+            confirm_label="Save"
+            confirm_class="btn btn-primary"
+            confirm_disabled={!all_ticked || self.common.is_task_running()}
+            on_confirm={link.callback(|_| Msg::Save)}>
                   <pre class="small">
                     { for diff.iter().map(|d| {
                         let (mark, colour) = match d.change.as_str() {
@@ -1668,15 +1670,7 @@ impl AdminRights {
                     </div>
                   })}
                   <p class="text-muted small mt-2">{applies}</p>
-                </div>
-                <div class="modal-footer">
-                  <button type="button" class="btn btn-secondary" onclick={link.callback(|_| Msg::Dismiss)}>{"Cancel"}</button>
-                  <button type="button" class="btn btn-primary" disabled={!all_ticked || self.common.is_task_running()}
-                    onclick={link.callback(|_| Msg::Save)}>{"Save"}</button>
-                </div>
-              </div>
-            </div>
-          </div>
+          </ModalDialog>
         }
     }
 }

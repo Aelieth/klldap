@@ -7,6 +7,8 @@ pub struct ModalDialogProps {
     pub label_id: Option<AttrValue>,
     pub node_ref: NodeRef,
     pub title: AttrValue,
+    #[prop_or(AttrValue::Static("modal-dialog"))]
+    pub dialog_class: AttrValue,
     pub on_close: Callback<()>,
     #[prop_or(AttrValue::Static(""))]
     pub confirm_label: AttrValue,
@@ -46,7 +48,7 @@ pub fn modal_dialog(props: &ModalDialogProps) -> Html {
     html! {
         <div class="modal fade" id={props.id.clone()} tabindex="-1"
           aria-labelledby={label_id.clone()} aria-hidden="true" ref={props.node_ref.clone()}>
-          <div class="modal-dialog">
+          <div class={props.dialog_class.to_string()}>
             <div class="modal-content">
               <div class="modal-header">
                 <h5 class="modal-title" id={label_id}>{&props.title}</h5>

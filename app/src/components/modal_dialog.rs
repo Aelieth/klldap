@@ -39,12 +39,12 @@ pub fn modal_dialog(props: &ModalDialogProps) -> Html {
         html! {
             <>
               <button type="button" class="btn btn-secondary" onclick={props.on_close.reform(|_| ())}>
-                <i class="bi-x-circle me-2"></i>
+                <i class="bi-x-circle me-2" aria-hidden="true"></i>
                 {"Cancel"}
               </button>
               <button type="button" class={props.confirm_class.to_string()}
                 disabled={props.confirm_disabled} onclick={props.on_confirm.reform(|_| ())}>
-                <i class="bi-check-circle me-2"></i>
+                <i class="bi-check-circle me-2" aria-hidden="true"></i>
                 {&props.confirm_label}
               </button>
             </>

@@ -2030,6 +2030,7 @@ impl PolicyWorkbench {
             </button>
             <button type="button" class="btn btn-secondary"
               onclick={link.callback(|_| Msg::CloseDialog)}>
+              <i class="bi-x-circle me-2" aria-hidden="true"></i>
               {"Cancel"}
             </button>
           </div>
@@ -2043,23 +2044,22 @@ impl PolicyWorkbench {
         ctx: &Context<Self>,
         id: &'static str,
         (title, words, action): (String, String, &str),
-        confirm: Callback<MouseEvent>,
+        confirm: Callback<()>,
     ) -> Html {
-        let link = ctx.link();
         let body = html! { <p class="mb-0">{words}</p> };
-        let footer = html! {
-          <>
-            <button type="button" class="btn btn-secondary"
-              onclick={link.callback(|_| Msg::CloseDialog)}>
-              {"Cancel"}
-            </button>
-            <button type="button" class="btn btn-danger" disabled={self.common.is_task_running()}
-              onclick={confirm}>
-              <i class="bi-check-circle me-2" aria-hidden="true"></i>{action}
-            </button>
-          </>
-        };
-        self.view_open(ctx, id, title, body, footer)
+        html! {
+          <ModalDialog
+            id={id}
+            open={true}
+            title={title}
+            on_close={ctx.link().callback(|_| Msg::CloseDialog)}
+            confirm_label={action.to_owned()}
+            confirm_class="btn btn-danger"
+            confirm_disabled={self.common.is_task_running()}
+            on_confirm={confirm}>
+            {body}
+          </ModalDialog>
+        }
     }
 
     fn view_detach_dialog(&self, ctx: &Context<Self>) -> Html {
@@ -2133,24 +2133,20 @@ impl PolicyWorkbench {
               </div>
           </>
         };
-        let footer = html! {
-          <>
-            <button type="button" class="btn btn-secondary"
-              onclick={link.callback(|_| Msg::CloseDialog)}>{"Cancel"}</button>
-            <button type="button" class="btn btn-danger"
-              disabled={!warning.acknowledged || self.common.is_task_running()}
-              onclick={link.callback(|_| Msg::ConfirmLockout)}>
-              <i class="bi-check-circle me-2" aria-hidden="true"></i>{"Save anyway"}
-            </button>
-          </>
-        };
-        self.view_open(
-            ctx,
-            "lockoutWarningModal",
-            "Warning: potential lock-out".to_owned(),
-            body,
-            footer,
-        )
+        let acknowledged = warning.acknowledged;
+        html! {
+          <ModalDialog
+            id="lockoutWarningModal"
+            open={true}
+            title="Warning: potential lock-out"
+            on_close={link.callback(|_| Msg::CloseDialog)}
+            confirm_label="Save anyway"
+            confirm_class="btn btn-danger"
+            confirm_disabled={!acknowledged || self.common.is_task_running()}
+            on_confirm={link.callback(|_| Msg::ConfirmLockout)}>
+            {body}
+          </ModalDialog>
+        }
     }
 }
 

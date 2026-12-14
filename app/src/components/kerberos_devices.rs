@@ -628,11 +628,14 @@ impl Component for DeleteDevice {
               footer={Some(html! {
                 <>
                   <button type="button" class="btn btn-secondary"
-                    onclick={link.callback(|_| DeleteMsg::Keep)}>{"Keep this device"}</button>
+                    onclick={link.callback(|_| DeleteMsg::Keep)}>
+                    <i class="bi-x-circle me-2" aria-hidden="true"></i>
+                    {"Keep this device"}
+                  </button>
                   <button type="button" class="btn btn-danger"
                     disabled={!confirms_device(&self.typed, &name, &props.realm)}
                     onclick={link.callback(|_| DeleteMsg::Confirm)}>
-                    <i class="bi-check-circle me-2"></i>
+                    <i class="bi-check-circle me-2" aria-hidden="true"></i>
                     {format!("Remove {name}")}
                   </button>
                 </>

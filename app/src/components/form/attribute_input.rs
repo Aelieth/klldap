@@ -93,6 +93,18 @@ fn attribute_input(props: &AttributeInputProps) -> Html {
     } else {
         "form-control"
     };
+    let number_field = matches!(
+        name_lower.as_str(),
+        "uidnumber" | "uid_number" | "gidnumber" | "gid_number"
+    );
+    let auto_hover = "Auto-assigned by POSIX config if left unchanged";
+    let number_hover = "Files and ACLs on other machines follow this number. A number used before brings them with it.";
+    let title = match (number_field, is_auto_assign) {
+        (true, true) => format!("{auto_hover}. {number_hover}"),
+        (true, false) => number_hover.to_string(),
+        (false, true) => auto_hover.to_string(),
+        (false, false) => String::new(),
+    };
 
     html! {
         <input
@@ -102,7 +114,7 @@ fn attribute_input(props: &AttributeInputProps) -> Html {
             value={(*current_value).clone()}
             onchange={onchange}
             onfocus={onfocus}
-            title={if is_auto_assign { "Auto-assigned by POSIX config if left unchanged" } else { "" }} />
+            title={title} />
     }
 }
 

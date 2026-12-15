@@ -27,6 +27,7 @@
 
 ### Dependencies
 
+- `sea-orm` 2.0.4 (was 1.1.20) and `sqlx` 0.9.1 (was 0.8.6). The bundled SQLite is now 3.54.1 (was 3.46.0), which closes RUSTSEC-2026-0459, and the `rsa` 0.9 copy named by RUSTSEC-2023-0071 is gone. A database from 0.7.2 or later upgrades in place.
 - `actix-web` 4.23.1 (was 4.19.0) with `cookie` 0.18.4 (was 0.16.2), the release that closes RUSTSEC-2026-0594.
 - `argon2` 0.5.3 replaces `rust-argon2` 2.1.0. Stored passwords are unchanged: a sign-in made by 0.8.5 is accepted.
 - Unused direct dependencies are removed (`actix`, `actix-tls` and others).

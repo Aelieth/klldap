@@ -31,7 +31,10 @@ pub use lldap_domain_handlers::handler::PosixSettings;
 pub use lldap_domain_handlers::password::register_password;
 pub use sql_activity_handler::reenable_user_on;
 pub use sql_backend_handler::SqlBackendHandler;
-pub use sql_durability::{sqlite_extra_synchronous, warn_database_durability};
+pub use sql_durability::{
+    STATEMENT_CACHE_CAPACITY, sqlite_extra_synchronous, sqlite_main_options, sqlite_read_options,
+    warn_database_durability,
+};
 pub use sql_kerberos_committer::{
     KerberosCommitterHandle, KerberosLost, realm_marked_open, start_kerberos_committer,
     start_unregistered_committer,

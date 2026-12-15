@@ -1,6 +1,13 @@
 use crate::sql_tables::DbConnection;
 use sea_orm::sqlx::sqlite::{SqliteConnectOptions, SqliteSynchronous};
 use sea_orm::{DbBackend, DbErr, FromQueryResult, Statement};
+use std::time::Duration;
+
+pub const STATEMENT_CACHE_CAPACITY: usize = 256;
+const SQLITE_BUSY_TIMEOUT: Duration = Duration::from_secs(9);
+const SQLITE_MAIN_CACHE_KIB: &str = "-8000";
+const SQLITE_READ_CACHE_KIB: &str = "-4000";
+const SQLITE_OPTIMIZE_ANALYSIS_LIMIT: u32 = 400;
 
 pub const POSTGRESQL_RUNTIME_CONFIG_WAL: &str =
     "https://www.postgresql.org/docs/current/runtime-config-wal.html";
@@ -10,6 +17,24 @@ pub const SQLITE_PRAGMA_SYNCHRONOUS: &str = "https://www.sqlite.org/pragma.html#
 
 pub fn sqlite_extra_synchronous(options: SqliteConnectOptions) -> SqliteConnectOptions {
     options.synchronous(SqliteSynchronous::Extra)
+}
+
+pub fn sqlite_main_options(options: SqliteConnectOptions) -> SqliteConnectOptions {
+    sqlite_extra_synchronous(options)
+        .statement_cache_capacity(STATEMENT_CACHE_CAPACITY)
+        .busy_timeout(SQLITE_BUSY_TIMEOUT)
+        .pragma("cache_size", SQLITE_MAIN_CACHE_KIB)
+        .pragma("temp_store", "MEMORY")
+        .optimize_on_close(true, Some(SQLITE_OPTIMIZE_ANALYSIS_LIMIT))
+}
+
+pub fn sqlite_read_options(options: SqliteConnectOptions) -> SqliteConnectOptions {
+    options
+        .read_only(true)
+        .statement_cache_capacity(STATEMENT_CACHE_CAPACITY)
+        .busy_timeout(SQLITE_BUSY_TIMEOUT)
+        .pragma("cache_size", SQLITE_READ_CACHE_KIB)
+        .pragma("temp_store", "MEMORY")
 }
 
 pub fn durability_warning(setting: &str, value: &str) -> Option<String> {
@@ -223,7 +248,7 @@ mod tests {
         let mut opts = sea_orm::ConnectOptions::new(url.clone());
         opts.max_connections(1)
             .sqlx_logging(false)
-            .map_sqlx_sqlite_opts(sqlite_extra_synchronous);
+            .map_sqlx_sqlite_opts(sqlite_main_options);
         let pool = Database::connect(opts).await.unwrap();
         warn_database_durability(&pool).await.unwrap();
         let mut full = sea_orm::ConnectOptions::new(url);

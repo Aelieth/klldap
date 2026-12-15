@@ -31,11 +31,11 @@ use actix_server::ServerBuilder;
 use anyhow::{Context, Result, anyhow, bail};
 use futures_util::TryFutureExt;
 use lldap_sql_backend_handler::{
-    KerberosLost, LogRetention, SqlBackendHandler, realm_marked_open, reenable_user_on,
-    register_password,
+    KerberosLost, LogRetention, STATEMENT_CACHE_CAPACITY, SqlBackendHandler, realm_marked_open,
+    reenable_user_on, register_password,
     sql_tables::{self, get_private_key_info, set_private_key_info},
-    sqlite_extra_synchronous, start_kerberos_committer, start_log_writer, unlink_ou_policy_on,
-    unlock_login_on, warn_database_durability,
+    sqlite_main_options, sqlite_read_options, start_kerberos_committer, start_log_writer,
+    unlink_ou_policy_on, unlock_login_on, warn_database_durability,
 };
 use sea_orm::{Database, DatabaseConnection};
 use std::{
@@ -455,6 +455,27 @@ async fn ensure_group_exists(handler: &SqlBackendHandler, group_name: &str) -> R
     Ok(())
 }
 
+const IDLE_PING_AFTER: Duration = Duration::from_secs(30);
+
+fn sqlx_query_logging_enabled() -> bool {
+    tracing::enabled!(target: "sqlx::query", Level::DEBUG)
+        || log::log_enabled!(target: "sqlx::query", log::Level::Debug)
+}
+
+fn read_pool_options(connect_string: String) -> sea_orm::ConnectOptions {
+    let mut sql_opt = sea_orm::ConnectOptions::new(connect_string);
+    sql_opt
+        .max_connections(2)
+        .acquire_timeout(MAIN_POOL_ACQUIRE)
+        .idle_timeout(None::<Duration>)
+        .max_lifetime(None::<Duration>)
+        .test_before_acquire(false)
+        .sqlx_logging(sqlx_query_logging_enabled())
+        .sqlx_logging_level(log::LevelFilter::Debug)
+        .map_sqlx_sqlite_opts(sqlite_read_options);
+    sql_opt
+}
+
 // Log lookups read here so a slow summary cannot queue binds behind SQLite's one write
 // connection; other backends already run several connections.
 async fn setup_read_pool(
@@ -465,14 +486,7 @@ async fn setup_read_pool(
     if database_url.db_type() != "sqlite" || connect_string.contains(":memory:") {
         return Ok(sql_pool.clone());
     }
-    let mut sql_opt = sea_orm::ConnectOptions::new(connect_string);
-    sql_opt
-        .max_connections(2)
-        .acquire_timeout(Duration::from_secs(10))
-        .sqlx_logging(true)
-        .sqlx_logging_level(log::LevelFilter::Debug)
-        .map_sqlx_sqlite_opts(|options| options.read_only(true));
-    Database::connect(sql_opt)
+    Database::connect(read_pool_options(connect_string))
         .await
         .context("while opening the read-only pool for log lookups")
 }
@@ -481,12 +495,32 @@ async fn setup_read_pool(
 fn main_pool_options(database_url: &DatabaseUrl, num_connections: u32) -> sea_orm::ConnectOptions {
     let mut sql_opt = sea_orm::ConnectOptions::new(database_url.to_connect_string());
     sql_opt
+        .min_connections(1)
         .max_connections(num_connections)
         .acquire_timeout(MAIN_POOL_ACQUIRE)
-        .sqlx_logging(true)
+        .sqlx_logging(sqlx_query_logging_enabled())
         .sqlx_logging_level(log::LevelFilter::Debug);
-    if database_url.db_type() == "sqlite" {
-        sql_opt.map_sqlx_sqlite_opts(sqlite_extra_synchronous);
+    match database_url.db_type() {
+        "sqlite" => {
+            sql_opt
+                .idle_timeout(None::<Duration>)
+                .max_lifetime(None::<Duration>)
+                .test_before_acquire(false)
+                .map_sqlx_sqlite_opts(sqlite_main_options);
+        }
+        "postgres" | "postgresql" => {
+            sql_opt
+                .test_before_acquire_if_idle_for(IDLE_PING_AFTER)
+                .map_sqlx_postgres_opts(|o| o.statement_cache_capacity(STATEMENT_CACHE_CAPACITY));
+        }
+        "mysql" | "mariadb" => {
+            sql_opt
+                .test_before_acquire_if_idle_for(IDLE_PING_AFTER)
+                .map_sqlx_mysql_opts(|o| o.statement_cache_capacity(STATEMENT_CACHE_CAPACITY));
+        }
+        _ => {
+            sql_opt.test_before_acquire_if_idle_for(IDLE_PING_AFTER);
+        }
     }
     sql_opt
 }
@@ -1933,6 +1967,7 @@ mod tests {
 
     #[test]
     fn test_a_wait_for_the_main_pool_gives_up_after_ten_seconds_on_every_backend() {
+        use tracing_subscriber::{filter::EnvFilter, layer::SubscriberExt, registry};
         for (url, conns) in [
             ("sqlite://users.db?mode=rwc", 1),
             ("postgres://db.example/lldap", 5),
@@ -1948,6 +1983,19 @@ mod tests {
                 (opts.get_acquire_timeout(), opts.get_max_connections()),
                 (Some(Duration::from_secs(10)), Some(conns)),
                 "{url}"
+            );
+            let lite = url.starts_with("sqlite:");
+            assert_eq!(
+                opts.get_test_before_acquire_if_idle_for(),
+                (!lite).then_some(IDLE_PING_AFTER),
+            );
+            assert_eq!(opts.get_idle_timeout(), lite.then_some(None));
+        }
+        for (spec, want) in [("sqlx=warn,info", false), ("sqlx::query=debug,warn", true)] {
+            let sub = registry().with(EnvFilter::new(spec));
+            assert_eq!(
+                tracing::subscriber::with_default(sub, sqlx_query_logging_enabled),
+                want,
             );
         }
     }

@@ -253,17 +253,19 @@ async fn member_of(
     user_id: &UserId,
     group_name: &str,
 ) -> std::result::Result<bool, DbErr> {
-    use lldap_domain_model::model::groups;
-    use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
+    use lldap_domain_model::model::{groups, memberships};
+    use sea_orm::{ColumnTrait, JoinType, QueryFilter, RelationTrait};
 
-    let Some(group) = groups::Entity::find()
+    Ok(memberships::Entity::find()
+        .select_only()
+        .column(memberships::Column::GroupId)
+        .join(JoinType::InnerJoin, memberships::Relation::Groups.def())
+        .filter(memberships::Column::UserId.eq(user_id.as_str()))
         .filter(groups::Column::LowercaseDisplayName.eq(group_name.to_lowercase()))
+        .into_tuple::<(GroupId,)>()
         .one(db)
         .await?
-    else {
-        return Ok(false);
-    };
-    in_group(db, user_id, group.group_id).await
+        .is_some())
 }
 
 /// The group of exactly this name, whatever the database's collation makes of `=`.

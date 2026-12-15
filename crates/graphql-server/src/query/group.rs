@@ -120,7 +120,7 @@ impl<Handler: BackendHandler + OpaqueHandler> Group<Handler> {
         let domain_users = handler
             .list_users(
                 Some(DomainRequestFilter::MemberOfId(GroupId(self.group_id))),
-                false,
+                true,
             )
             .instrument(span)
             .await

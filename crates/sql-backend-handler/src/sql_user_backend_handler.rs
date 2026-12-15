@@ -304,45 +304,64 @@ impl UserListerBackendHandler for SqlBackendHandler {
     async fn list_users(
         &self,
         filters: Option<UserRequestFilter>,
-        // To simplify the query, we always fetch groups. TODO: cleanup.
-        _get_groups: bool,
+        get_groups: bool,
     ) -> Result<Vec<UserAndGroups>> {
         let filters = filters
             .map(|f| get_user_filter_expr(f, self.sql_pool.get_database_backend()))
             .unwrap_or_else(|| SimpleExpr::Value(true.into()).into_condition());
 
-        let rows = with_group_ous(
-            model::User::find()
-                .filter(filters.clone())
-                .order_by_asc(UserColumn::UserId),
-        )
-        .all(&self.sql_pool)
-        .await?;
-        if rows.is_empty() {
-            return Ok(Vec::new());
-        }
-        // TODO: should be wrapped in a transaction
-        let schema = self.get_schema().await?;
-        let mut users = Vec::<UserAndGroups>::new();
-        for (user, group) in rows {
-            if users
-                .last()
-                .is_none_or(|last| last.user.user_id != user.user_id)
-            {
-                users.push(UserAndGroups {
-                    user: user.into(),
-                    groups: Some(Vec::new()),
-                });
+        let schema;
+        let mut users = if get_groups {
+            let rows = with_group_ous(
+                model::User::find()
+                    .filter(filters.clone())
+                    .order_by_asc(UserColumn::UserId),
+            )
+            .all(&self.sql_pool)
+            .await?;
+            if rows.is_empty() {
+                return Ok(Vec::new());
             }
-            let groups = users.last_mut().and_then(|last| last.groups.as_mut());
-            if let (Some(groups), Some(group)) = (groups, group)
-                && groups
+            // TODO: should be wrapped in a transaction
+            schema = self.get_schema().await?;
+            let mut users = Vec::<UserAndGroups>::new();
+            for (user, group) in rows {
+                if users
                     .last()
-                    .is_none_or(|last| last.group_id != group.group_id)
-            {
-                groups.push(group.group_ref(&schema)?);
+                    .is_none_or(|last| last.user.user_id != user.user_id)
+                {
+                    users.push(UserAndGroups {
+                        user: user.into(),
+                        groups: Some(Vec::new()),
+                    });
+                }
+                let groups = users.last_mut().and_then(|last| last.groups.as_mut());
+                if let (Some(groups), Some(group)) = (groups, group)
+                    && groups
+                        .last()
+                        .is_none_or(|last| last.group_id != group.group_id)
+                {
+                    groups.push(group.group_ref(&schema)?);
+                }
             }
-        }
+            users
+        } else {
+            let rows = model::User::find()
+                .filter(filters.clone())
+                .order_by_asc(UserColumn::UserId)
+                .all(&self.sql_pool)
+                .await?;
+            if rows.is_empty() {
+                return Ok(Vec::new());
+            }
+            schema = self.get_schema().await?;
+            rows.into_iter()
+                .map(|user| UserAndGroups {
+                    user: user.into(),
+                    groups: None,
+                })
+                .collect()
+        };
 
         let attributes = model::UserAttributes::find()
             .filter(
@@ -1961,6 +1980,9 @@ pub(crate) mod tests {
         statements.lock().unwrap().clear();
         let listed = handler.list_users(None, true).await.unwrap();
         assert_eq!((listed.len(), statements.lock().unwrap().len()), (3, 2));
+        let bare = handler.list_users(None, false).await.unwrap();
+        assert!(bare.len() == 3 && bare.iter().all(|u| u.groups.is_none()));
+        assert!(!statements.lock().unwrap()[2].contains("memberships"));
         let ous = listed[2].groups.iter().flatten().map(|g| g.ou.as_str());
         assert_eq!(ous.collect::<Vec<_>>(), ["groups", "staff\\it"]);
         let rows = [

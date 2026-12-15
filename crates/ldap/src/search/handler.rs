@@ -110,6 +110,9 @@ fn attrs_need_groups(attrs: &[String]) -> bool {
                 || a == "+"
                 || a.eq_ignore_ascii_case("memberof")
                 || a.eq_ignore_ascii_case("ismemberof")
+                || a.eq_ignore_ascii_case("logindisabled")
+                || a.eq_ignore_ascii_case(lldap_domain::types::ACCOUNT_ENABLED)
+                || a.eq_ignore_ascii_case("sudohost")
         })
 }
 
@@ -685,6 +688,10 @@ pub(crate) mod tests {
                 ok,
                 "{dn}"
             );
+        }
+        assert!(!attrs_need_groups(&["uid".into()]));
+        for a in ["loginDisabled", "accountEnabled", "sudoHost"] {
+            assert!(attrs_need_groups(&[a.into()]), "{a}");
         }
     }
 

@@ -176,6 +176,14 @@ impl<Backend: BackendHandler + LoginHandler + OpaqueHandler> LdapHandler<Backend
         }
     }
 
+    #[cfg(fuzzing)]
+    pub fn bind_for_fuzz(&mut self, user: UserId) {
+        self.state = BindState::Bound {
+            user,
+            bound_at: chrono::Utc::now().naive_utc(),
+        };
+    }
+
     #[cfg(test)]
     pub fn new_for_tests(backend_handler: Backend, ldap_base_dn: &str) -> Self {
         Self::new(

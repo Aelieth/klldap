@@ -1,0 +1,3 @@
+# gate ACL
+admin/admin@GATE.TEST *
+helpdesk@GATE.TEST il alice@GATE.TEST

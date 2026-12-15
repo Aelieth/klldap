@@ -1,0 +1,43 @@
+[package]
+name = "klldap-fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[workspace]
+
+[dependencies]
+arbitrary = "1.4.2"
+chrono = "0.4"
+libfuzzer-sys = "0.4.13"
+tokio = { version = "1", features = ["rt"] }
+tokio-util = { version = "0.7", features = ["codec"] }
+uuid = "1"
+
+lldap_access_control = { path = "../crates/access-control" }
+lldap_domain = { path = "../crates/domain" }
+lldap_domain_handlers = { path = "../crates/domain-handlers" }
+lldap_domain_model = { path = "../crates/domain-model" }
+lldap-kerberos = { path = "../crates/kerberos" }
+lldap_ldap = { path = "../crates/ldap" }
+lldap_test_utils = { path = "../crates/test-utils" }
+
+[[bin]]
+name = "ldap_request"
+path = "fuzz_targets/ldap_request.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "kerberos_inputs"
+path = "fuzz_targets/kerberos_inputs.rs"
+test = false
+doc = false
+bench = false
+
+[patch.crates-io]
+rasn = { git = "https://github.com/Aelieth/kerber-rust", tag = "v1.3.1" }

@@ -6,6 +6,7 @@ members = [
     "set-password",
     "crates/*",
 ]
+exclude = ["fuzz"]
 default-members = ["server"]
 resolver = "2"
 

@@ -13,9 +13,13 @@ rust-version.workspace = true
 chrono = { workspace = true }
 ldap3_proto = { workspace = true }
 rand = { workspace = true }
+tokio-util = { version = "0.7", features = ["codec"] }
 tracing = { workspace = true }
 uuid = { workspace = true }
 zeroize = { workspace = true }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(fuzzing)'] }
 
 [dependencies.lldap_access_control]
 path = "../access-control"

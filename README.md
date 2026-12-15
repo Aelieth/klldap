@@ -108,6 +108,7 @@ without mapping. `lldap_admin` grants admin rights; integrations should bind as 
 member of `lldap_strict_readonly` or `lldap_password_manager` instead.
 
 Guides: [SSSD + Kerberos + Keycloak](docs/SSSD_LDAP_Kerberos_Setup_Guide.md),
+[POSIX identities](docs/posix-clients.md),
 [PAM/nslcd](example_configs/pam/README.md), and per-service samples in
 [example_configs](example_configs/README.md).
 

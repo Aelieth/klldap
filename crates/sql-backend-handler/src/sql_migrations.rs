@@ -274,6 +274,7 @@ pub(crate) enum KerberosAdminRights {
 #[derive(DeriveIden, Clone, Copy)]
 pub(crate) enum KerberosSettings {
     Table,
+    Id,
     Version,
     TicketLifetime,
     RenewLifetime,
@@ -2793,7 +2794,7 @@ async fn ensure_kerberos_admin_rights(
     Ok(())
 }
 
-/// The krb5.conf values saved from the Kerberos page, in one row; the realm opens on them.
+/// The krb5.conf values saved from the Kerberos page, in one row (id = 1); the realm opens on them.
 async fn ensure_kerberos_settings(
     transaction: &DatabaseTransaction,
     backend: sea_orm::DbBackend,
@@ -2809,7 +2810,8 @@ async fn ensure_kerberos_settings(
                 Table::create()
                     .table(S::Table)
                     .if_not_exists()
-                    .col(column(S::Version).big_integer().primary_key())
+                    .col(column(S::Id).integer().primary_key())
+                    .col(column(S::Version).big_integer())
                     .col(column(S::TicketLifetime).big_integer())
                     .col(column(S::RenewLifetime).big_integer())
                     .col(column(S::Forwardable).boolean())

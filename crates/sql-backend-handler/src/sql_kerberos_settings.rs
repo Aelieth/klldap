@@ -7,6 +7,7 @@ use lldap_domain_handlers::logging::{LogKind, record};
 use sea_orm::sea_query::{Expr, Query, SimpleExpr};
 use sea_orm::{ConnectionTrait, DbErr, SqlErr, Value};
 
+const ROW_ID: i32 = 1;
 const VALUES: [S; 11] = [
     S::TicketLifetime,
     S::RenewLifetime,
@@ -47,6 +48,7 @@ pub(crate) async fn newest(
         .columns(VALUES)
         .columns([S::SavedBy, S::SavedAt])
         .from(S::Table)
+        .and_where(Expr::col(S::Id).eq(ROW_ID))
         .to_owned();
     let Some(row) = db.query_one(backend.build(&query)).await? else {
         return Ok(None);
@@ -81,6 +83,40 @@ pub(crate) async fn newest(
     }))
 }
 
+fn now_expr() -> SimpleExpr {
+    let now = chrono::Utc::now().naive_utc();
+    Expr::value(Value::ChronoDateTime(Some(Box::new(now))))
+}
+
+async fn insert_first(
+    db: &impl ConnectionTrait,
+    values: &KerberosSettingsValues,
+    version: i64,
+    by: &str,
+) -> Result<bool, DbErr> {
+    let backend = db.get_database_backend();
+    let insert = Query::insert()
+        .into_table(S::Table)
+        .columns(
+            [S::Id, S::Version]
+                .into_iter()
+                .chain(VALUES)
+                .chain([S::SavedBy, S::SavedAt]),
+        )
+        .values_panic(
+            [Expr::value(ROW_ID), Expr::value(version)]
+                .into_iter()
+                .chain(columns(values))
+                .chain([Expr::value(by), now_expr()]),
+        )
+        .to_owned();
+    match db.execute(backend.build(&insert)).await {
+        Ok(_) => Ok(true),
+        Err(e) if matches!(e.sql_err(), Some(SqlErr::UniqueConstraintViolation(_))) => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
 impl SqlBackendHandler {
     /// Saves `values` as the next version if `expected` is still the saved one (0: never saved);
     /// None: another save came first. One log row names each value it changes.
@@ -95,43 +131,19 @@ impl SqlBackendHandler {
             return Ok(None);
         }
         let version = expected + 1;
-        let now = chrono::Utc::now().naive_utc();
-        let at = Expr::value(Value::ChronoDateTime(Some(Box::new(now))));
-        let backend = self.sql_pool.get_database_backend();
         let written = match expected {
-            0 => {
-                let insert = Query::insert()
-                    .into_table(S::Table)
-                    .columns(
-                        [S::Version]
-                            .into_iter()
-                            .chain(VALUES)
-                            .chain([S::SavedBy, S::SavedAt]),
-                    )
-                    .values_panic(
-                        [Expr::value(version)]
-                            .into_iter()
-                            .chain(columns(values))
-                            .chain([Expr::value(by), at]),
-                    )
-                    .to_owned();
-                match self.sql_pool.execute(backend.build(&insert)).await {
-                    Ok(_) => true,
-                    Err(e) if matches!(e.sql_err(), Some(SqlErr::UniqueConstraintViolation(_))) => {
-                        false
-                    }
-                    Err(e) => return Err(e),
-                }
-            }
+            0 => insert_first(&self.sql_pool, values, version, by).await?,
             _ => {
+                let backend = self.sql_pool.get_database_backend();
                 let fields = VALUES.into_iter().zip(columns(values)).chain([
                     (S::Version, Expr::value(version)),
                     (S::SavedBy, Expr::value(by)),
-                    (S::SavedAt, at),
+                    (S::SavedAt, now_expr()),
                 ]);
                 let update = Query::update()
                     .table(S::Table)
                     .values(fields)
+                    .and_where(Expr::col(S::Id).eq(ROW_ID))
                     .and_where(Expr::col(S::Version).eq(expected))
                     .to_owned();
                 let done = self.sql_pool.execute(backend.build(&update)).await?;
@@ -176,6 +188,7 @@ pub(crate) mod tests {
         values.kdc_port = 1088;
         let stale = handler.save_settings(&values, 2, "bob").await.unwrap();
         let second = handler.save_settings(&values, 1, "bob").await.unwrap();
+        assert!(!insert_first(&pool, &values, 1, "bob").await.unwrap());
         let saved = newest(&pool).await.unwrap().unwrap();
         let events = log.recorder().take_events();
         let counters = [first, first_again, stale, second];

@@ -132,9 +132,7 @@ fn key_type_warning(
             if !removed {
                 return None;
             }
-            "this server does not hold the realm, so principals without a listed key type cannot \
-             be counted"
-                .to_owned()
+            "Principals without a listed key type cannot be counted on this server.".to_owned()
         }
     };
     Some(SettingLine {

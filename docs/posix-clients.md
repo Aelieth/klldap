@@ -32,9 +32,11 @@ that DN with base scope.
 
 ## Changed since
 
-`(modifyTimestamp>=T)` returns the users and groups made or edited since T,
-but not a membership change or a deletion. So reload everything from time to
-time. T is Generalized Time (`20261202193854Z`) or RFC 3339.
+`(modifyTimestamp>=T)` returns the users and groups made or edited since T.
+A membership change moves the group's date, not the user's. A deleted entry
+does not show, and deleting a user does not move its groups' dates, so reload
+everything from time to time. T is Generalized Time (`20261202193854Z`) or
+RFC 3339.
 
 ## The same person after a rename
 

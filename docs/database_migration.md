@@ -57,7 +57,9 @@ The script also dumps `policies`, `ou_policies`, `kerberos_policies`,
 `kerberos_realm`, `kerberos_principals`, `kerberos_delete_marks` (the principals of synced
 users deleted while the realm was closed, which its next opening removes), `kerberos_devices`
 (what the Kerberos page records of each device it made), `kerberos_admin_rights` (each version
-of the kadmin rights saved from the page), `login_lockouts`, `login_lockout_sources`,
+of the kadmin rights saved from the page), `kerberos_settings` (the Kerberos settings saved from
+the page), `keycloak_config` (the Keycloak federation settings saved from the Federation tab),
+`login_lockouts`, `login_lockout_sources`,
 `password_reset_requests` (each
 user's last e-mail reset that sent mail, for the reset interval),
 `user_activity` (each user's last successful sign-in and re-enable, for `inactivity-days`) and

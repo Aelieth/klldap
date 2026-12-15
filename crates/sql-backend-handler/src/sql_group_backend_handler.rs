@@ -159,7 +159,6 @@ impl GroupListerBackendHandler for SqlBackendHandler {
                 GroupColumn::GroupId
                     .in_subquery(
                         model::Group::find()
-                            .find_also_linked(model::memberships::GroupToUser)
                             .select_only()
                             .column(GroupColumn::GroupId)
                             .filter(get_group_filter_expr(f, backend))
@@ -174,7 +173,10 @@ impl GroupListerBackendHandler for SqlBackendHandler {
             .filter(filters.clone())
             .all(&self.sql_pool)
             .await?;
-        let all_user_ids: Vec<UserId> = results
+        if results.is_empty() {
+            return Ok(Vec::new());
+        }
+        let all_user_ids: std::collections::BTreeSet<UserId> = results
             .iter()
             .flat_map(|(_, memberships)| memberships.iter().map(|m| m.user_id.clone()))
             .collect();
@@ -715,6 +717,13 @@ mod tests {
             .await,
             vec![fixture.groups[0]]
         );
+    }
+
+    #[tokio::test]
+    async fn test_list_groups_false_filter() {
+        let fixture = TestFixture::new().await;
+        let groups = get_group_ids(&fixture.handler, Some(GroupRequestFilter::False)).await;
+        assert_eq!(groups, Vec::<GroupId>::new());
     }
 
     #[tokio::test]

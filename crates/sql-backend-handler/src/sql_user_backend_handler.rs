@@ -318,6 +318,9 @@ impl UserListerBackendHandler for SqlBackendHandler {
         )
         .all(&self.sql_pool)
         .await?;
+        if rows.is_empty() {
+            return Ok(Vec::new());
+        }
         // TODO: should be wrapped in a transaction
         let schema = self.get_schema().await?;
         let mut users = Vec::<UserAndGroups>::new();

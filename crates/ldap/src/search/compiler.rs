@@ -386,6 +386,17 @@ fn parse_custom_value(
     }
 }
 
+fn user_implies_custom_attr(filter: &UserRequestFilter, attr: &AttributeName) -> bool {
+    match filter {
+        UserRequestFilter::AttributeEquality(k, _)
+        | UserRequestFilter::AttributeSubString(k, _) => k == attr,
+        UserRequestFilter::Or(arms) => {
+            !arms.is_empty() && arms.iter().all(|a| user_implies_custom_attr(a, attr))
+        }
+        _ => false,
+    }
+}
+
 fn simplify_user_and(filters: Vec<UserRequestFilter>) -> UserRequestFilter {
     let mut out = Vec::new();
     for f in filters {
@@ -394,6 +405,23 @@ fn simplify_user_and(filters: Vec<UserRequestFilter>) -> UserRequestFilter {
             UserRequestFilter::True => {}
             UserRequestFilter::And(nested) => out.extend(nested),
             other => out.push(other),
+        }
+    }
+    let mut i = 0;
+    while i < out.len() {
+        let redundant = match &out[i] {
+            UserRequestFilter::CustomAttributePresent(k) => {
+                out.iter().any(|o| user_implies_custom_attr(o, k))
+                    || out[..i].iter().any(
+                        |o| matches!(o, UserRequestFilter::CustomAttributePresent(p) if p == k),
+                    )
+            }
+            _ => false,
+        };
+        if redundant {
+            out.remove(i);
+        } else {
+            i += 1;
         }
     }
     match out.len() {
@@ -429,6 +457,17 @@ fn simplify_user_not(filter: UserRequestFilter) -> UserRequestFilter {
     }
 }
 
+fn group_implies_custom_attr(filter: &GroupRequestFilter, attr: &AttributeName) -> bool {
+    match filter {
+        GroupRequestFilter::AttributeEquality(k, _)
+        | GroupRequestFilter::AttributeSubString(k, _) => k == attr,
+        GroupRequestFilter::Or(arms) => {
+            !arms.is_empty() && arms.iter().all(|a| group_implies_custom_attr(a, attr))
+        }
+        _ => false,
+    }
+}
+
 fn simplify_group_and(filters: Vec<GroupRequestFilter>) -> GroupRequestFilter {
     let mut out = Vec::new();
     for f in filters {
@@ -437,6 +476,23 @@ fn simplify_group_and(filters: Vec<GroupRequestFilter>) -> GroupRequestFilter {
             GroupRequestFilter::True => {}
             GroupRequestFilter::And(nested) => out.extend(nested),
             other => out.push(other),
+        }
+    }
+    let mut i = 0;
+    while i < out.len() {
+        let redundant = match &out[i] {
+            GroupRequestFilter::CustomAttributePresent(k) => {
+                out.iter().any(|o| group_implies_custom_attr(o, k))
+                    || out[..i].iter().any(
+                        |o| matches!(o, GroupRequestFilter::CustomAttributePresent(p) if p == k),
+                    )
+            }
+            _ => false,
+        };
+        if redundant {
+            out.remove(i);
+        } else {
+            i += 1;
         }
     }
     match out.len() {

@@ -77,7 +77,7 @@ mod tests {
         let mut mock = MockTestBackendHandler::new();
         setup_default_ldap_mock(&mut mock);
 
-        mock.expect_list_users().returning(|_, _| {
+        mock.expect_list_users().times(2).returning(|_, _| {
             Ok(vec![UserAndGroups {
                 user: User {
                     user_id: UserId::new("bob"),
@@ -88,7 +88,7 @@ mod tests {
                 groups: None,
             }])
         });
-        mock.expect_list_groups().returning(|_| Ok(vec![]));
+        mock.expect_list_groups().times(0);
 
         let ldap_handler = setup_bound_admin_handler(mock).await;
 
@@ -122,8 +122,8 @@ mod tests {
         let mut mock = MockTestBackendHandler::new();
         setup_default_ldap_mock(&mut mock);
 
-        mock.expect_list_users().returning(|_, _| Ok(vec![]));
-        mock.expect_list_groups().returning(|_| {
+        mock.expect_list_users().times(0);
+        mock.expect_list_groups().times(1).returning(|_| {
             Ok(vec![Group {
                 id: GroupId(1),
                 display_name: "group".into(),

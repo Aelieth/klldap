@@ -173,6 +173,17 @@ mod tests {
                 F::Not(Box::new(F::Not(Box::new(eq("uid", "bob"))))),
                 Ok(uid("bob")),
             ),
+            (
+                F::And(vec![
+                    eq("objectClass", "posixAccount"),
+                    eq("uidNumber", "1000"),
+                ]),
+                Ok(U::AttributeEquality(A::from("uidnumber"), 1000i64.into())),
+            ),
+            (
+                F::And(vec![eq("objectClass", "posixAccount"), pres("uidNumber")]),
+                Ok(U::CustomAttributePresent(A::from("uidnumber"))),
+            ),
         ];
         for (f, want) in extra {
             assert_eq!(run(f.clone()), want, "{f:?}");
@@ -238,6 +249,13 @@ mod tests {
                     eq("memberUid", "bob"),
                 ]),
                 Ok(G::False),
+            ),
+            (
+                F::And(vec![
+                    eq("objectClass", "posixGroup"),
+                    eq("gidNumber", "2000"),
+                ]),
+                Ok(G::AttributeEquality(A::from("gidnumber"), 2000i64.into())),
             ),
         ] {
             assert_eq!(run(f.clone()), want, "{f:?}");

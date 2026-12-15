@@ -339,7 +339,8 @@ where
             Ok(results)
         }
         // Leaf lookups probe by RDN first so a missing entry is NoSuchObject while an entry
-        // the client filter rejects is a plain success with no entries.
+        // the client filter rejects is a plain success with no entries. When the client filter
+        // compiles to True, the single probe fetch carries the entry directly.
         crate::search::scope::SearchScope::LeafUser => {
             let Ok(user_id) = crate::dn::get_user_id_from_distinguished_name(
                 &request.base,
@@ -349,9 +350,19 @@ where
                 return Ok(vec![make_search_success()]);
             };
             let schema = read_schema(backend).await?;
+            let req_filter = convert_user_filter(ldap_info, &request.filter, &schema);
+            let trivial = matches!(req_filter, Ok(UserRequestFilter::True));
             let probe = LdapFilter::Equality("uid".to_string(), user_id.to_string());
-            let probed =
-                get_user_list(ldap_info, &probe, false, &request.base, backend, &schema).await?;
+            let need_groups = trivial && attrs_need_groups(&request.attrs);
+            let probed = get_user_list(
+                ldap_info,
+                &probe,
+                need_groups,
+                &request.base,
+                backend,
+                &schema,
+            )
+            .await?;
             if !probed.iter().any(|u| {
                 let dn = crate::dn::build_user_dn(
                     &u.user.user_id,
@@ -362,16 +373,22 @@ where
             }) {
                 return Err(no_such_object());
             }
-            let filter = LdapFilter::And(vec![probe, request.filter.clone()]);
-            let users = get_user_list(
-                ldap_info,
-                &filter,
-                attrs_need_groups(&request.attrs),
-                &request.base,
-                backend,
-                &schema,
-            )
-            .await?;
+            let users = match req_filter? {
+                UserRequestFilter::True => probed,
+                UserRequestFilter::False => vec![],
+                _ => {
+                    let filter = LdapFilter::And(vec![probe, request.filter.clone()]);
+                    get_user_list(
+                        ldap_info,
+                        &filter,
+                        attrs_need_groups(&request.attrs),
+                        &request.base,
+                        backend,
+                        &schema,
+                    )
+                    .await?
+                }
+            };
             let mut results: Vec<LdapOp> =
                 convert_users_to_ldap_op(users, &request.attrs, ldap_info, &schema).collect();
             retain_exact_dn(&mut results, &dn_parts);
@@ -387,6 +404,7 @@ where
                 return Ok(vec![make_search_success()]);
             };
             let schema = read_schema(backend).await?;
+            let req_filter = convert_group_filter(ldap_info, &request.filter, &schema);
             let probe = LdapFilter::Equality("cn".to_string(), group_name.to_string());
             let probed =
                 get_groups_list(ldap_info, &probe, &request.base, backend, &schema).await?;
@@ -396,9 +414,14 @@ where
             }) {
                 return Err(no_such_object());
             }
-            let filter = LdapFilter::And(vec![probe, request.filter.clone()]);
-            let groups =
-                get_groups_list(ldap_info, &filter, &request.base, backend, &schema).await?;
+            let groups = match req_filter? {
+                GroupRequestFilter::True => probed,
+                GroupRequestFilter::False => vec![],
+                _ => {
+                    let filter = LdapFilter::And(vec![probe, request.filter.clone()]);
+                    get_groups_list(ldap_info, &filter, &request.base, backend, &schema).await?
+                }
+            };
             let mut results: Vec<LdapOp> =
                 convert_groups_to_ldap_op(groups, &request.attrs, ldap_info, &None, &schema)
                     .collect();
@@ -611,6 +634,7 @@ pub(crate) mod tests {
             match setup {
                 Bob => {
                     m.expect_list_users()
+                        .times(1)
                         .returning(|_, _| Ok(vec![user_in("bob", "people")]));
                 }
                 NoUser => {
@@ -624,10 +648,12 @@ pub(crate) mod tests {
                 }
                 Adm => {
                     m.expect_list_groups()
+                        .times(1)
                         .returning(|_| Ok(vec![group_in("admins", "groups")]));
                 }
                 ItAdm => {
                     m.expect_list_groups()
+                        .times(1)
                         .returning(|_| Ok(vec![group_in("admins", "staff\\it")]));
                 }
                 NoGrp => {

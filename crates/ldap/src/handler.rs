@@ -18,7 +18,7 @@ use ldap3_proto::proto::{
     LdapAddRequest, LdapBindCred, LdapBindRequest, LdapBindResponse, LdapCompareRequest,
     LdapExtendedRequest, LdapExtendedResponse, LdapFilter, LdapModifyRequest, LdapMsg, LdapOp,
     LdapPartialAttribute, LdapPasswordModifyRequest, LdapResult as LdapResultOp, LdapResultCode,
-    LdapSearchRequest, OID_PASSWORD_MODIFY,
+    LdapSearchRequest, LdapSearchScope, OID_PASSWORD_MODIFY,
 };
 use lldap_access_control::AccessControlledBackendHandler;
 use lldap_auth::access_control::ValidationResults;
@@ -542,16 +542,25 @@ impl<Backend: BackendHandler + LoginHandler + OpaqueHandler> LdapHandler<Backend
 
     #[instrument(skip_all, level = "debug")]
     pub async fn do_compare(&self, request: LdapCompareRequest) -> LdapResult<Vec<LdapOp>> {
-        let req = make_search_request::<String>(
-            &self.ldap_info.base_dn_str,
-            LdapFilter::Equality("dn".to_string(), request.dn.to_string()),
+        let mut req = make_search_request::<String>(
+            &request.dn,
+            LdapFilter::Present("objectClass".to_string()),
             vec![request.atype.clone()],
         );
-        compare::compare(
-            request,
-            self.do_search(&req).await?,
-            &self.ldap_info.base_dn_str,
-        )
+        req.scope = LdapSearchScope::Base;
+        let results = match self.do_search(&req).await {
+            Ok(ops) => ops,
+            Err(e)
+                if matches!(
+                    e.code,
+                    LdapResultCode::NoSuchObject | LdapResultCode::InvalidDNSyntax
+                ) =>
+            {
+                vec![]
+            }
+            Err(e) => return Err(e),
+        };
+        compare::compare(request, results, &self.ldap_info.base_dn_str)
     }
 
     pub async fn handle_ldap_message(&mut self, ldap_op: LdapOp) -> Option<Vec<LdapOp>> {

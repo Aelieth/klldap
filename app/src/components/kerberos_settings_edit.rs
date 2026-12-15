@@ -143,7 +143,7 @@ impl Field {
 }
 
 /// The form as typed, read only when it is sent.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 struct Form {
     lifetime: (String, &'static str),
     renew: (String, &'static str),
@@ -187,12 +187,30 @@ impl Form {
         }
     }
 
-    /// What the save is sent. A port that is not a number reads as 0, which the save refuses.
-    fn input(&self) -> KerberosSettingsInput {
-        let port = |text: &str| text.trim().parse::<i64>().unwrap_or(0);
-        KerberosSettingsInput {
-            ticket_lifetime_seconds: in_seconds(&self.lifetime.0, self.lifetime.1),
-            renew_lifetime_seconds: in_seconds(&self.renew.0, self.renew.1),
+    /// What the save is sent. A port outside 1..=65535 reads as 0, which the save refuses by its
+    /// field; a lifetime above GraphQL `Int` is refused here by its field before sending.
+    fn input(&self) -> Result<KerberosSettingsInput, Vec<SettingLineFields>> {
+        let ticket_lifetime_seconds = in_seconds(&self.lifetime.0, self.lifetime.1);
+        let renew_lifetime_seconds = in_seconds(&self.renew.0, self.renew.1);
+        let most = i64::from(i32::MAX);
+        let line = |field: Field, message| SettingLineFields {
+            key: field.key().to_owned(),
+            message,
+        };
+        let mut errors = Vec::new();
+        if ticket_lifetime_seconds > most {
+            errors.push(line(Field::Lifetime, format!("set at most {most} seconds")));
+        }
+        if renew_lifetime_seconds > most {
+            errors.push(line(Field::Renew, format!("set from 1 to {most} seconds")));
+        }
+        if !errors.is_empty() {
+            return Err(errors);
+        }
+        let port = |text: &str| text.trim().parse::<u16>().map_or(0, i64::from);
+        Ok(KerberosSettingsInput {
+            ticket_lifetime_seconds,
+            renew_lifetime_seconds,
             forwardable: self.forwardable,
             key_types: self.key_types.clone(),
             kdc_host: self.kdc.0.clone(),
@@ -202,7 +220,7 @@ impl Form {
             kpasswd_enabled: self.kpasswd_enabled,
             kpasswd_host: self.kpasswd.0.clone(),
             kpasswd_port: port(&self.kpasswd.1),
-        }
+        })
     }
 }
 
@@ -249,8 +267,16 @@ impl KerberosSettingsEdit {
     }
 
     fn send(&mut self, ctx: &Context<Self>, check_only: bool) {
+        let input = match self.form.input() {
+            Ok(input) => input,
+            Err(errors) => {
+                self.errors = errors;
+                self.common.error = None;
+                return;
+            }
+        };
         let variables = save_kerberos_settings::Variables {
-            input: self.form.input(),
+            input,
             expected_version: self.version,
             check_only,
         };
@@ -599,6 +625,14 @@ mod tests {
         }
         assert_eq!(in_seconds(" 2 ", "hours"), 7_200);
         assert_eq!(in_seconds("two", "hours"), 0);
+        let mut form = Form {
+            lifetime: ("30000".into(), "days"),
+            kdc: (String::new(), "3000000000".into()),
+            ..Default::default()
+        };
+        assert_eq!(form.input().err().unwrap()[0].key, "ticketLifetimeSeconds");
+        form.lifetime.0 = "1".into();
+        assert_eq!(form.input().unwrap().kdc_port, 0);
     }
 
     #[test]

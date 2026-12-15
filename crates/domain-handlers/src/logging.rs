@@ -343,6 +343,42 @@ pub fn set_log_sink(sink: Arc<dyn LogSink>) {
     *SINK.write().expect("log sink") = sink;
 }
 
+/// What a host compares to know when to reload. It starts at first use from the clock in
+/// microseconds, so a later start begins above any value an earlier one handed out.
+static DIRECTORY_REVISION: LazyLock<AtomicU64> = LazyLock::new(|| {
+    let since_epoch = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+    AtomicU64::new(since_epoch.map_or(0, |elapsed| elapsed.as_micros() as u64))
+});
+
+pub fn directory_revision() -> u64 {
+    DIRECTORY_REVISION.load(Ordering::SeqCst)
+}
+
+/// A writer that stores its row in its own transaction calls this after the commit.
+pub fn move_directory_revision() {
+    DIRECTORY_REVISION.fetch_add(1, Ordering::SeqCst);
+}
+
+/// The kinds that change what a directory read returns.
+fn moves_the_revision(kind: LogKind) -> bool {
+    use LogKind::*;
+    matches!(
+        kind,
+        UserCreate
+            | UserUpdate
+            | UserDelete
+            | GroupCreate
+            | GroupUpdate
+            | GroupDelete
+            | MembershipAdd
+            | MembershipRemove
+            | PosixChange
+            | SchemaChange
+            | SystemConfigChange
+            | KerberosSync
+    )
+}
+
 #[cfg(any(test, feature = "test-backend-scope"))]
 thread_local! {
     static THREAD_SINK: std::cell::RefCell<Option<Arc<dyn LogSink>>> =
@@ -473,6 +509,9 @@ fn build(
 }
 
 fn record_event(mut event: LogEvent) {
+    if event.success && moves_the_revision(event.kind) {
+        move_directory_revision();
+    }
     if !AS_START.get() && WITHOUT_SESSION.try_with(|_| ()).is_ok() {
         let room = MAX_DETAIL_LEN - NO_SESSION.len() - 2;
         event.detail = Some(match event.detail.take() {
@@ -1045,5 +1084,13 @@ mod tests {
             let levels: Vec<_> = lines.take().into_iter().map(|line| line.level).collect();
             assert_eq!(levels, vec![level], "{kind}");
         }
+    }
+
+    #[test]
+    fn test_an_identity_write_moves_the_directory_revision() {
+        let before = directory_revision();
+        record(LogKind::MembershipAdd, Some("bob"), Some("staff"));
+        assert!(directory_revision() > before);
+        assert!(!moves_the_revision(LogKind::Bind));
     }
 }

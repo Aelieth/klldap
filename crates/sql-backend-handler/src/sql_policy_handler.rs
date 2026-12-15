@@ -448,6 +448,7 @@ impl PolicyBackendHandler for SqlBackendHandler {
             return Ok(done.outcome);
         }
         transaction.commit().await?;
+        self.allowed_ous_copy.invalidate();
         let changes = describe_changes(&[ou_attribute("people")], &[], &[]);
         for user in &done.users {
             self.user_written(user).await;
@@ -1495,8 +1496,11 @@ mod tests {
         ] {
             let fixture = crate::sql_backend_handler::tests::TestFixture::new().await;
             let h = &fixture.handler;
+            let s = "sales".to_owned();
+            assert!(!h.get_allowed_ous().await.unwrap().contains(&s));
             let ous = r#"["people","groups","sales"]"#.to_owned();
             h.set_system_config("allowedous", ous).await.unwrap();
+            assert!(h.get_allowed_ous().await.unwrap().contains(&s));
             for user in ["bob", "patrick"] {
                 let request = UpdateUserRequest {
                     user_id: UserId::new(user),

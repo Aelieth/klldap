@@ -5,16 +5,19 @@ use std::time::{Duration, Instant};
 
 pub(crate) const SCHEMA_COPY_TTL: Duration = Duration::from_secs(5);
 
-struct CopyState {
-    entry: Option<(PublicSchema, Instant)>,
+struct CopyState<T> {
+    entry: Option<(T, Instant)>,
     generation: u64,
 }
 
-pub(crate) struct SchemaCopy {
-    state: Mutex<CopyState>,
+pub(crate) struct TtlCopy<T> {
+    state: Mutex<CopyState<T>>,
 }
 
-impl SchemaCopy {
+pub(crate) type SchemaCopy = TtlCopy<PublicSchema>;
+pub(crate) type AllowedOusCopy = TtlCopy<Vec<String>>;
+
+impl<T: Clone> TtlCopy<T> {
     pub(crate) fn new() -> Self {
         Self {
             state: Mutex::new(CopyState {
@@ -30,25 +33,25 @@ impl SchemaCopy {
         guard.generation = guard.generation.wrapping_add(1);
     }
 
-    pub(crate) async fn get_or_load<E, F, Fut>(&self, load: F) -> Result<PublicSchema, E>
+    pub(crate) async fn get_or_load<E, F, Fut>(&self, load: F) -> Result<T, E>
     where
         F: FnOnce() -> Fut,
-        Fut: Future<Output = Result<PublicSchema, E>>,
+        Fut: Future<Output = Result<T, E>>,
     {
         self.get_or_load_at(Instant::now(), load).await
     }
 
-    async fn get_or_load_at<E, F, Fut>(&self, now: Instant, load: F) -> Result<PublicSchema, E>
+    async fn get_or_load_at<E, F, Fut>(&self, now: Instant, load: F) -> Result<T, E>
     where
         F: FnOnce() -> Fut,
-        Fut: Future<Output = Result<PublicSchema, E>>,
+        Fut: Future<Output = Result<T, E>>,
     {
         let gen_before = {
             let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some((schema, stored_at)) = &guard.entry
+            if let Some((value, stored_at)) = &guard.entry
                 && now.saturating_duration_since(*stored_at) < SCHEMA_COPY_TTL
             {
-                return Ok(schema.clone());
+                return Ok(value.clone());
             }
             guard.generation
         };

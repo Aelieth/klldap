@@ -799,7 +799,9 @@ pub(crate) async fn allowed_ous_in(db: &impl ConnectionTrait) -> Result<Vec<Stri
 #[async_trait]
 impl SystemConfigBackendHandler for SqlBackendHandler {
     async fn get_allowed_ous(&self) -> Result<Vec<String>> {
-        allowed_ous_in(&self.sql_pool).await
+        self.allowed_ous_copy
+            .get_or_load(|| allowed_ous_in(&self.sql_pool))
+            .await
     }
 
     async fn set_system_config(&self, key: &str, value: String) -> Result<()> {
@@ -817,6 +819,10 @@ impl SystemConfigBackendHandler for SqlBackendHandler {
             )
             .exec(&self.sql_pool)
             .await?;
+
+        if key == "allowedous" {
+            self.allowed_ous_copy.invalidate();
+        }
 
         let detail = match key {
             "allowedous" | "posix_settings" => value.as_str(),

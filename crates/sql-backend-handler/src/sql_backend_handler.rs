@@ -1,5 +1,5 @@
 use crate::sql_policy_read::StatementBound;
-use crate::sql_schema_copy::SchemaCopy;
+use crate::sql_schema_copy::{AllowedOusCopy, SchemaCopy};
 use crate::sql_tables::DbConnection;
 use lldap_auth::opaque::server::ServerSetup;
 use lldap_domain::types::{AttributeName, AttributeValue, UserId};
@@ -90,6 +90,7 @@ pub struct SqlBackendHandler {
     policy_changes: Arc<AtomicU64>,
     pub(crate) statement_bound: Arc<OnceLock<StatementBound>>,
     pub(crate) schema_copy: Arc<SchemaCopy>,
+    pub(crate) allowed_ous_copy: Arc<AllowedOusCopy>,
 }
 
 impl SqlBackendHandler {
@@ -107,6 +108,7 @@ impl SqlBackendHandler {
             policy_changes: Arc::default(),
             statement_bound: Arc::default(),
             schema_copy: Arc::new(SchemaCopy::new()),
+            allowed_ous_copy: Arc::new(AllowedOusCopy::new()),
         }
     }
 

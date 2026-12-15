@@ -24,6 +24,7 @@
 - **The code-at-kinit switch** is hidden on a user's own page while two-factor is off for that user.
 - **A user who is not an admin and opens another user's change-password page** is sent to their own page.
 - **The POSIX tab shows "Saving..." and "Reassigning..."** while it works, and its reassign dialog closes when confirmed.
+- **Listing groups no longer fails on a large directory.** Once the groups' members outgrew one database statement (32,766 on SQLite, 65,535 on PostgreSQL, MySQL and MariaDB), a listing was refused with a database error. The members are now looked up in parts.
 
 ### Dependencies
 

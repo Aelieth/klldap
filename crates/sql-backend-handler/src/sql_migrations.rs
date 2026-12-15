@@ -1938,6 +1938,48 @@ async fn ensure_policies(
     Ok(())
 }
 
+pub async fn ensure_indexes_on(
+    pool: &DbConnection,
+    indexes: impl IntoIterator<Item = sea_orm::sea_query::IndexCreateStatement>,
+) -> Result<(), DbErr> {
+    let transaction = pool.begin().await?;
+    let backend = transaction.get_database_backend();
+    for index in indexes {
+        ensure_index(&transaction, backend, index).await?;
+    }
+    transaction.commit().await
+}
+
+async fn ensure_lookup_indexes(
+    transaction: &DatabaseTransaction,
+    backend: sea_orm::DbBackend,
+) -> Result<(), DbErr> {
+    let indexes = [
+        Index::create()
+            .name("memberships-group-id")
+            .table(Memberships::Table)
+            .col(Memberships::GroupId)
+            .col(Memberships::UserId)
+            .to_owned(),
+        Index::create()
+            .name("user-attributes-name")
+            .table(UserAttributes::Table)
+            .col(UserAttributes::UserAttributeName)
+            .col(UserAttributes::UserAttributeUserId)
+            .to_owned(),
+        Index::create()
+            .name("group-attributes-name")
+            .table(GroupAttributes::Table)
+            .col(GroupAttributes::GroupAttributeName)
+            .col(GroupAttributes::GroupAttributeGroupId)
+            .to_owned(),
+    ];
+    for index in indexes {
+        ensure_index(transaction, backend, index).await?;
+    }
+    Ok(())
+}
+
 async fn ensure_index(
     transaction: &DatabaseTransaction,
     backend: sea_orm::DbBackend,
@@ -2193,6 +2235,7 @@ pub(crate) async fn ensure_v13_additions(pool: &DbConnection) -> Result<(), DbEr
     ensure_keycloak_config(&transaction, backend).await?;
     ensure_posix_number_marks(&transaction, backend).await?;
     ensure_login_lockout_sources(&transaction, backend).await?;
+    ensure_lookup_indexes(&transaction, backend).await?;
     transaction.commit().await
 }
 

@@ -1,11 +1,13 @@
 use sea_orm::{
     ConnectionTrait, DeriveIden,
-    sea_query::{ColumnDef, ForeignKey, ForeignKeyAction, Table},
+    sea_query::{ColumnDef, ForeignKey, ForeignKeyAction, Index, IntoIden, Table},
 };
 
-use lldap_sql_backend_handler::sql_migrations::add_column_if_missing;
-pub use lldap_sql_backend_handler::{sql_migrations::Users, sql_tables::DbConnection};
-use sea_orm::sea_query::IntoIden;
+use lldap_sql_backend_handler::sql_migrations::{add_column_if_missing, ensure_indexes_on};
+pub use lldap_sql_backend_handler::{
+    sql_migrations::Users,
+    sql_tables::{self, DbConnection},
+};
 
 /// Contains the refresh tokens for a given user.
 #[derive(DeriveIden)]
@@ -157,5 +159,62 @@ pub async fn init_table(pool: &DbConnection) -> std::result::Result<(), sea_orm:
     )
     .await?;
 
+    ensure_indexes_on(
+        pool,
+        [
+            Index::create()
+                .name("jwt-refresh-storage-user-id")
+                .table(JwtRefreshStorage::Table)
+                .col(JwtRefreshStorage::UserId)
+                .to_owned(),
+            Index::create()
+                .name("jwt-refresh-storage-expiry-date")
+                .table(JwtRefreshStorage::Table)
+                .col(JwtRefreshStorage::ExpiryDate)
+                .to_owned(),
+            Index::create()
+                .name("jwt-storage-user-id")
+                .table(JwtStorage::Table)
+                .col(JwtStorage::UserId)
+                .to_owned(),
+            Index::create()
+                .name("jwt-storage-expiry-date")
+                .table(JwtStorage::Table)
+                .col(JwtStorage::ExpiryDate)
+                .to_owned(),
+            Index::create()
+                .name("password-reset-tokens-user-id")
+                .table(PasswordResetTokens::Table)
+                .col(PasswordResetTokens::UserId)
+                .to_owned(),
+            Index::create()
+                .name("password-reset-tokens-expiry-date")
+                .table(PasswordResetTokens::Table)
+                .col(PasswordResetTokens::ExpiryDate)
+                .to_owned(),
+        ],
+    )
+    .await?;
+
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sea_orm::{ConnectOptions, Database, DbBackend, Statement};
+
+    #[tokio::test]
+    async fn test_lookup_indexes() {
+        let mut opt = ConnectOptions::new("sqlite::memory:");
+        opt.max_connections(1);
+        let pool = Database::connect(opt).await.unwrap();
+        for _ in 0..2 {
+            sql_tables::init_table(&pool).await.unwrap();
+            init_table(&pool).await.unwrap();
+        }
+        let sql = "SELECT name FROM sqlite_master WHERE type='index' AND sql IS NOT NULL";
+        let q = Statement::from_string(DbBackend::Sqlite, sql);
+        assert_eq!(pool.query_all_raw(q).await.unwrap().len(), 23);
+    }
 }

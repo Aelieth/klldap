@@ -184,7 +184,8 @@ mod tests {
 
     type Spoil = fn(&mut TempRealm);
 
-    fn realm_as_mit(temp: &TempRealm) {
+    fn realm_as_mit() -> TempRealm {
+        let temp = TempRealm::new();
         let settings = &temp.settings;
         let dir = &settings.data_dir;
         fs::create_dir_all(dir).unwrap();
@@ -203,6 +204,7 @@ mod tests {
         fs::write(dir.join(DB), "\u{0}\u{6}\u{15}\u{61} db2").unwrap();
         fs::write(dir.join("principal.kadm5"), "").unwrap();
         let _ = fs::remove_file(dir.join("principal.lockout"));
+        temp
     }
 
     fn dumped_names(dir: &Path) -> BTreeSet<String> {
@@ -264,8 +266,7 @@ mod tests {
 
     #[test]
     fn test_an_mit_realm_migrates_once() {
-        let temp = TempRealm::new();
-        realm_as_mit(&temp);
+        let temp = realm_as_mit();
         let settings = &temp.settings;
         let dir = &settings.data_dir;
         let before = dumped_names(dir);
@@ -325,8 +326,7 @@ mod tests {
             }),
         ];
         for (case, crash) in rows {
-            let temp = TempRealm::new();
-            realm_as_mit(&temp);
+            let temp = realm_as_mit();
             let settings = &temp.settings;
             let dir = &settings.data_dir;
             let before = dumped_names(dir);
@@ -348,8 +348,7 @@ mod tests {
 
     #[test]
     fn test_a_lost_database_after_a_migration_is_refused() {
-        let temp = TempRealm::new();
-        realm_as_mit(&temp);
+        let temp = realm_as_mit();
         let settings = &temp.settings;
         let profile = boot::profile(settings);
         boot::open_store(settings, &profile, temp.host()).unwrap();
@@ -422,8 +421,7 @@ mod tests {
             ),
         ];
         for (case, spoil, cause, found, lockout) in rows {
-            let mut temp = TempRealm::new();
-            realm_as_mit(&temp);
+            let mut temp = realm_as_mit();
             spoil(&mut temp);
             let dir = temp.settings.data_dir.clone();
             let paths = boot::host_paths(&temp.settings);
@@ -434,8 +432,7 @@ mod tests {
             assert_eq!(detect(&dir).unwrap(), found, "{case}: nothing moved");
             assert!(held_names(&temp).is_empty(), "{case}: nothing written");
         }
-        let temp = TempRealm::new();
-        realm_as_mit(&temp);
+        let temp = realm_as_mit();
         let paths = boot::host_paths(&temp.settings);
         let error = format!(
             "{:#}",

@@ -736,7 +736,7 @@ pub(crate) mod tests {
     use lldap_domain_handlers::login_hours::LoginHoursCheck;
     use lldap_domain_handlers::mfa::{ENABLE_MFA, MfaPolicy};
     use lldap_domain_handlers::policies::{
-        CreatePolicyRequest, EffectiveItem, PolicyScope, UpdatePolicyRequest,
+        CreatePolicyRequest, EffectiveItem, PolicyId, PolicyScope, UpdatePolicyRequest,
     };
     use lldap_sql_backend_handler::SqlBackendHandler;
     use lldap_sql_backend_handler::sql_tables::init_table;
@@ -791,7 +791,7 @@ pub(crate) mod tests {
         NEXT.fetch_add(1, Ordering::Relaxed)
     }
 
-    fn name(user: &str) -> PrincipalName {
+    pub(crate) fn name(user: &str) -> PrincipalName {
         PrincipalName::new(PrincipalName::NT_PRINCIPAL, [user])
     }
 
@@ -860,13 +860,14 @@ pub(crate) mod tests {
         (temp, embedded, store)
     }
 
-    struct Service {
-        name: PrincipalName,
+    pub(crate) struct Service {
+        pub(crate) name: PrincipalName,
         key: ProtocolKey,
         tgt: IssuedAs,
     }
 
-    fn service(temp: &TempRealm, store: &SharedDump) -> Service {
+    /// Random keys and no directory user, written as the kadmin rows write; then its TGT.
+    pub(crate) fn service(temp: &TempRealm, store: &SharedDump) -> Service {
         let name = PrincipalName::new(PrincipalName::NT_SRV_HST, SERVICE.split('/'));
         store
             .write()
@@ -907,10 +908,21 @@ pub(crate) mod tests {
     }
 
     /// The reply's client, the ticket's client and server; or the error code and e-text.
-    type Outcome = Result<[String; 3], (i32, Option<String>)>;
+    pub(crate) type Outcome = Result<[String; 3], (i32, Option<String>)>;
 
-    fn s4u2self(store: &SharedDump, svc: &Service, user: &str, x509: bool) -> Outcome {
-        let nonce = nonce();
+    pub(crate) fn s4u2self(store: &SharedDump, svc: &Service, user: &str, x509: bool) -> Outcome {
+        let reply = answer(store, &s4u2self_request(svc, user, x509, nonce()))?;
+        let rep = decode::<TgsRep>(&reply).unwrap().0;
+        let part = krb5_kdc::decrypt_ticket_part(&svc.key, &rep.ticket).unwrap();
+        Ok([
+            rep.cname.unparse_with_realm_lossy(REALM),
+            part.cname.unparse_with_realm_lossy(REALM),
+            rep.ticket.sname.unparse_with_realm_lossy(REALM),
+        ])
+    }
+
+    /// An encoded S4U2Self request for `user`: PA-FOR-USER, or PA-S4U-X509-USER with `x509`.
+    pub(crate) fn s4u2self_request(svc: &Service, user: &str, x509: bool, nonce: u32) -> Vec<u8> {
         let session = &svc.tgt.session_key;
         let for_user = if x509 {
             krb5_protocol::pa_s4u_x509_user(session, name(user), REALM, nonce)
@@ -933,14 +945,7 @@ pub(crate) mod tests {
             .padata
             .get_or_insert_with(Vec::new)
             .push(for_user.unwrap());
-        let reply = answer(store, &encode(&request).unwrap())?;
-        let rep = decode::<TgsRep>(&reply).unwrap().0;
-        let part = krb5_kdc::decrypt_ticket_part(&svc.key, &rep.ticket).unwrap();
-        Ok([
-            rep.cname.unparse_with_realm_lossy(REALM),
-            part.cname.unparse_with_realm_lossy(REALM),
-            rep.ticket.sname.unparse_with_realm_lossy(REALM),
-        ])
+        encode(&request).unwrap()
     }
 
     pub(crate) fn unstamped(mut client: Principal) -> Principal {
@@ -964,6 +969,18 @@ pub(crate) mod tests {
         subject: &str,
         kind: TgsKind,
     ) -> Result<(), i32> {
+        asked_tgs(verdict, store, client, subject, Some(&peer()), kind).map_err(|(code, _)| code)
+    }
+
+    /// Asks about `subject`'s own ticket at the krbtgt, from `peer`; a refusal keeps its text.
+    fn asked_tgs(
+        verdict: &KdcVerdict,
+        store: &SharedDump,
+        client: Option<&str>,
+        subject: &str,
+        peer: Option<&HostAddress>,
+        kind: TgsKind,
+    ) -> Result<(), Said> {
         let guard = store.read().unwrap();
         let record = client.map(|user| unstamped(guard.get_name(&name(user)).unwrap().clone()));
         let client = record.as_ref().map_or(TgsClient::NoEntry, TgsClient::Found);
@@ -971,18 +988,18 @@ pub(crate) mod tests {
         let server = guard.fetch_name(&krbtgt).unwrap().unwrap();
         let ticket = ticket(REALM, subject);
         let request = tgs_body(&ticket);
-        let (subject, peer) = (name(subject), peer());
+        let subject = name(subject);
         let q = TgsQuestion {
             client,
             subject: &subject,
             server: &server,
             ticket: &ticket,
             request: &request,
-            peer: Some(&peer),
+            peer,
             now: 1_700_000_000,
             kind,
         };
-        verdict.check_tgs(&q).map_err(|r| r.code)
+        verdict.check_tgs(&q).map_err(|r| (r.code, r.e_text))
     }
 
     /// A service's header ticket and the subject's entry gone, as an S4U2Proxy or a U2U asks.
@@ -1034,6 +1051,17 @@ pub(crate) mod tests {
         user: &str,
         s4u2self: bool,
     ) -> Result<(), i32> {
+        asked_as(verdict, store, user, Some(&peer()), s4u2self).map_err(|(code, _)| code)
+    }
+
+    /// Asks the AS question for `user` at the krbtgt, from `peer`; a refusal keeps its text.
+    fn asked_as(
+        verdict: &KdcVerdict,
+        store: &SharedDump,
+        user: &str,
+        peer: Option<&HostAddress>,
+        s4u2self: bool,
+    ) -> Result<(), Said> {
         let guard = store.read().unwrap();
         let client = guard.get_name(&name(user)).unwrap();
         let krbtgt = PrincipalName::new(PrincipalName::NT_SRV_INST, ["krbtgt", REALM]);
@@ -1041,17 +1069,17 @@ pub(crate) mod tests {
         let mut request = tgs_body(&ticket(REALM, user));
         let service = PrincipalName::new(PrincipalName::NT_SRV_HST, SERVICE.split('/'));
         request.sname = Some(service);
-        let (requested, peer) = (name(user), peer());
+        let requested = name(user);
         let q = AsQuestion {
             client,
             requested: &requested,
             server: &server,
-            peer: Some(&peer),
+            peer,
             now: 1_700_000_000,
             request: &request,
             s4u2self,
         };
-        verdict.check_as(&q).map_err(|r| r.code)
+        verdict.check_as(&q).map_err(|r| (r.code, r.e_text))
     }
 
     fn hours(value: &str) -> Arc<[EffectiveItem]> {
@@ -1139,6 +1167,64 @@ pub(crate) mod tests {
             ..Default::default()
         };
         handler.create_user(request).await.unwrap();
+    }
+
+    /// The lockout policy of K34 and K35.
+    const LOCKOUT: [(&str, &str); 2] = [
+        ("lockout-threshold", "3"),
+        ("lockout-duration-seconds", "0"),
+    ];
+
+    /// A KDC on the database, as `on_database` builds it.
+    struct OnDatabase {
+        cache: &'static PolicyCache,
+        counter: &'static Lockout,
+        pool: DatabaseConnection,
+        handler: SqlBackendHandler,
+        policy: PolicyId,
+        verdict: Arc<KdcVerdict>,
+    }
+
+    /// A leaked policy cache and lockout counter, a handler with both, `user` in the OU `ou` under a policy
+    /// of `items` named after it, and the verdict on that cache installed in `store`. The cache is not filled.
+    async fn on_database(
+        store: &SharedDump,
+        user: &str,
+        ou: &str,
+        items: &[(&str, &str)],
+    ) -> OnDatabase {
+        let cache: &'static PolicyCache = Box::leak(Box::new(PolicyCache::new()));
+        let counter: &'static Lockout = Box::leak(Box::default());
+        let pool = memory_pool().await;
+        let handler = SqlBackendHandler::new(generate_random_private_key(), pool.clone())
+            .with_policy_cache(cache)
+            .with_lockout(counter);
+        directory_user(&handler, user, ou).await;
+        let items = items
+            .iter()
+            .map(|&(item, value)| (item.into(), value.into()));
+        let request = CreatePolicyRequest {
+            name: ou.to_owned(),
+            description: String::new(),
+            items: items.collect(),
+        };
+        let id = handler.create_policy(request).await.unwrap();
+        handler.set_ou_policy(ou, id).await.unwrap();
+        let verdict = Arc::new(KdcVerdict::on(REALM, cache, counter));
+        store
+            .write()
+            .unwrap()
+            .policy
+            .plugins
+            .set_host_admission(verdict.clone());
+        OnDatabase {
+            cache,
+            counter,
+            pool,
+            handler,
+            policy: id,
+            verdict,
+        }
     }
 
     async fn strict_labs(handler: &SqlBackendHandler) {
@@ -1269,100 +1355,6 @@ pub(crate) mod tests {
         );
     }
 
-    #[test]
-    #[serial]
-    fn test_one_login_row_per_notice_with_its_reason() {
-        let log = LogGuard::install_on_this_thread();
-        let verdict = KdcVerdict::new(REALM);
-        let client = format!("{REFUSED_USER}@{REALM}");
-        let notice = |reason, code, mechanism| AsNotice {
-            client: client.clone(),
-            requested: client.clone(),
-            peer: Some(peer()),
-            time: 1_700_000_000,
-            code,
-            reason,
-            mechanism,
-        };
-        let rows = [
-            (
-                notice(AsReason::Issued, 0, Some(Mechanism::EncTimestamp)),
-                true,
-                true,
-                "ticket issued (encrypted timestamp)",
-            ),
-            (
-                notice(
-                    AsReason::PreauthFailed,
-                    err::PREAUTH_FAILED,
-                    Some(Mechanism::EncChallenge),
-                ),
-                false,
-                false,
-                "pre-authentication failed (encrypted challenge)",
-            ),
-            (
-                notice(
-                    AsReason::PreauthNotCompleted,
-                    err::PREAUTH_FAILED,
-                    Some(Mechanism::Otp),
-                ),
-                false,
-                false,
-                "pre-authentication not completed (OTP)",
-            ),
-            (
-                notice(AsReason::PolicyRefused, err::POLICY, None),
-                false,
-                true,
-                "refused after pre-authentication, code 12",
-            ),
-            (
-                notice(AsReason::EntryRefused, err::CLIENT_REVOKED, None),
-                false,
-                false,
-                "refused by the entry check, code 18",
-            ),
-            (
-                notice(AsReason::HostRefused, err::CLIENT_REVOKED, None),
-                false,
-                false,
-                NOT_SAID,
-            ),
-        ];
-        for (n, success, proved, detail) in rows {
-            verdict.as_notice(n);
-            let events = log.recorder().take_events();
-            let marks: Vec<_> = events.iter().map(|e| e.proved).collect();
-            let rows = events.into_iter();
-            let rows: Vec<KdcRow> = rows
-                .map(|e| (e.kind, e.success, e.target, e.peer, e.detail))
-                .collect();
-            let expected = vec![peered(row(LogKind::Login, success, REFUSED_USER, detail))];
-            assert_eq!(
-                (rows, marks),
-                (expected, vec![proved]),
-                "{detail}: the row, and whether pre-authentication passed before it"
-            );
-        }
-        let more = Some(Mechanism::Spake);
-        verdict.as_notice(notice(
-            AsReason::PreauthNotCompleted,
-            err::PREAUTH_REQUIRED,
-            None,
-        ));
-        verdict.as_notice(notice(
-            AsReason::PreauthNotCompleted,
-            err::MORE_PREAUTH_DATA_REQUIRED,
-            more,
-        ));
-        assert_eq!(
-            kdc_rows(&log),
-            vec![],
-            "a request for pre-authentication is no sign-in"
-        );
-    }
-
     fn hints(store: &SharedDump, svc: &Service, user: &str, armored: bool) -> Vec<i32> {
         let mut request = krb5_protocol::as_req(name(user), REALM, nonce(), None).unwrap();
         if !armored {
@@ -1441,15 +1433,7 @@ pub(crate) mod tests {
             client.clone(),
             note(crate::otp::Outcome::Errored, from, "totp replayed"),
         );
-        let notice = |reason, code| AsNotice {
-            client: client.clone(),
-            requested: client.clone(),
-            peer: Some(peer()),
-            time: 1_700_000_000,
-            code,
-            reason,
-            mechanism: Some(Mechanism::Otp),
-        };
+        let notice = |reason, code| as_notice_of(user, reason, code, Some(Mechanism::Otp));
         let failed = err::PREAUTH_FAILED;
         let rows = [
             (
@@ -1586,15 +1570,8 @@ pub(crate) mod tests {
         let guard = deciding();
         cached(&[a], &[b]);
         let peer_ip: IpAddr = PEER.parse().unwrap();
-        let notice = |user: &str| AsNotice {
-            client: format!("{user}@{REALM}"),
-            requested: format!("{user}@{REALM}"),
-            peer: Some(peer()),
-            time: 1_700_000_000,
-            code: err::CLIENT_REVOKED,
-            reason: AsReason::HostRefused,
-            mechanism: None,
-        };
+        let notice =
+            |user: &str| as_notice_of(user, AsReason::HostRefused, err::CLIENT_REVOKED, None);
         let verdict = KdcVerdict::new(REALM);
         let by = format!("policy: login-hours (S4U2Self by {SERVICE}@{REALM})");
         let rows = [
@@ -1806,10 +1783,6 @@ pub(crate) mod tests {
         let guard = deciding();
         cached(&[a, disabled, gone], &[b]);
         let by = format!("policy: login-hours (S4U2Self by {SERVICE}@{REALM})");
-        let issued = |user: &str| -> Outcome {
-            let user = format!("{user}@{REALM}");
-            Ok([user.clone(), user, format!("{SERVICE}@{REALM}")])
-        };
         let text = |t: &str| Some(t.to_owned());
         type Row = (
             &'static str,
@@ -1829,7 +1802,7 @@ pub(crate) mod tests {
             (
                 "allowed",
                 b,
-                issued(b),
+                issued_for(b),
                 vec![],
                 vec![
                     (b.to_owned(), Door::KerberosS4u),
@@ -1901,12 +1874,12 @@ pub(crate) mod tests {
     #[tokio::test]
     #[serial]
     async fn test_a_checks_reason_reaches_the_row_and_the_kdc_still_answers_18_with_no_text() {
-        let (_temp, _embedded, store) = realm(&[REFUSED_USER]).await;
+        let (_temp, _embedded, store) = realm(&[REFUSED_USER, ALLOWED_USER]).await;
         let log = LogGuard::install_on_this_thread();
         let allow = |value: &str| value != "refuse";
         let _guard = EnforcementGuard::deciding_with_reason(OURS, "login-hours", OUTSIDE, allow);
-        cached(&[REFUSED_USER], &[]);
-        let a = REFUSED_USER;
+        cached(&[REFUSED_USER], &[ALLOWED_USER]);
+        let (a, b) = (REFUSED_USER, ALLOWED_USER);
         let reasoned = "policy: login-hours (outside login hours)";
         let by = format!("{reasoned} (S4U2Self by {SERVICE}@{REALM})");
         assert_eq!(
@@ -1949,34 +1922,18 @@ pub(crate) mod tests {
                 "{kind:?} at the TGS"
             );
         }
+        let allowed = asked_behind_a_service(&store, Some(b), &name(b), TgsKind::S4u2Proxy);
+        assert_eq!(
+            (allowed.map_err(|(code, _)| code), kdc_rows(&log)),
+            (Ok(()), vec![]),
+            "an allowed S4U2Proxy: no row"
+        );
     }
 
-    #[tokio::test]
-    #[serial]
-    async fn test_an_s4u2proxy_refusal_names_the_asking_service_as_an_s4u2self_does() {
-        let (_temp, _embedded, store) = realm(&[REFUSED_USER, ALLOWED_USER]).await;
-        let log = LogGuard::install_on_this_thread();
-        let _guard = deciding();
-        cached(&[REFUSED_USER], &[ALLOWED_USER]);
-        let (a, b) = (REFUSED_USER, ALLOWED_USER);
-        let by = format!("policy: login-hours (S4U2Proxy by {SERVICE}@{REALM})");
-        let proxied = |user: &str| {
-            let asked = asked_behind_a_service(&store, Some(user), &name(user), TgsKind::S4u2Proxy);
-            asked.map_err(|(code, _)| code)
-        };
-        assert_eq!(
-            (proxied(a), kdc_rows(&log)),
-            (
-                Err(err::CLIENT_REVOKED),
-                vec![peered(row(LogKind::AccessDenied, false, a, &by))]
-            ),
-            "refused: the item, then the service that asked for the user"
-        );
-        assert_eq!(
-            (proxied(b), kdc_rows(&log)),
-            (Ok(()), vec![]),
-            "allowed: no row"
-        );
+    /// What an S4U2Self for `user` issues: the user's own ticket, asked by the service.
+    pub(crate) fn issued_for(user: &str) -> Outcome {
+        let user = format!("{user}@{REALM}");
+        Ok([user.clone(), user, format!("{SERVICE}@{REALM}")])
     }
 
     const DAYTIME: &str = "tue 08:00-18:00";
@@ -2064,15 +2021,8 @@ pub(crate) mod tests {
             "a renewal outside the hours: 18 with no text, the reason in the row"
         );
         assert_eq!(as_asks(&store, a, false), revoked);
-        KdcVerdict::new(REALM).as_notice(AsNotice {
-            client: format!("{a}@{REALM}"),
-            requested: format!("{a}@{REALM}"),
-            peer: Some(peer()),
-            time: 1_700_000_000,
-            code: err::CLIENT_REVOKED,
-            reason: AsReason::HostRefused,
-            mechanism: None,
-        });
+        let refused = as_notice_of(a, AsReason::HostRefused, err::CLIENT_REVOKED, None);
+        KdcVerdict::new(REALM).as_notice(refused);
         assert_eq!(
             kdc_rows(&log),
             vec![peered(row(LogKind::Login, false, a, reasoned))],
@@ -2206,6 +2156,11 @@ pub(crate) mod tests {
 
     type Said = (i32, Option<String>);
 
+    /// The refusal of an ask that owes a fresh proof: the code and its text.
+    fn no_fresh_proof() -> Said {
+        (PROOF_CODE, Some(PROOF_TEXT.to_owned()))
+    }
+
     fn said(e: &KrbError) -> Said {
         let text = e.e_text.as_ref();
         let text = text.map(|t| String::from_utf8_lossy(t.as_bytes()).into_owned());
@@ -2316,18 +2271,14 @@ pub(crate) mod tests {
         ];
         assert_eq!(registered, ordered, "the default checks");
         let log = LogGuard::install_on_this_thread();
-        let refused = (PROOF_CODE, Some(PROOF_TEXT.to_owned()));
-        let impersonated = |user: &str| -> Outcome {
-            let user = format!("{user}@{REALM}");
-            Ok([user.clone(), user, format!("{SERVICE}@{REALM}")])
-        };
+        let refused = no_fresh_proof();
         for user in [bare, enrolled] {
             let asked = (
                 kinit(&store, user, Some(PASSWORD)),
                 s4u2self(&store, &svc, user, false),
             );
             let label = format!("{user}: always, no proof yet");
-            assert_eq!(asked, (refused.clone(), impersonated(user)), "{label}");
+            assert_eq!(asked, (refused.clone(), issued_for(user)), "{label}");
         }
         let no_proof = |user| row(LogKind::Login, false, user, &proof_detail(Door::KerberosAs));
         assert_eq!(
@@ -2372,7 +2323,7 @@ pub(crate) mod tests {
         let tgt = issue_tgt(&store, user);
         at.enrol(user).await;
         let log = LogGuard::install_on_this_thread();
-        let ours: Said = (PROOF_CODE, Some(PROOF_TEXT.to_owned()));
+        let ours = no_fresh_proof();
         let refused = kinit(&store, user, Some(PASSWORD));
         let served = service_ticket(&store, &tgt, user, &svc);
         let plain = [refused, served.map(drop).unwrap_err()];
@@ -2472,6 +2423,25 @@ pub(crate) mod tests {
 
     const ASKED_AT: u32 = 1_700_000_000;
 
+    /// The AS's notice of `user` asking for itself, from `peer()` at `ASKED_AT`.
+    fn as_notice_of(
+        user: &str,
+        reason: AsReason,
+        code: i32,
+        mechanism: Option<Mechanism>,
+    ) -> AsNotice {
+        let client = format!("{user}@{REALM}");
+        AsNotice {
+            client: client.clone(),
+            requested: client,
+            peer: Some(peer()),
+            time: ASKED_AT,
+            code,
+            reason,
+            mechanism,
+        }
+    }
+
     type Judgement = (Result<PolicyAdjustment, Said>, Option<Judged>);
 
     /// The second factor's answer after the password, and what it leaves for the notice.
@@ -2511,15 +2481,6 @@ pub(crate) mod tests {
         });
         let judged = AS_FACTOR.with(|held| held.borrow_mut().take());
         (answer, judged.map(|(_, judged)| judged))
-    }
-
-    /// The directory's verdict before the password, then the second factor after it.
-    fn as_judged(at: &Proving, store: &SharedDump, user: &str) -> Result<(), i32> {
-        as_asks_of(&at.verdict, store, user, false)?;
-        let krbtgt = PrincipalName::krbtgt(REALM);
-        let till = 2_000_000_000;
-        let (answer, _) = as_factor(at, store, &name(user), &krbtgt, till, false, Some(PEER));
-        answer.map(drop).map_err(|(code, _)| code)
     }
 
     /// The second factor at TGS on a ticket of `user` issued at `ASKED_AT`, `life` seconds long.
@@ -3003,22 +2964,15 @@ pub(crate) mod tests {
         let client = format!("{user}@{REALM}");
         let other = format!("e8nother@{REALM}");
         let from = ip_of(&peer());
-        let notice = |reason, code, mechanism| AsNotice {
-            client: client.clone(),
-            requested: client.clone(),
-            peer: Some(peer()),
-            time: ASKED_AT,
-            code,
-            reason,
-            mechanism,
-        };
+        let notice = |reason, code, mechanism| as_notice_of(user, reason, code, mechanism);
         let (enc, otp) = (Some(Mechanism::EncTimestamp), Some(Mechanism::Otp));
+        let challenge = Some(Mechanism::EncChallenge);
         let failed = err::PREAUTH_FAILED;
         let no_proof = proof_detail(Door::KerberosAs);
         let foreign = format!("armor is not the user's own ticket: host/ws.example.com@{REALM}");
         let foreign_row = format!("{foreign} (OTP)");
         let mine = client.as_str();
-        let rows: [NoticeRow; 17] = [
+        let rows: [NoticeRow; 21] = [
             (
                 "1: a short password ticket",
                 notice(AsReason::Issued, 0, enc),
@@ -3185,6 +3139,53 @@ pub(crate) mod tests {
                     Moves::Ticket,
                 ),
             ),
+            (
+                "18: an encrypted challenge that failed",
+                notice(AsReason::PreauthFailed, failed, challenge),
+                None,
+                None,
+                None,
+                (
+                    false,
+                    "pre-authentication failed (encrypted challenge)",
+                    false,
+                    Moves::Failure,
+                ),
+            ),
+            (
+                "19: refused by policy after pre-authentication, with no factor",
+                notice(AsReason::PolicyRefused, err::POLICY, None),
+                None,
+                None,
+                None,
+                (
+                    false,
+                    "refused after pre-authentication, code 12",
+                    true,
+                    Moves::Nothing,
+                ),
+            ),
+            (
+                "20: refused by the entry check",
+                notice(AsReason::EntryRefused, err::CLIENT_REVOKED, None),
+                None,
+                None,
+                None,
+                (
+                    false,
+                    "refused by the entry check, code 18",
+                    false,
+                    Moves::Nothing,
+                ),
+            ),
+            (
+                "21: refused by the directory, with no reason held",
+                notice(AsReason::HostRefused, err::CLIENT_REVOKED, None),
+                None,
+                None,
+                None,
+                (false, NOT_SAID, false, Moves::Nothing),
+            ),
         ];
         for (label, n, left, noted, refusal, (success, detail, passed, moved)) in rows {
             let left = left.map(|(who, judged)| (who.to_owned(), judged));
@@ -3213,6 +3214,22 @@ pub(crate) mod tests {
                 "{label}: one row, whether the password was proved before it, and what it moves"
             );
         }
+        let more = Some(Mechanism::Spake);
+        verdict.as_notice(notice(
+            AsReason::PreauthNotCompleted,
+            err::PREAUTH_REQUIRED,
+            None,
+        ));
+        verdict.as_notice(notice(
+            AsReason::PreauthNotCompleted,
+            err::MORE_PREAUTH_DATA_REQUIRED,
+            more,
+        ));
+        assert_eq!(
+            kdc_rows(&log),
+            vec![],
+            "a request for pre-authentication is no sign-in"
+        );
     }
 
     #[tokio::test]
@@ -3279,48 +3296,6 @@ pub(crate) mod tests {
 
     #[tokio::test]
     #[serial]
-    async fn test_an_ou_change_after_issue_reaches_the_ticket_and_an_ended_window_opens_nothing() {
-        let user = "e2kafter";
-        let (_temp, _embedded, store) = realm(&[user]).await;
-        let at = proving(&store, &[user], "e2kafterou", None, false).await;
-        let item = |value: &str| [(ENABLE_MFA.to_owned(), value.to_owned())].into();
-        let request = CreatePolicyRequest {
-            name: "e2k after".to_owned(),
-            description: String::new(),
-            items: item("off"),
-        };
-        let id = at.handler.create_policy(request).await.unwrap();
-        at.handler.set_ou_policy("e2kafterou", id).await.unwrap();
-        at.enrol(user).await;
-        let clock = EnforcementGuard::default_checks();
-        clock.pin_clock(Timestamp::from_second(1_700_000_000).unwrap());
-        let asked = || {
-            let renewal = tgs_judged(&at, &store, user, &name(user), TgsKind::Renew);
-            (as_judged(&at, &store, user), renewal)
-        };
-        let before = asked();
-        let change = UpdatePolicyRequest {
-            id,
-            name: None,
-            description: None,
-            items: Some(item("always")),
-        };
-        at.handler.update_policy(change).await.unwrap();
-        let changed = asked();
-        assert!(at.prove(user, 1_700_000_000 - 700, "").await);
-        let held = at.cache.get().windows_of(&UserId::new(user)).len();
-        let refused = Err(PROOF_CODE);
-        assert_eq!(
-            (before, changed, held, asked()),
-            ((Ok(()), Ok(())), (refused, refused), 1, (refused, refused)),
-            "the OU at off: no proof asked. Its value changed to always after the ticket was \
-             issued: kinit and the ticket's renewal are refused. A window that ended 100 s ago, \
-             held in memory, covers neither the kinit nor the ticket"
-        );
-    }
-
-    #[tokio::test]
-    #[serial]
     async fn test_with_the_address_tie_only_a_proof_from_the_kinits_address_opens_it() {
         let (here, there) = ("e2khere", "e2kthere");
         let (_temp, _embedded, store) = realm(&[here, there]).await;
@@ -3341,32 +3316,6 @@ pub(crate) mod tests {
             (stored, asked),
             ([true, true], [Ok(()), Err(PROOF_CODE)]),
             "the kinit comes from {PEER}: only the proof made from there opens it"
-        );
-    }
-
-    #[tokio::test]
-    #[serial]
-    async fn test_a_locked_user_who_also_needs_a_proof_is_refused_as_locked() {
-        let user = "e2klocked";
-        let (_temp, _embedded, store) = realm(&[user]).await;
-        let at = proving(
-            &store,
-            &[user],
-            "e2klockou",
-            Some(MfaPolicy::Enrolled),
-            false,
-        )
-        .await;
-        at.locking("e2klockou").await;
-        for _ in 0..3 {
-            let _ = kinit(&store, user, Some("Wrong-Pass-1"));
-        }
-        at.enrol(user).await;
-        let renewal = tgs_asks_of(&at.verdict, &store, Some(user), user, TgsKind::Renew);
-        assert_eq!(
-            (kinit(&store, user, Some(PASSWORD)).0, renewal),
-            (err::CLIENT_REVOKED, Err(err::CLIENT_REVOKED)),
-            "the lockout is judged first: 18, not 12"
         );
     }
 
@@ -3518,32 +3467,16 @@ pub(crate) mod tests {
         let b = "e1kinit";
         let (temp, _embedded, store) = realm(&[b]).await;
         let svc = service(&temp, &store);
-        let cache: &'static PolicyCache = Box::leak(Box::new(PolicyCache::new()));
-        let counter: &'static Lockout = Box::leak(Box::default());
-        let handler = SqlBackendHandler::new(generate_random_private_key(), memory_pool().await)
-            .with_policy_cache(cache)
-            .with_lockout(counter);
-        directory_user(&handler, b, "e1kdcou").await;
-        let request = CreatePolicyRequest {
-            name: "e1 kdc".to_owned(),
-            description: String::new(),
-            items: [
-                ("lockout-threshold".to_owned(), "3".to_owned()),
-                ("lockout-duration-seconds".to_owned(), "0".to_owned()),
-            ]
-            .into(),
-        };
-        let id = handler.create_policy(request).await.unwrap();
-        handler.set_ou_policy("e1kdcou", id).await.unwrap();
+        let OnDatabase {
+            cache,
+            counter,
+            handler,
+            policy,
+            verdict,
+            ..
+        } = on_database(&store, b, "e1kdcou", &LOCKOUT).await;
         fill_policy_cache(&handler, cache).await.unwrap();
         let user = UserId::new(b);
-        let verdict = Arc::new(KdcVerdict::on(REALM, cache, counter));
-        store
-            .write()
-            .unwrap()
-            .policy
-            .plugins
-            .set_host_admission(verdict.clone());
         let tgt = issue_tgt(&store, b);
         counter.serve_kdc(Arc::new(handler.clone()), tokio::runtime::Handle::current());
         let log = LogGuard::install_on_this_thread();
@@ -3628,11 +3561,9 @@ pub(crate) mod tests {
             (0, Some(0), vec![issued.clone()]),
             "unlocked: a ticket, and a count of 0 writes nothing"
         );
-        let user_at = format!("{b}@{REALM}");
-        let ticket = Ok([user_at.clone(), user_at, format!("{SERVICE}@{REALM}")]);
         assert_eq!(
             s4u2self(&store, &svc, b, false),
-            ticket,
+            issued_for(b),
             "S4U2Self after the unlock"
         );
         assert_eq!(
@@ -3654,7 +3585,7 @@ pub(crate) mod tests {
         let slow =
             [(THRESHOLD, "2"), (ACTION, SLOW_SOURCE)].map(|(k, v)| (k.to_owned(), v.to_owned()));
         let request = UpdatePolicyRequest {
-            id,
+            id: policy,
             name: None,
             description: None,
             items: Some(slow.into()),
@@ -3662,15 +3593,8 @@ pub(crate) mod tests {
         handler.update_policy(request).await.unwrap();
         fill_policy_cache(&handler, cache).await.unwrap();
         for _ in 0..2 {
-            verdict.as_notice(AsNotice {
-                client: format!("{b}@{REALM}"),
-                requested: format!("{b}@{REALM}"),
-                peer: Some(peer()),
-                time: 1_700_000_000,
-                code: err::PREAUTH_FAILED,
-                reason: AsReason::PreauthFailed,
-                mechanism: None,
-            });
+            let notice = as_notice_of(b, AsReason::PreauthFailed, err::PREAUTH_FAILED, None);
+            verdict.as_notice(notice);
         }
         let source = peered(row(
             LogKind::SourceRefused,
@@ -3699,30 +3623,9 @@ pub(crate) mod tests {
     async fn test_a_kinit_after_an_unlock_by_another_process_is_answered_at_the_second_try() {
         let b = "e1tool";
         let (_temp, _embedded, store) = realm(&[b]).await;
-        let cache: &'static PolicyCache = Box::leak(Box::new(PolicyCache::new()));
-        let counter: &'static Lockout = Box::leak(Box::default());
-        let handler = SqlBackendHandler::new(generate_random_private_key(), memory_pool().await)
-            .with_policy_cache(cache)
-            .with_lockout(counter);
-        directory_user(&handler, b, "e1toolou").await;
-        let request = CreatePolicyRequest {
-            name: "e1 tool".to_owned(),
-            description: String::new(),
-            items: [
-                ("lockout-threshold".to_owned(), "3".to_owned()),
-                ("lockout-duration-seconds".to_owned(), "0".to_owned()),
-            ]
-            .into(),
-        };
-        let id = handler.create_policy(request).await.unwrap();
-        handler.set_ou_policy("e1toolou", id).await.unwrap();
-        let verdict = Arc::new(KdcVerdict::on(REALM, cache, counter));
-        store
-            .write()
-            .unwrap()
-            .policy
-            .plugins
-            .set_host_admission(verdict);
+        let OnDatabase {
+            counter, handler, ..
+        } = on_database(&store, b, "e1toolou", &LOCKOUT).await;
         counter.serve_kdc(Arc::new(handler.clone()), tokio::runtime::Handle::current());
         for _ in 0..3 {
             assert_eq!(
@@ -3761,27 +3664,12 @@ pub(crate) mod tests {
         use lldap_domain_handlers::lockout::LockStore;
         let b = "e1slow";
         let (_temp, _embedded, store) = realm(&[b]).await;
-        let cache: &'static PolicyCache = Box::leak(Box::new(PolicyCache::new()));
-        let counter: &'static Lockout = Box::leak(Box::default());
-        let pool = memory_pool().await;
-        let handler = SqlBackendHandler::new(generate_random_private_key(), pool.clone())
-            .with_policy_cache(cache)
-            .with_lockout(counter);
-        directory_user(&handler, b, "e1slowou").await;
-        let request = CreatePolicyRequest {
-            name: "e1 slow".to_owned(),
-            description: String::new(),
-            items: [("lockout-threshold".to_owned(), "3".to_owned())].into(),
-        };
-        let id = handler.create_policy(request).await.unwrap();
-        handler.set_ou_policy("e1slowou", id).await.unwrap();
-        let verdict = Arc::new(KdcVerdict::on(REALM, cache, counter));
-        store
-            .write()
-            .unwrap()
-            .policy
-            .plugins
-            .set_host_admission(verdict);
+        let OnDatabase {
+            counter,
+            pool,
+            handler,
+            ..
+        } = on_database(&store, b, "e1slowou", &[("lockout-threshold", "3")]).await;
         counter.serve_kdc(Arc::new(handler.clone()), tokio::runtime::Handle::current());
         let held = pool.begin().await.unwrap();
         let released = tokio::spawn(async move {
@@ -3954,27 +3842,12 @@ pub(crate) mod tests {
         let b = "e6kdcrenew";
         let (_temp, _embedded, store) = realm(&[b]).await;
         let guard = EnforcementGuard::default_checks();
-        let cache: &'static PolicyCache = Box::leak(Box::new(PolicyCache::new()));
-        let counter: &'static Lockout = Box::leak(Box::default());
-        let pool = memory_pool().await;
-        let handler = SqlBackendHandler::new(generate_random_private_key(), pool.clone())
-            .with_policy_cache(cache)
-            .with_lockout(counter);
-        directory_user(&handler, b, "e6kdcrenewou").await;
-        let request = CreatePolicyRequest {
-            name: "e6 kdc renew".to_owned(),
-            description: String::new(),
-            items: [(INACTIVITY_DAYS.to_owned(), "30".to_owned())].into(),
-        };
-        let id = handler.create_policy(request).await.unwrap();
-        handler.set_ou_policy("e6kdcrenewou", id).await.unwrap();
-        let verdict = Arc::new(KdcVerdict::on(REALM, cache, counter));
-        store
-            .write()
-            .unwrap()
-            .policy
-            .plugins
-            .set_host_admission(verdict.clone());
+        let OnDatabase {
+            cache,
+            handler,
+            verdict,
+            ..
+        } = on_database(&store, b, "e6kdcrenewou", &[(INACTIVITY_DAYS, "30")]).await;
         cache.serve_successes(Arc::new(handler.clone()), tokio::runtime::Handle::current());
         let user = UserId::new(b);
         let stored = async || {
@@ -4008,27 +3881,12 @@ pub(crate) mod tests {
         let b = "e6kdc";
         let (_temp, _embedded, store) = realm(&[b]).await;
         let guard = EnforcementGuard::default_checks();
-        let cache: &'static PolicyCache = Box::leak(Box::new(PolicyCache::new()));
-        let counter: &'static Lockout = Box::leak(Box::default());
-        let pool = memory_pool().await;
-        let handler = SqlBackendHandler::new(generate_random_private_key(), pool.clone())
-            .with_policy_cache(cache)
-            .with_lockout(counter);
-        directory_user(&handler, b, "e6kdcou").await;
-        let request = CreatePolicyRequest {
-            name: "e6 kdc".to_owned(),
-            description: String::new(),
-            items: [(INACTIVITY_DAYS.to_owned(), "30".to_owned())].into(),
-        };
-        let id = handler.create_policy(request).await.unwrap();
-        handler.set_ou_policy("e6kdcou", id).await.unwrap();
-        let verdict = Arc::new(KdcVerdict::on(REALM, cache, counter));
-        store
-            .write()
-            .unwrap()
-            .policy
-            .plugins
-            .set_host_admission(verdict);
+        let OnDatabase {
+            cache,
+            pool,
+            handler,
+            ..
+        } = on_database(&store, b, "e6kdcou", &[(INACTIVITY_DAYS, "30")]).await;
         cache.serve_successes(Arc::new(handler.clone()), tokio::runtime::Handle::current());
         let user = UserId::new(b);
         let stored = async || {

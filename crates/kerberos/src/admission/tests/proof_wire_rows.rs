@@ -5,10 +5,6 @@ use serial_test::serial;
 
 type Asked = Result<(), Said>;
 
-fn no_fresh_proof() -> Said {
-    (PROOF_CODE, Some(PROOF_TEXT.to_owned()))
-}
-
 /// A TGT the user may renew, issued on the password.
 fn renewable_tgt(store: &SharedDump, user: &str) -> IssuedAs {
     let padata = vec![krb5_protocol::pa_enc_timestamp(&user_key(user, PASSWORD)).unwrap()];

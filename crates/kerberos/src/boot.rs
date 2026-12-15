@@ -780,18 +780,13 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
         fs::create_dir(&root).unwrap();
         let leaf = root.join("opt").join("data");
+        let mode = |path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
         secure_dir(&leaf).unwrap();
         assert!(leaf.is_dir());
         assert!(root.join("opt").is_dir());
-        assert_eq!(
-            fs::metadata(&leaf).unwrap().permissions().mode() & 0o777,
-            0o700
-        );
+        assert_eq!(mode(&leaf), 0o700);
         secure_dir(&leaf).unwrap();
-        assert_eq!(
-            fs::metadata(&leaf).unwrap().permissions().mode() & 0o777,
-            0o700
-        );
+        assert_eq!(mode(&leaf), 0o700);
         fs::remove_dir_all(&root).unwrap();
     }
 

@@ -173,14 +173,16 @@ fn peer_text(peer: &HostAddress) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::admission::tests::{
+        Outcome, issued_for, kinit, name, s4u2self, s4u2self_request, service,
+    };
     use crate::embedded::tests::{TempRealm, synced};
     use crate::policy::tests::{tgs_body, ticket};
-    use crate::seam::committing;
     use krb5_asn1::{decode, encode};
-    use krb5_crypto::{EncryptionType, ProtocolKey, string_to_key};
+    use krb5_crypto::{EncryptionType, string_to_key};
     use krb5_kdc::admission::{AsReason, Mechanism, TgsClient, TgsKind};
-    use krb5_kdc::{IssuedAs, KDB_DISALLOW_ALL_TIX, Principal, PrincipalRead, SharedDump};
-    use krb5_types::{KerberosString, KrbError, PrincipalName, TgsRep};
+    use krb5_kdc::{KDB_DISALLOW_ALL_TIX, Principal, PrincipalRead};
+    use krb5_types::{KerberosString, KrbError, PrincipalName};
     use lldap_domain::types::UserId;
     use lldap_domain_handlers::kerberos::KerberosSync;
     use pretty_assertions::assert_eq;
@@ -221,23 +223,6 @@ mod tests {
         fs::read_to_string(path)
             .map(|text| text.lines().map(str::to_owned).collect())
             .unwrap_or_default()
-    }
-
-    fn name(user: &str) -> PrincipalName {
-        PrincipalName::new(PrincipalName::NT_PRINCIPAL, [user])
-    }
-
-    fn as_code(store: &SharedDump, user: &str, password: Option<&str>, nonce: u32) -> i32 {
-        let padata = password.map(|password| {
-            let salt = name(user).default_salt(REALM);
-            let key =
-                string_to_key(EncryptionType::Aes256CtsHmacSha196, password, salt, None).unwrap();
-            vec![krb5_protocol::pa_enc_timestamp(&key).unwrap()]
-        });
-        let request = krb5_protocol::as_req(name(user), REALM, nonce, padata).unwrap();
-        let reply =
-            krb5_kdc::handle_request(&*store.read().unwrap(), &encode(&request).unwrap()).unwrap();
-        decode::<KrbError>(&reply).map_or(0, |e| e.error_code)
     }
 
     /// The KDC's `time`, the module's `time_ms`, and the rest of the line.
@@ -318,88 +303,6 @@ mod tests {
         }
     }
 
-    struct Service {
-        name: PrincipalName,
-        key: ProtocolKey,
-        tgt: IssuedAs,
-    }
-
-    /// Random keys and no directory user, written as the kadmin rows write; then its TGT.
-    fn service(temp: &TempRealm, store: &SharedDump) -> Service {
-        let name = PrincipalName::new(PrincipalName::NT_SRV_HST, SERVICE.split('/'));
-        store
-            .write()
-            .unwrap()
-            .change_committing(committing(&*temp.own()), |s| {
-                s.insert_new_randkey(&name, REALM, &[], "test")
-            })
-            .unwrap()
-            .unwrap();
-        let guard = store.read().unwrap();
-        let key = guard
-            .get_name(&name)
-            .unwrap()
-            .best_key()
-            .unwrap()
-            .key
-            .clone();
-        let padata = vec![krb5_protocol::pa_enc_timestamp(&key).unwrap()];
-        let request = krb5_protocol::as_req(name.clone(), REALM, 100, Some(padata)).unwrap();
-        let tgt = krb5_kdc::issue_as(&*guard, &request).unwrap();
-        Service { name, key, tgt }
-    }
-
-    /// The reply's client, the ticket's client and server; or the error code and e-text.
-    type Outcome = Result<[String; 3], (i32, Option<String>)>;
-
-    fn s4u2self(store: &SharedDump, svc: &Service, user: &str, x509: bool, nonce: u32) -> Outcome {
-        let reply = s4u2self_reply(store, svc, user, x509, nonce);
-        if let Ok(e) = decode::<KrbError>(&reply) {
-            let text = e
-                .e_text
-                .map(|t| String::from_utf8_lossy(t.as_bytes()).into_owned());
-            return Err((e.error_code, text));
-        }
-        let rep = decode::<TgsRep>(&reply).unwrap().0;
-        let part = krb5_kdc::decrypt_ticket_part(&svc.key, &rep.ticket).unwrap();
-        Ok([
-            rep.cname.unparse_with_realm_lossy(REALM),
-            part.cname.unparse_with_realm_lossy(REALM),
-            rep.ticket.sname.unparse_with_realm_lossy(REALM),
-        ])
-    }
-
-    fn s4u2self_reply(
-        store: &SharedDump,
-        svc: &Service,
-        user: &str,
-        x509: bool,
-        nonce: u32,
-    ) -> Vec<u8> {
-        let session = &svc.tgt.session_key;
-        let for_user = if x509 {
-            krb5_protocol::pa_s4u_x509_user(session, name(user), REALM, nonce)
-        } else {
-            krb5_protocol::pa_for_user(session, name(user), REALM)
-        };
-        let mut request = krb5_protocol::tgs_req(
-            svc.tgt.rep.0.ticket.clone(),
-            session,
-            REALM,
-            &svc.name,
-            svc.name.clone(),
-            REALM,
-            nonce,
-        )
-        .unwrap();
-        request
-            .0
-            .padata
-            .get_or_insert_with(Vec::new)
-            .push(for_user.unwrap());
-        krb5_kdc::handle_request(&*store.read().unwrap(), &encode(&request).unwrap()).unwrap()
-    }
-
     #[tokio::test]
     #[serial]
     async fn test_a_listed_client_is_refused_before_preauth_and_each_outcome_is_noted() {
@@ -474,10 +377,10 @@ mod tests {
         let first = lines(&notices);
         assert_eq!(first.len(), 1, "{first:?}");
         let installed = installed_ms(&first[0]);
-        for (nonce, (row, names, user, password, code, notice)) in (1..).zip(rows) {
+        for (row, names, user, password, code, notice) in rows {
             fs::write(&refuse, names).unwrap();
             let before = lines(&notices).len();
-            assert_eq!(as_code(&store, user, password, nonce), code, "{row}");
+            assert_eq!(kinit(&store, user, password).0, code, "{row}");
             let got: Vec<String> = lines(&notices)
                 .split_off(before)
                 .iter()
@@ -628,7 +531,7 @@ mod tests {
             .await
             .unwrap();
         crate::boot::install_plugins(&mut store.write().unwrap());
-        println!("code {}", as_code(&store, "bob", None, 1));
+        println!("code {}", kinit(&store, "bob", None).0);
     }
 
     #[test]
@@ -713,7 +616,7 @@ mod tests {
         assert_eq!(entries, (Some(KDB_DISALLOW_ALL_TIX), true));
         let text = |t: &str| Some(t.to_owned());
         assert_eq!(
-            s4u2self(&store, &svc, "bob", false, 1),
+            s4u2self(&store, &svc, "bob", false),
             Err((err::CLIENT_REVOKED, text("LOCKED_OUT"))),
             "no module installed"
         );
@@ -727,78 +630,47 @@ mod tests {
             guard.policy.plugins.set_host_admission(module.clone());
         }
         let asked = |user: &str| format!("as {user}@{REALM} s4u2self true");
-        let issued = |user: &str| -> Outcome {
-            let user = format!("{user}@{REALM}");
-            Ok([user.clone(), user, format!("{SERVICE}@{REALM}")])
-        };
-        type Row<'a> = (&'a str, &'a str, Outcome, Vec<String>);
+        // Last in each row: the subject each TGS question named, the impersonated user.
+        type Row<'a> = (&'a str, &'a str, Outcome, Vec<String>, Vec<String>);
         let rows: [Row; 4] = [
             (
                 "(a) listed",
                 "carol",
                 Err((err::CLIENT_REVOKED, None)),
                 vec![asked("carol")],
+                vec![],
             ),
             (
                 "(b) disabled",
                 "dave",
                 Err((err::CLIENT_REVOKED, text("CLIENT LOCKED OUT"))),
                 vec![],
+                vec![],
             ),
             (
                 "(c) allowed",
                 "bob",
-                issued("bob"),
+                issued_for("bob"),
                 vec![asked("bob"), format!("tgs bob@{REALM} S4u2Self")],
+                vec![format!("bob@{REALM}")],
             ),
             (
                 "(e) gone",
                 "erin",
                 Err((err::C_PRINCIPAL_UNKNOWN, text("UNKNOWN_S4U2SELF_PRINCIPAL"))),
                 vec![],
+                vec![],
             ),
         ];
-        for (nonce, (row, user, outcome, seen)) in (10..).step_by(2).zip(rows) {
-            for (x509, nonce) in [(false, nonce), (true, nonce + 1)] {
-                let got = s4u2self(&store, &svc, user, x509, nonce);
+        for (row, user, outcome, seen, subjects) in rows {
+            for x509 in [false, true] {
+                let got = s4u2self(&store, &svc, user, x509);
                 assert_eq!(
-                    (got, module.take().0),
-                    (outcome.clone(), seen.clone()),
+                    (got, module.take()),
+                    (outcome.clone(), (seen.clone(), subjects.clone())),
                     "{row}, PA-S4U-X509-USER {x509}"
                 );
             }
-        }
-    }
-
-    #[tokio::test]
-    #[serial]
-    async fn test_s4u2self_asks_about_the_impersonated_user_as_its_subject() {
-        let temp = TempRealm::new();
-        let (embedded, store) = temp.embedded();
-        synced(&embedded, &UserId::new("bob"), PASSWORD)
-            .await
-            .unwrap();
-        let svc = service(&temp, &store);
-        let module = Recording::around(Arc::new(AllowAll));
-        store
-            .write()
-            .unwrap()
-            .policy
-            .plugins
-            .set_host_admission(module.clone());
-        let bob = format!("bob@{REALM}");
-        for (x509, nonce) in [(false, 1), (true, 2)] {
-            let got = s4u2self(&store, &svc, "bob", x509, nonce).map(|[client, ..]| client);
-            let (seen, subjects) = module.take();
-            assert_eq!(
-                (got, seen.last().cloned(), subjects),
-                (
-                    Ok(bob.clone()),
-                    Some(format!("tgs {bob} S4u2Self")),
-                    vec![bob.clone()]
-                ),
-                "PA-S4U-X509-USER {x509}"
-            );
         }
     }
 
@@ -938,7 +810,7 @@ mod tests {
             ),
             (
                 "an S4U2Self",
-                s4u2self_reply(&store, &svc, "carol", false, 4),
+                reply(s4u2self_request(&svc, "carol", false, 4)),
                 svc_at.clone(),
                 svc_at,
             ),

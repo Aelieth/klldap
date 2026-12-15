@@ -440,117 +440,69 @@ pub(crate) mod tests {
             refused(&format!("{FOREIGN_ARMOR}: {name}"))
         };
         let asked = Some(facts(true, true));
-        type Row<'a> = (
-            &'a str,
-            Principal,
-            &'a (PrincipalName, &'a str),
-            Option<UserFacts>,
-            Checked,
-        );
-        let rows: [Row; 13] = [
-            (
-                "the user's own ticket",
-                bob(),
-                &own,
-                asked.clone(),
-                reached("123456"),
-            ),
-            (
-                "its own, in another case",
-                bob(),
-                &armors[0],
-                asked.clone(),
-                reached("123456"),
-            ),
-            (
-                "another user's ticket",
-                bob(),
-                &armors[1],
-                asked.clone(),
-                foreign(&armors[1]),
-            ),
-            (
-                "a host's ticket",
-                bob(),
-                &host_armor,
-                asked.clone(),
-                foreign(&host_armor),
-            ),
-            (
-                "a two-part name",
-                bob(),
-                &armors[2],
-                asked.clone(),
-                foreign(&armors[2]),
-            ),
-            (
-                "its name in another realm",
-                bob(),
-                &armors[3],
-                asked.clone(),
-                foreign(&armors[3]),
-            ),
-            (
-                "an anonymous ticket",
-                bob(),
-                &armors[4],
-                asked.clone(),
-                foreign(&armors[4]),
-            ),
+        let check = |label: &str, principal, armor, facts, expected: Checked| {
+            let desk = Desk::new(CodeVerdict::Accepted, facts, true, Duration::ZERO);
+            let req = asking(principal, armor, b"123456");
+            let got = (desk.verifier.verify(&req), desk.calls(), desk.noted(&req));
+            assert_eq!(got, expected, "{label}");
+        };
+        let reaching = [
+            ("the user's own ticket", &own),
+            ("its own, in another case", &armors[0]),
+        ];
+        for (label, armor) in reaching {
+            check(label, bob(), armor, asked.clone(), reached("123456"));
+        }
+        let foreigners = [
+            ("another user's ticket", &armors[1]),
+            ("a host's ticket", &host_armor),
+            ("a two-part name", &armors[2]),
+            ("its name in another realm", &armors[3]),
+            ("an anonymous ticket", &armors[4]),
+        ];
+        for (label, armor) in foreigners {
+            check(label, bob(), armor, asked.clone(), foreign(armor));
+        }
+        let strangers = [
             (
                 "a one-part principal the directory does not own",
                 client(named(BOB), REALM, false),
                 &own,
-                asked.clone(),
-                refused(NOT_OURS),
             ),
             (
                 "a service that carries the string",
                 client(host(), REALM, true),
                 &host_armor,
-                asked.clone(),
-                refused(NOT_OURS),
             ),
             (
                 "a user of another realm",
                 client(named(BOB), "OTHER.ORG", true),
                 &own,
-                asked.clone(),
-                refused(NOT_OURS),
-            ),
-            (
-                "not turned on",
-                bob(),
-                &own,
-                Some(facts(true, false)),
-                refused(NOT_ASKED),
-            ),
-            (
-                "no factor",
-                bob(),
-                &own,
-                Some(facts(false, true)),
-                refused(NOT_ASKED),
-            ),
-            (
-                "a user the memory lacks",
-                bob(),
-                &own,
-                None,
-                refused(NOT_ASKED),
             ),
         ];
-        for (label, principal, armor, facts, expected) in rows {
-            let desk = Desk::new(CodeVerdict::Accepted, facts, true, Duration::ZERO);
-            let req = asking(principal, armor, b"123456");
-            let got = (desk.verifier.verify(&req), desk.calls(), desk.noted(&req));
-            assert_eq!(got, expected, "{label}");
+        for (label, principal, armor) in strangers {
+            check(label, principal, armor, asked.clone(), refused(NOT_OURS));
+        }
+        let unasked = [
+            ("not turned on", Some(facts(true, false))),
+            ("no factor", Some(facts(false, true))),
+            ("a user the memory lacks", None),
+        ];
+        for (label, facts) in unasked {
+            check(label, bob(), &own, facts, refused(NOT_ASKED));
         }
     }
 
     #[test]
     fn test_each_answer_of_the_store_is_one_verdict_and_one_note() {
         let own = (named(BOB), REALM);
+        let errored = |text: &'static str| {
+            (
+                CodeVerdict::Refused(text),
+                OtpVerdict::Error(text.to_owned()),
+                Some((Outcome::Errored, text)),
+            )
+        };
         let rows = [
             (CodeVerdict::Accepted, OtpVerdict::Accept, None),
             (
@@ -558,26 +510,10 @@ pub(crate) mod tests {
                 OtpVerdict::Reject,
                 Some((Outcome::Rejected, WRONG_CODE)),
             ),
-            (
-                CodeVerdict::Refused("totp replayed"),
-                OtpVerdict::Error("totp replayed".to_owned()),
-                Some((Outcome::Errored, "totp replayed")),
-            ),
-            (
-                CodeVerdict::Refused("totp attempts exceeded"),
-                OtpVerdict::Error("totp attempts exceeded".to_owned()),
-                Some((Outcome::Errored, "totp attempts exceeded")),
-            ),
-            (
-                CodeVerdict::Refused("not enrolled"),
-                OtpVerdict::Error("not enrolled".to_owned()),
-                Some((Outcome::Errored, "not enrolled")),
-            ),
-            (
-                CodeVerdict::Refused(CODE_UNREAD),
-                OtpVerdict::Error(CODE_UNREAD.to_owned()),
-                Some((Outcome::Errored, CODE_UNREAD)),
-            ),
+            errored("totp replayed"),
+            errored("totp attempts exceeded"),
+            errored("not enrolled"),
+            errored(CODE_UNREAD),
         ];
         for (answer, verdict, noted) in rows {
             let desk = Desk::asked_of(answer);

@@ -256,15 +256,7 @@ mod tests {
             List,
             Propagate,
         ];
-        let no_delete = vec![
-            Create,
-            ChangePassword,
-            Inquire,
-            Modify,
-            SetKey,
-            List,
-            Propagate,
-        ];
+        let no_delete: Vec<_> = eight.iter().filter(|op| **op != Delete).cloned().collect();
         assert_eq!(
             (checked.built_in.and_then(|v| v.grants), grants,),
             (

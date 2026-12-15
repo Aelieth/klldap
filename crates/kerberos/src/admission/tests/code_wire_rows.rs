@@ -177,10 +177,6 @@ fn lives(ticket_of: &IssuedAs) -> (i64, Option<i64>) {
     (end, renew)
 }
 
-fn policy_refusal() -> Said {
-    (PROOF_CODE, Some(PROOF_TEXT.to_owned()))
-}
-
 #[test]
 #[serial]
 fn test_at_the_wire_a_short_password_ticket_then_the_code_gives_a_ticket_with_the_mark() {
@@ -228,7 +224,7 @@ fn test_at_the_wire_a_short_password_ticket_then_the_code_gives_a_ticket_with_th
             Err(both_ways),
             (ARMOR_LIFE, Some(ARMOR_LIFE)),
             1,
-            [Err(policy_refusal()), Err(policy_refusal())],
+            [Err(no_fresh_proof()), Err(no_fresh_proof())],
             vec![
                 ours("pre-authentication failed (encrypted timestamp)"),
                 ours(&proof_detail(Door::KerberosAs)),
@@ -296,7 +292,7 @@ fn test_at_the_wire_a_factor_change_ends_the_codes_tickets_and_a_locked_user_is_
     ];
     assert_eq!(
         in_window,
-        [Err(policy_refusal()), Ok(())],
+        [Err(no_fresh_proof()), Ok(())],
         "inside a window opened after it, the armor ticket still gets nothing"
     );
     let changed_at = format!("mfa_changed_at = {}", opened + 5);
@@ -315,7 +311,7 @@ fn test_at_the_wire_a_factor_change_ends_the_codes_tickets_and_a_locked_user_is_
     assert_eq!(
         (after_change, kdc_rows(&log)),
         (
-            [Err(policy_refusal()), Err(policy_refusal())],
+            [Err(no_fresh_proof()), Err(no_fresh_proof())],
             vec![changed.clone(), changed]
         ),
         "the factor changed after the code: its ticket gets no service ticket and no renewal"

@@ -11,60 +11,6 @@ fn from(text: &str) -> HostAddress {
     HostAddress::from_socket(text.parse().unwrap())
 }
 
-fn asked_as(
-    verdict: &KdcVerdict,
-    store: &SharedDump,
-    user: &str,
-    peer: Option<&HostAddress>,
-    s4u2self: bool,
-) -> Said {
-    let guard = store.read().unwrap();
-    let client = guard.get_name(&name(user)).unwrap();
-    let krbtgt = PrincipalName::new(PrincipalName::NT_SRV_INST, ["krbtgt", REALM]);
-    let server = guard.fetch_name(&krbtgt).unwrap().unwrap();
-    let mut request = tgs_body(&ticket(REALM, user));
-    let service = PrincipalName::new(PrincipalName::NT_SRV_HST, SERVICE.split('/'));
-    request.sname = Some(service);
-    let requested = name(user);
-    let q = AsQuestion {
-        client,
-        requested: &requested,
-        server: &server,
-        peer,
-        now: 1_700_000_000,
-        request: &request,
-        s4u2self,
-    };
-    verdict.check_as(&q).map_err(|r| (r.code, r.e_text))
-}
-
-fn asked_tgs(
-    verdict: &KdcVerdict,
-    store: &SharedDump,
-    user: &str,
-    peer: Option<&HostAddress>,
-    kind: TgsKind,
-) -> Said {
-    let guard = store.read().unwrap();
-    let client = unstamped(guard.get_name(&name(user)).unwrap().clone());
-    let krbtgt = PrincipalName::new(PrincipalName::NT_SRV_INST, ["krbtgt", REALM]);
-    let server = guard.fetch_name(&krbtgt).unwrap().unwrap();
-    let ticket = ticket(REALM, user);
-    let request = tgs_body(&ticket);
-    let subject = name(user);
-    let q = TgsQuestion {
-        client: TgsClient::Found(&client),
-        subject: &subject,
-        server: &server,
-        ticket: &ticket,
-        request: &request,
-        peer,
-        now: 1_700_000_000,
-        kind,
-    };
-    verdict.check_tgs(&q).map_err(|r| (r.code, r.e_text))
-}
-
 #[tokio::test]
 #[serial]
 async fn test_the_kdc_judges_its_socket_peer_with_v4_v6_and_none_and_never_at_s4u() {
@@ -127,7 +73,7 @@ async fn test_the_kdc_judges_its_socket_peer_with_v4_v6_and_none_and_never_at_s4
         "AS: v4 and v6 inside and outside, a mapped address inside, no address; an S4U2Self \
          from outside is not judged"
     );
-    let tgs_from = |peer, kind| asked_tgs(&verdict, &store, user, peer, kind);
+    let tgs_from = |peer, kind| asked_tgs(&verdict, &store, Some(user), user, peer, kind);
     assert_eq!(
         [
             tgs_from(Some(&v4_in), TgsKind::Renew),

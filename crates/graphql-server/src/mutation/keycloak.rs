@@ -1,8 +1,7 @@
 use crate::api::{Context, FullHandler, field_error_callback};
 use crate::query::kerberos::saved_target;
-use crate::query::kerberos_settings::version;
+use crate::query::kerberos_settings::{SETTINGS_MOVED, version};
 use juniper::FieldResult;
-use lldap_domain_handlers::admin_rights::VERSION_MOVED;
 use lldap_domain_handlers::handler::{KerberosBackendHandler, KeycloakConfigValues};
 use lldap_domain_handlers::logging::{self, LogKind};
 use lldap_keycloak::{KeycloakClient, PushSettings, checked_hosts, web_client_address};
@@ -138,7 +137,7 @@ pub(super) async fn save_keycloak_config<Handler: FullHandler + OpaqueHandler>(
                 .map_or(0, |s| s.version);
             Ok(SaveKeycloakConfigResponse {
                 ok: false,
-                message: format!("❌ {VERSION_MOVED}"),
+                message: format!("❌ {SETTINGS_MOVED}"),
                 version: version(current),
             })
         }

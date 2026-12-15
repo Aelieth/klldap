@@ -1,12 +1,14 @@
 use crate::api::{Context, FullHandler, field_error_callback};
 use juniper::{FieldResult, GraphQLInputObject, GraphQLObject};
-use lldap_domain_handlers::admin_rights::VERSION_MOVED;
 use lldap_domain_handlers::handler::KerberosBackendHandler;
 use lldap_domain_handlers::kerberos::{KERBEROS_DISABLED, kerberos_backend};
 use lldap_domain_handlers::kerberos_settings::{
     KerberosSettingsValues, SettingLine, check, server_ports,
 };
 use tracing::{Instrument, debug_span};
+
+pub(crate) const SETTINGS_MOVED: &str =
+    "another admin saved the settings meanwhile: reload them and check again";
 
 #[derive(Clone, Debug, PartialEq, Eq, GraphQLObject)]
 #[graphql(name = "KerberosSettingsValues")]
@@ -175,7 +177,7 @@ pub(crate) async fn save_kerberos_settings<Handler: FullHandler>(
     };
     let moved = || SettingLine {
         key: "expectedVersion".to_owned(),
-        message: VERSION_MOVED.to_owned(),
+        message: SETTINGS_MOVED.to_owned(),
     };
     if current != i64::from(expected_version) {
         check.errors.push(moved());

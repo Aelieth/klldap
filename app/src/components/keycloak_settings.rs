@@ -424,7 +424,9 @@ impl CommonComponent<KeycloakSettings> for KeycloakSettings {
             | Msg::ConfigResponse(Err(e)) => self.connection_failed(e),
             Msg::SaveResponse(Ok(data)) => {
                 let answer = data.save_keycloak_config;
-                self.version = answer.version;
+                if answer.ok {
+                    self.version = answer.version;
+                }
                 self.save_note = Note::said(answer.message);
             }
             Msg::SaveResponse(Err(e)) => self.save_note = Note::failed(e),

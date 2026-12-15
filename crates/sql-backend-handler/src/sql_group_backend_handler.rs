@@ -32,6 +32,9 @@ use sea_orm::{
 };
 use tracing::instrument;
 
+/// User ids per `ou` lookup, well under every engine's limit on bound values (SQLite's is 32,766).
+const IDS_PER_QUERY: usize = 1_000;
+
 fn attribute_condition(name: AttributeName, value: Option<&AttributeValue>) -> Cond {
     Expr::in_subquery(
         Expr::col(GroupColumn::GroupId.as_column_ref()),
@@ -180,25 +183,22 @@ impl GroupListerBackendHandler for SqlBackendHandler {
             .iter()
             .flat_map(|(_, memberships)| memberships.iter().map(|m| m.user_id.clone()))
             .collect();
+        let all_user_ids = Vec::from_iter(all_user_ids);
 
-        let member_ous: std::collections::HashMap<UserId, String> = if all_user_ids.is_empty() {
-            std::collections::HashMap::new()
-        } else {
+        let mut member_ous = std::collections::HashMap::new();
+        for user_ids in all_user_ids.chunks(IDS_PER_QUERY) {
             let ou_attrs = model::UserAttributes::find()
-                .filter(model::UserAttributesColumn::UserId.is_in(all_user_ids.clone()))
+                .filter(model::UserAttributesColumn::UserId.is_in(user_ids.iter().cloned()))
                 .filter(model::UserAttributesColumn::AttributeName.eq("ou"))
                 .all(&self.sql_pool)
                 .await?;
 
-            ou_attrs
-                .into_iter()
-                .filter_map(|attr| {
-                    String::from_utf8(attr.value.0.clone())
-                        .ok()
-                        .map(|ou| (attr.user_id, ou))
-                })
-                .collect()
-        };
+            member_ous.extend(ou_attrs.into_iter().filter_map(|attr| {
+                String::from_utf8(attr.value.0.clone())
+                    .ok()
+                    .map(|ou| (attr.user_id, ou))
+            }));
+        }
 
         let mut groups: Vec<_> = results
             .into_iter()
@@ -627,10 +627,12 @@ mod tests {
     use super::*;
     use crate::sql_backend_handler::tests::*;
     use lldap_domain::{
-        requests::CreateAttributeRequest,
+        requests::{CreateAttributeRequest, CreateUserRequest},
         types::{Attribute, AttributeType, GroupName, UserId},
     };
-    use lldap_domain_handlers::handler::{SchemaBackendHandler, SubStringFilter};
+    use lldap_domain_handlers::handler::{
+        SchemaBackendHandler, SubStringFilter, UserBackendHandler,
+    };
     use pretty_assertions::assert_eq;
 
     async fn get_group_ids(
@@ -724,6 +726,32 @@ mod tests {
         let fixture = TestFixture::new().await;
         let groups = get_group_ids(&fixture.handler, Some(GroupRequestFilter::False)).await;
         assert_eq!(groups, Vec::<GroupId>::new());
+    }
+
+    #[tokio::test]
+    async fn test_list_groups_reads_the_ou_of_more_members_than_one_lookup_takes() {
+        let fixture = TestFixture::new().await;
+        let handler = &fixture.handler;
+        let group = insert_group(handler, "Big Group").await;
+        let labs = Attribute {
+            name: "ou".into(),
+            value: "people\\labs".to_owned().into(),
+        };
+        for i in 0..=IDS_PER_QUERY {
+            let name = format!("member{i}");
+            let request = CreateUserRequest {
+                user_id: UserId::new(&name),
+                email: format!("{name}@bob.bob").into(),
+                attributes: vec![labs.clone()],
+                ..Default::default()
+            };
+            handler.create_user(request).await.unwrap();
+            insert_membership(handler, group, &name).await;
+        }
+        let groups = handler.list_groups(None).await.unwrap();
+        let big = groups.into_iter().find(|g| g.id == group).unwrap();
+        assert_eq!(big.users.len(), IDS_PER_QUERY + 1);
+        assert!(big.users.iter().all(|member| member.ou == "people\\labs"));
     }
 
     #[tokio::test]

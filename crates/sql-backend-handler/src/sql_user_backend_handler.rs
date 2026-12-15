@@ -2433,6 +2433,23 @@ pub(crate) mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn test_a_membership_change_moves_the_groups_date() {
+        let fixture = TestFixture::new().await;
+        let handler = &fixture.handler;
+        let group = fixture.groups[2];
+        let bob = UserId::new("bob");
+        let created = handler.get_group_details(group).await.unwrap();
+
+        handler.add_user_to_group(&bob, group).await.unwrap();
+        let added = handler.get_group_details(group).await.unwrap();
+        handler.remove_user_from_group(&bob, group).await.unwrap();
+        let removed = handler.get_group_details(group).await.unwrap();
+
+        assert!(added.modified_date > created.modified_date);
+        assert!(removed.modified_date > added.modified_date);
+    }
+
     // Directory writes drive the KDC through the seam: a reserved name is refused before
     // any call, and a synced user's lldap_disabled membership, sync change or delete is one
     // change with its principal's.

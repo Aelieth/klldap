@@ -4,7 +4,7 @@ use lldap_domain_handlers::kerberos_settings::{
     KerberosSettingsValues, SavedKerberosSettings, changes,
 };
 use lldap_domain_handlers::logging::{LogKind, record};
-use sea_orm::sea_query::{Expr, Query, SimpleExpr};
+use sea_orm::sea_query::{Expr, ExprTrait, Query, SimpleExpr};
 use sea_orm::{ConnectionTrait, DbErr, SqlErr, Value};
 
 const ROW_ID: i32 = 1;
@@ -50,7 +50,7 @@ pub(crate) async fn newest(
         .from(S::Table)
         .and_where(Expr::col(S::Id).eq(ROW_ID))
         .to_owned();
-    let Some(row) = db.query_one(backend.build(&query)).await? else {
+    let Some(row) = db.query_one_raw(backend.build(&query)).await? else {
         return Ok(None);
     };
     let lifetime = |i| {
@@ -85,7 +85,7 @@ pub(crate) async fn newest(
 
 fn now_expr() -> SimpleExpr {
     let now = chrono::Utc::now().naive_utc();
-    Expr::value(Value::ChronoDateTime(Some(Box::new(now))))
+    Expr::value(Value::ChronoDateTime(Some(now)))
 }
 
 async fn insert_first(
@@ -110,7 +110,7 @@ async fn insert_first(
                 .chain([Expr::value(by), now_expr()]),
         )
         .to_owned();
-    match db.execute(backend.build(&insert)).await {
+    match db.execute_raw(backend.build(&insert)).await {
         Ok(_) => Ok(true),
         Err(e) if matches!(e.sql_err(), Some(SqlErr::UniqueConstraintViolation(_))) => Ok(false),
         Err(e) => Err(e),
@@ -146,7 +146,7 @@ impl SqlBackendHandler {
                     .and_where(Expr::col(S::Id).eq(ROW_ID))
                     .and_where(Expr::col(S::Version).eq(expected))
                     .to_owned();
-                let done = self.sql_pool.execute(backend.build(&update)).await?;
+                let done = self.sql_pool.execute_raw(backend.build(&update)).await?;
                 done.rows_affected() == 1
             }
         };

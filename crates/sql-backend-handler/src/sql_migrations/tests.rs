@@ -9,6 +9,7 @@ use lldap_domain_handlers::handler::{
     GroupListerBackendHandler, UserBackendHandler, UserListerBackendHandler,
 };
 use pretty_assertions::assert_eq;
+use sea_orm::sea_query::ExprTrait;
 use sea_orm::{ConnectionTrait, Database, DatabaseConnection, DbBackend, FromQueryResult};
 
 fn raw_statement(sql: &str) -> sea_orm::Statement {
@@ -31,7 +32,7 @@ async fn populate_rich_data_for_version(
     // Rows are inserted directly: the handler cannot speak every historical schema shape.
     if up_to_version.0 < 5 {
         // Parameterized so the v5 migration and later asserts see the exact test JPEG bytes.
-        pool.execute(sea_orm::Statement::from_sql_and_values(
+        pool.execute_raw(sea_orm::Statement::from_sql_and_values(
             DbBackend::Sqlite,
             r#"INSERT INTO users (user_id, email, display_name, first_name, last_name, avatar, creation_date, uuid)
                VALUES ("bob", "bob@bob.com", "Bob Display", "first bob", "last bob", $1, "1970-01-01 00:00:00", "a02eaf13-48a7-30f6-a3d4-040ff7c52b04")"#,
@@ -39,29 +40,29 @@ async fn populate_rich_data_for_version(
         ))
         .await?;
 
-        pool.execute(raw_statement(
+        pool.execute_raw(raw_statement(
             r#"INSERT INTO users (user_id, email, display_name, first_name, last_name, creation_date, uuid)
                VALUES ("pat", "pat@pat.com", "Patrícia", "first pat", NULL, "1971-01-01 00:00:00", "986765a5-3f03-389e-b47b-536b2d6e1bec")"#,
         ))
         .await?;
 
-        pool.execute(raw_statement(
+        pool.execute_raw(raw_statement(
             r#"INSERT INTO users (user_id, email, display_name, creation_date, uuid)
                VALUES ("unicode-ü", "u@u.com", "Üsér", "1972-01-01 00:00:00", "11111111-1111-1111-1111-111111111111")"#,
         ))
         .await?;
 
-        pool.execute(raw_statement(
+        pool.execute_raw(raw_statement(
             r#"INSERT INTO groups (display_name, creation_date, uuid)
                VALUES ("lldap_admin", "1970-01-01 00:00:00", "g1")"#,
         ))
         .await?;
-        pool.execute(raw_statement(
+        pool.execute_raw(raw_statement(
             r#"INSERT INTO groups (display_name, creation_date, uuid)
                VALUES ("lldap_password_manager", "1970-01-01 00:00:00", "g2")"#,
         ))
         .await?;
-        pool.execute(raw_statement(
+        pool.execute_raw(raw_statement(
             r#"INSERT INTO groups (display_name, creation_date, uuid)
                VALUES ("testgroup", "1970-01-01 00:00:00", "g3")"#,
         ))
@@ -81,7 +82,7 @@ async fn populate_rich_data_for_version(
         let legacy_avatar = "avatar"; // always canonicalized early
 
         let _ = pool
-            .execute(
+            .execute_raw(
                 builder.build(
                     Query::insert()
                         .into_table(UserAttributeSchema::Table)
@@ -121,46 +122,46 @@ async fn populate_rich_data_for_version(
             )
             .await;
 
-        pool.execute(raw_statement(
+        pool.execute_raw(raw_statement(
             r#"INSERT INTO users (user_id, email, lowercase_email, display_name, creation_date, uuid, modified_date, password_modified_date)
                VALUES ("bob", "bob@bob.com", "bob@bob.com", "Bob Display", "1970-01-01 00:00:00", "a02eaf13-48a7-30f6-a3d4-040ff7c52b04", "1970-01-01 00:00:00", "1970-01-01 00:00:00")"#,
         )).await?;
-        pool.execute(raw_statement(
+        pool.execute_raw(raw_statement(
             r#"INSERT INTO users (user_id, email, lowercase_email, display_name, creation_date, uuid, modified_date, password_modified_date)
                VALUES ("pat", "pat@pat.com", "pat@pat.com", "Patrícia", "1971-01-01 00:00:00", "986765a5-3f03-389e-b47b-536b2d6e1bec", "1971-01-01 00:00:00", "1971-01-01 00:00:00")"#,
         )).await?;
-        pool.execute(raw_statement(
+        pool.execute_raw(raw_statement(
             r#"INSERT INTO users (user_id, email, lowercase_email, display_name, creation_date, uuid, modified_date, password_modified_date)
                VALUES ("unicode-ü", "u@u.com", "u@u.com", "Üsér", "1972-01-01 00:00:00", "11111111-1111-1111-1111-111111111111", "1972-01-01 00:00:00", "1972-01-01 00:00:00")"#,
         )).await?;
-        pool.execute(raw_statement(
+        pool.execute_raw(raw_statement(
             r#"INSERT INTO users (user_id, email, lowercase_email, display_name, creation_date, uuid, modified_date, password_modified_date)
                VALUES ("emptyattrs", "e@e.com", "e@e.com", NULL, "1973-01-01 00:00:00", "22222222-2222-2222-2222-222222222222", "1973-01-01 00:00:00", "1973-01-01 00:00:00")"#,
         )).await?;
 
-        pool.execute(raw_statement(
+        pool.execute_raw(raw_statement(
             r#"INSERT INTO groups (group_id, display_name, lowercase_display_name, creation_date, uuid, modified_date)
                VALUES (1, "lldap_admin", "lldap_admin", "1970-01-01 00:00:00", "g1", "1970-01-01 00:00:00")"#,
         ))
         .await?;
-        pool.execute(raw_statement(
+        pool.execute_raw(raw_statement(
             r#"INSERT INTO groups (group_id, display_name, lowercase_display_name, creation_date, uuid, modified_date)
                VALUES (2, "lldap_password_manager", "lldap_password_manager", "1970-01-01 00:00:00", "g2", "1970-01-01 00:00:00")"#,
         ))
         .await?;
-        pool.execute(raw_statement(
+        pool.execute_raw(raw_statement(
             r#"INSERT INTO groups (group_id, display_name, lowercase_display_name, creation_date, uuid, modified_date)
                VALUES (3, "testgroup", "testgroup", "1970-01-01 00:00:00", "g3", "1970-01-01 00:00:00")"#,
         ))
         .await?;
 
         // Memberships, with a duplicate pair for the v8 cleanup path.
-        pool.execute(raw_statement(
+        pool.execute_raw(raw_statement(
             r#"INSERT INTO memberships (user_id, group_id) VALUES ("bob", 1), ("bob", 3), ("pat", 1), ("pat", 2), ("unicode-ü", 3)"#,
         ))
         .await?;
         if up_to_version.0 < 8 {
-            pool.execute(raw_statement(
+            pool.execute_raw(raw_statement(
                 r#"INSERT INTO memberships (user_id, group_id) VALUES ("bob", 1)"#,
             ))
             .await?;
@@ -169,7 +170,7 @@ async fn populate_rich_data_for_version(
         // Legacy first_name/last_name rows for the v5 move and the v12 rename.
         let bob_first_val = Serialized(b"first bob".to_vec());
         let bob_last_val = Serialized(b"last bob".to_vec());
-        pool.execute(
+        pool.execute_raw(
             builder.build(
                 Query::insert()
                     .into_table(UserAttributes::Table)
@@ -185,7 +186,7 @@ async fn populate_rich_data_for_version(
         .await?;
 
         let jpeg = lldap_domain::images::make_test_jpeg_bytes();
-        pool.execute(
+        pool.execute_raw(
             builder.build(
                 Query::insert()
                     .into_table(UserAttributes::Table)
@@ -209,7 +210,7 @@ async fn populate_rich_data_for_version(
             "ssh-ed25519 AAAAC3... bob@phone".into(),
         ];
         let ssh_json = serde_json::to_vec(&ssh_list).unwrap();
-        pool.execute(
+        pool.execute_raw(
             builder.build(
                 Query::insert()
                     .into_table(UserAttributes::Table)
@@ -230,7 +231,7 @@ async fn populate_rich_data_for_version(
         let tags: Vec<String> = vec!["admin".into(), "dev".into()];
         let tags_json = serde_json::to_vec(&tags).unwrap();
         let _ = pool
-            .execute(
+            .execute_raw(
                 builder.build(
                     Query::insert()
                         .into_table(UserAttributeSchema::Table)
@@ -253,7 +254,7 @@ async fn populate_rich_data_for_version(
                 ),
             )
             .await;
-        pool.execute(
+        pool.execute_raw(
             builder.build(
                 Query::insert()
                     .into_table(UserAttributes::Table)
@@ -268,7 +269,7 @@ async fn populate_rich_data_for_version(
         .await?;
 
         let _ = pool
-            .execute(
+            .execute_raw(
                 builder.build(
                     Query::insert()
                         .into_table(UserAttributeSchema::Table)
@@ -291,7 +292,7 @@ async fn populate_rich_data_for_version(
                 ),
             )
             .await;
-        pool.execute(
+        pool.execute_raw(
             builder.build(
                 Query::insert()
                     .into_table(UserAttributes::Table)
@@ -315,7 +316,7 @@ async fn populate_rich_data_for_version(
         .await?;
 
         let _ = pool
-            .execute(
+            .execute_raw(
                 builder.build(
                     Query::insert()
                         .into_table(UserAttributeSchema::Table)
@@ -339,7 +340,7 @@ async fn populate_rich_data_for_version(
             )
             .await;
         let dt_bytes = Serialized(format!("{}", now.and_utc().timestamp()).into_bytes());
-        pool.execute(
+        pool.execute_raw(
             builder.build(
                 Query::insert()
                     .into_table(UserAttributes::Table)
@@ -354,7 +355,7 @@ async fn populate_rich_data_for_version(
         .await?;
 
         let _ = pool
-            .execute(
+            .execute_raw(
                 builder.build(
                     Query::insert()
                         .into_table(UserAttributeSchema::Table)
@@ -377,7 +378,7 @@ async fn populate_rich_data_for_version(
                 ),
             )
             .await;
-        pool.execute(
+        pool.execute_raw(
             builder.build(
                 Query::insert()
                     .into_table(UserAttributes::Table)
@@ -396,7 +397,7 @@ async fn populate_rich_data_for_version(
         .await?;
 
         let _ = pool
-            .execute(
+            .execute_raw(
                 builder.build(
                     Query::insert()
                         .into_table(GroupAttributeSchema::Table)
@@ -419,7 +420,7 @@ async fn populate_rich_data_for_version(
                 ),
             )
             .await;
-        pool.execute(
+        pool.execute_raw(
             builder.build(
                 Query::insert()
                     .into_table(GroupAttributes::Table)
@@ -438,12 +439,12 @@ async fn populate_rich_data_for_version(
         .await?;
 
         if up_to_version.0 >= 9 {
-            pool.execute(raw_statement(
+            pool.execute_raw(raw_statement(
                 r#"INSERT INTO user_object_classes (lower_object_class, object_class)
                    VALUES ("inetorgperson", "inetOrgPerson"), ("posixaccount", "posixAccount")"#,
             ))
             .await?;
-            pool.execute(raw_statement(
+            pool.execute_raw(raw_statement(
                 r#"INSERT INTO group_object_classes (lower_object_class, object_class)
                    VALUES ("posixgroup", "posixGroup")"#,
             ))
@@ -453,7 +454,7 @@ async fn populate_rich_data_for_version(
         // A pre-v12 database still holds alias-named rows; the v12 step must fold them.
         if up_to_version.0 < 12 {
             let _ = pool
-                .execute(
+                .execute_raw(
                     builder.build(
                         Query::insert()
                             .into_table(UserAttributeSchema::Table)
@@ -477,7 +478,7 @@ async fn populate_rich_data_for_version(
                 )
                 .await;
 
-            pool.execute(
+            pool.execute_raw(
                 builder.build(
                     Query::insert()
                         .into_table(UserAttributes::Table)
@@ -501,12 +502,12 @@ async fn populate_rich_data_for_version(
 
     if up_to_version.0 < 5 {
         // Pre-v5 starts get their memberships here; v8 dedups them later.
-        pool.execute(raw_statement(
+        pool.execute_raw(raw_statement(
             r#"INSERT INTO memberships (user_id, group_id) VALUES ("bob", 1), ("bob", 3), ("pat", 1), ("pat", 2), ("unicode-ü", 3)"#,
         ))
         .await?;
         if up_to_version.0 < 8 {
-            pool.execute(raw_statement(
+            pool.execute_raw(raw_statement(
                 r#"INSERT INTO memberships (user_id, group_id) VALUES ("bob", 1)"#,
             ))
             .await?;
@@ -522,7 +523,7 @@ async fn add_full_eav_richness(pool: &DbConnection) -> anyhow::Result<()> {
     let expected_jpeg = lldap_domain::images::make_test_jpeg_bytes();
 
     let _ = pool
-        .execute(
+        .execute_raw(
             builder.build(
                 Query::insert()
                     .into_table(UserAttributeSchema::Table)
@@ -555,7 +556,7 @@ async fn add_full_eav_richness(pool: &DbConnection) -> anyhow::Result<()> {
         .await;
 
     let _ = pool
-        .execute(
+        .execute_raw(
             builder.build(
                 Query::insert()
                     .into_table(GroupAttributeSchema::Table)
@@ -586,7 +587,7 @@ async fn add_full_eav_richness(pool: &DbConnection) -> anyhow::Result<()> {
         ("profilepic", AttributeType::Avatar, false),
     ] {
         let _ = pool
-            .execute(
+            .execute_raw(
                 builder.build(
                     Query::insert()
                         .into_table(UserAttributeSchema::Table)
@@ -616,7 +617,7 @@ async fn add_full_eav_richness(pool: &DbConnection) -> anyhow::Result<()> {
         "ssh-ed25519 AAAAC3... bob@phone".into(),
     ];
     let _ = pool
-        .execute(
+        .execute_raw(
             builder.build(
                 Query::insert()
                     .into_table(UserAttributes::Table)
@@ -636,7 +637,7 @@ async fn add_full_eav_richness(pool: &DbConnection) -> anyhow::Result<()> {
 
     let tags_json = serde_json::to_vec(&vec!["admin".to_string(), "dev".to_string()]).unwrap();
     let _ = pool
-        .execute(
+        .execute_raw(
             builder.build(
                 Query::insert()
                     .into_table(UserAttributes::Table)
@@ -651,7 +652,7 @@ async fn add_full_eav_richness(pool: &DbConnection) -> anyhow::Result<()> {
         .await;
 
     let _ = pool
-        .execute(
+        .execute_raw(
             builder.build(
                 Query::insert()
                     .into_table(UserAttributes::Table)
@@ -676,7 +677,7 @@ async fn add_full_eav_richness(pool: &DbConnection) -> anyhow::Result<()> {
 
     let dt_bytes = Serialized(format!("{}", now.and_utc().timestamp()).into_bytes());
     let _ = pool
-        .execute(
+        .execute_raw(
             builder.build(
                 Query::insert()
                     .into_table(UserAttributes::Table)
@@ -691,7 +692,7 @@ async fn add_full_eav_richness(pool: &DbConnection) -> anyhow::Result<()> {
         .await;
 
     let _ = pool
-        .execute(
+        .execute_raw(
             builder.build(
                 Query::insert()
                     .into_table(UserAttributes::Table)
@@ -710,7 +711,7 @@ async fn add_full_eav_richness(pool: &DbConnection) -> anyhow::Result<()> {
         .await;
 
     let _ = pool
-        .execute(
+        .execute_raw(
             builder.build(
                 Query::insert()
                     .into_table(GroupAttributes::Table)
@@ -730,7 +731,7 @@ async fn add_full_eav_richness(pool: &DbConnection) -> anyhow::Result<()> {
 
     // A pre-v12 alias row for the v12 step to fold.
     let _ = pool
-        .execute(
+        .execute_raw(
             builder.build(
                 Query::insert()
                     .into_table(UserAttributes::Table)
@@ -749,13 +750,13 @@ async fn add_full_eav_richness(pool: &DbConnection) -> anyhow::Result<()> {
         .await;
 
     let _ = pool
-        .execute(raw_statement(
+        .execute_raw(raw_statement(
             r#"INSERT OR IGNORE INTO user_object_classes (lower_object_class, object_class)
                VALUES ("inetorgperson", "inetOrgPerson"), ("posixaccount", "posixAccount")"#,
         ))
         .await;
     let _ = pool
-        .execute(raw_statement(
+        .execute_raw(raw_statement(
             r#"INSERT OR IGNORE INTO group_object_classes (lower_object_class, object_class)
                VALUES ("posixgroup", "posixGroup")"#,
         ))
@@ -777,7 +778,7 @@ async fn unkeyed_memberships(pool: &DbConnection) -> anyhow::Result<()> {
         "INSERT INTO memberships SELECT user_id, group_id FROM memberships_keyed",
         "DROP TABLE memberships_keyed",
     ] {
-        pool.execute(raw_statement(sql)).await?;
+        pool.execute_raw(raw_statement(sql)).await?;
     }
     Ok(())
 }
@@ -837,7 +838,7 @@ async fn text(pool: &DbConnection, sql: &str) -> String {
 }
 
 async fn insert_user_attr(pool: &DbConnection, user: &str, name: &str, value: &[u8]) {
-    pool.execute(
+    pool.execute_raw(
         pool.get_database_backend().build(
             Query::insert()
                 .into_table(UserAttributes::Table)
@@ -862,13 +863,13 @@ async fn test_v12_via_version_gate_is_idempotent_and_repairs() {
         .unwrap();
 
     // v11 state: v5 already seeded the first_name/last_name/avatar schema ghosts.
-    pool.execute(raw_statement(
+    pool.execute_raw(raw_statement(
         r#"INSERT INTO users (user_id, email, lowercase_email, creation_date, uuid, modified_date, password_modified_date)
            VALUES ("bob", "bob@ex.com", "bob@ex.com", "1970-01-01 00:00:00", "a02eaf13-48a7-30f6-a3d4-040ff7c52b04", "1970-01-01 00:00:00", "1970-01-01 00:00:00")"#,
     ))
     .await
     .unwrap();
-    pool.execute(raw_statement(
+    pool.execute_raw(raw_statement(
         r#"INSERT INTO groups (group_id, display_name, lowercase_display_name, creation_date, uuid, modified_date)
            VALUES (7, "devs", "devs", "1970-01-01 00:00:00", "33333333-3333-3333-3333-333333333333", "1970-01-01 00:00:00")"#,
     ))
@@ -877,28 +878,28 @@ async fn test_v12_via_version_gate_is_idempotent_and_repairs() {
     // A real v11 schema only knows the alias spellings, so the canonical twin and the
     // kerberossync row are inserted with FK checks off; they model rows a partially
     // upgraded DB could hold, exercising the duplicate guard and the normalization.
-    pool.execute(raw_statement("PRAGMA foreign_keys = OFF"))
+    pool.execute_raw(raw_statement("PRAGMA foreign_keys = OFF"))
         .await
         .unwrap();
     insert_user_attr(&pool, "bob", "firstname", b"Bob").await;
     insert_user_attr(&pool, "bob", "first_name", b"ALIAS").await;
     insert_user_attr(&pool, "bob", "kerberossync", b"true").await;
-    pool.execute(raw_statement("PRAGMA foreign_keys = ON"))
+    pool.execute_raw(raw_statement("PRAGMA foreign_keys = ON"))
         .await
         .unwrap();
     // Pre-existing config row must survive the seed untouched.
-    pool.execute(raw_statement(
+    pool.execute_raw(raw_statement(
         r#"CREATE TABLE system_config ("key" varchar NOT NULL PRIMARY KEY, "value" text NOT NULL)"#,
     ))
     .await
     .unwrap();
-    pool.execute(raw_statement(
+    pool.execute_raw(raw_statement(
         r#"INSERT INTO system_config ("key", "value") VALUES ('allowedous', '["custom"]')"#,
     ))
     .await
     .unwrap();
     // Custom attr whose name collides with a hardcoded alias must survive ghost cleanup.
-    pool.execute(raw_statement(
+    pool.execute_raw(raw_statement(
         r#"INSERT INTO user_attribute_schema
            (user_attribute_schema_name, user_attribute_schema_type,
             user_attribute_schema_is_list, user_attribute_schema_is_user_visible,
@@ -1058,7 +1059,7 @@ async fn test_v12_via_version_gate_is_idempotent_and_repairs() {
 }
 
 async fn insert_group_attr(pool: &DbConnection, group_id: i32, name: &str, value: &[u8]) {
-    pool.execute(
+    pool.execute_raw(
         pool.get_database_backend().build(
             Query::insert()
                 .into_table(GroupAttributes::Table)
@@ -1089,13 +1090,13 @@ async fn test_v13_reencodes_lldap_bincode_values() {
         .await
         .unwrap();
 
-    pool.execute(raw_statement(
+    pool.execute_raw(raw_statement(
         r#"INSERT INTO users (user_id, email, lowercase_email, creation_date, uuid, modified_date, password_modified_date)
            VALUES ("bob", "bob@ex.com", "bob@ex.com", "1970-01-01 00:00:00", "a02eaf13-48a7-30f6-a3d4-040ff7c52b04", "1970-01-01 00:00:00", "1970-01-01 00:00:00")"#,
     ))
     .await
     .unwrap();
-    pool.execute(raw_statement(
+    pool.execute_raw(raw_statement(
         r#"INSERT INTO groups (group_id, display_name, lowercase_display_name, creation_date, uuid, modified_date)
            VALUES (7, "devs", "devs", "1970-01-01 00:00:00", "33333333-3333-3333-3333-333333333333", "1970-01-01 00:00:00")"#,
     ))
@@ -1115,7 +1116,7 @@ async fn test_v13_reencodes_lldap_bincode_values() {
         ("myphotos", "JpegPhoto", 1),
         ("rawstr", "String", 0),
     ] {
-        pool.execute(raw_statement(&format!(
+        pool.execute_raw(raw_statement(&format!(
             r#"INSERT INTO user_attribute_schema
                (user_attribute_schema_name, user_attribute_schema_type,
                 user_attribute_schema_is_list, user_attribute_schema_is_user_visible,
@@ -1125,7 +1126,7 @@ async fn test_v13_reencodes_lldap_bincode_values() {
         .await
         .unwrap();
     }
-    pool.execute(raw_statement(
+    pool.execute_raw(raw_statement(
         r#"INSERT INTO group_attribute_schema
            (group_attribute_schema_name, group_attribute_schema_type,
             group_attribute_schema_is_list, group_attribute_schema_is_group_visible,
@@ -1484,7 +1485,7 @@ async fn assert_full_rich_data_integrity(pool: &DbConnection, at_version: Schema
 
     if at_version.0 >= 6 {
         let _ = pool
-            .query_one(raw_statement(
+            .query_one_raw(raw_statement(
                 r#"SELECT lowercase_email FROM users LIMIT 1"#,
             ))
             .await
@@ -1493,13 +1494,13 @@ async fn assert_full_rich_data_integrity(pool: &DbConnection, at_version: Schema
 
     if at_version.0 >= 11 {
         let _ = pool
-            .query_one(raw_statement(
+            .query_one_raw(raw_statement(
                 r#"SELECT modified_date, password_modified_date FROM users LIMIT 1"#,
             ))
             .await
             .expect("date columns must exist >=v11");
         let _ = pool
-            .query_one(raw_statement(r#"SELECT modified_date FROM groups LIMIT 1"#))
+            .query_one_raw(raw_statement(r#"SELECT modified_date FROM groups LIMIT 1"#))
             .await
             .expect("group modified_date >=v11");
     }
@@ -1618,7 +1619,7 @@ async fn test_init_repairs_the_logs_table_and_its_indexes() {
     let pool = get_in_memory_db().await;
     init_table(&pool).await.unwrap();
     for name in LOG_INDEXES {
-        pool.execute(raw_statement(&format!(r#"DROP INDEX "{name}""#)))
+        pool.execute_raw(raw_statement(&format!(r#"DROP INDEX "{name}""#)))
             .await
             .unwrap();
     }
@@ -1643,7 +1644,7 @@ async fn test_init_repairs_the_logs_table_and_its_indexes() {
         );
     }
 
-    pool.execute(raw_statement(
+    pool.execute_raw(raw_statement(
         r#"INSERT INTO logs (timestamp, kind, success, protocol)
            VALUES ('2026-01-01 00:00:00', 'server_start', 1, 'system')"#,
     ))
@@ -1656,7 +1657,7 @@ async fn test_init_repairs_the_logs_table_and_its_indexes() {
         "re-init keeps the logs table and its rows"
     );
 
-    pool.execute(raw_statement(r#"DROP TABLE logs"#))
+    pool.execute_raw(raw_statement(r#"DROP TABLE logs"#))
         .await
         .unwrap();
     init_table(&pool).await.unwrap();
@@ -1672,7 +1673,7 @@ async fn test_init_repairs_the_policy_tables_and_indexes() {
     let pool = get_in_memory_db().await;
     init_table(&pool).await.unwrap();
     for name in ["unique-policy-lower-name", "ou-policies-policy-id"] {
-        pool.execute(raw_statement(&format!(r#"DROP INDEX "{name}""#)))
+        pool.execute_raw(raw_statement(&format!(r#"DROP INDEX "{name}""#)))
             .await
             .unwrap();
     }
@@ -1697,7 +1698,7 @@ async fn test_init_repairs_the_policy_tables_and_indexes() {
         );
     }
 
-    pool.execute(raw_statement(
+    pool.execute_raw(raw_statement(
         r#"INSERT INTO policies (name, lowercase_name, description, items)
            VALUES ('Hours', 'hours', '', '{}')"#,
     ))
@@ -1710,10 +1711,10 @@ async fn test_init_repairs_the_policy_tables_and_indexes() {
         "re-init keeps policy rows"
     );
 
-    pool.execute(raw_statement(r#"DROP TABLE ou_policies"#))
+    pool.execute_raw(raw_statement(r#"DROP TABLE ou_policies"#))
         .await
         .unwrap();
-    pool.execute(raw_statement(r#"DROP TABLE policies"#))
+    pool.execute_raw(raw_statement(r#"DROP TABLE policies"#))
         .await
         .unwrap();
     init_table(&pool).await.unwrap();
@@ -1852,7 +1853,7 @@ async fn connect_scratch_postgres_sized(connections: u32) -> Option<DbConnection
         .await
         .expect("connect test postgres");
     for reset in ["DROP SCHEMA public CASCADE", "CREATE SCHEMA public"] {
-        pool.execute(sea_orm::Statement::from_string(
+        pool.execute_raw(sea_orm::Statement::from_string(
             DbBackend::Postgres,
             reset.to_owned(),
         ))
@@ -1903,7 +1904,7 @@ async fn connect_scratch_mysql_sized(connections: u32) -> Option<DbConnection> {
         format!("CREATE DATABASE `{db}`"),
     ] {
         admin_pool
-            .execute(sea_orm::Statement::from_string(DbBackend::MySql, sql))
+            .execute_raw(sea_orm::Statement::from_string(DbBackend::MySql, sql))
             .await
             .expect("reset scratch database");
     }
@@ -1917,7 +1918,7 @@ async fn connect_scratch_mysql_sized(connections: u32) -> Option<DbConnection> {
 }
 
 async fn lane_user_attribute(pool: &DbConnection, user: &str, name: &str) -> Vec<u8> {
-    pool.query_one(sea_orm::Statement::from_string(
+    pool.query_one_raw(sea_orm::Statement::from_string(
         pool.get_database_backend(),
         format!(
             "SELECT user_attribute_value FROM user_attributes \
@@ -1960,7 +1961,7 @@ async fn stepwise_lane(pool: &DbConnection) {
             now.into(),
             now.into(),
         ]);
-    pool.execute(builder.build(&insert_user)).await.unwrap();
+    pool.execute_raw(builder.build(&insert_user)).await.unwrap();
 
     for (name, typ) in [("pgcustom", "String"), ("kerberossync", "String")] {
         let mut insert_schema = Query::insert();
@@ -1982,7 +1983,9 @@ async fn stepwise_lane(pool: &DbConnection) {
                 true.into(),
                 false.into(),
             ]);
-        pool.execute(builder.build(&insert_schema)).await.unwrap();
+        pool.execute_raw(builder.build(&insert_schema))
+            .await
+            .unwrap();
     }
 
     let jpeg: &[u8] = b"\xff\xd8\xff\xe0raw-jpeg-bytes";
@@ -2001,7 +2004,9 @@ async fn stepwise_lane(pool: &DbConnection) {
                 UserAttributes::UserAttributeValue,
             ])
             .values_panic(["pguser".into(), name.into(), value.into()]);
-        pool.execute(builder.build(&insert_value)).await.unwrap();
+        pool.execute_raw(builder.build(&insert_value))
+            .await
+            .unwrap();
     }
 
     migrate_from_version(pool, SchemaVersion(11), LAST_SCHEMA_VERSION)
@@ -2030,7 +2035,7 @@ async fn stepwise_lane(pool: &DbConnection) {
         "raw JPEG must pass through untouched"
     );
     let aliases_row = pool
-        .query_one(sea_orm::Statement::from_string(
+        .query_one_raw(sea_orm::Statement::from_string(
             pool.get_database_backend(),
             "SELECT aliases FROM user_attribute_schema \
              WHERE user_attribute_schema_name = 'avatar'"
@@ -2103,7 +2108,7 @@ async fn lane_insert_user(pool: &DbConnection, user_id: &str, uuid: &str) {
             now.into(),
             now.into(),
         ]);
-    pool.execute(pool.get_database_backend().build(&insert_user))
+    pool.execute_raw(pool.get_database_backend().build(&insert_user))
         .await
         .unwrap();
 }
@@ -2129,7 +2134,7 @@ async fn lane_insert_group(pool: &DbConnection, group_id: i32, name: &str, uuid:
             uuid.into(),
             now.into(),
         ]);
-    pool.execute(pool.get_database_backend().build(&insert_group))
+    pool.execute_raw(pool.get_database_backend().build(&insert_group))
         .await
         .unwrap();
 }
@@ -2154,7 +2159,7 @@ async fn lane_user_schema(pool: &DbConnection, name: &str, hardcoded: bool) {
             false.into(),
             hardcoded.into(),
         ]);
-    pool.execute(pool.get_database_backend().build(&insert_schema))
+    pool.execute_raw(pool.get_database_backend().build(&insert_schema))
         .await
         .unwrap();
 }
@@ -2179,7 +2184,7 @@ async fn lane_group_schema(pool: &DbConnection, name: &str, hardcoded: bool) {
             false.into(),
             hardcoded.into(),
         ]);
-    pool.execute(pool.get_database_backend().build(&insert_schema))
+    pool.execute_raw(pool.get_database_backend().build(&insert_schema))
         .await
         .unwrap();
 }
@@ -2194,7 +2199,7 @@ async fn lane_user_value(pool: &DbConnection, user_id: &str, name: &str, value: 
             UserAttributes::UserAttributeValue,
         ])
         .values_panic([user_id.into(), name.into(), value.to_vec().into()]);
-    pool.execute(pool.get_database_backend().build(&insert_value))
+    pool.execute_raw(pool.get_database_backend().build(&insert_value))
         .await
         .unwrap();
 }
@@ -2209,7 +2214,7 @@ async fn lane_group_value(pool: &DbConnection, group_id: i32, name: &str, value:
             GroupAttributes::GroupAttributeValue,
         ])
         .values_panic([group_id.into(), name.into(), value.to_vec().into()]);
-    pool.execute(pool.get_database_backend().build(&insert_value))
+    pool.execute_raw(pool.get_database_backend().build(&insert_value))
         .await
         .unwrap();
 }
@@ -2396,13 +2401,13 @@ fn drop_policy_index_sql(backend: DbBackend) -> &'static str {
 
 async fn drop_logs_and_policy_index(pool: &DbConnection) {
     let backend = pool.get_database_backend();
-    pool.execute(sea_orm::Statement::from_string(
+    pool.execute_raw(sea_orm::Statement::from_string(
         backend,
         "DROP TABLE logs".to_owned(),
     ))
     .await
     .expect("drop logs");
-    pool.execute(sea_orm::Statement::from_string(
+    pool.execute_raw(sea_orm::Statement::from_string(
         backend,
         drop_policy_index_sql(backend).to_owned(),
     ))
@@ -2412,7 +2417,7 @@ async fn drop_logs_and_policy_index(pool: &DbConnection) {
 
 async fn expect_logs_and_policy_index(pool: &DbConnection) {
     let backend = pool.get_database_backend();
-    pool.execute(sea_orm::Statement::from_string(
+    pool.execute_raw(sea_orm::Statement::from_string(
         backend,
         "SELECT 1 FROM logs LIMIT 1".to_owned(),
     ))
@@ -2473,20 +2478,20 @@ async fn drop_lockout_tables(pool: &DbConnection) {
         "mfa_windows",
         "kerberos_delete_marks",
     ] {
-        pool.execute(sea_orm::Statement::from_string(
+        pool.execute_raw(sea_orm::Statement::from_string(
             backend,
             format!("DROP TABLE {table}"),
         ))
         .await
         .expect("drop a lockout table");
     }
-    pool.execute(sea_orm::Statement::from_string(
+    pool.execute_raw(sea_orm::Statement::from_string(
         backend,
         period_key_sql(backend, "DELETE"),
     ))
     .await
     .expect("delete the period row");
-    pool.execute(sea_orm::Statement::from_string(
+    pool.execute_raw(sea_orm::Statement::from_string(
         backend,
         recording_key_sql(backend, "DELETE"),
     ))
@@ -2501,7 +2506,7 @@ fn recording_key_sql(backend: DbBackend, statement: &str) -> String {
 
 async fn expect_lockout_tables(pool: &DbConnection) {
     let backend = pool.get_database_backend();
-    pool.execute(sea_orm::Statement::from_string(
+    pool.execute_raw(sea_orm::Statement::from_string(
         backend,
         "SELECT fail_count, lock_logged, split_start FROM login_lockouts LIMIT 1".to_owned(),
     ))
@@ -2509,56 +2514,56 @@ async fn expect_lockout_tables(pool: &DbConnection) {
     .expect("login_lockouts restored");
     let sources =
         "SELECT user_id, source, fail_count, last_failed, lock_logged FROM login_lockout_sources";
-    pool.execute(sea_orm::Statement::from_string(
+    pool.execute_raw(sea_orm::Statement::from_string(
         backend,
         format!("{sources} LIMIT 1"),
     ))
     .await
     .expect("login_lockout_sources restored");
-    pool.execute(sea_orm::Statement::from_string(
+    pool.execute_raw(sea_orm::Statement::from_string(
         backend,
         "SELECT user_id, last_success, reenabled_at FROM user_activity LIMIT 1".to_owned(),
     ))
     .await
     .expect("user_activity restored");
-    pool.execute(sea_orm::Statement::from_string(
+    pool.execute_raw(sea_orm::Statement::from_string(
         backend,
         "SELECT user_id, step, failures, used FROM totp_steps LIMIT 1".to_owned(),
     ))
     .await
     .expect("totp_steps restored");
-    pool.execute(sea_orm::Statement::from_string(
+    pool.execute_raw(sea_orm::Statement::from_string(
         backend,
         "SELECT proof_id, expires_at FROM mfa_used_proofs LIMIT 1".to_owned(),
     ))
     .await
     .expect("mfa_used_proofs restored");
-    pool.execute(sea_orm::Statement::from_string(
+    pool.execute_raw(sea_orm::Statement::from_string(
         backend,
         "SELECT start_id, expires_at FROM used_registration_starts LIMIT 1".to_owned(),
     ))
     .await
     .expect("used_registration_starts restored");
-    pool.execute(sea_orm::Statement::from_string(
+    pool.execute_raw(sea_orm::Statement::from_string(
         backend,
         "SELECT start_id, expires_at FROM used_login_starts LIMIT 1".to_owned(),
     ))
     .await
     .expect("used_login_starts restored");
-    pool.execute(sea_orm::Statement::from_string(
+    pool.execute_raw(sea_orm::Statement::from_string(
         backend,
         "SELECT user_id, peer, opened_at, until_at FROM mfa_windows LIMIT 1".to_owned(),
     ))
     .await
     .expect("mfa_windows restored");
-    pool.execute(sea_orm::Statement::from_string(
+    pool.execute_raw(sea_orm::Statement::from_string(
         backend,
         "SELECT principal_name, deleted_at FROM kerberos_delete_marks LIMIT 1".to_owned(),
     ))
     .await
     .expect("kerberos_delete_marks restored");
     let period = pool
-        .query_one(sea_orm::Statement::from_string(
+        .query_one_raw(sea_orm::Statement::from_string(
             backend,
             period_key_sql(backend, "SELECT value"),
         ))
@@ -2568,7 +2573,7 @@ async fn expect_lockout_tables(pool: &DbConnection) {
     let value: String = period.try_get_by_index(0).expect("value");
     assert_eq!(value, "0");
     let recording = pool
-        .query_one(sea_orm::Statement::from_string(
+        .query_one_raw(sea_orm::Statement::from_string(
             backend,
             recording_key_sql(backend, "SELECT value"),
         ))
@@ -2582,7 +2587,7 @@ async fn expect_lockout_tables(pool: &DbConnection) {
 async fn expect_kept_user(pool: &DbConnection) {
     let backend = pool.get_database_backend();
     let kept = pool
-        .query_one(sea_orm::Statement::from_string(
+        .query_one_raw(sea_orm::Statement::from_string(
             backend,
             "SELECT email FROM users WHERE user_id = 'kept'".to_owned(),
         ))
@@ -2598,13 +2603,13 @@ async fn repair_lane(pool: &DbConnection) {
     insert_directory_user(pool, "kept", "22222222-2222-2222-2222-222222222222").await;
     let backend = pool.get_database_backend();
 
-    pool.execute(sea_orm::Statement::from_string(
+    pool.execute_raw(sea_orm::Statement::from_string(
         backend,
         "UPDATE metadata SET version = 12".to_owned(),
     ))
     .await
     .expect("stamp version 12");
-    pool.execute(sea_orm::Statement::from_string(
+    pool.execute_raw(sea_orm::Statement::from_string(
         backend,
         "ALTER TABLE users DROP COLUMN krb_principal_name".to_owned(),
     ))
@@ -2615,7 +2620,7 @@ async fn repair_lane(pool: &DbConnection) {
     migrate_from_version(pool, SchemaVersion(12), LAST_SCHEMA_VERSION)
         .await
         .expect("v13 from version 12");
-    pool.execute(sea_orm::Statement::from_string(
+    pool.execute_raw(sea_orm::Statement::from_string(
         backend,
         "SELECT krb_principal_name FROM users LIMIT 1".to_owned(),
     ))
@@ -2873,7 +2878,7 @@ fn kerberos_stamp() -> chrono::NaiveDateTime {
 
 async fn insert_directory_user(pool: &DbConnection, user_id: &str, uuid: &str) {
     let when = kerberos_stamp();
-    pool.execute(
+    pool.execute_raw(
         pool.get_database_backend().build(
             Query::insert()
                 .into_table(Users::Table)
@@ -2907,10 +2912,10 @@ async fn insert_principal(
     user_id: Option<&str>,
 ) -> Result<(), sea_orm::DbErr> {
     let user_value = match user_id {
-        Some(id) => Value::String(Some(Box::new(id.to_owned()))),
+        Some(id) => Value::String(Some(id.to_owned())),
         None => Value::String(None),
     };
-    pool.execute(
+    pool.execute_raw(
         pool.get_database_backend().build(
             Query::insert()
                 .into_table(KerberosPrincipals::Table)
@@ -2939,7 +2944,7 @@ async fn insert_principal(
 }
 
 async fn delete_directory_user(pool: &DbConnection, user_id: &str) {
-    pool.execute(
+    pool.execute_raw(
         pool.get_database_backend().build(
             Query::delete()
                 .from_table(Users::Table)
@@ -3136,7 +3141,7 @@ async fn test_ensure_kerberos_tables() {
         vec![
             ("id", 1, "INTEGER"),
             ("realm", 1, "varchar(255)"),
-            ("generation", 1, "bigint"),
+            ("generation", 1, "INTEGER"),
             ("open", 1, "boolean"),
             ("state", 1, "BLOB"),
         ]
@@ -3425,7 +3430,7 @@ async fn test_mysql_kerberos_longblob() {
         ("kerberos_realm", "state"),
     ] {
         let row = pool
-            .query_one(sea_orm::Statement::from_string(
+            .query_one_raw(sea_orm::Statement::from_string(
                 DbBackend::MySql,
                 format!(
                     "SELECT column_type FROM information_schema.columns \
@@ -3444,7 +3449,7 @@ async fn test_mysql_kerberos_longblob() {
     }
     let blob = vec![0x5au8; 70 * 1024];
     insert_principal(&pool, "long", None).await.unwrap();
-    pool.execute(
+    pool.execute_raw(
         pool.get_database_backend().build(
             Query::update()
                 .table(KerberosPrincipals::Table)
@@ -3455,7 +3460,7 @@ async fn test_mysql_kerberos_longblob() {
     .await
     .expect("store a record larger than a MySQL BLOB");
     let got = pool
-        .query_one(sea_orm::Statement::from_string(
+        .query_one_raw(sea_orm::Statement::from_string(
             DbBackend::MySql,
             "SELECT record FROM kerberos_principals WHERE name = 'long'".to_owned(),
         ))
@@ -3874,14 +3879,14 @@ async fn test_init_repairs_the_login_lockouts_table_and_keeps_its_rows() {
     let pool = get_in_memory_db().await;
     init_table(&pool).await.unwrap();
     insert_directory_user(&pool, "kept", "33333333-3333-3333-3333-333333333333").await;
-    pool.execute(raw_statement(
+    pool.execute_raw(raw_statement(
         "INSERT INTO login_lockouts (user_id, fail_count) VALUES ('kept', 2)",
     ))
     .await
     .unwrap();
     let source =
         "INSERT INTO login_lockout_sources (user_id, source, fail_count) VALUES ('kept', '', 2)";
-    pool.execute(raw_statement(source)).await.unwrap();
+    pool.execute_raw(raw_statement(source)).await.unwrap();
     init_table(&pool).await.unwrap();
     let kept = r#"SELECT COUNT(*) as c FROM login_lockouts WHERE fail_count = 2"#;
     assert_eq!(count(&pool, kept).await, 1, "re-init keeps the rows");
@@ -3900,7 +3905,7 @@ async fn test_init_repairs_the_login_lockouts_table_and_keeps_its_rows() {
     .unwrap();
     let fks: Vec<_> = fks.into_iter().map(|fk| (fk.dest, fk.on_delete)).collect();
     assert_eq!(fks, vec![("users".to_owned(), "CASCADE".to_owned())]);
-    pool.execute(raw_statement("DROP TABLE login_lockouts"))
+    pool.execute_raw(raw_statement("DROP TABLE login_lockouts"))
         .await
         .unwrap();
     ensure_v13_additions(&pool).await.unwrap();
@@ -3913,7 +3918,7 @@ async fn test_init_repairs_the_user_activity_table_and_keeps_its_rows() {
     let pool = get_in_memory_db().await;
     init_table(&pool).await.unwrap();
     insert_directory_user(&pool, "kept", "44444444-4444-4444-4444-444444444444").await;
-    pool.execute(raw_statement(
+    pool.execute_raw(raw_statement(
         "INSERT INTO user_activity (user_id, reenabled_at) VALUES ('kept', '2026-11-21 10:00:00')",
     ))
     .await
@@ -3934,7 +3939,7 @@ async fn test_init_repairs_the_user_activity_table_and_keeps_its_rows() {
     .unwrap();
     let fks: Vec<_> = fks.into_iter().map(|fk| (fk.dest, fk.on_delete)).collect();
     assert_eq!(fks, vec![("users".to_owned(), "CASCADE".to_owned())]);
-    pool.execute(raw_statement("DROP TABLE user_activity"))
+    pool.execute_raw(raw_statement("DROP TABLE user_activity"))
         .await
         .unwrap();
     ensure_v13_additions(&pool).await.unwrap();
@@ -4408,7 +4413,9 @@ async fn renamed_items_lane(pool: &DbConnection) {
                 items.into(),
             ])
             .to_owned();
-        pool.execute(backend.build(&insert)).await.expect("insert");
+        pool.execute_raw(backend.build(&insert))
+            .await
+            .expect("insert");
     }
     let read = async || {
         let select = Query::select()
@@ -4416,7 +4423,10 @@ async fn renamed_items_lane(pool: &DbConnection) {
             .from(Policies::Table)
             .order_by(Policies::Name, Order::Asc)
             .to_owned();
-        let rows = pool.query_all(backend.build(&select)).await.expect("read");
+        let rows = pool
+            .query_all_raw(backend.build(&select))
+            .await
+            .expect("read");
         rows.iter()
             .map(|row| {
                 let name: String = row.try_get("", "name").unwrap();
@@ -4474,12 +4484,12 @@ async fn test_the_added_columns_come_back_with_the_additions() {
     let columns = "users.code_at_kinit users.mfa_changed_at kerberos_devices.device";
     for (table, column) in columns.split(' ').filter_map(|c| c.split_once('.')) {
         let dropped = raw_statement(&format!("ALTER TABLE {table} DROP COLUMN {column}"));
-        pool.execute(dropped).await.unwrap();
+        pool.execute_raw(dropped).await.unwrap();
     }
     ensure_v13_additions(&pool).await.unwrap();
     ensure_v13_additions(&pool).await.unwrap();
     let devices = raw_statement("SELECT device FROM kerberos_devices");
-    assert!(pool.execute(devices).await.is_ok());
+    assert!(pool.execute_raw(devices).await.is_ok());
     #[derive(FromQueryResult, Debug, PartialEq)]
     struct Factor {
         code_at_kinit: bool,

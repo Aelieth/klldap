@@ -43,7 +43,8 @@ use sea_orm::{
     FromQueryResult, JoinType, PaginatorTrait, QueryFilter, QueryOrder, QuerySelect, QueryTrait,
     Select, SelectTwoModel, Selector, Set, TransactionTrait,
     sea_query::{
-        Alias, Cond, Expr, Func, IntoColumnRef, IntoCondition, SimpleExpr, query::OnConflict,
+        Alias, Cond, Expr, ExprTrait, Func, IntoColumnRef, IntoCondition, SimpleExpr,
+        query::OnConflict,
     },
 };
 use std::collections::HashSet;
@@ -181,7 +182,7 @@ fn get_user_filter_expr(filter: UserRequestFilter, backend: DbBackend) -> Cond {
         )
         .into_condition(),
         UserIdSubString(filter) => like(
-            Expr::col(UserColumn::UserId.as_column_ref()).into(),
+            Expr::col(UserColumn::UserId.as_column_ref()),
             &filter,
             backend,
         ),

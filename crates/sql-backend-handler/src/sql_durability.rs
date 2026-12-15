@@ -1,6 +1,6 @@
 use crate::sql_tables::DbConnection;
 use sea_orm::sqlx::sqlite::{SqliteConnectOptions, SqliteSynchronous};
-use sea_orm::{ConnectionTrait, DbBackend, DbErr, FromQueryResult, Statement};
+use sea_orm::{DbBackend, DbErr, FromQueryResult, Statement};
 
 pub const POSTGRESQL_RUNTIME_CONFIG_WAL: &str =
     "https://www.postgresql.org/docs/current/runtime-config-wal.html";
@@ -68,6 +68,7 @@ pub async fn warn_database_durability(pool: &DbConnection) -> Result<(), DbErr> 
                 tracing::warn!("{line}");
             }
         }
+        _ => unreachable!(),
     }
     Ok(())
 }

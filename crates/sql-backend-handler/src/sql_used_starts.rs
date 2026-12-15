@@ -37,18 +37,18 @@ pub(crate) async fn take_start_id(
         DbBackend::MySql => {
             let sql = format!("INSERT IGNORE INTO {table} (start_id, expires_at) VALUES (?, ?)");
             let done = db
-                .execute(Statement::from_sql_and_values(backend, sql, values))
+                .execute_raw(Statement::from_sql_and_values(backend, sql, values))
                 .await?;
             Ok(done.rows_affected() == 1)
         }
-        DbBackend::Postgres | DbBackend::Sqlite => {
+        _ => {
             let sql = format!(
                 "INSERT INTO {table} (start_id, expires_at) VALUES (?, ?) \
                  ON CONFLICT (start_id) DO NOTHING RETURNING start_id"
             );
             let statement =
                 Statement::from_sql_and_values(backend, numbered(backend, &sql), values);
-            Ok(db.query_one(statement).await?.is_some())
+            Ok(db.query_one_raw(statement).await?.is_some())
         }
     }
 }
@@ -61,7 +61,7 @@ pub(crate) async fn prune_used_starts(db: &impl ConnectionTrait, now: i64) -> Re
         let sql = format!("DELETE FROM {} WHERE expires_at < ?", kind.table());
         let before = Value::from(now - CLOCK_TOLERANCE_SECS);
         let statement = Statement::from_sql_and_values(backend, numbered(backend, &sql), [before]);
-        pruned += db.execute(statement).await?.rows_affected();
+        pruned += db.execute_raw(statement).await?.rows_affected();
     }
     Ok(pruned)
 }
@@ -85,7 +85,7 @@ pub(crate) mod tests {
             db.get_database_backend(),
             format!("SELECT COUNT(*) FROM {}", kind.table()),
         );
-        let row = db.query_one(count).await.unwrap().unwrap();
+        let row = db.query_one_raw(count).await.unwrap().unwrap();
         row.try_get_by_index(0).unwrap()
     }
 

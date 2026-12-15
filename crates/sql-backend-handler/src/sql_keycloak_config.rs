@@ -1,7 +1,7 @@
 use crate::sql_backend_handler::SqlBackendHandler;
 use crate::sql_migrations::KeycloakConfig as K;
 use lldap_domain_handlers::handler::{KeycloakConfigValues, SavedKeycloakConfig};
-use sea_orm::sea_query::{Expr, Query, SimpleExpr};
+use sea_orm::sea_query::{Expr, ExprTrait, Query, SimpleExpr};
 use sea_orm::{ConnectionTrait, DbErr, SqlErr, Value};
 
 const ROW_ID: i32 = 1;
@@ -17,7 +17,6 @@ fn columns(v: &KeycloakConfigValues) -> [SimpleExpr; 4] {
 }
 
 pub(crate) async fn load(db: &impl ConnectionTrait) -> Result<Option<SavedKeycloakConfig>, DbErr> {
-    let backend = db.get_database_backend();
     let query = Query::select()
         .column(K::Version)
         .columns(VALUES)
@@ -25,7 +24,7 @@ pub(crate) async fn load(db: &impl ConnectionTrait) -> Result<Option<SavedKeyclo
         .from(K::Table)
         .and_where(Expr::col(K::Id).eq(ROW_ID))
         .to_owned();
-    let Some(row) = db.query_one(backend.build(&query)).await? else {
+    let Some(row) = db.query_one(&query).await? else {
         return Ok(None);
     };
     let text = |i| row.try_get_by_index::<String>(i);
@@ -57,8 +56,7 @@ impl SqlBackendHandler {
         }
         let version = expected + 1;
         let now = chrono::Utc::now().naive_utc();
-        let at = Expr::value(Value::ChronoDateTime(Some(Box::new(now))));
-        let backend = self.sql_pool.get_database_backend();
+        let at = Expr::value(Value::ChronoDateTime(Some(now)));
         let written = match expected {
             0 => {
                 let insert = Query::insert()
@@ -76,7 +74,7 @@ impl SqlBackendHandler {
                             .chain([Expr::value(by), at]),
                     )
                     .to_owned();
-                match self.sql_pool.execute(backend.build(&insert)).await {
+                match self.sql_pool.execute(&insert).await {
                     Ok(_) => true,
                     Err(e) if matches!(e.sql_err(), Some(SqlErr::UniqueConstraintViolation(_))) => {
                         false
@@ -96,7 +94,7 @@ impl SqlBackendHandler {
                     .and_where(Expr::col(K::Id).eq(ROW_ID))
                     .and_where(Expr::col(K::Version).eq(expected))
                     .to_owned();
-                let done = self.sql_pool.execute(backend.build(&update)).await?;
+                let done = self.sql_pool.execute(&update).await?;
                 done.rows_affected() == 1
             }
         };

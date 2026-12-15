@@ -57,10 +57,10 @@ features = [
     "with-chrono",
     "with-uuid",
     "sqlx-all",
-    "runtime-actix-rustls",
+    "runtime-tokio-rustls",
 ]
 
-[dependencies.sea-query-binder]
+[dependencies.sea-query-sqlx]
 workspace = true
 features = ["sqlx-mysql"]
 

@@ -31,7 +31,7 @@ fn load_fixture_dump(db_url: &str) {
         let mut opts = sea_orm::ConnectOptions::new(db_url.to_owned());
         opts.max_connections(1);
         let db = Database::connect(opts).await.expect("connect fixture db");
-        db.execute(Statement::from_string(
+        db.execute_raw(Statement::from_string(
             DbBackend::Sqlite,
             "PRAGMA foreign_keys = OFF;",
         ))
@@ -50,7 +50,7 @@ fn load_fixture_dump(db_url: &str) {
             statement.push_str(line);
             statement.push('\n');
             if line.trim_end().ends_with(';') {
-                db.execute(Statement::from_string(DbBackend::Sqlite, statement.clone()))
+                db.execute_raw(Statement::from_string(DbBackend::Sqlite, statement.clone()))
                     .await
                     .unwrap_or_else(|e| panic!("fixture statement failed: {e}\n{statement}"));
                 statement.clear();
@@ -64,7 +64,7 @@ fn query_optional_bytes(db_url: &str, sql: &str) -> Option<Vec<u8>> {
     runtime().block_on(async {
         let db = Database::connect(db_url).await.expect("connect db");
         let row = db
-            .query_one(Statement::from_string(DbBackend::Sqlite, sql.to_owned()))
+            .query_one_raw(Statement::from_string(DbBackend::Sqlite, sql.to_owned()))
             .await
             .expect("query")
             .expect("no row");

@@ -67,7 +67,7 @@ async fn test_init_table() {
     );
 
     sql_pool
-        .execute(raw_statement(
+        .execute_raw(raw_statement(
             r#"INSERT INTO users
                (user_id, email, lowercase_email, display_name, creation_date, password_hash, uuid, modified_date, password_modified_date)
                VALUES ("bôb", "böb@bob.bob", "böb@bob.bob", "Bob Bobbersön", "1970-01-01 00:00:00", "bob00", "abc", "1970-01-01 00:00:00", "1970-01-01 00:00:00")"#,
@@ -77,7 +77,7 @@ async fn test_init_table() {
 
     // Stored under the canonical name, never the alias.
     sql_pool
-        .execute(raw_statement(
+        .execute_raw(raw_statement(
             r#"INSERT INTO user_attributes
                (user_attribute_user_id, user_attribute_name, user_attribute_value)
                VALUES ("bôb", "firstname", x'426f62')"#, // raw bytes, as v5+ stores them
@@ -108,7 +108,7 @@ async fn test_init_table() {
     );
 
     sql_pool
-        .execute(raw_statement(
+        .execute_raw(raw_statement(
             r#"INSERT INTO logs (timestamp, kind, success, protocol, actor, target, peer, detail)
                VALUES ("1970-01-01 00:00:00", "user_create", 1, "graphql", "admin", "bôb", "127.0.0.1", NULL)"#,
         ))
@@ -131,14 +131,14 @@ async fn test_migrate_tables() {
     let sql_pool = get_in_memory_db().await;
 
     sql_pool
-        .execute(raw_statement(
+        .execute_raw(raw_statement(
             r#"CREATE TABLE users ( user_id TEXT PRIMARY KEY, display_name TEXT, first_name TEXT NOT NULL, last_name TEXT, avatar BLOB, creation_date TEXT, email TEXT);"#,
         ))
         .await
         .unwrap();
 
     sql_pool
-        .execute(raw_statement(
+        .execute_raw(raw_statement(
             r#"INSERT INTO users (user_id, display_name, first_name, creation_date, email)
                    VALUES ("bôb", "", "", "1970-01-01 00:00:00", "bob@bob.com")"#,
         ))
@@ -146,7 +146,7 @@ async fn test_migrate_tables() {
         .unwrap();
 
     sql_pool
-        .execute(raw_statement(
+        .execute_raw(raw_statement(
             r#"INSERT INTO users (user_id, display_name, first_name, creation_date, email)
                    VALUES ("john", "John Doe", "John", "1971-01-01 00:00:00", "bob2@bob.com")"#,
         ))
@@ -154,14 +154,14 @@ async fn test_migrate_tables() {
         .unwrap();
 
     sql_pool
-        .execute(raw_statement(
+        .execute_raw(raw_statement(
             r#"CREATE TABLE groups ( group_id INTEGER PRIMARY KEY, display_name TEXT );"#,
         ))
         .await
         .unwrap();
 
     sql_pool
-        .execute(raw_statement(
+        .execute_raw(raw_statement(
             r#"INSERT INTO groups (display_name)
                   VALUES ("lldap_admin"), ("lldap_readonly")"#,
         ))
@@ -171,7 +171,7 @@ async fn test_migrate_tables() {
     init_table(&sql_pool).await.unwrap();
 
     sql_pool
-        .execute(raw_statement(
+        .execute_raw(raw_statement(
             r#"INSERT INTO groups (display_name, creation_date, uuid)
                   VALUES ("test", "1970-01-01 00:00:00", "abc")"#,
         ))
@@ -282,7 +282,7 @@ async fn test_migration_to_v4() {
         .unwrap();
 
     sql_pool
-        .execute(raw_statement(
+        .execute_raw(raw_statement(
             r#"INSERT INTO users (user_id, email, display_name, first_name, creation_date, uuid)
                    VALUES ("bob", "bob@bob.com", "", "", "1970-01-01 00:00:00", "a02eaf13-48a7-30f6-a3d4-040ff7c52b04")"#,
         ))
@@ -290,7 +290,7 @@ async fn test_migration_to_v4() {
         .unwrap();
 
     sql_pool
-        .execute(raw_statement(
+        .execute_raw(raw_statement(
             r#"INSERT INTO users (user_id, email, display_name, first_name, creation_date, uuid)
                    VALUES ("bob2", "bob@bob.com", "", "", "1970-01-01 00:00:00", "986765a5-3f03-389e-b47b-536b2d6e1bec")"#,
         ))
@@ -318,7 +318,7 @@ async fn test_migration_to_v4() {
     );
 
     sql_pool
-        .execute(raw_statement(
+        .execute_raw(raw_statement(
             r#"UPDATE users SET email = "new@bob.com" WHERE user_id = "bob2""#,
         ))
         .await
@@ -352,7 +352,7 @@ async fn test_migration_to_v5() {
         .unwrap();
 
     sql_pool
-        .execute(raw_statement(
+        .execute_raw(raw_statement(
             r#"INSERT INTO users (user_id, email, creation_date, uuid)
                    VALUES ("bob", "bob@bob.com", "1970-01-01 00:00:00", "a02eaf13-48a7-30f6-a3d4-040ff7c52b04")"#,
         ))
@@ -360,7 +360,7 @@ async fn test_migration_to_v5() {
         .unwrap();
 
     sql_pool
-        .execute(sea_orm::Statement::from_sql_and_values(
+        .execute_raw(sea_orm::Statement::from_sql_and_values(
             DbBackend::Sqlite,
             r#"INSERT INTO users (user_id, email, display_name, first_name, last_name, avatar, creation_date, uuid)
                    VALUES ("bob2", "bob2@bob.com", "display bob", "first bob", "last bob", $1, "1970-01-01 00:00:00", "986765a5-3f03-389e-b47b-536b2d6e1bec")"#,
@@ -415,7 +415,7 @@ async fn test_migration_to_v5() {
     );
 
     sql_pool
-        .execute(raw_statement(r#"SELECT first_name FROM users"#))
+        .execute_raw(raw_statement(r#"SELECT first_name FROM users"#))
         .await
         .unwrap_err();
 
@@ -459,7 +459,7 @@ async fn test_migration_to_v6() {
         .unwrap();
 
     sql_pool
-        .execute(raw_statement(
+        .execute_raw(raw_statement(
             r#"INSERT INTO users (user_id, email, display_name, creation_date, uuid)
                    VALUES ("bob", "BOb@bob.com", "", "1970-01-01 00:00:00", "a02eaf13-48a7-30f6-a3d4-040ff7c52b04")"#,
         ))
@@ -467,7 +467,7 @@ async fn test_migration_to_v6() {
         .unwrap();
 
     sql_pool
-        .execute(raw_statement(
+        .execute_raw(raw_statement(
             r#"INSERT INTO groups (display_name, creation_date, uuid)
                    VALUES ("BestGroup", "1970-01-01 00:00:00", "986765a5-3f03-389e-b47b-536b2d6e1bec")"#,
         ))
@@ -540,13 +540,13 @@ async fn test_migration_to_v6() {
 async fn test_too_high_version() {
     let sql_pool = get_in_memory_db().await;
     sql_pool
-        .execute(raw_statement(
+        .execute_raw(raw_statement(
             r#"CREATE TABLE metadata ( version INTEGER);"#,
         ))
         .await
         .unwrap();
     sql_pool
-        .execute(raw_statement(
+        .execute_raw(raw_statement(
             r#"INSERT INTO metadata (version) VALUES (127)"#,
         ))
         .await

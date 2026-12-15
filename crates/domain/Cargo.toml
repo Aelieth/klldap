@@ -39,7 +39,7 @@ features = [
     "with-chrono",
     "with-uuid",
     "sqlx-all",
-    "runtime-actix-rustls",
+    "runtime-tokio-rustls",
 ]
 
 [dependencies.serde]

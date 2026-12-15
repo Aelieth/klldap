@@ -16,9 +16,9 @@ use lldap_domain_model::{
     model::{self, Group, GroupColumn, LogsColumn, Membership, MembershipColumn},
 };
 use sea_orm::{
-    ActiveValue, ColumnTrait, Condition, ConnectionTrait, DbBackend, DbErr, EntityTrait,
-    FromQueryResult, Order, QueryFilter, QueryOrder, QuerySelect, QueryTrait, Select,
-    sea_query::{Expr, SimpleExpr},
+    ActiveValue, ColumnTrait, Condition, DbBackend, DbErr, EntityTrait, FromQueryResult, Order,
+    QueryFilter, QueryOrder, QuerySelect, QueryTrait, Select,
+    sea_query::{Expr, ExprTrait, SimpleExpr},
 };
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
@@ -614,7 +614,7 @@ async fn run_writer(
         }
         let now = Timestamp::now();
         coalescers.bind.prune(now);
-        flush_suppressed_warnings(now.as_second().max(0) as u64);
+        flush_suppressed_warnings(Ord::max(now.as_second(), 0) as u64);
         let lost = dropped.swap(0, Ordering::Relaxed);
         let gap = gaps.due(lost, now.as_second(), false);
         let mut rows = Vec::with_capacity(buffer.len() + 1);
@@ -658,7 +658,7 @@ async fn run_writer(
 }
 
 fn trim_interval(max_entries: u64) -> u64 {
-    (max_entries / 10).max(1000)
+    Ord::max(max_entries / 10, 1000)
 }
 
 fn gap_event(lost: u64) -> LogEvent {
@@ -698,7 +698,7 @@ impl LogBackendHandler for SqlBackendHandler {
                 .order_by_asc(LogsColumn::Id),
         };
         let rows = query
-            .limit(u64::from(limit.min(MAX_PAGE)))
+            .limit(u64::from(Ord::min(limit, MAX_PAGE)))
             .all(&self.read_pool)
             .await?;
         Ok(rows.into_iter().filter_map(from_model).collect())
@@ -735,7 +735,7 @@ impl LogBackendHandler for SqlBackendHandler {
             .column_as(LogsColumn::Timestamp.max(), "last")
             .order_by(LogsColumn::Id.count(), Order::Desc)
             .order_by(LogsColumn::Timestamp.max(), Order::Desc)
-            .limit(u64::from(limit.min(MAX_PAGE)))
+            .limit(u64::from(Ord::min(limit, MAX_PAGE)))
             .into_model::<BucketRow>()
             .all(&self.read_pool)
             .await?;
@@ -852,6 +852,7 @@ fn period_expr(backend: DbBackend, dimension: LogDimension) -> SimpleExpr {
         (DbBackend::Postgres, false) => "to_char($1, 'HH24')",
         (DbBackend::MySql, true) => "DATE_FORMAT(?, '%Y-%m-%d')",
         (DbBackend::MySql, false) => "DATE_FORMAT(?, '%H')",
+        _ => unreachable!(),
     };
     Expr::cust_with_expr(template, Expr::col(LogsColumn::Timestamp.as_column_ref()))
 }
@@ -1062,6 +1063,7 @@ mod tests {
     use super::*;
     use crate::sql_backend_handler::tests::get_initialized_db;
     use pretty_assertions::assert_eq;
+    use sea_orm::ConnectionTrait;
 
     fn event(kind: LogKind, actor: &str, days_ago: i64) -> LogEvent {
         LogEvent {
@@ -3033,7 +3035,7 @@ mod tests {
         ] {
             let statement = query.build(DbBackend::Sqlite);
             let plan = pool
-                .query_all(Statement::from_sql_and_values(
+                .query_all_raw(Statement::from_sql_and_values(
                     DbBackend::Sqlite,
                     format!("EXPLAIN QUERY PLAN {}", statement.sql),
                     statement.values.map(|v| v.0).unwrap_or_default(),
@@ -3189,7 +3191,7 @@ mod tests {
             let sql = format!("ALTER TABLE {from} RENAME TO {to}");
             Statement::from_string(DbBackend::Sqlite, sql)
         };
-        pool.execute(rename("logs", "logs_away")).await.unwrap();
+        pool.execute_raw(rename("logs", "logs_away")).await.unwrap();
         let (sink, rx) = channel_sink(16);
         let task = tokio::spawn(run_writer(
             rx,
@@ -3205,7 +3207,7 @@ mod tests {
             tokio::time::sleep(LINGER * 2).await;
             seen.extend(lines.take_loud());
         }
-        pool.execute(rename("logs_away", "logs")).await.unwrap();
+        pool.execute_raw(rename("logs_away", "logs")).await.unwrap();
         sink.record(event(LogKind::UserCreate, "erin", 0));
         let stored_again = |seen: &[Line]| seen.iter().any(|l| l.level == Level::INFO);
         lines_until(&lines, &mut seen, stored_again).await;

@@ -19,15 +19,15 @@ pub(crate) async fn take_proof_id(
         DbBackend::MySql => {
             let sql = "INSERT IGNORE INTO mfa_used_proofs (proof_id, expires_at) VALUES (?, ?)";
             let done = db
-                .execute(Statement::from_sql_and_values(backend, sql, values))
+                .execute_raw(Statement::from_sql_and_values(backend, sql, values))
                 .await?;
             Ok(done.rows_affected() == 1)
         }
-        DbBackend::Postgres | DbBackend::Sqlite => {
+        _ => {
             let sql = "INSERT INTO mfa_used_proofs (proof_id, expires_at) VALUES (?, ?) \
                        ON CONFLICT (proof_id) DO NOTHING RETURNING proof_id";
             let statement = Statement::from_sql_and_values(backend, numbered(backend, sql), values);
-            Ok(db.query_one(statement).await?.is_some())
+            Ok(db.query_one_raw(statement).await?.is_some())
         }
     }
 }
@@ -38,7 +38,7 @@ pub(crate) async fn prune_used_proofs(db: &impl ConnectionTrait, now: i64) -> Re
     let sql = numbered(backend, "DELETE FROM mfa_used_proofs WHERE expires_at < ?");
     let before = Value::from(now - ENROLLMENT_PROOF_CLOCK_TOLERANCE_SECS);
     let done = db
-        .execute(Statement::from_sql_and_values(backend, sql, [before]))
+        .execute_raw(Statement::from_sql_and_values(backend, sql, [before]))
         .await?;
     Ok(done.rows_affected())
 }
@@ -57,7 +57,7 @@ pub(crate) mod tests {
             db.get_database_backend(),
             "SELECT COUNT(*) FROM mfa_used_proofs".to_owned(),
         );
-        let row = db.query_one(count).await.unwrap().unwrap();
+        let row = db.query_one_raw(count).await.unwrap().unwrap();
         row.try_get_by_index(0).unwrap()
     }
 

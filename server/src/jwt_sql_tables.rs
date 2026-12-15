@@ -49,7 +49,7 @@ fn with_code() -> ColumnDef {
 pub async fn init_table(pool: &DbConnection) -> std::result::Result<(), sea_orm::DbErr> {
     let builder = pool.get_database_backend();
 
-    pool.execute(
+    pool.execute_raw(
         builder.build(
             Table::create()
                 .table(JwtRefreshStorage::Table)
@@ -85,7 +85,7 @@ pub async fn init_table(pool: &DbConnection) -> std::result::Result<(), sea_orm:
     let (table, column) = (JwtRefreshStorage::Table, JwtRefreshStorage::WithCode);
     add_column_if_missing(pool, table.into_iden(), column.into_iden(), with_code()).await?;
 
-    pool.execute(
+    pool.execute_raw(
         builder.build(
             Table::create()
                 .table(JwtStorage::Table)
@@ -124,7 +124,7 @@ pub async fn init_table(pool: &DbConnection) -> std::result::Result<(), sea_orm:
     )
     .await?;
 
-    pool.execute(
+    pool.execute_raw(
         builder.build(
             Table::create()
                 .table(PasswordResetTokens::Table)

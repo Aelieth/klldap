@@ -46,7 +46,7 @@ pub(crate) fn success_statement(backend: DbBackend, user: &UserId, at: Timestamp
                  last_success = IF(last_success IS NULL OR last_success < ?, ?, last_success)"
             )
         }
-        DbBackend::Postgres | DbBackend::Sqlite => format!(
+        _ => format!(
             "{insert} ON CONFLICT (user_id) DO UPDATE SET last_success = excluded.last_success \
              WHERE user_activity.last_success IS NULL \
              OR user_activity.last_success < excluded.last_success"
@@ -59,7 +59,7 @@ pub(crate) fn reenable_statement(backend: DbBackend, user: &UserId, at: Timestam
     let at = to_naive(at);
     let upsert = match backend {
         DbBackend::MySql => "ON DUPLICATE KEY UPDATE",
-        DbBackend::Postgres | DbBackend::Sqlite => "ON CONFLICT (user_id) DO UPDATE SET",
+        _ => "ON CONFLICT (user_id) DO UPDATE SET",
     };
     let sql = format!(
         "INSERT INTO user_activity (user_id, reenabled_at) VALUES (?, ?) {upsert} reenabled_at = ?"
@@ -109,7 +109,7 @@ async fn activity_of(
     db: &impl ConnectionTrait,
     query: Statement,
 ) -> Result<Vec<(UserId, Recorded)>> {
-    let rows = db.query_all(query).await?;
+    let rows = db.query_all_raw(query).await?;
     let of_row = |row: &sea_orm::QueryResult| -> Result<(UserId, Recorded)> {
         let at = |index: usize| -> std::result::Result<Option<Timestamp>, DbErr> {
             let stored = row.try_get_by_index::<Option<NaiveDateTime>>(index)?;
@@ -143,7 +143,7 @@ pub(crate) async fn recording_in(db: &impl ConnectionTrait) -> Result<Option<Tim
     let (key, value, _) = quoted(backend);
     let sql = format!("SELECT {value} FROM system_config WHERE {key} = ?");
     let found = db
-        .query_one(statement(backend, &sql, vec![text(RECORDING_KEY)]))
+        .query_one_raw(statement(backend, &sql, vec![text(RECORDING_KEY)]))
         .await?;
     match found {
         Some(row) => recording_of(&row.try_get_by_index::<String>(0)?),
@@ -174,7 +174,7 @@ pub(crate) async fn move_recording(
             ),
             vec![text(RECORDING_KEY), since.clone(), off, since],
         ),
-        (true, DbBackend::Postgres | DbBackend::Sqlite) => statement(
+        (true, _) => statement(
             backend,
             &format!(
                 "INSERT INTO system_config ({key}, {value}) VALUES (?, ?) \
@@ -184,7 +184,7 @@ pub(crate) async fn move_recording(
             vec![text(RECORDING_KEY), since, off],
         ),
     };
-    db.execute(moved).await?;
+    db.execute_raw(moved).await?;
     recording_in(db).await
 }
 
@@ -203,7 +203,7 @@ pub async fn reenable_user_on(
     {
         return Err(DomainError::EntityNotFound(format!("No user named {user}")));
     }
-    txn.execute(reenable_statement(txn.get_database_backend(), user, at))
+    txn.execute_raw(reenable_statement(txn.get_database_backend(), user, at))
         .await?;
     model::Logs::insert(to_active_model(row))
         .exec_without_returning(&txn)
@@ -297,7 +297,7 @@ pub(crate) mod tests {
         let backend = pool.get_database_backend();
         let columns = "SELECT user_id, last_success, reenabled_at FROM user_activity";
         let made = pool
-            .execute(Statement::from_string(backend, columns.to_owned()))
+            .execute_raw(Statement::from_string(backend, columns.to_owned()))
             .await;
         let row = |success: Option<i64>, reenabled: Option<i64>| Recorded {
             last_success: success.map(at),
@@ -312,7 +312,7 @@ pub(crate) mod tests {
             .write_success(&UserId::new("e6nobody"), at(10))
             .await;
         got.push(("no such user", stored(pool, "e6nobody").await));
-        pool.execute(reenable_statement(backend, &user, at(20)))
+        pool.execute_raw(reenable_statement(backend, &user, at(20)))
             .await
             .unwrap();
         got.push(("a re-enable", stored(pool, "e6lane").await));
@@ -404,7 +404,7 @@ pub(crate) mod tests {
         let h = SqlBackendHandler::new(generate_random_private_key(), pool.clone());
         let changes = async || {
             let total = "SELECT total_changes()".to_owned();
-            let row = pool.query_one(Statement::from_string(DbBackend::Sqlite, total));
+            let row = pool.query_one_raw(Statement::from_string(DbBackend::Sqlite, total));
             let row = row.await.unwrap().unwrap();
             row.try_get_by_index::<i64>(0).unwrap()
         };
@@ -517,7 +517,7 @@ pub(crate) mod tests {
             handler.write_success(&user, at).await.unwrap();
             let column = "SELECT last_success FROM user_activity WHERE user_id = 'g1text'";
             let column = Statement::from_string(DbBackend::Sqlite, column.to_owned());
-            let kept = pool.query_one(column).await.unwrap().unwrap();
+            let kept = pool.query_one_raw(column).await.unwrap().unwrap();
             assert_eq!(
                 (
                     kept.try_get_by_index::<String>(0).unwrap().as_str(),
@@ -542,7 +542,7 @@ pub(crate) mod tests {
         let far = "INSERT INTO user_activity (user_id, last_success) \
                    VALUES ('g2far', '9999-12-31 23:59:59.999999')";
         let far = Statement::from_string(DbBackend::Sqlite, far.to_owned());
-        pool.execute(far).await.unwrap();
+        pool.execute_raw(far).await.unwrap();
         let key = recording_of("9999-12-31T23:59:59.000000Z").unwrap();
         assert_eq!(
             (stored(&pool, "g2far").await, key),

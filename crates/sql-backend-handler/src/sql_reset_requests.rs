@@ -21,7 +21,7 @@ fn insert(backend: DbBackend) -> &'static str {
         DbBackend::MySql => {
             "INSERT IGNORE INTO password_reset_requests (user_id, requested_at) VALUES (?, ?)"
         }
-        DbBackend::Postgres | DbBackend::Sqlite => {
+        _ => {
             "INSERT INTO password_reset_requests (user_id, requested_at) VALUES (?, ?) \
              ON CONFLICT DO NOTHING"
         }
@@ -36,7 +36,7 @@ const NOTE: &str = "UPDATE password_reset_requests SET limited_at = ? \
 async fn changed(db: &impl ConnectionTrait, sql: &str, values: Vec<Value>) -> Result<u64, DbErr> {
     let backend = db.get_database_backend();
     let statement = Statement::from_sql_and_values(backend, numbered(backend, sql), values);
-    Ok(db.execute(statement).await?.rows_affected())
+    Ok(db.execute_raw(statement).await?.rows_affected())
 }
 
 impl SqlBackendHandler {
@@ -113,7 +113,7 @@ mod tests {
                       user_id VARCHAR(255) NOT NULL, expiry_date TIMESTAMP NOT NULL)";
         let backend = handler.sql_pool.get_database_backend();
         let tokens = Statement::from_string(backend, tokens.to_owned());
-        handler.sql_pool.execute(tokens).await.unwrap();
+        handler.sql_pool.execute_raw(tokens).await.unwrap();
         let user = UserId::new("bob");
         let start = chrono::DateTime::from_timestamp(1_770_000_000, 0)
             .unwrap()

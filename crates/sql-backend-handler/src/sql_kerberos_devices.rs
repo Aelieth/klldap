@@ -9,7 +9,7 @@ use lldap_domain_handlers::instant::to_naive;
 use lldap_domain_handlers::kerberos::{DeviceChange, DeviceRecord, DeviceRows, PrincipalListing};
 use lldap_domain_handlers::kerberos_settings::{KerberosSettingsValues, SavedKerberosSettings};
 use lldap_domain_model::error::Result as DomainResult;
-use sea_orm::sea_query::{Alias, Expr, OnConflict, Order, Query, SelectStatement};
+use sea_orm::sea_query::{Alias, Expr, ExprTrait, OnConflict, Order, Query, SelectStatement};
 use sea_orm::{ConnectionTrait, DbErr, QueryResult, Value};
 use std::collections::HashSet;
 
@@ -21,9 +21,8 @@ pub(crate) async fn write_device(
     change: &DeviceChange,
 ) -> Result<(), DbErr> {
     use KerberosDevices as D;
-    let backend = db.get_database_backend();
-    let time = |at| Value::ChronoDateTime(Some(Box::new(to_naive(at))));
-    let text = |value: Option<&str>| Value::String(value.map(|v| Box::new(v.to_owned())));
+    let time = |at| Value::ChronoDateTime(Some(to_naive(at)));
+    let text = |value: Option<&str>| Value::String(value.map(str::to_owned));
     let set = match change {
         DeviceChange::Gone => {
             let unlink = Query::update()
@@ -31,12 +30,12 @@ pub(crate) async fn write_device(
                 .value(D::Device, Value::String(None))
                 .and_where(Expr::col(D::Device).eq(name))
                 .to_owned();
-            db.execute(backend.build(&unlink)).await?;
+            db.execute(&unlink).await?;
             let delete = Query::delete()
                 .from_table(D::Table)
                 .and_where(Expr::col(D::Name).eq(name))
                 .to_owned();
-            db.execute(backend.build(&delete)).await?;
+            db.execute(&delete).await?;
             return Ok(());
         }
         DeviceChange::Made { note, by, at, of } => vec![
@@ -78,13 +77,12 @@ pub(crate) async fn write_device(
                 .to_owned(),
         )
         .to_owned();
-    db.execute(backend.build(&insert)).await?;
+    db.execute(&insert).await?;
     Ok(())
 }
 
 /// Each device record's name, issued key version and first name.
 pub(crate) async fn device_records(db: &impl ConnectionTrait) -> Result<DeviceRows, DbErr> {
-    let backend = db.get_database_backend();
     let query = Query::select()
         .columns([
             KerberosDevices::Name,
@@ -94,7 +92,7 @@ pub(crate) async fn device_records(db: &impl ConnectionTrait) -> Result<DeviceRo
         .from(KerberosDevices::Table)
         .order_by(KerberosDevices::Name, Order::Asc)
         .to_owned();
-    let rows = db.query_all(backend.build(&query)).await?;
+    let rows = db.query_all(&query).await?;
     rows.iter()
         .map(|row| {
             let kvno: Option<i64> = row.try_get_by_index(1)?;
@@ -186,7 +184,6 @@ async fn list_in_pages(
     db: &impl ConnectionTrait,
     size: u64,
 ) -> Result<Vec<PrincipalListing>, DbErr> {
-    let backend = db.get_database_backend();
     let (mut rows, mut seen, mut from) = (Vec::new(), HashSet::new(), None::<String>);
     loop {
         let mut query = principals_query();
@@ -201,7 +198,7 @@ async fn list_in_pages(
                 Order::Asc,
             )
             .limit(size);
-        let page = db.query_all(backend.build(&query)).await?;
+        let page = db.query_all(&query).await?;
         let mut added = 0;
         for row in &page {
             let row = principal_row(row)?;
@@ -221,11 +218,10 @@ pub(crate) async fn get_principal(
     db: &impl ConnectionTrait,
     name: &str,
 ) -> Result<Option<PrincipalListing>, DbErr> {
-    let backend = db.get_database_backend();
     let query = principals_query()
         .and_where(Expr::col((KerberosPrincipals::Table, KerberosPrincipals::Name)).eq(name))
         .to_owned();
-    let rows = db.query_all(backend.build(&query)).await?;
+    let rows = db.query_all(&query).await?;
     for row in &rows {
         let row = principal_row(row)?;
         if row.name == name {
@@ -305,7 +301,7 @@ mod tests {
             .and_hms_opt(12, 0, 0)
             .unwrap();
         let values = [Value::from(name), Value::from(vec![0u8]), Value::from(at)];
-        db.execute(Statement::from_sql_and_values(backend, sql, values))
+        db.execute_raw(Statement::from_sql_and_values(backend, sql, values))
             .await
             .unwrap();
     }

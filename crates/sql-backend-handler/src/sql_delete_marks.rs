@@ -14,14 +14,14 @@ pub(crate) async fn mark_deleted(
         DbBackend::MySql => {
             "INSERT IGNORE INTO kerberos_delete_marks (principal_name, deleted_at) VALUES (?, ?)"
         }
-        DbBackend::Postgres | DbBackend::Sqlite => {
+        _ => {
             "INSERT INTO kerberos_delete_marks (principal_name, deleted_at) VALUES (?, ?) \
              ON CONFLICT (principal_name) DO NOTHING"
         }
     };
     let values = [Value::from(name), Value::from(at)];
     let statement = Statement::from_sql_and_values(backend, numbered(backend, sql), values);
-    db.execute(statement).await?;
+    db.execute_raw(statement).await?;
     Ok(())
 }
 
@@ -29,7 +29,7 @@ pub(crate) async fn delete_marks(db: &impl ConnectionTrait) -> Result<Vec<String
     let backend = db.get_database_backend();
     let sql = "SELECT principal_name FROM kerberos_delete_marks ORDER BY principal_name";
     let rows = db
-        .query_all(Statement::from_string(backend, sql.to_owned()))
+        .query_all_raw(Statement::from_string(backend, sql.to_owned()))
         .await?;
     rows.iter().map(|row| row.try_get_by_index(0)).collect()
 }
@@ -39,7 +39,7 @@ pub(crate) async fn clear_delete_mark(db: &impl ConnectionTrait, name: &str) -> 
     let sql = "DELETE FROM kerberos_delete_marks WHERE principal_name = ?";
     let values = [Value::from(name)];
     let statement = Statement::from_sql_and_values(backend, numbered(backend, sql), values);
-    db.execute(statement).await?;
+    db.execute_raw(statement).await?;
     Ok(())
 }
 
@@ -55,7 +55,7 @@ pub(crate) mod tests {
         let sql = "SELECT principal_name, deleted_at FROM kerberos_delete_marks \
                    ORDER BY principal_name";
         let rows = pool
-            .query_all(Statement::from_string(backend, sql.to_owned()))
+            .query_all_raw(Statement::from_string(backend, sql.to_owned()))
             .await
             .unwrap();
         let pair = |row: &sea_orm::QueryResult| -> (String, i64) {

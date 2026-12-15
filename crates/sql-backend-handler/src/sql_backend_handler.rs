@@ -12,7 +12,7 @@ use lldap_opaque_handler::StretchGate;
 use lldap_schema::PublicSchema;
 use sea_orm::DbBackend;
 use sea_orm::sea_query::{
-    Alias, Cond, Expr, Func, IntoColumnRef, IntoCondition, LikeExpr, SimpleExpr,
+    Alias, Cond, Expr, ExprTrait, Func, IntoColumnRef, IntoCondition, LikeExpr, SimpleExpr,
 };
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -43,6 +43,7 @@ pub(crate) fn lower_value_text(column: impl IntoColumnRef, backend: DbBackend) -
             Expr::cust_with_expr("LOWER(CONVERT(? USING utf8mb4) COLLATE utf8mb4_bin)", value)
         }
         DbBackend::Sqlite => Func::lower(value.cast_as(Alias::new("TEXT"))).into(),
+        _ => unreachable!(),
     }
 }
 
@@ -368,6 +369,7 @@ pub mod tests {
                 DbBackend::Postgres => query.to_string(PostgresQueryBuilder),
                 DbBackend::MySql => query.to_string(MysqlQueryBuilder),
                 DbBackend::Sqlite => query.to_string(SqliteQueryBuilder),
+                _ => unreachable!(),
             }
         };
         let (postgres, mysql, sqlite) = (

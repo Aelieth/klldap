@@ -150,12 +150,12 @@ version = "0.12"
 default-features = false
 
 [workspace.dependencies.sea-orm]
-version = "1.1.20"
+version = "2.0.4"
 default-features = false
-features = ["macros", "with-chrono", "with-uuid"]
+features = ["macros", "with-chrono", "with-uuid", "postgres-use-serial-pk"]
 
-[workspace.dependencies.sea-query-binder]
-version = "0.7.0"
+[workspace.dependencies.sea-query-sqlx]
+version = "0.9.1"
 default-features = false
 
 [workspace.dependencies.secstr]

@@ -1857,7 +1857,11 @@ mod tests {
             Statement::from_string(DbBackend::Sqlite, sql)
         };
         let (table, away) = ("used_registration_starts", "used_registration_starts_away");
-        handler.sql_pool.execute(rename(table, away)).await.unwrap();
+        handler
+            .sql_pool
+            .execute_raw(rename(table, away))
+            .await
+            .unwrap();
         let log = LogGuard::install_on_this_thread();
         let refused = handler.registration_claim(&request, &bob).await;
         let unmarked = DomainError::AuthenticationError(REGISTRATION_UNMARKED.to_owned());
@@ -1865,7 +1869,11 @@ mod tests {
             (refused.map_err(|e| e.to_string()), failures(&log)),
             (Err(unmarked.to_string()), one_row(REGISTRATION_UNMARKED))
         );
-        handler.sql_pool.execute(rename(away, table)).await.unwrap();
+        handler
+            .sql_pool
+            .execute_raw(rename(away, table))
+            .await
+            .unwrap();
         handler.registration_claim(&request, &bob).await.unwrap();
     }
 

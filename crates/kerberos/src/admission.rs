@@ -2114,7 +2114,7 @@ pub(crate) mod tests {
         async fn update(&self, user: &str, set: &str) {
             let sql = format!("UPDATE users SET {set} WHERE user_id = '{user}'");
             let changed = Statement::from_string(DbBackend::Sqlite, sql);
-            self.pool.execute(changed).await.unwrap();
+            self.pool.execute_raw(changed).await.unwrap();
             fill_policy_cache(&self.handler, self.cache).await.unwrap();
         }
 

@@ -21,7 +21,7 @@ fn open_sql(backend: DbBackend) -> &'static str {
             "INSERT IGNORE INTO mfa_windows (user_id, peer, opened_at, until_at) \
              VALUES (?, ?, ?, ?)"
         }
-        DbBackend::Postgres | DbBackend::Sqlite => {
+        _ => {
             "INSERT INTO mfa_windows (user_id, peer, opened_at, until_at) \
              VALUES (?, ?, ?, ?) ON CONFLICT DO NOTHING"
         }
@@ -53,12 +53,12 @@ async fn open_window(
         Value::from(now),
         Value::from(until),
     ];
-    let extended = db.execute(statement(backend, EXTEND, values)).await?;
+    let extended = db.execute_raw(statement(backend, EXTEND, values)).await?;
     if extended.rows_affected() > 0 {
         return Ok(());
     }
     let values = vec![user, peer, Value::from(now), Value::from(until)];
-    db.execute(statement(backend, open_sql(backend), values))
+    db.execute_raw(statement(backend, open_sql(backend), values))
         .await?;
     Ok(())
 }
@@ -147,7 +147,7 @@ async fn windows_of(
     db: &impl ConnectionTrait,
     query: Statement,
 ) -> Result<Vec<(UserId, ProofWindow)>> {
-    let rows = db.query_all(query).await?;
+    let rows = db.query_all_raw(query).await?;
     let of_row = |row: &sea_orm::QueryResult| -> Result<(UserId, ProofWindow)> {
         let user: String = row.try_get_by_index(0)?;
         let opened = ProofWindow {
@@ -171,7 +171,7 @@ pub(crate) async fn clear_windows(db: &impl ConnectionTrait, user: Option<&UserI
         ),
         None => Statement::from_string(backend, "DELETE FROM mfa_windows".to_owned()),
     };
-    db.execute(gone).await?;
+    db.execute_raw(gone).await?;
     Ok(())
 }
 
@@ -183,12 +183,12 @@ pub(crate) async fn prune_windows(db: &DbConnection, before: i64) -> Result<u64>
         vec![Value::from(before)],
     );
     if backend != DbBackend::MySql {
-        return Ok(db.execute(old).await?.rows_affected());
+        return Ok(db.execute_raw(old).await?.rows_affected());
     }
     let txn = db
         .begin_with_config(Some(IsolationLevel::ReadCommitted), None)
         .await?;
-    let pruned = txn.execute(old).await?.rows_affected();
+    let pruned = txn.execute_raw(old).await?.rows_affected();
     txn.commit().await?;
     Ok(pruned)
 }
@@ -639,7 +639,7 @@ pub(crate) mod tests {
         };
         let run = async |sql: &str| {
             let statement = Statement::from_string(DbBackend::Sqlite, sql.to_owned());
-            h.sql_pool.execute(statement).await.unwrap();
+            h.sql_pool.execute_raw(statement).await.unwrap();
         };
         let filled = held();
         run(
@@ -797,7 +797,7 @@ pub(crate) mod tests {
         let other = other.with_proofs(Some(unset));
         let gone = "ALTER TABLE ou_policies RENAME TO ou_policies_gone".to_owned();
         h.sql_pool
-            .execute(Statement::from_string(DbBackend::Sqlite, gone))
+            .execute_raw(Statement::from_string(DbBackend::Sqlite, gone))
             .await
             .unwrap();
         let unread_user = UserId::new("e2kunread");
@@ -843,7 +843,7 @@ pub(crate) mod tests {
         ] {
             if unreadable {
                 let gone = sql("ALTER TABLE ou_policies RENAME TO ou_policies_gone");
-                h.sql_pool.execute(gone).await.unwrap();
+                h.sql_pool.execute_raw(gone).await.unwrap();
             }
             // A server of its own, its memory empty: its door reads the OU from the database.
             let other = SqlBackendHandler::new(generate_random_private_key(), h.sql_pool.clone());
@@ -852,7 +852,7 @@ pub(crate) mod tests {
             let noted = with_request(from.clone(), other.note_proof(&user, NOW)).await;
             seen.push((noted, spans(&h.sql_pool, "e2kbeat").await));
             h.sql_pool
-                .execute(sql("DELETE FROM mfa_windows"))
+                .execute_raw(sql("DELETE FROM mfa_windows"))
                 .await
                 .unwrap();
         }
@@ -907,7 +907,7 @@ pub(crate) mod tests {
                  BEGIN SELECT RAISE(ABORT, 'refused'); END"
             );
             let refuse = Statement::from_string(DbBackend::Sqlite, sql);
-            h.sql_pool.execute(refuse).await.unwrap();
+            h.sql_pool.execute_raw(refuse).await.unwrap();
         }
         let _ = doors::rows(&log, &[]);
         set_enrollment_clock(Some(NOW + 60));

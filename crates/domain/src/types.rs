@@ -7,7 +7,6 @@ pub use lldap_auth::types::UserId;
 pub use lldap_schema::AttributeType;
 use sea_orm::{
     DbErr, DeriveValueType, TryFromU64, Value,
-    entity::IntoActiveValue,
     sea_query::{SeaRc, StringLen, extension::mysql::MySqlType},
 };
 use serde::{Deserialize, Serialize};
@@ -174,14 +173,6 @@ macro_rules! make_case_insensitive_comparable_string {
         impl From<&$c> for Value {
             fn from(v: &$c) -> Self {
                 v.as_str().into()
-            }
-        }
-        impl TryFromU64 for $c {
-            fn try_from_u64(_n: u64) -> Result<Self, DbErr> {
-                Err(DbErr::ConvertFromU64(concat!(
-                    stringify!($c),
-                    " cannot be constructed from u64"
-                )))
             }
         }
     };
@@ -366,16 +357,6 @@ impl std::fmt::Debug for Avatar {
 impl Default for Avatar {
     fn default() -> Self {
         Self::null()
-    }
-}
-
-impl IntoActiveValue<Avatar> for Avatar {
-    fn into_active_value(self) -> sea_orm::ActiveValue<Avatar> {
-        if self.is_empty() {
-            sea_orm::ActiveValue::NotSet
-        } else {
-            sea_orm::ActiveValue::Set(self)
-        }
     }
 }
 
@@ -615,11 +596,6 @@ pub enum LoginOutcome {
 #[debug("{_0}")]
 pub struct GroupId(pub i32);
 
-impl TryFromU64 for GroupId {
-    fn try_from_u64(n: u64) -> Result<Self, DbErr> {
-        Ok(GroupId(i32::try_from_u64(n)?))
-    }
-}
 impl From<&GroupId> for Value {
     fn from(id: &GroupId) -> Self {
         (*id).into()

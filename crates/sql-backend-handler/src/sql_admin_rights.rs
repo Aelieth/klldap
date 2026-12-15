@@ -2,7 +2,7 @@ use crate::sql_backend_handler::SqlBackendHandler;
 use crate::sql_migrations::KerberosAdminRights;
 use lldap_domain_handlers::admin_rights::{DiffLine, RightsVersion, line_diff};
 use lldap_domain_handlers::logging::{LogKind, record};
-use sea_orm::sea_query::{Expr, Order, Query};
+use sea_orm::sea_query::{Expr, ExprTrait, Order, Query};
 use sea_orm::{ConnectionTrait, DbErr, TransactionTrait, Value};
 
 /// The newest `shown` versions, newest first; only the newest carries its text.
@@ -18,7 +18,7 @@ pub(crate) async fn versions(
         .order_by(R::Version, Order::Desc)
         .limit(shown)
         .to_owned();
-    let rows = db.query_all(backend.build(&query)).await?;
+    let rows = db.query_all_raw(backend.build(&query)).await?;
     let mut versions = rows
         .iter()
         .map(|row| {
@@ -36,7 +36,7 @@ pub(crate) async fn versions(
             .from(R::Table)
             .and_where(Expr::col(R::Version).eq(newest.version))
             .to_owned();
-        if let Some(row) = db.query_one(backend.build(&query)).await? {
+        if let Some(row) = db.query_one_raw(backend.build(&query)).await? {
             newest.text = row.try_get_by_index(0)?;
         }
     }
@@ -53,7 +53,7 @@ pub(crate) async fn newest_version(db: &impl ConnectionTrait) -> Result<Option<i
         .order_by(R::Version, Order::Desc)
         .limit(1)
         .to_owned();
-    let row = db.query_one(backend.build(&query)).await?;
+    let row = db.query_one_raw(backend.build(&query)).await?;
     row.map(|row| row.try_get_by_index(0)).transpose()
 }
 
@@ -67,7 +67,7 @@ pub(crate) async fn newest(db: &impl ConnectionTrait) -> Result<Option<(i64, Str
         .order_by(R::Version, Order::Desc)
         .limit(1)
         .to_owned();
-    let row = db.query_one(backend.build(&query)).await?;
+    let row = db.query_one_raw(backend.build(&query)).await?;
     row.map(|row| Ok((row.try_get_by_index(0)?, row.try_get_by_index(1)?)))
         .transpose()
 }
@@ -97,10 +97,10 @@ impl SqlBackendHandler {
                 Expr::value(version),
                 Expr::value(text),
                 Expr::value(by),
-                Expr::value(Value::ChronoDateTime(Some(Box::new(at)))),
+                Expr::value(Value::ChronoDateTime(Some(at))),
             ])
             .to_owned();
-        txn.execute(txn.get_database_backend().build(&insert))
+        txn.execute_raw(txn.get_database_backend().build(&insert))
             .await?;
         txn.commit().await?;
         let diff = line_diff(&old, text);

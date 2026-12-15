@@ -58,6 +58,7 @@ path = "../keycloak"
 
 [dependencies.serde]
 workspace = true
+features = ["rc"]
 
 [dev-dependencies]
 getrandom = { version = "0.4", features = ["sys_rng"] }

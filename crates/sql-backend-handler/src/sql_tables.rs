@@ -81,12 +81,10 @@ pub struct PrivateKeyInfo {
 pub async fn get_private_key_info(pool: &DbConnection) -> anyhow::Result<Option<PrivateKeyInfo>> {
     let result = pool
         .query_one(
-            pool.get_database_backend().build(
-                Query::select()
-                    .column(Metadata::PrivateKeyHash)
-                    .column(Metadata::PrivateKeyLocation)
-                    .from(Metadata::Table),
-            ),
+            Query::select()
+                .column(Metadata::PrivateKeyHash)
+                .column(Metadata::PrivateKeyLocation)
+                .from(Metadata::Table),
         )
         .await?;
     let result = match result {
@@ -107,15 +105,13 @@ pub async fn get_private_key_info(pool: &DbConnection) -> anyhow::Result<Option<
 
 pub async fn set_private_key_info(pool: &DbConnection, info: PrivateKeyInfo) -> anyhow::Result<()> {
     pool.execute(
-        pool.get_database_backend().build(
-            Query::update()
-                .table(Metadata::Table)
-                .value(Metadata::PrivateKeyHash, Value::from(info.private_key_hash))
-                .value(
-                    Metadata::PrivateKeyLocation,
-                    Value::from(serde_json::to_string(&info.private_key_location).unwrap()),
-                ),
-        ),
+        Query::update()
+            .table(Metadata::Table)
+            .value(Metadata::PrivateKeyHash, Value::from(info.private_key_hash))
+            .value(
+                Metadata::PrivateKeyLocation,
+                Value::from(serde_json::to_string(&info.private_key_location).unwrap()),
+            ),
     )
     .await?;
     Ok(())

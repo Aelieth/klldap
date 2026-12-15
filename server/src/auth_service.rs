@@ -4159,7 +4159,7 @@ pub(crate) mod tests {
                     pool.get_database_backend(),
                     "DROP TABLE password_reset_tokens".to_owned(),
                 );
-                pool.execute(stmt).await.unwrap();
+                pool.execute_raw(stmt).await.unwrap();
             }
             let held = match read {
                 TokenRead::Held => Some(pool.begin().await.unwrap()),
@@ -4212,7 +4212,7 @@ pub(crate) mod tests {
             handler.pool().get_database_backend(),
             "DROP TABLE jwt_storage".to_owned(),
         );
-        handler.pool().execute(gone).await.unwrap();
+        handler.pool().execute_raw(gone).await.unwrap();
         let state = app_state(handler);
         let log = LogGuard::install_on_this_thread();
         let status = refresh_status(&state, &format!("{refresh}+r1mint")).await;

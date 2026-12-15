@@ -823,7 +823,7 @@ async fn write_host_rows(
             HostRow::Unlock { user, at } => {
                 if first_user(txn, std::slice::from_ref(user)).await?.is_some() {
                     let statement = unlock_statement(txn.get_database_backend(), user, *at);
-                    txn.execute(statement).await.map_err(row_failed)?;
+                    txn.execute_raw(statement).await.map_err(row_failed)?;
                 }
             }
             HostRow::ClearDeleteMark(name) => {
@@ -1412,14 +1412,18 @@ async fn mysql_waiting(
          SESSION innodb_lock_wait_timeout = {}",
         step.as_secs().max(1)
     );
-    sqlx::query(&bound)
+    // Integer seconds only from step.as_secs().max(1).
+    sqlx::query(sqlx::AssertSqlSafe(bound))
         .execute(&mut *wait.conn)
         .await
         .map_err(sqlx_failed)?;
     let mut txn = sqlx::Connection::begin(&mut *wait.conn)
         .await
         .map_err(sqlx_failed)?;
-    let done = sqlx::query(sql).fetch_optional(&mut *txn).await;
+    // Static SeaQuery-built SQL from mysql_locked_hold() or mysql_realm_probe().
+    let done = sqlx::query(sqlx::AssertSqlSafe(sql))
+        .fetch_optional(&mut *txn)
+        .await;
     txn.rollback().await.map_err(sqlx_failed)?;
     sqlx::query("SET SESSION innodb_lock_wait_timeout = @klldap_wait")
         .execute(&mut *wait.conn)
@@ -1801,24 +1805,22 @@ pub(crate) mod tests {
 
     async fn insert_realm(pool: &impl ConnectionTrait, generation: i64, open: bool) {
         pool.execute(
-            pool.get_database_backend().build(
-                Query::insert()
-                    .into_table(KerberosRealm::Table)
-                    .columns([
-                        KerberosRealm::Id,
-                        KerberosRealm::Realm,
-                        KerberosRealm::Generation,
-                        KerberosRealm::Open,
-                        KerberosRealm::State,
-                    ])
-                    .values_panic([
-                        Expr::value(1i32),
-                        Expr::value("EXAMPLE.COM"),
-                        Expr::value(generation),
-                        Expr::value(open),
-                        Expr::value(sea_orm::sea_query::Value::Bytes(Some(Box::new(vec![1])))),
-                    ]),
-            ),
+            Query::insert()
+                .into_table(KerberosRealm::Table)
+                .columns([
+                    KerberosRealm::Id,
+                    KerberosRealm::Realm,
+                    KerberosRealm::Generation,
+                    KerberosRealm::Open,
+                    KerberosRealm::State,
+                ])
+                .values_panic([
+                    Expr::value(1i32),
+                    Expr::value("EXAMPLE.COM"),
+                    Expr::value(generation),
+                    Expr::value(open),
+                    Expr::value(sea_orm::sea_query::Value::Bytes(Some(vec![1]))),
+                ]),
         )
         .await
         .unwrap();
@@ -1929,28 +1931,26 @@ pub(crate) mod tests {
             chrono::NaiveDateTime::parse_from_str("2026-01-01 00:00:00", "%Y-%m-%d %H:%M:%S")
                 .unwrap();
         pool.execute(
-            pool.get_database_backend().build(
-                Query::insert()
-                    .into_table(Users::Table)
-                    .columns([
-                        Users::UserId,
-                        Users::Email,
-                        Users::LowercaseEmail,
-                        Users::CreationDate,
-                        Users::Uuid,
-                        Users::ModifiedDate,
-                        Users::PasswordModifiedDate,
-                    ])
-                    .values_panic([
-                        "alice".into(),
-                        "alice@ex.com".into(),
-                        "alice@ex.com".into(),
-                        when.into(),
-                        "11111111-1111-1111-1111-111111111111".into(),
-                        when.into(),
-                        when.into(),
-                    ]),
-            ),
+            Query::insert()
+                .into_table(Users::Table)
+                .columns([
+                    Users::UserId,
+                    Users::Email,
+                    Users::LowercaseEmail,
+                    Users::CreationDate,
+                    Users::Uuid,
+                    Users::ModifiedDate,
+                    Users::PasswordModifiedDate,
+                ])
+                .values_panic([
+                    "alice".into(),
+                    "alice@ex.com".into(),
+                    "alice@ex.com".into(),
+                    when.into(),
+                    "11111111-1111-1111-1111-111111111111".into(),
+                    when.into(),
+                    when.into(),
+                ]),
         )
         .await
         .unwrap();
@@ -3037,7 +3037,7 @@ pub(crate) mod tests {
             let db = db.clone();
             async move {
                 let statement = sea_orm::Statement::from_string(db.get_database_backend(), sql);
-                let row = db.query_one(statement).await.unwrap().unwrap();
+                let row = db.query_one_raw(statement).await.unwrap().unwrap();
                 row.try_get::<i64>("", "n").unwrap()
             }
         };
@@ -3218,7 +3218,7 @@ pub(crate) mod tests {
             let db = db.clone();
             async move {
                 let statement = sea_orm::Statement::from_string(db.get_database_backend(), sql);
-                let row = db.query_one(statement).await.unwrap().unwrap();
+                let row = db.query_one_raw(statement).await.unwrap().unwrap();
                 row.try_get::<i64>("", "n").unwrap()
             }
         };

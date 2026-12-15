@@ -9,8 +9,8 @@ use sea_orm::{
     ConnectionTrait, DatabaseTransaction, DbErr, DeriveIden, FromQueryResult, Iden, Order,
     RuntimeErr, Statement, TransactionTrait,
     sea_query::{
-        Alias, BinOper, ColumnDef, DynIden, Expr, ForeignKey, ForeignKeyAction, Func, Index,
-        IntoIden, OnConflict, Query, SimpleExpr, Table, Value, all,
+        Alias, BinOper, ColumnDef, DynIden, Expr, ExprTrait, ForeignKey, ForeignKeyAction, Func,
+        Index, IntoIden, OnConflict, Query, SimpleExpr, Table, Value, all,
     },
 };
 use serde::{Deserialize, Serialize};
@@ -354,13 +354,13 @@ pub(crate) async fn upgrade_to_v1(pool: &DbConnection) -> std::result::Result<()
     // SQLite needs this pragma to be turned on. Other DB might not understand this, so ignore the
     // error.
     let _ = pool
-        .execute(Statement::from_string(
+        .execute_raw(Statement::from_string(
             builder,
             "PRAGMA foreign_keys = ON".to_owned(),
         ))
         .await;
 
-    pool.execute(
+    pool.execute_raw(
         builder.build(
             Table::create()
                 .table(Users::Table)
@@ -389,7 +389,7 @@ pub(crate) async fn upgrade_to_v1(pool: &DbConnection) -> std::result::Result<()
     )
     .await?;
 
-    pool.execute(
+    pool.execute_raw(
         builder.build(
             Table::create()
                 .table(Groups::Table)
@@ -415,7 +415,7 @@ pub(crate) async fn upgrade_to_v1(pool: &DbConnection) -> std::result::Result<()
 
     // If the creation_date column doesn't exist, add it.
     if pool
-        .execute(
+        .execute_raw(
             builder.build(
                 Table::alter().table(Groups::Table).add_column(
                     ColumnDef::new(Groups::CreationDate)
@@ -433,7 +433,7 @@ pub(crate) async fn upgrade_to_v1(pool: &DbConnection) -> std::result::Result<()
 
     // If the uuid column doesn't exist, add it.
     if pool
-        .execute(
+        .execute_raw(
             builder.build(
                 Table::alter().table(Groups::Table).add_column(
                     ColumnDef::new(Groups::Uuid)
@@ -465,7 +465,7 @@ pub(crate) async fn upgrade_to_v1(pool: &DbConnection) -> std::result::Result<()
         .all(pool)
         .await?
         {
-            pool.execute(
+            pool.execute_raw(
                 builder.build(
                     Query::update()
                         .table(Groups::Table)
@@ -484,7 +484,7 @@ pub(crate) async fn upgrade_to_v1(pool: &DbConnection) -> std::result::Result<()
     }
 
     if pool
-        .execute(
+        .execute_raw(
             builder.build(
                 Table::alter().table(Users::Table).add_column(
                     ColumnDef::new(Users::Uuid)
@@ -514,7 +514,7 @@ pub(crate) async fn upgrade_to_v1(pool: &DbConnection) -> std::result::Result<()
         .all(pool)
         .await?
         {
-            pool.execute(
+            pool.execute_raw(
                 builder.build(
                     Query::update()
                         .table(Users::Table)
@@ -532,7 +532,7 @@ pub(crate) async fn upgrade_to_v1(pool: &DbConnection) -> std::result::Result<()
         }
     }
 
-    pool.execute(
+    pool.execute_raw(
         builder.build(
             Table::create()
                 .table(Memberships::Table)
@@ -569,7 +569,7 @@ pub(crate) async fn upgrade_to_v1(pool: &DbConnection) -> std::result::Result<()
     .await?;
 
     if pool
-        .query_one(
+        .query_one_raw(
             builder.build(
                 Query::select()
                     .from(Groups::Table)
@@ -580,7 +580,7 @@ pub(crate) async fn upgrade_to_v1(pool: &DbConnection) -> std::result::Result<()
         .await
         .is_ok()
     {
-        pool.execute(
+        pool.execute_raw(
             builder.build(
                 Query::update()
                     .table(Groups::Table)
@@ -591,7 +591,7 @@ pub(crate) async fn upgrade_to_v1(pool: &DbConnection) -> std::result::Result<()
         .await?;
     }
 
-    pool.execute(
+    pool.execute_raw(
         builder.build(
             Table::create().table(Metadata::Table).if_not_exists().col(
                 ColumnDef::new(Metadata::Version)
@@ -602,7 +602,7 @@ pub(crate) async fn upgrade_to_v1(pool: &DbConnection) -> std::result::Result<()
     )
     .await?;
 
-    pool.execute(
+    pool.execute_raw(
         builder.build(
             Query::insert()
                 .into_table(Metadata::Table)
@@ -636,7 +636,7 @@ async fn replace_column<I: Iden + Copy + 'static, const N: usize>(
         TempName,
     }
     transaction
-        .execute(
+        .execute_raw(
             builder.build(
                 Table::alter()
                     .table(table_name)
@@ -645,10 +645,10 @@ async fn replace_column<I: Iden + Copy + 'static, const N: usize>(
         )
         .await?;
     transaction
-        .execute(builder.build(Table::alter().table(table_name).add_column(&mut new_column)))
+        .execute_raw(builder.build(Table::alter().table(table_name).add_column(&mut new_column)))
         .await?;
     transaction
-        .execute(
+        .execute_raw(
             builder.build(
                 Query::update()
                     .table(table_name)
@@ -657,10 +657,10 @@ async fn replace_column<I: Iden + Copy + 'static, const N: usize>(
         )
         .await?;
     for statement in update_values {
-        transaction.execute(statement).await?;
+        transaction.execute_raw(statement).await?;
     }
     transaction
-        .execute(
+        .execute_raw(
             builder.build(
                 Table::alter()
                     .table(table_name)
@@ -737,7 +737,7 @@ async fn migrate_to_v4(transaction: DatabaseTransaction) -> Result<DatabaseTrans
     let builder = transaction.get_database_backend();
     // Make emails and UUIDs unique.
     if let Err(e) = transaction
-        .execute(
+        .execute_raw(
             builder.build(
                 Index::create()
                     .if_not_exists()
@@ -758,7 +758,7 @@ Conflicting emails:
 "#,
         );
         let duplicate_users = transaction
-            .query_all(
+            .query_all_raw(
                 builder.build(
                     Query::select()
                         .from(Users::Table)
@@ -799,7 +799,7 @@ Conflicting emails:
         return Err(e);
     }
     transaction
-        .execute(
+        .execute_raw(
             builder.build(
                 Index::create()
                     .if_not_exists()
@@ -811,7 +811,7 @@ Conflicting emails:
         )
         .await?;
     transaction
-        .execute(
+        .execute_raw(
             builder.build(
                 Index::create()
                     .if_not_exists()
@@ -828,7 +828,7 @@ Conflicting emails:
 async fn migrate_to_v5(transaction: DatabaseTransaction) -> Result<DatabaseTransaction, DbErr> {
     let builder = transaction.get_database_backend();
     transaction
-        .execute(
+        .execute_raw(
             builder.build(
                 Table::create()
                     .table(UserAttributeSchema::Table)
@@ -868,7 +868,7 @@ async fn migrate_to_v5(transaction: DatabaseTransaction) -> Result<DatabaseTrans
         .await?;
 
     transaction
-        .execute(
+        .execute_raw(
             builder.build(
                 Table::create()
                     .table(GroupAttributeSchema::Table)
@@ -908,7 +908,7 @@ async fn migrate_to_v5(transaction: DatabaseTransaction) -> Result<DatabaseTrans
         .await?;
 
     transaction
-        .execute(
+        .execute_raw(
             builder.build(
                 Table::create()
                     .table(UserAttributes::Table)
@@ -956,7 +956,7 @@ async fn migrate_to_v5(transaction: DatabaseTransaction) -> Result<DatabaseTrans
         .await?;
 
     transaction
-        .execute(
+        .execute_raw(
             builder.build(
                 Table::create()
                     .table(GroupAttributes::Table)
@@ -1007,7 +1007,7 @@ async fn migrate_to_v5(transaction: DatabaseTransaction) -> Result<DatabaseTrans
         .await?;
 
     transaction
-        .execute(
+        .execute_raw(
             builder.build(
                 Query::insert()
                     .into_table(UserAttributeSchema::Table)
@@ -1105,13 +1105,15 @@ async fn migrate_to_v5(transaction: DatabaseTransaction) -> Result<DatabaseTrans
         }
 
         if any_user {
-            transaction.execute(builder.build(&user_statement)).await?;
+            transaction
+                .execute_raw(builder.build(&user_statement))
+                .await?;
         }
     }
 
     for column in [Users::FirstName, Users::LastName, Users::Avatar] {
         transaction
-            .execute(builder.build(Table::alter().table(Users::Table).drop_column(column)))
+            .execute_raw(builder.build(Table::alter().table(Users::Table).drop_column(column)))
             .await?;
     }
 
@@ -1121,7 +1123,7 @@ async fn migrate_to_v5(transaction: DatabaseTransaction) -> Result<DatabaseTrans
 async fn migrate_to_v6(transaction: DatabaseTransaction) -> Result<DatabaseTransaction, DbErr> {
     let builder = transaction.get_database_backend();
     transaction
-        .execute(
+        .execute_raw(
             builder.build(
                 Table::alter().table(Groups::Table).add_column(
                     ColumnDef::new(Groups::LowercaseDisplayName)
@@ -1133,7 +1135,7 @@ async fn migrate_to_v6(transaction: DatabaseTransaction) -> Result<DatabaseTrans
         )
         .await?;
     transaction
-        .execute(
+        .execute_raw(
             builder.build(
                 Table::alter().table(Users::Table).add_column(
                     ColumnDef::new(Users::LowercaseEmail)
@@ -1146,14 +1148,14 @@ async fn migrate_to_v6(transaction: DatabaseTransaction) -> Result<DatabaseTrans
         .await?;
 
     transaction
-        .execute(builder.build(Query::update().table(Groups::Table).value(
+        .execute_raw(builder.build(Query::update().table(Groups::Table).value(
             Groups::LowercaseDisplayName,
             Func::lower(Expr::col(Groups::DisplayName)),
         )))
         .await?;
 
     transaction
-        .execute(
+        .execute_raw(
             builder.build(
                 Query::update()
                     .table(Users::Table)
@@ -1168,7 +1170,7 @@ async fn migrate_to_v6(transaction: DatabaseTransaction) -> Result<DatabaseTrans
 async fn migrate_to_v7(transaction: DatabaseTransaction) -> Result<DatabaseTransaction, DbErr> {
     let builder = transaction.get_database_backend();
     transaction
-        .execute(
+        .execute_raw(
             builder.build(
                 Table::alter()
                     .table(Metadata::Table)
@@ -1177,7 +1179,7 @@ async fn migrate_to_v7(transaction: DatabaseTransaction) -> Result<DatabaseTrans
         )
         .await?;
     transaction
-        .execute(
+        .execute_raw(
             builder.build(
                 Table::alter()
                     .table(Metadata::Table)
@@ -1214,7 +1216,7 @@ async fn migrate_to_v8(transaction: DatabaseTransaction) -> Result<DatabaseTrans
     .into_iter()
     {
         transaction
-            .execute(
+            .execute_raw(
                 builder.build(
                     Query::delete()
                         .from_table(Memberships::Table)
@@ -1226,7 +1228,7 @@ async fn migrate_to_v8(transaction: DatabaseTransaction) -> Result<DatabaseTrans
             )
             .await?;
         transaction
-            .execute(
+            .execute_raw(
                 builder.build(
                     Query::insert()
                         .into_table(Memberships::Table)
@@ -1237,7 +1239,7 @@ async fn migrate_to_v8(transaction: DatabaseTransaction) -> Result<DatabaseTrans
             .await?;
     }
     transaction
-        .execute(
+        .execute_raw(
             builder.build(
                 Index::create()
                     .if_not_exists()
@@ -1255,7 +1257,7 @@ async fn migrate_to_v8(transaction: DatabaseTransaction) -> Result<DatabaseTrans
 async fn migrate_to_v9(transaction: DatabaseTransaction) -> Result<DatabaseTransaction, DbErr> {
     let builder = transaction.get_database_backend();
     transaction
-        .execute(
+        .execute_raw(
             builder.build(
                 Table::create()
                     .table(UserObjectClasses::Table)
@@ -1275,7 +1277,7 @@ async fn migrate_to_v9(transaction: DatabaseTransaction) -> Result<DatabaseTrans
         )
         .await?;
     transaction
-        .execute(
+        .execute_raw(
             builder.build(
                 Table::create()
                     .table(GroupObjectClasses::Table)
@@ -1300,7 +1302,7 @@ async fn migrate_to_v9(transaction: DatabaseTransaction) -> Result<DatabaseTrans
 async fn migrate_to_v10(transaction: DatabaseTransaction) -> Result<DatabaseTransaction, DbErr> {
     let builder = transaction.get_database_backend();
     if let Err(e) = transaction
-        .execute(
+        .execute_raw(
             builder.build(
                 Index::create()
                     .if_not_exists()
@@ -1318,7 +1320,7 @@ async fn migrate_to_v10(transaction: DatabaseTransaction) -> Result<DatabaseTran
         return Err(e);
     }
     if let Err(e) = transaction
-        .execute(
+        .execute_raw(
             builder.build(
                 Index::create()
                     .if_not_exists()
@@ -1342,7 +1344,7 @@ async fn migrate_to_v11(transaction: DatabaseTransaction) -> Result<DatabaseTran
     let builder = transaction.get_database_backend();
     // Add modified_date to users table
     transaction
-        .execute(
+        .execute_raw(
             builder.build(
                 Table::alter().table(Users::Table).add_column(
                     ColumnDef::new(Users::ModifiedDate)
@@ -1356,7 +1358,7 @@ async fn migrate_to_v11(transaction: DatabaseTransaction) -> Result<DatabaseTran
 
     // Add password_modified_date to users table
     transaction
-        .execute(
+        .execute_raw(
             builder.build(
                 Table::alter().table(Users::Table).add_column(
                     ColumnDef::new(Users::PasswordModifiedDate)
@@ -1370,7 +1372,7 @@ async fn migrate_to_v11(transaction: DatabaseTransaction) -> Result<DatabaseTran
 
     // Add modified_date to groups table
     transaction
-        .execute(
+        .execute_raw(
             builder.build(
                 Table::alter().table(Groups::Table).add_column(
                     ColumnDef::new(Groups::ModifiedDate)
@@ -1505,7 +1507,7 @@ async fn ensure_system_config(
     backend: sea_orm::DbBackend,
 ) -> Result<(), DbErr> {
     transaction
-        .execute(
+        .execute_raw(
             backend.build(
                 Table::create()
                     .table(Alias::new("system_config"))
@@ -1523,7 +1525,7 @@ async fn ensure_system_config(
 
     // Config data: seed the default only where no row exists, never overwrite user edits.
     transaction
-        .execute(
+        .execute_raw(
             backend.build(
                 Query::insert()
                     .into_table(Alias::new("system_config"))
@@ -1561,7 +1563,7 @@ async fn ghost_and_alias_cleanup(
         for alias in &attr.aliases {
             if !mysql_case_alias(backend, canonical, alias) {
                 transaction
-                    .execute(backend.build(&alias_duplicate_delete(
+                    .execute_raw(backend.build(&alias_duplicate_delete(
                         &user_attribute_tables(),
                         canonical,
                         alias,
@@ -1569,7 +1571,7 @@ async fn ghost_and_alias_cleanup(
                     .await?;
             }
             transaction
-                .execute(backend.build(&alias_rename_update(
+                .execute_raw(backend.build(&alias_rename_update(
                     &user_attribute_tables(),
                     canonical,
                     alias,
@@ -1583,7 +1585,7 @@ async fn ghost_and_alias_cleanup(
         for alias in &attr.aliases {
             if !mysql_case_alias(backend, canonical, alias) {
                 transaction
-                    .execute(backend.build(&alias_duplicate_delete(
+                    .execute_raw(backend.build(&alias_duplicate_delete(
                         &group_attribute_tables(),
                         canonical,
                         alias,
@@ -1591,7 +1593,7 @@ async fn ghost_and_alias_cleanup(
                     .await?;
             }
             transaction
-                .execute(backend.build(&alias_rename_update(
+                .execute_raw(backend.build(&alias_rename_update(
                     &group_attribute_tables(),
                     canonical,
                     alias,
@@ -1617,7 +1619,7 @@ async fn ghost_and_alias_cleanup(
         .collect();
     if !user_alias_names.is_empty() {
         transaction
-            .execute(
+            .execute_raw(
                 backend.build(
                     Query::delete()
                         .from_table(UserAttributeSchema::Table)
@@ -1646,7 +1648,7 @@ async fn ghost_and_alias_cleanup(
         .collect();
     if !group_alias_names.is_empty() {
         transaction
-            .execute(
+            .execute_raw(
                 backend.build(
                     Query::delete()
                         .from_table(GroupAttributeSchema::Table)
@@ -1701,9 +1703,7 @@ async fn open_probe(
 ) -> Result<Probe<'_>, DbErr> {
     match backend {
         sea_orm::DbBackend::MySql => Ok(Probe::Outer(transaction)),
-        sea_orm::DbBackend::Postgres | sea_orm::DbBackend::Sqlite => {
-            Ok(Probe::Savepoint(transaction.begin().await?))
-        }
+        _ => Ok(Probe::Savepoint(transaction.begin().await?)),
     }
 }
 
@@ -1728,7 +1728,7 @@ fn probe_absent<T>(backend: sea_orm::DbBackend, probed: Result<T, DbErr>) -> Res
                 Some(1054 | 1146) => Ok(true),
                 _ => Err(err),
             },
-            sea_orm::DbBackend::Postgres | sea_orm::DbBackend::Sqlite => Ok(true),
+            _ => Ok(true),
         },
     }
 }
@@ -1745,7 +1745,7 @@ async fn ensure_column(
     // Qualified: SQLite reads an unknown bare "name" as a string, so that probe always succeeds.
     let probed = scope
         .transaction()
-        .execute(
+        .execute_raw(
             backend.build(
                 Query::select()
                     .column((table.clone(), column))
@@ -1757,7 +1757,7 @@ async fn ensure_column(
     scope.close(false).await?;
     if probe_absent(backend, probed)? {
         transaction
-            .execute(backend.build(Table::alter().table(table).add_column(definition)))
+            .execute_raw(backend.build(Table::alter().table(table).add_column(definition)))
             .await?;
     }
     Ok(())
@@ -1785,12 +1785,12 @@ async fn ensure_logs(
     let scope = open_probe(transaction, backend).await?;
     let probed = scope
         .transaction()
-        .execute(backend.build(Query::select().expr(1).from(Logs::Table).limit(1)))
+        .execute_raw(backend.build(Query::select().expr(1).from(Logs::Table).limit(1)))
         .await;
     scope.close(false).await?;
     if probe_absent(backend, probed)? {
         transaction
-            .execute(
+            .execute_raw(
                 backend.build(
                     Table::create()
                         .table(Logs::Table)
@@ -1855,12 +1855,12 @@ async fn ensure_policies(
     let scope = open_probe(transaction, backend).await?;
     let probed = scope
         .transaction()
-        .execute(backend.build(Query::select().expr(1).from(Policies::Table).limit(1)))
+        .execute_raw(backend.build(Query::select().expr(1).from(Policies::Table).limit(1)))
         .await;
     scope.close(false).await?;
     if probe_absent(backend, probed)? {
         transaction
-            .execute(
+            .execute_raw(
                 backend.build(
                     Table::create()
                         .table(Policies::Table)
@@ -1887,12 +1887,12 @@ async fn ensure_policies(
     let scope = open_probe(transaction, backend).await?;
     let probed = scope
         .transaction()
-        .execute(backend.build(Query::select().expr(1).from(OuPolicies::Table).limit(1)))
+        .execute_raw(backend.build(Query::select().expr(1).from(OuPolicies::Table).limit(1)))
         .await;
     scope.close(false).await?;
     if probe_absent(backend, probed)? {
         transaction
-            .execute(
+            .execute_raw(
                 backend.build(
                     Table::create()
                         .table(OuPolicies::Table)
@@ -1944,7 +1944,7 @@ async fn ensure_index(
     index: sea_orm::sea_query::IndexCreateStatement,
 ) -> Result<(), DbErr> {
     let scope = open_probe(transaction, backend).await?;
-    let created = scope.transaction().execute(backend.build(&index)).await;
+    let created = scope.transaction().execute_raw(backend.build(&index)).await;
     match created {
         Ok(_) => scope.close(true).await,
         // 1061 is duplicate key name. Postgres and SQLite still treat any error as "left as is".
@@ -1971,7 +1971,7 @@ async fn relation_missing(
     let scope = open_probe(transaction, backend).await?;
     let probed = scope
         .transaction()
-        .execute(backend.build(Query::select().expr(1).from(table).limit(1)))
+        .execute_raw(backend.build(Query::select().expr(1).from(table).limit(1)))
         .await;
     scope.close(false).await?;
     probe_absent(backend, probed)
@@ -1984,7 +1984,7 @@ fn fractional_time(mut column: ColumnDef, backend: sea_orm::DbBackend) -> Column
         sea_orm::DbBackend::MySql => {
             column.custom(Alias::new("datetime(6)"));
         }
-        sea_orm::DbBackend::Postgres | sea_orm::DbBackend::Sqlite => {
+        _ => {
             column.date_time();
         }
     }
@@ -1996,7 +1996,7 @@ fn kerberos_bytes(mut column: ColumnDef, backend: sea_orm::DbBackend) -> ColumnD
         sea_orm::DbBackend::MySql => {
             column.custom(sea_orm::sea_query::extension::mysql::MySqlType::LongBlob);
         }
-        sea_orm::DbBackend::Postgres | sea_orm::DbBackend::Sqlite => {
+        _ => {
             column.blob();
         }
     }
@@ -2016,7 +2016,7 @@ async fn ensure_kerberos(
 ) -> Result<(), DbErr> {
     if relation_missing(transaction, backend, KerberosPrincipals::Table.into_iden()).await? {
         transaction
-            .execute(
+            .execute_raw(
                 backend.build(
                     Table::create()
                         .table(KerberosPrincipals::Table)
@@ -2110,7 +2110,7 @@ async fn ensure_kerberos(
     .await?;
     if relation_missing(transaction, backend, KerberosPolicies::Table.into_iden()).await? {
         transaction
-            .execute(
+            .execute_raw(
                 backend.build(
                     Table::create()
                         .table(KerberosPolicies::Table)
@@ -2131,7 +2131,7 @@ async fn ensure_kerberos(
     }
     if relation_missing(transaction, backend, KerberosRealm::Table.into_iden()).await? {
         transaction
-            .execute(
+            .execute_raw(
                 backend.build(
                     Table::create()
                         .table(KerberosRealm::Table)
@@ -2243,7 +2243,7 @@ async fn ensure_login_lockout_sources(
                 .on_update(ForeignKeyAction::Cascade),
         )
         .to_owned();
-    transaction.execute(backend.build(&create)).await?;
+    transaction.execute_raw(backend.build(&create)).await?;
     Ok(())
 }
 
@@ -2269,7 +2269,7 @@ async fn ensure_posix_number_marks(
                     .not_null(),
             )
             .to_owned();
-        transaction.execute(backend.build(&create)).await?;
+        transaction.execute_raw(backend.build(&create)).await?;
     }
     crate::sql_posix_backend_handler::seed_number_marks(transaction)
         .await
@@ -2328,7 +2328,7 @@ async fn ensure_renamed_items(
         .columns([Policies::Id, Policies::Items])
         .from(Policies::Table)
         .to_owned();
-    for row in transaction.query_all(backend.build(&select)).await? {
+    for row in transaction.query_all_raw(backend.build(&select)).await? {
         let id: i32 = row.try_get("", &Policies::Id.to_string())?;
         let raw: String = row.try_get("", &Policies::Items.to_string())?;
         let Ok(mut items) = serde_json::from_str::<BTreeMap<String, String>>(&raw) else {
@@ -2344,7 +2344,7 @@ async fn ensure_renamed_items(
             .value(Policies::Items, encoded)
             .and_where(Expr::col(Policies::Id).eq(id))
             .to_owned();
-        transaction.execute(backend.build(&update)).await?;
+        transaction.execute_raw(backend.build(&update)).await?;
     }
     Ok(())
 }
@@ -2355,7 +2355,7 @@ async fn ensure_lockout_period(
     backend: sea_orm::DbBackend,
 ) -> Result<(), DbErr> {
     transaction
-        .execute(
+        .execute_raw(
             backend.build(
                 Query::insert()
                     .into_table(Alias::new("system_config"))
@@ -2378,7 +2378,7 @@ async fn ensure_inactivity_recording(
     backend: sea_orm::DbBackend,
 ) -> Result<(), DbErr> {
     transaction
-        .execute(
+        .execute_raw(
             backend.build(
                 Query::insert()
                     .into_table(Alias::new("system_config"))
@@ -2409,7 +2409,7 @@ async fn ensure_user_activity(
             .to_owned()
     };
     transaction
-        .execute(
+        .execute_raw(
             backend.build(
                 Table::create()
                     .table(UserActivity::Table)
@@ -2449,7 +2449,7 @@ async fn ensure_login_lockouts(
             .to_owned()
     };
     transaction
-        .execute(
+        .execute_raw(
             backend.build(
                 Table::create()
                     .table(LoginLockouts::Table)
@@ -2532,7 +2532,7 @@ async fn ensure_password_reset_requests(
                 .on_update(ForeignKeyAction::Cascade),
         )
         .to_owned();
-    transaction.execute(backend.build(&create)).await?;
+    transaction.execute_raw(backend.build(&create)).await?;
     Ok(())
 }
 
@@ -2545,7 +2545,7 @@ async fn ensure_totp_steps(
         return Ok(());
     }
     transaction
-        .execute(
+        .execute_raw(
             backend.build(
                 Table::create()
                     .table(TotpSteps::Table)
@@ -2588,7 +2588,7 @@ async fn ensure_mfa_used_proofs(
         return Ok(());
     }
     transaction
-        .execute(
+        .execute_raw(
             backend.build(
                 Table::create()
                     .table(MfaUsedProofs::Table)
@@ -2620,7 +2620,7 @@ async fn ensure_used_registration_starts(
         return Ok(());
     }
     transaction
-        .execute(
+        .execute_raw(
             backend.build(
                 Table::create()
                     .table(table)
@@ -2652,7 +2652,7 @@ async fn ensure_used_login_starts(
         return Ok(());
     }
     transaction
-        .execute(
+        .execute_raw(
             backend.build(
                 Table::create()
                     .table(table)
@@ -2683,7 +2683,7 @@ async fn ensure_mfa_windows(
         return Ok(());
     }
     transaction
-        .execute(
+        .execute_raw(
             backend.build(
                 Table::create()
                     .table(MfaWindows::Table)
@@ -2735,7 +2735,7 @@ async fn ensure_kerberos_delete_marks(
         return Ok(());
     }
     transaction
-        .execute(
+        .execute_raw(
             backend.build(
                 Table::create()
                     .table(table)
@@ -2767,7 +2767,7 @@ async fn ensure_kerberos_admin_rights(
         return Ok(());
     }
     transaction
-        .execute(
+        .execute_raw(
             backend.build(
                 Table::create()
                     .table(table)
@@ -2805,7 +2805,7 @@ async fn ensure_kerberos_settings(
     }
     let column = |name: S| ColumnDef::new(name).not_null().to_owned();
     transaction
-        .execute(
+        .execute_raw(
             backend.build(
                 Table::create()
                     .table(S::Table)
@@ -2842,7 +2842,7 @@ async fn ensure_keycloak_config(
     }
     let column = |name: K| ColumnDef::new(name).not_null().to_owned();
     transaction
-        .execute(
+        .execute_raw(
             backend.build(
                 Table::create()
                     .table(K::Table)
@@ -2877,7 +2877,7 @@ async fn ensure_kerberos_devices(
             .to_owned()
     };
     transaction
-        .execute(
+        .execute_raw(
             backend.build(
                 Table::create()
                     .table(table)
@@ -2914,7 +2914,7 @@ async fn attribute_type_map(
     is_list_col: DynIden,
 ) -> Result<std::collections::HashMap<String, (AttributeType, bool)>, DbErr> {
     let rows = transaction
-        .query_all(
+        .query_all_raw(
             backend.build(
                 Query::select()
                     .expr_as(Expr::col(name_col), Alias::new("name"))
@@ -3078,7 +3078,7 @@ async fn reencode_attribute_rows(
     let mut offset = 0u64;
     loop {
         let rows = transaction
-            .query_all(
+            .query_all_raw(
                 backend.build(
                     Query::select()
                         .expr_as(
@@ -3114,7 +3114,7 @@ async fn reencode_attribute_rows(
             };
             if let Some(new_bytes) = reencode_value(&bytes, typ, is_list, entity, &name) {
                 transaction
-                    .execute(
+                    .execute_raw(
                         backend.build(
                             Query::update()
                                 .table(t.attr_table.clone())
@@ -3143,7 +3143,7 @@ async fn migrate_to_v12(transaction: DatabaseTransaction) -> Result<DatabaseTran
     // Plain add_column: the version gate guarantees these never pre-exist, and MySQL
     // rejects ADD COLUMN IF NOT EXISTS.
     transaction
-        .execute(
+        .execute_raw(
             backend.build(
                 Table::alter().table(UserAttributeSchema::Table).add_column(
                     ColumnDef::new(UserAttributeSchema::Aliases)
@@ -3154,7 +3154,7 @@ async fn migrate_to_v12(transaction: DatabaseTransaction) -> Result<DatabaseTran
         )
         .await?;
     transaction
-        .execute(
+        .execute_raw(
             backend.build(
                 Table::alter().table(UserAttributeSchema::Table).add_column(
                     ColumnDef::new(UserAttributeSchema::UserAttributeSchemaIsReadonly)
@@ -3166,7 +3166,7 @@ async fn migrate_to_v12(transaction: DatabaseTransaction) -> Result<DatabaseTran
         )
         .await?;
     transaction
-        .execute(
+        .execute_raw(
             backend.build(
                 Table::alter()
                     .table(GroupAttributeSchema::Table)
@@ -3179,7 +3179,7 @@ async fn migrate_to_v12(transaction: DatabaseTransaction) -> Result<DatabaseTran
         )
         .await?;
     transaction
-        .execute(
+        .execute_raw(
             backend.build(
                 Table::alter()
                     .table(GroupAttributeSchema::Table)
@@ -3196,7 +3196,7 @@ async fn migrate_to_v12(transaction: DatabaseTransaction) -> Result<DatabaseTran
     ensure_system_config(&transaction, backend).await?;
 
     transaction
-        .execute(
+        .execute_raw(
             backend.build(
                 Table::alter().table(Users::Table).add_column(
                     ColumnDef::new(Alias::new("krb_principal_name"))
@@ -3219,7 +3219,7 @@ async fn migrate_to_v12(transaction: DatabaseTransaction) -> Result<DatabaseTran
         let aliases_json =
             serde_json::to_string(&attr.aliases).unwrap_or_else(|_| "[]".to_string());
         transaction
-            .execute(
+            .execute_raw(
                 backend.build(
                     Query::insert()
                         .into_table(UserAttributeSchema::Table)
@@ -3268,7 +3268,7 @@ async fn migrate_to_v12(transaction: DatabaseTransaction) -> Result<DatabaseTran
         let aliases_json =
             serde_json::to_string(&attr.aliases).unwrap_or_else(|_| "[]".to_string());
         transaction
-            .execute(
+            .execute_raw(
                 backend.build(
                     Query::insert()
                         .into_table(GroupAttributeSchema::Table)
@@ -3329,7 +3329,7 @@ async fn migrate_to_v12(transaction: DatabaseTransaction) -> Result<DatabaseTran
 
     // Legacy repair: any remaining JpegPhoto-typed avatar row from upstream v5.
     transaction
-        .execute(
+        .execute_raw(
             backend.build(
                 Query::update()
                     .table(UserAttributeSchema::Table)
@@ -3349,7 +3349,7 @@ async fn migrate_to_v12(transaction: DatabaseTransaction) -> Result<DatabaseTran
 
     // kerberossync: Integer 0 default for users missing it, stored as "0" bytes.
     transaction
-        .execute(backend.build(&attribute_default_insert(
+        .execute_raw(backend.build(&attribute_default_insert(
             &user_attribute_tables(),
             "kerberossync",
             b"0".to_vec(),
@@ -3366,7 +3366,7 @@ async fn migrate_to_v12(transaction: DatabaseTransaction) -> Result<DatabaseTran
             .map(|v| Value::from(v.as_bytes().to_vec()))
             .collect();
         transaction
-            .execute(
+            .execute_raw(
                 backend.build(
                     Query::update()
                         .table(UserAttributes::Table)
@@ -3383,7 +3383,7 @@ async fn migrate_to_v12(transaction: DatabaseTransaction) -> Result<DatabaseTran
     info!("v12: kerberossync defaults + normalization complete");
 
     transaction
-        .execute(
+        .execute_raw(
             backend.build(
                 Query::update()
                     .table(Users::Table)
@@ -3396,14 +3396,14 @@ async fn migrate_to_v12(transaction: DatabaseTransaction) -> Result<DatabaseTran
     // ou defaults, bound as bytes (the value column is a blob; text literals abort on
     // Postgres).
     transaction
-        .execute(backend.build(&attribute_default_insert(
+        .execute_raw(backend.build(&attribute_default_insert(
             &user_attribute_tables(),
             "ou",
             b"people".to_vec(),
         )?))
         .await?;
     transaction
-        .execute(backend.build(&attribute_default_insert(
+        .execute_raw(backend.build(&attribute_default_insert(
             &group_attribute_tables(),
             "ou",
             b"groups".to_vec(),
@@ -3497,7 +3497,7 @@ async fn migrate_to_v13(transaction: DatabaseTransaction) -> Result<DatabaseTran
         ),
     ] {
         transaction
-            .execute(
+            .execute_raw(
                 backend.build(
                     Query::update()
                         .table(table)
@@ -3596,7 +3596,7 @@ pub(crate) async fn migrate_from_version(
             let transaction = migrations[(migration - 2) as usize](transaction).await?;
             let builder = transaction.get_database_backend();
             transaction
-                .execute(
+                .execute_raw(
                     builder.build(
                         Query::update()
                             .table(Metadata::Table)

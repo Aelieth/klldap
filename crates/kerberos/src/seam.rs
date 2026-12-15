@@ -2054,7 +2054,7 @@ mod tests {
     fn count(pool: &DatabaseConnection, runtime: &Runtime, query: &str) -> i64 {
         let statement = sea_orm::Statement::from_string(pool.get_database_backend(), query);
         let row = runtime
-            .block_on(pool.query_one(statement))
+            .block_on(pool.query_one_raw(statement))
             .unwrap()
             .unwrap();
         row.try_get::<i64>("", "n").unwrap()
@@ -2063,7 +2063,7 @@ mod tests {
     fn record_of(pool: &DatabaseConnection, runtime: &Runtime, user: &str) -> Option<Vec<u8>> {
         let query = format!("SELECT password_hash FROM users WHERE user_id = '{user}'");
         let statement = sea_orm::Statement::from_string(pool.get_database_backend(), query);
-        let row = runtime.block_on(pool.query_one(statement)).unwrap()?;
+        let row = runtime.block_on(pool.query_one_raw(statement)).unwrap()?;
         row.try_get::<Option<Vec<u8>>>("", "password_hash").unwrap()
     }
 
@@ -4120,7 +4120,7 @@ mod tests {
         );
         let stmt = sea_orm::Statement::from_string(pool.get_database_backend(), q);
         runtime
-            .block_on(pool.query_all(stmt))
+            .block_on(pool.query_all_raw(stmt))
             .unwrap()
             .iter()
             .map(|r| r.try_get::<String>("", "detail").unwrap())
@@ -4131,7 +4131,7 @@ mod tests {
         let q = format!("SELECT detail FROM logs WHERE kind = '{kind}' ORDER BY id");
         let stmt = sea_orm::Statement::from_string(pool.get_database_backend(), q);
         runtime
-            .block_on(pool.query_all(stmt))
+            .block_on(pool.query_all_raw(stmt))
             .unwrap()
             .iter()
             .map(|r| r.try_get::<String>("", "detail").unwrap())
@@ -4146,7 +4146,7 @@ mod tests {
         let q = format!("SELECT protocol, actor FROM logs WHERE kind = '{kind}' ORDER BY id");
         let stmt = sea_orm::Statement::from_string(pool.get_database_backend(), q);
         runtime
-            .block_on(pool.query_all(stmt))
+            .block_on(pool.query_all_raw(stmt))
             .unwrap()
             .iter()
             .map(|r| {
@@ -5290,7 +5290,7 @@ mod tests {
         let q = "SELECT target, protocol, actor, detail FROM logs WHERE kind = 'password_change' ORDER BY id";
         let stmt = sea_orm::Statement::from_string(pool.get_database_backend(), q);
         runtime
-            .block_on(pool.query_all(stmt))
+            .block_on(pool.query_all_raw(stmt))
             .unwrap()
             .iter()
             .map(|r| {
@@ -5573,7 +5573,7 @@ mod tests {
         let q = "SELECT name, alias_target FROM kerberos_principals WHERE alias_target IS NOT NULL";
         let stmt = sea_orm::Statement::from_string(pool.get_database_backend(), q);
         let mut found: Vec<_> = runtime
-            .block_on(pool.query_all(stmt))
+            .block_on(pool.query_all_raw(stmt))
             .unwrap()
             .iter()
             .map(|r| {

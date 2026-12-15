@@ -13,7 +13,8 @@ use sea_orm::{
     ConnectionTrait, DbBackend, DbErr, ExecResult, QueryResult, RuntimeErr, Statement,
     TransactionTrait,
 };
-use sea_query_binder::SqlxValues;
+use sea_query_sqlx::SqlxValues;
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::Mutex;
 
@@ -71,10 +72,14 @@ fn bound_reached(code: Option<&str>, number: Option<u16>) -> bool {
 }
 
 fn bound_reached_by(err: &DbErr) -> bool {
-    let db = match err {
-        DbErr::Query(RuntimeErr::SqlxError(sqlx::Error::Database(db)))
-        | DbErr::Exec(RuntimeErr::SqlxError(sqlx::Error::Database(db))) => db,
+    let sqlx_err = match err {
+        DbErr::Query(RuntimeErr::SqlxError(err)) | DbErr::Exec(RuntimeErr::SqlxError(err)) => {
+            err.as_ref()
+        }
         _ => return false,
+    };
+    let sqlx::Error::Database(db) = sqlx_err else {
+        return false;
     };
     let number = db.try_downcast_ref::<MySqlDatabaseError>();
     bound_reached(db.code().as_deref(), number.map(MySqlDatabaseError::number))
@@ -204,15 +209,15 @@ impl Drop for BoundSession {
 }
 
 fn conn_failed(err: sqlx::Error) -> DbErr {
-    DbErr::Conn(RuntimeErr::SqlxError(err))
+    DbErr::Conn(RuntimeErr::SqlxError(Arc::new(err)))
 }
 
 fn exec_failed(err: sqlx::Error) -> DbErr {
-    DbErr::Exec(RuntimeErr::SqlxError(err))
+    DbErr::Exec(RuntimeErr::SqlxError(Arc::new(err)))
 }
 
 fn query_failed(err: sqlx::Error) -> DbErr {
-    DbErr::Query(RuntimeErr::SqlxError(err))
+    DbErr::Query(RuntimeErr::SqlxError(Arc::new(err)))
 }
 
 fn bound_values(values: Option<Values>) -> SqlxValues {
@@ -225,30 +230,36 @@ impl ConnectionTrait for BoundSession {
         DbBackend::MySql
     }
 
-    async fn execute(&self, _: Statement) -> std::result::Result<ExecResult, DbErr> {
+    async fn execute_raw(&self, _: Statement) -> std::result::Result<ExecResult, DbErr> {
         Err(DbErr::Custom(READS_ONLY.to_owned()))
     }
 
     async fn execute_unprepared(&self, sql: &str) -> std::result::Result<ExecResult, DbErr> {
         let mut conn = self.conn.lock().await;
-        let done = sqlx::Executor::execute(&mut **conn, sql).await;
+        // Internal SET SESSION SQL built from static variable names and SERVER_BOUND.
+        let done = sqlx::Executor::execute(&mut **conn, sqlx::AssertSqlSafe(sql)).await;
         done.map(ExecResult::from).map_err(exec_failed)
     }
 
-    async fn query_one(&self, stmt: Statement) -> std::result::Result<Option<QueryResult>, DbErr> {
+    async fn query_one_raw(
+        &self,
+        stmt: Statement,
+    ) -> std::result::Result<Option<QueryResult>, DbErr> {
         let values = bound_values(stmt.values);
         let mut conn = self.conn.lock().await;
-        let row = sqlx::query_with::<MySql, _>(&stmt.sql, values)
+        // SeaQuery-built SQL with all inputs bound in SqlxValues.
+        let row = sqlx::query_with::<MySql, _>(sqlx::AssertSqlSafe(stmt.sql), values)
             .fetch_optional(&mut **conn)
             .await;
         row.map(|row| row.map(QueryResult::from))
             .map_err(query_failed)
     }
 
-    async fn query_all(&self, stmt: Statement) -> std::result::Result<Vec<QueryResult>, DbErr> {
+    async fn query_all_raw(&self, stmt: Statement) -> std::result::Result<Vec<QueryResult>, DbErr> {
         let values = bound_values(stmt.values);
         let mut conn = self.conn.lock().await;
-        let rows = sqlx::query_with::<MySql, _>(&stmt.sql, values)
+        // SeaQuery-built SQL with all inputs bound in SqlxValues.
+        let rows = sqlx::query_with::<MySql, _>(sqlx::AssertSqlSafe(stmt.sql), values)
             .fetch_all(&mut **conn)
             .await
             .map_err(query_failed)?;
@@ -506,7 +517,7 @@ pub(crate) mod tests {
             if pool.get_database_backend() == DbBackend::MySql {
                 let mut conn = pool.get_mysql_connection_pool().acquire().await.unwrap();
                 let lock = format!("LOCK TABLES {table} WRITE");
-                sqlx::Executor::execute(&mut *conn, lock.as_str())
+                sqlx::Executor::execute(&mut *conn, sqlx::AssertSqlSafe(lock))
                     .await
                     .unwrap();
                 return Self::MySql(conn);
@@ -595,7 +606,7 @@ pub(crate) mod tests {
                 "SELECT CAST(@@SESSION.lock_wait_timeout = @@GLOBAL.lock_wait_timeout \
                  AND @@SESSION.{statement} = @@GLOBAL.{statement} AS SIGNED)"
             );
-            let (kept,): (i64,) = sqlx::query_as(same.as_str())
+            let (kept,): (i64,) = sqlx::query_as(sqlx::AssertSqlSafe(same))
                 .fetch_one(&mut **conn)
                 .await
                 .unwrap();
@@ -791,7 +802,9 @@ pub(crate) mod tests {
             }
         };
         for _ in 0..500 {
-            let row = pool.query_one(Statement::from_string(backend, sql)).await;
+            let row = pool
+                .query_one_raw(Statement::from_string(backend, sql))
+                .await;
             let waiting: i64 = row
                 .ok()
                 .flatten()

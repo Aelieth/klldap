@@ -35,14 +35,14 @@ fn statement(backend: DbBackend, sql: &str, user: &UserId, step: u64) -> Stateme
 
 async fn changed(db: &impl ConnectionTrait, sql: &str, user: &UserId, step: u64) -> Result<bool> {
     let done = db
-        .execute(statement(db.get_database_backend(), sql, user, step))
+        .execute_raw(statement(db.get_database_backend(), sql, user, step))
         .await?;
     Ok(done.rows_affected() == 1)
 }
 
 async fn returned(db: &impl ConnectionTrait, sql: &str, user: &UserId, step: u64) -> Result<bool> {
     let found = db
-        .query_one(statement(db.get_database_backend(), sql, user, step))
+        .query_one_raw(statement(db.get_database_backend(), sql, user, step))
         .await?;
     Ok(found.is_some())
 }
@@ -73,7 +73,7 @@ pub(crate) async fn reserve(db: &impl ConnectionTrait, user: &UserId, step: u64)
                           VALUES (?, ?, 1, false)";
             update_or_insert(db, &update, insert, user, step).await
         }
-        DbBackend::Postgres | DbBackend::Sqlite => {
+        _ => {
             let upsert = format!(
                 "INSERT INTO totp_steps (user_id, step, failures, used) VALUES (?, ?, 1, false) \
                  ON CONFLICT (user_id, step) DO UPDATE SET failures = totp_steps.failures + 1 \
@@ -151,7 +151,7 @@ pub(crate) async fn mark_in(
 ) -> Result<Mark> {
     let backend = db.get_database_backend();
     if backend == DbBackend::MySql {
-        let held = db.query_one(still_the_key(backend, user, sealed, " FOR UPDATE"));
+        let held = db.query_one_raw(still_the_key(backend, user, sealed, " FOR UPDATE"));
         if held.await?.is_none() {
             return Ok(Mark::KeyChanged);
         }
@@ -176,11 +176,11 @@ pub(crate) async fn mark_in(
     let mut values = binds(user, step);
     values.extend([user.as_str().to_owned(), sealed.to_owned()].map(Value::from));
     let marked = Statement::from_sql_and_values(backend, numbered(backend, &upsert), values);
-    if db.query_one(marked).await?.is_some() {
+    if db.query_one_raw(marked).await?.is_some() {
         return Ok(Mark::Taken);
     }
     let held = db
-        .query_one(still_the_key(backend, user, sealed, ""))
+        .query_one_raw(still_the_key(backend, user, sealed, ""))
         .await?;
     Ok(if held.is_some() {
         Mark::Used
@@ -201,7 +201,7 @@ pub(crate) async fn clear_used(db: &impl ConnectionTrait, user: Option<&UserId>)
         ),
         None => Statement::from_string(backend, clear.to_owned()),
     };
-    db.execute(statement).await?;
+    db.execute_raw(statement).await?;
     Ok(())
 }
 
@@ -439,7 +439,7 @@ pub(crate) mod tests {
         );
         let values = ["new", "e1bwait"].map(|value| Value::from(value.to_owned()));
         let rekey = Statement::from_sql_and_values(backend, sql, values);
-        change.execute(rekey).await.unwrap();
+        change.execute_raw(rekey).await.unwrap();
         clear_used(&change, Some(&user)).await.unwrap();
         let mark = {
             let (pool, user) = (pool.clone(), user.clone());
@@ -589,7 +589,7 @@ pub(crate) mod tests {
     async fn test_the_bundled_sqlite_takes_an_upsert_with_where_and_returning() {
         let db = get_initialized_db().await;
         let version: String = db
-            .query_one(Statement::from_string(
+            .query_one_raw(Statement::from_string(
                 DbBackend::Sqlite,
                 "SELECT sqlite_version()".to_owned(),
             ))

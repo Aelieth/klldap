@@ -193,7 +193,7 @@ async fn stored_factor(txn: &impl ConnectionTrait, user_id: &UserId) -> Result<O
     let sql = format!("SELECT totp_secret FROM users WHERE user_id = ?{lock}");
     let user = Value::from(user_id.as_str().to_owned());
     let read = Statement::from_sql_and_values(backend, numbered(backend, &sql), [user]);
-    Ok(match txn.query_one(read).await? {
+    Ok(match txn.query_one_raw(read).await? {
         Some(row) => row.try_get_by_index::<Option<String>>(0)?,
         None => None,
     })
@@ -974,7 +974,7 @@ pub(crate) mod tests {
         };
         handler
             .sql_pool
-            .execute(rename("mfa_used_proofs", "mfa_used_proofs_away"))
+            .execute_raw(rename("mfa_used_proofs", "mfa_used_proofs_away"))
             .await
             .unwrap();
         let err = handler
@@ -995,7 +995,7 @@ pub(crate) mod tests {
         assert_eq!(rows, vec![(false, Some("proof: unreadable".to_owned()))]);
         handler
             .sql_pool
-            .execute(rename("mfa_used_proofs_away", "mfa_used_proofs"))
+            .execute_raw(rename("mfa_used_proofs_away", "mfa_used_proofs"))
             .await
             .unwrap();
         handler
@@ -1558,11 +1558,11 @@ pub(crate) mod tests {
             Statement::from_string(DbBackend::Sqlite, sql)
         };
         let pool = &handler.sql_pool;
-        pool.execute(rename("totp_steps", "totp_steps_away"))
+        pool.execute_raw(rename("totp_steps", "totp_steps_away"))
             .await
             .unwrap();
         let unreadable = at_kdc(&handler, &bob, &next).await;
-        pool.execute(rename("totp_steps_away", "totp_steps"))
+        pool.execute_raw(rename("totp_steps_away", "totp_steps"))
             .await
             .unwrap();
         let junk = "A".repeat(SEALED_BLOB_LEN - SEALED_PREFIX.len());
@@ -1824,13 +1824,13 @@ pub(crate) mod tests {
         let held = pool.begin().await.unwrap();
         let sql = "SELECT totp_secret FROM users WHERE user_id = ? FOR UPDATE";
         let lock = Statement::from_sql_and_values(backend, numbered(backend, sql), [name.clone()]);
-        held.query_one(lock).await.unwrap();
+        held.query_one_raw(lock).await.unwrap();
         let sql = numbered(
             backend,
             "UPDATE users SET totp_secret = ? WHERE user_id = ?",
         );
         let values = [Value::from("v1.held".to_owned()), name];
-        held.execute(Statement::from_sql_and_values(backend, sql, values))
+        held.execute_raw(Statement::from_sql_and_values(backend, sql, values))
             .await
             .unwrap();
         let finish = {
@@ -1887,7 +1887,7 @@ pub(crate) mod tests {
             let (user_id, _, _, next) = enroll_user(&handler, &setup, "bob").await;
             let sql = format!("CREATE TRIGGER e1b_refused {trigger} {raise}");
             let create = Statement::from_string(DbBackend::Sqlite, sql);
-            handler.sql_pool.execute(create).await.unwrap();
+            handler.sql_pool.execute_raw(create).await.unwrap();
             assert_eq!(
                 handler.verify_user_totp(&user_id, &next).await.unwrap(),
                 Err(TotpRejection::Unreadable),
@@ -1902,7 +1902,7 @@ pub(crate) mod tests {
         let (setup, handler) = setup_handler().await;
         let (user_id, _, _, next) = enroll_user(&handler, &setup, "bob").await;
         let drop = Statement::from_string(DbBackend::Sqlite, "DROP TABLE totp_steps".to_owned());
-        handler.sql_pool.execute(drop).await.unwrap();
+        handler.sql_pool.execute_raw(drop).await.unwrap();
         assert_eq!(
             handler.verify_user_totp(&user_id, &next).await.unwrap(),
             Err(TotpRejection::Unreadable)
@@ -2522,7 +2522,7 @@ pub(crate) mod tests {
             Statement::from_string(DbBackend::Sqlite, sql)
         };
         let away = rename("ou_policies", "ou_policies_away");
-        h.sql_pool.execute(away).await.unwrap();
+        h.sql_pool.execute_raw(away).await.unwrap();
         let _ = doors::rows(&log, &[]);
         assert!(!doors::bind(&h, "e2lost", doors::RIGHT).await);
         assert_eq!(
@@ -2531,7 +2531,7 @@ pub(crate) mod tests {
             "a user the cache lacks, and the table cannot answer"
         );
         let back = rename("ou_policies_away", "ou_policies");
-        h.sql_pool.execute(back).await.unwrap();
+        h.sql_pool.execute_raw(back).await.unwrap();
         assert!(
             doors::bind(&h, "e2lost", doors::RIGHT).await,
             "read again: no factor, none asked"

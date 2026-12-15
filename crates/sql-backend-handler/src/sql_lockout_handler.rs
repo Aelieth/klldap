@@ -71,7 +71,7 @@ fn values(row: &LockRow) -> [Value; 5] {
 pub(crate) fn quoted(backend: DbBackend) -> (&'static str, &'static str, &'static str) {
     match backend {
         DbBackend::MySql => ("`key`", "`value`", " FROM DUAL"),
-        DbBackend::Postgres | DbBackend::Sqlite => ("\"key\"", "\"value\"", ""),
+        _ => ("\"key\"", "\"value\"", ""),
     }
 }
 
@@ -129,7 +129,7 @@ pub(crate) fn put_statement(
             }
             format!("{insert} ON DUPLICATE KEY UPDATE {set}")
         }
-        DbBackend::Postgres | DbBackend::Sqlite => {
+        _ => {
             let set = COLUMNS
                 .iter()
                 .chain(["last_admin_unlock"].iter())
@@ -172,7 +172,7 @@ fn source_statement(
             binds.extend([count, failed, logged]);
             "ON DUPLICATE KEY UPDATE fail_count = ?, last_failed = ?, lock_logged = ?"
         }
-        DbBackend::Postgres | DbBackend::Sqlite => {
+        _ => {
             "ON CONFLICT (user_id, source) DO UPDATE SET fail_count = excluded.fail_count, \
              last_failed = excluded.last_failed, lock_logged = excluded.lock_logged"
         }
@@ -223,7 +223,7 @@ pub(crate) fn split_statement(
             binds.push(id);
             format!("{insert} ON DUPLICATE KEY UPDATE split_start = ?")
         }
-        DbBackend::Postgres | DbBackend::Sqlite => {
+        _ => {
             format!(
                 "{insert} ON CONFLICT (user_id) DO UPDATE SET split_start = excluded.split_start"
             )
@@ -236,7 +236,7 @@ pub(crate) fn unlock_statement(backend: DbBackend, user: &UserId, at: Timestamp)
     let at = to_naive(at);
     let upsert = match backend {
         DbBackend::MySql => "ON DUPLICATE KEY UPDATE",
-        DbBackend::Postgres | DbBackend::Sqlite => "ON CONFLICT (user_id) DO UPDATE SET",
+        _ => "ON CONFLICT (user_id) DO UPDATE SET",
     };
     let sql = format!(
         "INSERT INTO login_lockouts (user_id, fail_count, last_admin_unlock) VALUES (?, 0, ?) \
@@ -286,9 +286,12 @@ async fn locked_period(conn: &impl ConnectionTrait) -> Result<String> {
         DbBackend::Postgres => " FOR SHARE",
         DbBackend::MySql => " LOCK IN SHARE MODE",
         DbBackend::Sqlite => "",
+        _ => unreachable!(),
     };
     let sql = format!("SELECT {value} FROM system_config WHERE {key} = '{PERIOD_KEY}'{lock}");
-    let found = conn.query_one(Statement::from_string(backend, sql)).await?;
+    let found = conn
+        .query_one_raw(Statement::from_string(backend, sql))
+        .await?;
     let text = found.and_then(|row| row.try_get_by_index::<String>(0).ok());
     Ok(text.unwrap_or_else(|| "0".to_owned()))
 }
@@ -301,12 +304,15 @@ async fn raise_period(conn: &impl ConnectionTrait) -> Result<String> {
         DbBackend::MySql => ("SIGNED", "CHAR"),
         DbBackend::Postgres => ("BIGINT", "TEXT"),
         DbBackend::Sqlite => ("INTEGER", "TEXT"),
+        _ => unreachable!(),
     };
     let sql = format!(
         "UPDATE system_config SET {value} = CAST(CAST({value} AS {number}) + 1 AS {text}) \
          WHERE {key} = '{PERIOD_KEY}'"
     );
-    let raised = conn.execute(Statement::from_string(backend, sql)).await?;
+    let raised = conn
+        .execute_raw(Statement::from_string(backend, sql))
+        .await?;
     if raised.rows_affected() == 0 {
         let row = system_config::ActiveModel {
             key: Set(PERIOD_KEY.to_owned()),
@@ -344,8 +350,9 @@ impl CountingStart {
         let sql = "UPDATE login_lockouts SET fail_count = 0, lock_logged = NULL \
                    WHERE fail_count <> 0 OR lock_logged IS NOT NULL";
         let backend = conn.get_database_backend();
-        conn.execute(Statement::from_string(backend, sql)).await?;
-        conn.execute(sources_deleted(backend, None)).await?;
+        conn.execute_raw(Statement::from_string(backend, sql))
+            .await?;
+        conn.execute_raw(sources_deleted(backend, None)).await?;
         Ok(true)
     }
 }
@@ -485,7 +492,7 @@ impl LockStore for SqlBackendHandler {
         let binds = users.iter().map(name);
         let read = Statement::from_sql_and_values(backend, numbered(backend, &sql), binds);
         let mut found = Vec::new();
-        for stored in self.sql_pool.query_all(read).await? {
+        for stored in self.sql_pool.query_all_raw(read).await? {
             let source: String = stored.try_get_by_index(1)?;
             let address = match source.as_str() {
                 "" => None,
@@ -524,7 +531,7 @@ impl LockStore for SqlBackendHandler {
     async fn write_success(&self, user: &UserId, at: Timestamp) -> Result<()> {
         let backend = self.sql_pool.get_database_backend();
         self.sql_pool
-            .execute(success_statement(backend, user, at))
+            .execute_raw(success_statement(backend, user, at))
             .await?;
         Ok(())
     }
@@ -541,11 +548,11 @@ impl LockStore for SqlBackendHandler {
                 let uuid = write.uuid.as_ref();
                 if let Some(row) = &write.row {
                     let put = put_statement(backend, period, uuid, &write.user, row);
-                    txn.execute(put).await?;
+                    txn.execute_raw(put).await?;
                 }
                 if let Some(mark) = write.split {
                     let split = split_statement(backend, period, uuid, &write.user, mark);
-                    txn.execute(split).await?;
+                    txn.execute_raw(split).await?;
                 }
             }
         }
@@ -578,7 +585,7 @@ impl LockStore for SqlBackendHandler {
             for write in writes.iter().filter(stored_as_written) {
                 for (key, row) in &write.sources {
                     let put = source_statement(backend, &write.user, *key, row.as_ref());
-                    txn.execute(put).await?;
+                    txn.execute_raw(put).await?;
                 }
             }
         }
@@ -624,8 +631,9 @@ pub async fn unlock_login_on(
         return Err(DomainError::EntityNotFound(format!("No user named {user}")));
     }
     let backend = txn.get_database_backend();
-    txn.execute(unlock_statement(backend, user, at)).await?;
-    txn.execute(sources_deleted(backend, Some(user))).await?;
+    txn.execute_raw(unlock_statement(backend, user, at)).await?;
+    txn.execute_raw(sources_deleted(backend, Some(user)))
+        .await?;
     model::Logs::insert(to_active_model(row))
         .exec_without_returning(&txn)
         .await?;
@@ -986,7 +994,7 @@ pub(crate) mod tests {
         assert_eq!((put(logged).await, read().await), (vec![], Some(logged)));
         let unlock = time(3, 654_321);
         let backend = pool.get_database_backend();
-        pool.execute(unlock_statement(backend, &user, unlock))
+        pool.execute_raw(unlock_statement(backend, &user, unlock))
             .await
             .expect("unlock");
         let unlocked = logged.unlocked(unlock);
@@ -1267,7 +1275,7 @@ pub(crate) mod tests {
         let zeroing = pool.begin().await.unwrap();
         raise_period(&zeroing).await.unwrap();
         zeroing
-            .execute(Statement::from_string(
+            .execute_raw(Statement::from_string(
                 zeroing.get_database_backend(),
                 "UPDATE login_lockouts SET fail_count = 0".to_owned(),
             ))
@@ -1706,7 +1714,7 @@ pub(crate) mod tests {
         let far = "INSERT INTO login_lockouts (user_id, fail_count, last_failed) \
                    VALUES ('g2far', 3, '9999-12-31 23:59:59.999999')";
         let far = Statement::from_string(DbBackend::Sqlite, far.to_owned());
-        h.sql_pool.execute(far).await.unwrap();
+        h.sql_pool.execute_raw(far).await.unwrap();
         let row = h.read_lock(&UserId::new("g2far")).await.unwrap().unwrap();
         let policy = LockoutPolicy {
             threshold: 3,
@@ -2492,7 +2500,7 @@ pub(crate) mod tests {
         let ([code, _], _) = codes(&seed, at);
         let backend = h.sql_pool.get_database_backend();
         let drop = Statement::from_string(backend, "DROP TABLE totp_steps".to_owned());
-        h.sql_pool.execute(drop).await.unwrap();
+        h.sql_pool.execute_raw(drop).await.unwrap();
         let _ = rows(&log, &[LogKind::Bind]);
         let refused = bind_as(&h, "e1bgone", &format!("{RIGHT}:{code}")).await;
         let detail = Some("totp: unreadable".to_owned());

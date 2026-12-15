@@ -16,7 +16,7 @@ use lldap_domain_model::{
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, ConnectionTrait, DatabaseTransaction, EntityTrait,
     PaginatorTrait, QueryFilter, QueryOrder, Set, TransactionTrait,
-    sea_query::{Expr, Query, query::OnConflict},
+    sea_query::{Expr, ExprTrait, Query, query::OnConflict},
 };
 use tracing::instrument;
 
@@ -79,7 +79,10 @@ impl PosixBackendHandler for SqlBackendHandler {
                 s.group_gidnumber_max,
             ),
         ] {
-            let next = (read_mark(&self.sql_pool, kind).await?.unwrap_or(0) + 1).max(start);
+            let next = Ord::max(
+                read_mark(&self.sql_pool, kind).await?.unwrap_or(0) + 1,
+                start,
+            );
             if assign && next > max {
                 warnings.push(format!(
                     "The next automatic {} would be {next}, above the maximum {max}: numbers once given are not given again",
@@ -135,7 +138,7 @@ impl PosixBackendHandler for SqlBackendHandler {
                         }
                         let range = (settings.group_gidnumber_start, settings.group_gidnumber_max);
                         if let Some(n) = last {
-                            raise_mark(transaction, GID_MARK, n.min(range.1), range).await?;
+                            raise_mark(transaction, GID_MARK, Ord::min(n, range.1), range).await?;
                         }
                     } else {
                         model::GroupAttributes::delete_many()
@@ -181,7 +184,7 @@ impl PosixBackendHandler for SqlBackendHandler {
                         }
                         let range = (settings.user_uidnumber_start, settings.user_uidnumber_max);
                         if let Some(n) = last {
-                            raise_mark(tx, UID_MARK, n.min(range.1), range).await?;
+                            raise_mark(tx, UID_MARK, Ord::min(n, range.1), range).await?;
                         }
                     } else {
                         posix_clear_user_attribute(tx, "uidnumber").await?;
@@ -519,7 +522,8 @@ async fn raise_mark(
         .and_where(Expr::col(Marks::Name).eq(kind))
         .and_where(Expr::col(Marks::High).lt(n))
         .to_owned();
-    db.execute(db.get_database_backend().build(&raise)).await?;
+    db.execute_raw(db.get_database_backend().build(&raise))
+        .await?;
     Ok(())
 }
 
@@ -529,7 +533,9 @@ async fn read_mark(db: &impl ConnectionTrait, kind: &str) -> Result<Option<i64>>
         .from(Marks::Table)
         .and_where(Expr::col(Marks::Name).eq(kind))
         .to_owned();
-    let row = db.query_one(db.get_database_backend().build(&read)).await?;
+    let row = db
+        .query_one_raw(db.get_database_backend().build(&read))
+        .await?;
     Ok(row.map(|row| row.try_get_by_index(0)).transpose()?)
 }
 
@@ -563,7 +569,7 @@ pub(crate) async fn take_above_mark(
         )
         .and_where(Expr::col(Marks::Name).eq(kind))
         .to_owned();
-    transaction.execute(backend.build(&take)).await?;
+    transaction.execute_raw(backend.build(&take)).await?;
     let Some(n) = read_mark(transaction, kind).await? else {
         return Err(DomainError::InternalError(format!(
             "No {kind} mark is stored; restart the server to write it"
@@ -608,7 +614,7 @@ pub(crate) async fn seed_number_marks(transaction: &DatabaseTransaction) -> Resu
                     .to_owned(),
             )
             .to_owned();
-        transaction.execute(backend.build(&new)).await?;
+        transaction.execute_raw(backend.build(&new)).await?;
         let highest = values
             .iter()
             .filter_map(|v| std::str::from_utf8(&v.0).ok()?.parse::<i64>().ok())

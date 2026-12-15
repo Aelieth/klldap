@@ -5,7 +5,8 @@ use lldap_domain_handlers::kerberos::{
     user_id_for_principal_name,
 };
 use sea_orm::sea_query::{
-    Alias, Expr, InsertStatement, MysqlQueryBuilder, OnConflict, Query, SelectStatement, Value,
+    Alias, Expr, ExprTrait, InsertStatement, MysqlQueryBuilder, OnConflict, Query, SelectStatement,
+    Value,
 };
 use sea_orm::{ConnectionTrait, DatabaseTransaction, DbErr, FromQueryResult, SqlErr};
 
@@ -159,7 +160,7 @@ async fn prepare_realm(
             ));
         };
         transaction
-            .execute(
+            .execute_raw(
                 backend.build(
                     Query::insert()
                         .into_table(KerberosRealm::Table)
@@ -191,7 +192,7 @@ async fn prepare_realm(
             )));
         }
         transaction
-            .execute(
+            .execute_raw(
                 backend.build(
                     Query::update()
                         .table(KerberosRealm::Table)
@@ -211,7 +212,7 @@ async fn delete_principal(
 ) -> Result<(), KerberosSqlError> {
     let backend = transaction.get_database_backend();
     transaction
-        .execute(
+        .execute_raw(
             backend.build(
                 Query::delete()
                     .from_table(KerberosPrincipals::Table)
@@ -231,7 +232,7 @@ async fn delete_policy(
     name: &str,
 ) -> Result<(), KerberosSqlError> {
     transaction
-        .execute(
+        .execute_raw(
             transaction.get_database_backend().build(
                 Query::delete()
                     .from_table(KerberosPolicies::Table)
@@ -248,7 +249,7 @@ async fn upsert_policy(
     policy: &PolicyRow,
 ) -> Result<(), KerberosSqlError> {
     transaction
-        .execute(
+        .execute_raw(
             transaction.get_database_backend().build(
                 Query::insert()
                     .into_table(KerberosPolicies::Table)
@@ -297,7 +298,7 @@ async fn upsert_principal(
         .as_deref()
         .map(|target| target_row(target, realm_name));
     transaction
-        .execute(
+        .execute_raw(
             transaction.get_database_backend().build(
                 Query::insert()
                     .into_table(KerberosPrincipals::Table)
@@ -425,7 +426,7 @@ pub(crate) async fn fill_alias_targets(
     let mut filled = 0;
     for (name, target) in rows {
         let updated = transaction
-            .execute(
+            .execute_raw(
                 backend.build(
                     Query::update()
                         .table(KerberosPrincipals::Table)
@@ -446,7 +447,7 @@ async fn user_exists(
     user_id: &str,
 ) -> Result<bool, KerberosSqlError> {
     let found = transaction
-        .query_one(
+        .query_one_raw(
             transaction.get_database_backend().build(
                 Query::select()
                     .expr(Expr::value(1))
@@ -465,7 +466,7 @@ async fn set_principal_attribute(
     attribute: Option<String>,
 ) -> Result<(), KerberosSqlError> {
     transaction
-        .execute(
+        .execute_raw(
             transaction.get_database_backend().build(
                 Query::update()
                     .table(Users::Table)
@@ -483,7 +484,7 @@ async fn advance_generation(
     generation: i64,
 ) -> Result<(), KerberosSqlError> {
     let updated = transaction
-        .execute(
+        .execute_raw(
             transaction.get_database_backend().build(
                 Query::update()
                     .table(KerberosRealm::Table)
@@ -564,7 +565,7 @@ pub(crate) async fn probe_realm_row(
     transaction: &DatabaseTransaction,
 ) -> Result<bool, KerberosSqlError> {
     let statement = transaction.get_database_backend().build(&realm_probe());
-    match transaction.execute(statement).await {
+    match transaction.execute_raw(statement).await {
         Ok(_) => Ok(false),
         Err(err) if matches!(err.sql_err(), Some(SqlErr::UniqueConstraintViolation(_))) => Ok(true),
         Err(err) => Err(failed(err)),
@@ -615,7 +616,7 @@ pub(crate) async fn take_realm(
     generation: i64,
 ) -> Result<i64, KerberosSqlError> {
     let updated = transaction
-        .execute(
+        .execute_raw(
             transaction.get_database_backend().build(
                 Query::update()
                     .table(KerberosRealm::Table)
@@ -641,7 +642,7 @@ pub(crate) async fn heartbeat(
     generation: i64,
 ) -> Result<i64, KerberosSqlError> {
     let updated = transaction
-        .execute(
+        .execute_raw(
             transaction.get_database_backend().build(
                 Query::update()
                     .table(KerberosRealm::Table)
@@ -667,7 +668,7 @@ pub(crate) async fn clear_open(
     generation: i64,
 ) -> Result<(), KerberosSqlError> {
     let updated = transaction
-        .execute(
+        .execute_raw(
             transaction.get_database_backend().build(
                 Query::update()
                     .table(KerberosRealm::Table)
@@ -689,15 +690,15 @@ pub(crate) async fn clear_open(
 }
 
 fn bytes_value(value: Vec<u8>) -> Value {
-    Value::Bytes(Some(Box::new(value)))
+    Value::Bytes(Some(value))
 }
 
 fn string_value(value: Option<String>) -> Value {
-    Value::String(value.map(Box::new))
+    Value::String(value)
 }
 
 fn time_value(value: Option<Timestamp>) -> Value {
-    Value::ChronoDateTime(value.map(to_naive).map(Box::new))
+    Value::ChronoDateTime(value.map(to_naive))
 }
 
 #[cfg(test)]
@@ -751,7 +752,7 @@ pub(crate) mod tests {
 
     async fn insert_user(pool: &DbConnection, user_id: &str, uuid: &str) {
         let when = stamp();
-        pool.execute(
+        pool.execute_raw(
             pool.get_database_backend().build(
                 Query::insert()
                     .into_table(Users::Table)
@@ -943,7 +944,7 @@ pub(crate) mod tests {
         init_table(pool).await.unwrap();
         insert_user(pool, "alice", "11111111-1111-1111-1111-111111111111").await;
         insert_user(pool, "carol", "33333333-3333-3333-3333-333333333333").await;
-        pool.execute(
+        pool.execute_raw(
             pool.get_database_backend().build(
                 Query::update()
                     .table(Users::Table)
@@ -1141,7 +1142,7 @@ pub(crate) mod tests {
     async fn test_deleting_user_removes_principal() {
         let pool = memory().await;
         scenario_batch_round_trip(&pool).await;
-        pool.execute(
+        pool.execute_raw(
             pool.get_database_backend().build(
                 Query::delete()
                     .from_table(Users::Table)
@@ -1212,7 +1213,7 @@ pub(crate) mod tests {
     }
 
     async fn insert_realm(pool: &DbConnection, generation: i64, open: bool) {
-        pool.execute(
+        pool.execute_raw(
             pool.get_database_backend().build(
                 Query::insert()
                     .into_table(KerberosRealm::Table)

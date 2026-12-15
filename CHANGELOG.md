@@ -1,5 +1,35 @@
 # Changelog
 
+## [0.8.6] unreleased
+
+0.8.6 lets an admin edit the Kerberos settings and the Keycloak settings from their pages, and keeps both in the database. Every dialog now has the same frame and buttons. Several controls that a page showed but the server refused are corrected.
+
+### Added
+
+- **The Kerberos settings are edited on the Kerberos page,** under Overview: the ticket lifetime and the renewable lifetime (a number and a unit), forwardable tickets, the key types, and the KDC, admin server and kpasswd addresses. A save is checked first: a port outside 1-65535, or one that clashes with another listener, is refused. The settings are kept in the database and apply at the realm's next start. The page says so: "Restart required: Saved settings replace the config file and environment's at the realm's next startup." Until the first save, the config file and the environment are followed as before. A saved address that the server cannot listen on stops the realm at its next start, as a wrong value in the config file does.
+- **Taking a key type away warns first.** The page counts the principals that would be left without a key of a listed type and asks for a confirm. A server that does not hold the realm says it cannot count them.
+- **The Keycloak settings on the Federation page are kept in the database:** the URL, the realm, the admin user and the host names. The config file gives their first values and is not read after the first save. The admin password is still never saved.
+
+### Changed
+
+- **Every dialog has the same frame and footer.** Cancel and the confirm button carry the same icons everywhere, and the Policies dialogs' buttons sit in the footer like the rest.
+- **Device principals follow the realm's ticket lifetimes at each start,** as user principals already did.
+
+### Fixed
+
+- **Delete OU says where an OU's members go:** its users to 'people' and its groups to 'groups'.
+- **Change OU for groups** no longer offers the realm, 'people' or an OU under it, which the server refuses for a group.
+- **Create OU** opens with an empty name for a new primary OU, not a reserved one.
+- **The code-at-kinit switch** is hidden on a user's own page while two-factor is off for that user.
+- **A user who is not an admin and opens another user's change-password page** is sent to their own page.
+- **The POSIX tab shows "Saving..." and "Reassigning..."** while it works, and its reassign dialog closes when confirmed.
+
+### Dependencies
+
+- `actix-web` 4.23.1 (was 4.19.0) with `cookie` 0.18.4 (was 0.16.2), the release that closes RUSTSEC-2026-0594.
+- `argon2` 0.5.3 replaces `rust-argon2` 2.1.0. Stored passwords are unchanged: a sign-in made by 0.8.5 is accepted.
+- Unused direct dependencies are removed (`actix`, `actix-tls` and others).
+
 ## [0.8.5] - 2026-12-12
 
 0.8.5 is a code release, with no published pre-release: a new Bind after a password change,

@@ -735,7 +735,6 @@ impl RegisterMfa {
             node_ref={self.modal.node_ref()}
             locked={true}
             title="Enrollment session expired"
-            on_close={link.callback(|_| Msg::ExpiredLogoutRequested)}
             footer={Some(footer)}>
             <span>
               {"This page has expired. Log in again to continue setting up two-factor authentication."}

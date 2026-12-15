@@ -339,6 +339,7 @@ impl DeleteUser {
               type="button"
               class="btn btn-secondary"
               onclick={link.callback(|_| Msg::SkipSyncedUser)}>
+              <i class="bi-x-circle me-2" aria-hidden="true"></i>
               {"Keep this user"}
             </button>
             <button
@@ -346,7 +347,7 @@ impl DeleteUser {
               onclick={link.callback(|_| Msg::ConfirmSyncedUser)}
               class="btn btn-danger"
               disabled={!confirms(&self.typed, user_id)}>
-              <i class="bi-check-circle me-2"></i>
+              <i class="bi-check-circle me-2" aria-hidden="true"></i>
               {format!("Delete {user_id}")}
             </button>
           </>

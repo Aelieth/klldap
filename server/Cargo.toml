@@ -47,7 +47,7 @@ log = { workspace = true }
 rand = { workspace = true }
 rand_chacha = "0.3"
 reqwest = { workspace = true, features = ["rustls-tls-webpki-roots"] }
-rustls = { version = "0.23", default-features = false, features = ["ring", "logging", "std", "tls12"] }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum", "logging", "std", "tls12"] }
 sea-orm = { workspace = true }
 secstr = { workspace = true }
 serde = { workspace = true }

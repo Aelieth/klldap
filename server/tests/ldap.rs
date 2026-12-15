@@ -356,3 +356,76 @@ fn parse_ldap_users(results: SearchResult) -> HashMap<String, HashSet<String>> {
     }
     users
 }
+
+#[test]
+fn test_ldaps_negotiates_post_quantum_and_classic_fallback() {
+    use rustls::pki_types::{CertificateDer, ServerName, pem::PemObject};
+    let dir = tempfile::TempDir::new().unwrap();
+    let cert = dir.path().join("cert.pem");
+    let key = dir.path().join("key.pem");
+    let cert_s = cert.to_str().unwrap();
+    let key_s = key.to_str().unwrap();
+    let status = std::process::Command::new("openssl")
+        .args([
+            "req",
+            "-x509",
+            "-newkey",
+            "ec",
+            "-pkeyopt",
+            "ec_paramgen_curve:prime256v1",
+            "-nodes",
+            "-subj",
+            "/CN=localhost",
+            "-addext",
+            "basicConstraints=CA:FALSE",
+            "-addext",
+            "subjectAltName=IP:127.0.0.1",
+            "-days",
+            "1",
+            "-keyout",
+            key_s,
+            "-out",
+            cert_s,
+        ])
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let port = common::fixture::free_port();
+    let port_s = port.to_string();
+    let _fixture = LLDAPFixture::new_with_env(&[
+        ("LLDAP_LDAPS_OPTIONS__ENABLED", "true"),
+        ("LLDAP_LDAPS_OPTIONS__PORT", &port_s),
+        ("LLDAP_LDAPS_OPTIONS__CERT_FILE", cert_s),
+        ("LLDAP_LDAPS_OPTIONS__KEY_FILE", key_s),
+    ]);
+    let mut roots = rustls::RootCertStore::empty();
+    roots
+        .add(CertificateDer::from_pem_file(&cert).unwrap())
+        .unwrap();
+    let default = rustls::crypto::aws_lc_rs::default_provider();
+    let classic = rustls::crypto::CryptoProvider {
+        kx_groups: vec![rustls::crypto::aws_lc_rs::kx_group::X25519],
+        ..default.clone()
+    };
+    let name = ServerName::IpAddress(std::net::Ipv4Addr::LOCALHOST.into());
+    for (provider, expected) in [
+        (default, rustls::NamedGroup::X25519MLKEM768),
+        (classic, rustls::NamedGroup::X25519),
+    ] {
+        let cfg = rustls::ClientConfig::builder_with_provider(provider.into())
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(roots.clone())
+            .with_no_client_auth();
+        let mut conn = rustls::ClientConnection::new(cfg.into(), name.clone()).unwrap();
+        let mut tcp = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+        while conn.is_handshaking() {
+            conn.complete_io(&mut tcp).unwrap();
+        }
+        assert_eq!(
+            conn.negotiated_key_exchange_group().unwrap().name(),
+            expected,
+            "expected {expected:?}"
+        );
+    }
+}

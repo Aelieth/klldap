@@ -630,7 +630,7 @@ fn get_tls_acceptor(ldaps_options: &LdapsOptions) -> Result<RustlsTlsAcceptor> {
 
     let server_config = std::sync::Arc::new(
         rustls::ServerConfig::builder_with_provider(
-            rustls::crypto::ring::default_provider().into(),
+            rustls::crypto::aws_lc_rs::default_provider().into(),
         )
         .with_safe_default_protocol_versions()
         .context("Failed to set default protocol versions")?

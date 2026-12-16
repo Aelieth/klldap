@@ -286,7 +286,7 @@ pub fn kerberos_overview() -> Html {
         LoadableResult::Loading => (html! {}, html! { {"Loading..."} }),
         LoadableResult::Loaded(Err(e)) => (
             html! {},
-            html! { <div class="alert alert-danger">{"Error: "}{e.to_string()}</div> },
+            html! { <div class="alert alert-danger mt-3">{"Error: "}{e.to_string()}</div> },
         ),
         LoadableResult::Loaded(Ok(data)) if !data.kerberos_overview.enabled => {
             (html! {}, html! { <p>{DISABLED}</p> })

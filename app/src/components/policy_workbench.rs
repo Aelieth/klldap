@@ -11,7 +11,7 @@ use crate::{
         modal_dialog::ModalDialog,
         ou_dropdown::ou_buttons,
         ou_tree::{OuTree, filter_of},
-        toolbar::{page_title, tab_button, tab_row},
+        toolbar::{page_title, tab_button, tab_row, toolbar},
     },
     infra::{
         common_component::{CommonComponent, CommonComponentParts},
@@ -908,7 +908,7 @@ impl Component for PolicyWorkbench {
         };
         let error = match &self.common.error {
             Some(e) => {
-                html! { <div class="alert alert-danger" role="alert">{"Error: "}{e.to_string()}</div> }
+                html! { <div class="alert alert-danger mt-3" role="alert">{"Error: "}{e.to_string()}</div> }
             }
             None => html! {},
         };
@@ -931,7 +931,6 @@ impl Component for PolicyWorkbench {
         html! {
           <div ref={self.page.clone()}>
             {page_title("Policies", summary)}
-            {error}
             // In a box of their own: lines that come and go must not shift what follows them,
             // or the tab's pane and the OU dialogs would be made anew and lose what they hold.
             <div>
@@ -939,16 +938,17 @@ impl Component for PolicyWorkbench {
                 <div class={*class} role="status">{text}</div>
               }) }
             </div>
-            {tab_row(html! {
+            {toolbar(tab_row(html! {
               <>
                 {tab(Tab::Tree, "Policy Tree")}
                 {tab(Tab::Editor, "Policy Editor")}
               </>
-            })}
+            }), html! {})}
             { match self.tab {
                 Tab::Tree => self.view_tree_tab(ctx),
                 Tab::Editor => self.view_editor_tab(ctx),
             } }
+            {error}
             { match self.dialog {
                 Dialog::None => html! {},
                 Dialog::Pick => self.view_pick_dialog(ctx),

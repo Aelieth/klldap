@@ -4,6 +4,7 @@ use crate::{
         group_details_form::GroupDetailsForm,
         remove_user_from_group::RemoveUserFromGroupComponent,
         router::{AppRoute, Link},
+        toolbar::page_title,
     },
     infra::{
         common_component::{CommonComponent, CommonComponentParts},
@@ -82,7 +83,7 @@ impl GroupDetails {
     fn view_messages(&self, error: &Option<Error>) -> Html {
         if let Some(e) = error {
             html! {
-              <div class="alert alert-danger">
+              <div class="alert alert-danger mt-3">
                 <span>{"Error: "}{e.to_string()}</span>
               </div>
             }
@@ -94,7 +95,7 @@ impl GroupDetails {
     fn view_details(&self, ctx: &Context<Self>, g: &Group, schema: Vec<AttributeSchema>) -> Html {
         html! {
           <>
-            <h3>{g.display_name.to_string()}</h3>
+            {page_title(&g.display_name, html! {})}
             <GroupDetailsForm
               group={g.clone()}
               group_attributes_schema={schema}

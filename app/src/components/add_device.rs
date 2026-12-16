@@ -184,7 +184,7 @@ impl Component for AddDevice {
             <h5 class="fw-bold">{"Add a device"}</h5>
             {body}
             { match &self.common.error {
-                Some(e) => html! { <div class="alert alert-danger">{"Error: "}{e.to_string()}</div> },
+                Some(e) => html! { <div class="alert alert-danger mt-3">{"Error: "}{e.to_string()}</div> },
                 None => html! {},
             }}
           </div>

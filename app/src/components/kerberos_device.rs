@@ -305,7 +305,7 @@ impl Component for KerberosDeviceDetails {
             _ if self.disabled => html! { <p>{DISABLED}</p> },
             None => html! { {"Loading..."} },
             Some(None) => html! {
-              <div class="alert alert-danger">{format!("There is no principal {}.", Self::name(ctx))}</div>
+              <div class="alert alert-danger mt-3">{format!("There is no principal {}.", Self::name(ctx))}</div>
             },
             Some(Some(device)) => self.view_device(ctx, device),
         };
@@ -314,7 +314,7 @@ impl Component for KerberosDeviceDetails {
             <KerberosHeading tab={KerberosTab::Devices} />
             {body}
             { match &self.common.error {
-                Some(e) => html! { <div class="alert alert-danger">{"Error: "}{e.to_string()}</div> },
+                Some(e) => html! { <div class="alert alert-danger mt-3">{"Error: "}{e.to_string()}</div> },
                 None => html! {},
             }}
           </div>
@@ -366,7 +366,7 @@ impl KerberosDeviceDetails {
         };
         html! {
           <>
-            <h3>{&device.name}</h3>
+            <h5 class="fw-bold">{&device.name}</h5>
             <div class="d-flex flex-row-reverse mb-2">
               <button class={toggle_class} disabled={busy || showing_keytab}
                 onclick={link.callback(|_| Msg::ToggleClicked)}>{toggle_text}</button>

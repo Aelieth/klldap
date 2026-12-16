@@ -9,6 +9,7 @@ use crate::{
         reset_mfa::ResetMfa,
         router::{AppRoute, Link},
         sign_in_actions::SignInActions,
+        toolbar::page_title,
         user_details_form::UserDetailsForm,
     },
     infra::{
@@ -397,7 +398,7 @@ impl Component for UserDetails {
 
                 html! {
                   <>
-                  <h3>{u.id.to_string()}</h3>
+                  {page_title(&u.id, html! {})}
                   {toggle_row}
                   { if let Some(result) = &self.sign_in_result {
                     html! { <div class="alert alert-success" id="sign-in-action-result">{result}</div> }
@@ -474,7 +475,7 @@ impl Component for UserDetails {
             }
             (None, None) => html! {{"Loading user details..."}},
             (None, Some(e)) => {
-                html! {<div class="alert alert-danger">{"Error: "}{e.to_string()}</div>}
+                html! {<div class="alert alert-danger mt-3">{"Error: "}{e.to_string()}</div>}
             }
         }
     }
@@ -523,7 +524,7 @@ impl UserDetails {
 
     fn view_messages(&self, error: &Option<Error>) -> Html {
         if let Some(e) = error {
-            html! { <div class="alert alert-danger"><span>{"Error: "}{e.to_string()}</span></div> }
+            html! { <div class="alert alert-danger mt-3"><span>{"Error: "}{e.to_string()}</span></div> }
         } else {
             html! {}
         }

@@ -377,7 +377,7 @@ impl Component for KerberosDevices {
                 </div>
               </div>
             { match &self.common.error {
-                Some(e) => html! { <div class="alert alert-danger">{"Error: "}{e.to_string()}</div> },
+                Some(e) => html! { <div class="alert alert-danger mt-3">{"Error: "}{e.to_string()}</div> },
                 None => html! {},
             }}
           </div>
@@ -389,12 +389,13 @@ impl KerberosDevices {
     fn view_table(&self, ctx: &Context<Self>, rows: &[Principal]) -> Html {
         let all = self.bulk_selection.all_selected(&Self::selectable(rows));
         let empty = match (&self.principals, self.show.as_str()) {
-            (None, _) => Some("Loading..."),
+            (None, _) => Some(("Loading...", None)),
             (Some(_), _) if !rows.is_empty() => None,
-            (Some(all), "Devices") if all.is_empty() => Some(
-                "No devices yet. A device is a host or a service that signs in to Kerberos with a keytab.",
-            ),
-            (Some(_), _) => Some("No principal matches."),
+            (Some(all), "Devices") if all.is_empty() => Some((
+                "No devices yet.",
+                Some("A device is a host or a service that signs in to Kerberos with a keytab."),
+            )),
+            (Some(_), _) => Some(("No principal matches.", None)),
         };
         let on_sort = ctx.link().callback(Msg::Sort);
         let head =
@@ -419,7 +420,7 @@ impl KerberosDevices {
               </thead>
               <tbody>
                 { match empty {
-                    Some(text) => html! { <tr><td colspan="8">{text}</td></tr> },
+                    Some((text, tip)) => html! { <tr><td colspan="8" title={tip}>{text}</td></tr> },
                     None => html! { for rows.iter().map(|p| self.view_row(ctx, p)) },
                 }}
               </tbody>

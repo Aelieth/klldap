@@ -83,39 +83,41 @@ pub fn get_custom_attribute(
 
 pub(crate) fn inject_operational_attributes(
     attrs: &mut Vec<LdapPartialAttribute>,
+    keys: &std::collections::BTreeMap<AttributeName, String>,
     structural_class: &str,
     base_dn_str: &str,
 ) {
-    let has = |attrs: &[LdapPartialAttribute], name: &str| {
-        attrs.iter().any(|a| a.atype.eq_ignore_ascii_case(name))
+    let want = |attrs: &[LdapPartialAttribute], name: &str| {
+        keys.contains_key(&AttributeName::from(name))
+            && !attrs.iter().any(|a| a.atype.eq_ignore_ascii_case(name))
     };
 
-    if !has(attrs, "hasSubordinates") {
+    if want(attrs, "hasSubordinates") {
         attrs.push(LdapPartialAttribute {
             atype: "hasSubordinates".to_string(),
             vals: vec![b"FALSE".to_vec()],
         });
     }
-    if !has(attrs, "structuralObjectClass") {
+    if want(attrs, "structuralObjectClass") {
         attrs.push(LdapPartialAttribute {
             atype: "structuralObjectClass".to_string(),
             vals: vec![structural_class.as_bytes().to_vec()],
         });
     }
-    if !has(attrs, "subschemaSubentry") {
+    if want(attrs, "subschemaSubentry") {
         attrs.push(LdapPartialAttribute {
             atype: "subschemaSubentry".to_string(),
             vals: vec![format!("cn=Subschema,{}", base_dn_str).into_bytes()],
         });
     }
     // lldap tracks no per-entry creators/modifiers, so the admin DN stands in.
-    if !has(attrs, "creatorsName") {
+    if want(attrs, "creatorsName") {
         attrs.push(LdapPartialAttribute {
             atype: "creatorsName".to_string(),
             vals: vec![format!("cn=admin,ou=people,{}", base_dn_str).into_bytes()],
         });
     }
-    if !has(attrs, "modifiersName") {
+    if want(attrs, "modifiersName") {
         attrs.push(LdapPartialAttribute {
             atype: "modifiersName".to_string(),
             vals: vec![format!("cn=admin,ou=people,{}", base_dn_str).into_bytes()],
@@ -513,7 +515,12 @@ fn build_entry(
         })
         .collect();
     if include_operational {
-        inject_operational_attributes(&mut attributes, shape.structural_class, shape.base_dn_str);
+        inject_operational_attributes(
+            &mut attributes,
+            keys,
+            shape.structural_class,
+            shape.base_dn_str,
+        );
     }
     LdapSearchResultEntry { dn, attributes }
 }
@@ -670,16 +677,23 @@ mod tests {
     fn test_entry_star_plus_and_explicit_virtuals() {
         const INJ: &str =
             "hassubordinates structuralobjectclass subschemasubentry creatorsname modifiersname";
-        const UP: &str = "uid createtimestamp modifytimestamp pwdchangedtime entryuuid entrydn hassubordinates structuralobjectclass subschemasubentry creatorsname modifiersname";
+        const UP: &str = "createtimestamp modifytimestamp pwdchangedtime entryuuid entrydn hassubordinates structuralobjectclass subschemasubentry creatorsname modifiersname";
         const UA: &str = "createtimestamp hassubordinates creatorsname entryuuid entrydn";
-        const GP: &str = "cn createtimestamp hassubordinates creatorsname entryuuid";
+        const GP: &str = "createtimestamp hassubordinates creatorsname entryuuid";
         let cases: &[(bool, &[&str], &str, &str)] = &[
             (false, &["*"], "uid mail objectclass", UA),
-            (false, &["+"], UP, "logindisabled"),
+            (false, &["+"], UP, "uid mail logindisabled"),
+            (false, &["*", "+"], "uid createtimestamp", "logindisabled"),
+            (
+                false,
+                &["hasSubordinates"],
+                "hassubordinates",
+                "uid creatorsname",
+            ),
             (false, &["loginDisabled"], "", INJ),
             (false, &["sudoHost"], "", INJ),
             (true, &["*"], "cn", "createtimestamp hassubordinates"),
-            (true, &["+"], GP, ""),
+            (true, &["+"], GP, "cn objectclass"),
         ];
         for &(is_grp, attrs, present, absent) in cases {
             let names = emitted(&if is_grp {

@@ -240,8 +240,8 @@ impl SchemaManager {
             }
         }
 
-        let include_custom_attributes = has_star || has_plus;
-        if include_custom_attributes {
+        let include_custom_attributes = has_star;
+        if has_star || has_plus {
             let mut standard_keys: Vec<String> = Vec::new();
             let mut operational_keys: Vec<String> = Vec::new();
 
@@ -302,15 +302,17 @@ impl SchemaManager {
             seen.clear();
             operational_keys.retain(|k| seen.insert(k.to_ascii_lowercase()));
 
-            for s in &standard_keys {
-                attributes_out.insert(AttributeName::from(s), s.clone());
-            }
-            // Wildcards also emit displayName alongside cn (AD compatibility).
-            if standard_keys.iter().any(|k| k.eq_ignore_ascii_case("cn")) {
-                attributes_out.insert(
-                    AttributeName::from(DISPLAY_NAME_WIRE),
-                    DISPLAY_NAME_WIRE.to_string(),
-                );
+            if has_star {
+                for s in &standard_keys {
+                    attributes_out.insert(AttributeName::from(s), s.clone());
+                }
+                // Wildcards also emit displayName alongside cn (AD compatibility).
+                if standard_keys.iter().any(|k| k.eq_ignore_ascii_case("cn")) {
+                    attributes_out.insert(
+                        AttributeName::from(DISPLAY_NAME_WIRE),
+                        DISPLAY_NAME_WIRE.to_string(),
+                    );
+                }
             }
             if has_plus {
                 for s in &operational_keys {
@@ -361,14 +363,15 @@ mod tests {
     #[test]
     fn test_expand_attribute_wildcards_is_pinned() {
         const OP: &str = "createtimestamp modifytimestamp pwdchangedtime entryuuid hassubordinates entrydn memberof creatorsname modifiersname";
-        const ALL_OP: &str = "uid createtimestamp modifytimestamp pwdchangedtime entryuuid hassubordinates structuralobjectclass subschemasubentry entrydn memberof creatorsname modifiersname";
+        const ALL_OP: &str = "createtimestamp modifytimestamp pwdchangedtime entryuuid hassubordinates structuralobjectclass subschemasubentry entrydn memberof creatorsname modifiersname";
         const STAR_P: &str = "uid mail objectclass cn displayname";
         const STAR_A: &str = "createtimestamp modifytimestamp pwdchangedtime entryuuid hassubordinates entrydn memberof creatorsname modifiersname member uniquemember memberuid gecos";
         let (t, f) = (Some(true), Some(false));
         let cases = [
             (&["*"][..], t, f, STAR_P, STAR_A),
             (&[], t, f, "uid mail objectclass", OP),
-            (&["+"], t, t, ALL_OP, "logindisabled sudohost"),
+            (&["+"], f, t, ALL_OP, STAR_P),
+            (&["*", "+"], t, t, ALL_OP, "logindisabled sudohost"),
             (&["1.1"], f, f, "", "uid objectclass"),
             (&["displayName"], None, None, "displayname", "cn"),
             (&["cn"], None, None, "cn", "displayname"),

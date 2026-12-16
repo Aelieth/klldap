@@ -123,11 +123,33 @@ fn attrs_need_members(attrs: &[String]) -> bool {
     attrs.is_empty()
         || attrs.iter().any(|a| {
             a == "*"
-                || a == "+"
                 || a.eq_ignore_ascii_case("member")
                 || a.eq_ignore_ascii_case("uniquemember")
                 || a.eq_ignore_ascii_case("memberuid")
         })
+}
+
+fn filter_entry_attrs(entry: &mut LdapSearchResultEntry, requested: &[String]) {
+    if requested.is_empty() || requested.iter().any(|a| a == "*") {
+        return;
+    }
+    let has_plus = requested.iter().any(|a| a == "+");
+    entry.attributes.retain(|attr| {
+        requested
+            .iter()
+            .any(|r| r.eq_ignore_ascii_case(&attr.atype))
+            || (has_plus
+                && (crate::schema::operational::is_operational(&attr.atype)
+                    || attr.atype.eq_ignore_ascii_case(DIRECTORY_REVISION)))
+    });
+}
+
+fn filter_op_attrs(ops: &mut [LdapOp], requested: &[String]) {
+    for op in ops {
+        if let LdapOp::SearchResultEntry(entry) = op {
+            filter_entry_attrs(entry, requested);
+        }
+    }
 }
 
 fn dn_matches_parts(dn: &str, target: &[(String, String)]) -> bool {
@@ -231,6 +253,7 @@ where
                         vals: vec![logging::directory_revision().to_string().into_bytes()],
                     });
                 }
+                filter_entry_attrs(&mut entry, &request.attrs);
                 return Ok(vec![
                     LdapOp::SearchResultEntry(entry),
                     make_search_success(),
@@ -247,6 +270,7 @@ where
                 .filter(|ou| ou_matches_filter(ou, &request.filter))
                 .collect();
             let mut results = build_ou_entries(&ous_to_add, &ldap_info.base_dn_str, include_op);
+            filter_op_attrs(&mut results, &request.attrs);
 
             if request.scope == LdapSearchScope::Subtree {
                 let schema = read_schema(backend).await?;
@@ -303,7 +327,9 @@ where
 
             if request.scope == LdapSearchScope::Base {
                 if ou_matches_filter(&internal_ou, &request.filter) {
-                    let ou_entry = make_ou_entry(&internal_ou, &ldap_info.base_dn_str, include_op);
+                    let mut ou_entry =
+                        make_ou_entry(&internal_ou, &ldap_info.base_dn_str, include_op);
+                    filter_entry_attrs(&mut ou_entry, &request.attrs);
                     results.push(LdapOp::SearchResultEntry(ou_entry));
                 }
             } else {
@@ -326,11 +352,10 @@ where
                     .filter(|ou| ou_matches_filter(ou, &request.filter))
                     .collect();
                 if !child_ous.is_empty() {
-                    results.extend(build_ou_entries(
-                        &child_ous,
-                        &ldap_info.base_dn_str,
-                        include_op,
-                    ));
+                    let mut ou_ops =
+                        build_ou_entries(&child_ous, &ldap_info.base_dn_str, include_op);
+                    filter_op_attrs(&mut ou_ops, &request.attrs);
+                    results.extend(ou_ops);
                 }
 
                 let user_results = get_user_list(
@@ -936,6 +961,12 @@ pub(crate) mod tests {
                 vec![b"cn=Subschema,dc=example,dc=com".to_vec()]
             )
         );
+        let mut plus = entry;
+        filter_entry_attrs(&mut plus, &["+".into()]);
+        assert_eq!(plus.attributes.len(), 3);
+        let mut ou = make_ou_entry("people", "dc=example,dc=com", true);
+        filter_entry_attrs(&mut ou, &["hasSubordinates".into()]);
+        assert_eq!(ou.attributes.len(), 1);
     }
 
     #[tokio::test]

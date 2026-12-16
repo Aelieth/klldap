@@ -178,6 +178,7 @@ pub struct KerberosDevices {
     common: CommonComponentParts<Self>,
     principals: Option<Vec<Principal>>,
     realm: String,
+    heading: Option<(String, String)>,
     ready: bool,
     cause: Option<String>,
     disabled: bool,
@@ -255,6 +256,7 @@ impl CommonComponent<KerberosDevices> for KerberosDevices {
                 self.realm = data.kerberos_info.realm;
                 self.ready = data.kerberos_info.state == "ready";
                 self.disabled = data.kerberos_info.state == "disabled";
+                self.heading = Some((self.realm.clone(), data.kerberos_info.state));
                 self.cause = data.kerberos_info.cause.clone();
                 self.principals = Some(data.kerberos_principals);
             }
@@ -299,6 +301,7 @@ impl Component for KerberosDevices {
             common: CommonComponentParts::<Self>::create(),
             principals: None,
             realm: String::new(),
+            heading: None,
             ready: false,
             cause: None,
             disabled: false,
@@ -321,7 +324,7 @@ impl Component for KerberosDevices {
         if self.disabled {
             return html! {
               <div>
-                <KerberosHeading tab={KerberosTab::Devices} />
+                <KerberosHeading tab={KerberosTab::Devices} info={Some(self.heading.clone())} />
                 <p>{DISABLED}</p>
               </div>
             };
@@ -334,7 +337,7 @@ impl Component for KerberosDevices {
             .collect();
         html! {
           <div>
-            <KerberosHeading tab={KerberosTab::Devices}>
+            <KerberosHeading tab={KerberosTab::Devices} info={Some(self.heading.clone())}>
               <div class="col-auto">
                 <Link
                   classes={classes!("btn", "btn-primary", (!self.ready).then_some("disabled"))}

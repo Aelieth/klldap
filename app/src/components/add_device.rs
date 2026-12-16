@@ -74,6 +74,7 @@ pub struct AddDevice {
     common: CommonComponentParts<Self>,
     form: yew_form::Form<AddDeviceModel>,
     realm: String,
+    heading: Option<(String, String)>,
     ready: bool,
     cause: Option<String>,
     disabled: bool,
@@ -95,6 +96,7 @@ impl CommonComponent<AddDevice> for AddDevice {
                 let info = info?.kerberos_info;
                 self.realm = info.realm;
                 self.ready = info.state == "ready";
+                self.heading = Some((self.realm.clone(), info.state));
                 self.cause = info.cause;
                 self.disabled = !info.enabled;
             }
@@ -151,6 +153,7 @@ impl Component for AddDevice {
             common: CommonComponentParts::<Self>::create(),
             form: yew_form::Form::<AddDeviceModel>::new(AddDeviceModel::default()),
             realm: String::new(),
+            heading: None,
             ready: false,
             cause: None,
             disabled: false,
@@ -180,7 +183,7 @@ impl Component for AddDevice {
         };
         html! {
           <div>
-            <KerberosHeading tab={KerberosTab::Devices} />
+            <KerberosHeading tab={KerberosTab::Devices} info={Some(self.heading.clone())} />
             <h5 class="fw-bold">{"Add a device"}</h5>
             {body}
             { match &self.common.error {

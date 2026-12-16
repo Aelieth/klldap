@@ -77,6 +77,8 @@ pub enum KerberosTab {
 #[derive(Properties, PartialEq)]
 pub struct HeadingProps {
     pub tab: KerberosTab,
+    #[prop_or_default]
+    pub info: Option<Option<(String, String)>>,
     /// The tab's own toolbar controls, each a column of the row the tabs lead.
     #[prop_or_default]
     pub children: Children,
@@ -86,18 +88,26 @@ pub struct HeadingProps {
 /// every Kerberos page. The row stands at the same height on each tab.
 #[function_component(KerberosHeading)]
 pub fn kerberos_heading(props: &HeadingProps) -> Html {
-    let info = use_graphql_call::<GetKerberosHeading>(Some(get_kerberos_heading::Variables {}));
-    let realm = match &*info {
-        LoadableResult::Loaded(Ok(data)) => {
-            let state = &data.kerberos_info.state;
+    let fetch = props.info.is_none();
+    let info =
+        use_graphql_call::<GetKerberosHeading>(fetch.then_some(get_kerberos_heading::Variables {}));
+    let shown = match (&props.info, &*info) {
+        (Some(Some((realm, state))), _) => Some((realm, state)),
+        (None, LoadableResult::Loaded(Ok(d))) => {
+            Some((&d.kerberos_info.realm, &d.kerberos_info.state))
+        }
+        _ => None,
+    };
+    let realm = match shown {
+        Some((realm, state)) => {
             html! {
               <span class="text-muted">
-                {format!("Realm {}  ", data.kerberos_info.realm)}
+                {format!("Realm {}  ", realm)}
                 <span class={state_class(state)}>{"● "}{state}</span>
               </span>
             }
         }
-        _ => html! {},
+        None => html! {},
     };
     let tab = |tab: KerberosTab, route: AppRoute, label: &'static str| {
         html! {

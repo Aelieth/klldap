@@ -77,6 +77,7 @@ pub struct KerberosDeviceDetails {
     modal: ModalHandle,
     device: Option<Option<Device>>,
     realm: String,
+    heading: Option<(String, String)>,
     ready: bool,
     cause: Option<String>,
     disabled: bool,
@@ -156,6 +157,7 @@ impl CommonComponent<KerberosDeviceDetails> for KerberosDeviceDetails {
                 self.disabled = data.kerberos_info.state == "disabled";
                 self.cause = data.kerberos_info.cause.clone();
                 self.realm = data.kerberos_info.realm;
+                self.heading = Some((self.realm.clone(), data.kerberos_info.state));
                 self.lifetime = (
                     data.kerberos_overview.ticket_lifetime_seconds,
                     data.kerberos_overview.renew_lifetime_seconds,
@@ -270,6 +272,7 @@ impl Component for KerberosDeviceDetails {
             modal: ModalHandle::new(),
             device: None,
             realm: String::new(),
+            heading: None,
             ready: false,
             cause: None,
             disabled: false,
@@ -311,7 +314,7 @@ impl Component for KerberosDeviceDetails {
         };
         html! {
           <div>
-            <KerberosHeading tab={KerberosTab::Devices} />
+            <KerberosHeading tab={KerberosTab::Devices} info={Some(self.heading.clone())} />
             {body}
             { match &self.common.error {
                 Some(e) => html! { <div class="alert alert-danger mt-3">{"Error: "}{e.to_string()}</div> },

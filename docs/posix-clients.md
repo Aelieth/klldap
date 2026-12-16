@@ -38,6 +38,17 @@ does not show, and deleting a user does not move its groups' dates, so reload
 everything from time to time. T is Generalized Time (`20261202193854Z`) or
 RFC 3339.
 
+## Has anything changed
+
+Read `directoryRevision` on the base entry: a base-scope search of the base
+DN, after a bind, naming the attribute. It is a whole number. Reload when it
+differs from the one you hold; do not test which is larger.
+
+It moves after every change to a user, a group, a membership, a POSIX number,
+the schema or the OU list. It is larger than 32 bits, so keep it as text or
+as a 64-bit number. A restart changes it, which costs one reload. An edit
+made outside KLLDAP does not move it.
+
 ## The same person after a rename
 
 `entryUUID` stays the same when a user or a group is renamed or moved to

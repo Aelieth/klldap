@@ -420,7 +420,7 @@ impl KerberosDevices {
               </thead>
               <tbody>
                 { match empty {
-                    Some((text, tip)) => html! { <tr><td colspan="8" title={tip}>{text}</td></tr> },
+                    Some((text, tip)) => html! { <tr><td colspan="8" class="text-muted" title={tip}>{text}</td></tr> },
                     None => html! { for rows.iter().map(|p| self.view_row(ctx, p)) },
                 }}
               </tbody>

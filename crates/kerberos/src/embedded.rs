@@ -1311,15 +1311,27 @@ fn follow_statuses(
     chunk: usize,
     rows: StatusRows,
 ) -> Result<usize> {
+    if only.is_some_and(<[_]>::is_empty) {
+        return Ok(0);
+    }
     let marked = {
         let store = own.store.read();
         let store = store.map_err(|_| anyhow!("the principal store was poisoned"))?;
         marked_users(&store, &own.realm)
     };
-    let marked: Vec<_> = marked
-        .into_iter()
-        .filter(|one| only.is_none_or(|only| only.contains(&one.name)))
-        .collect();
+    let marked: Vec<_> = match only {
+        None => marked,
+        Some(only) => {
+            let wanted: HashSet<&PrincipalName> = only.iter().collect();
+            marked
+                .into_iter()
+                .filter(|one| wanted.contains(&one.name))
+                .collect()
+        }
+    };
+    if marked.is_empty() {
+        return Ok(0);
+    }
     let statuses = own.host.synced_statuses();
     let statuses = statuses.map_err(|e| anyhow!("{STATUSES_UNREAD}: {e}"))?;
     let statuses: HashMap<UserId, SyncedStatus> = statuses.into_iter().collect();

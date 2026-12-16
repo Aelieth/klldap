@@ -455,8 +455,6 @@ async fn ensure_group_exists(handler: &SqlBackendHandler, group_name: &str) -> R
     Ok(())
 }
 
-const IDLE_PING_AFTER: Duration = Duration::from_secs(30);
-
 fn sqlx_query_logging_enabled() -> bool {
     tracing::enabled!(target: "sqlx::query", Level::DEBUG)
         || log::log_enabled!(target: "sqlx::query", log::Level::Debug)
@@ -510,17 +508,12 @@ fn main_pool_options(database_url: &DatabaseUrl, num_connections: u32) -> sea_or
         }
         "postgres" | "postgresql" => {
             sql_opt
-                .test_before_acquire_if_idle_for(IDLE_PING_AFTER)
                 .map_sqlx_postgres_opts(|o| o.statement_cache_capacity(STATEMENT_CACHE_CAPACITY));
         }
         "mysql" | "mariadb" => {
-            sql_opt
-                .test_before_acquire_if_idle_for(IDLE_PING_AFTER)
-                .map_sqlx_mysql_opts(|o| o.statement_cache_capacity(STATEMENT_CACHE_CAPACITY));
+            sql_opt.map_sqlx_mysql_opts(|o| o.statement_cache_capacity(STATEMENT_CACHE_CAPACITY));
         }
-        _ => {
-            sql_opt.test_before_acquire_if_idle_for(IDLE_PING_AFTER);
-        }
+        _ => {}
     }
     sql_opt
 }
@@ -1985,10 +1978,6 @@ mod tests {
                 "{url}"
             );
             let lite = url.starts_with("sqlite:");
-            assert_eq!(
-                opts.get_test_before_acquire_if_idle_for(),
-                (!lite).then_some(IDLE_PING_AFTER),
-            );
             assert_eq!(opts.get_idle_timeout(), lite.then_some(None));
         }
         for (spec, want) in [("sqlx=warn,info", false), ("sqlx::query=debug,warn", true)] {

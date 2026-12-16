@@ -37,7 +37,7 @@ pub fn deserialize_attribute_value(
 
         let jpeg_bytes =
             images::process_avatar_input(&raw_bytes).context("Failed to process avatar")?;
-        Ok(Avatar::new(jpeg_bytes))
+        Ok(Avatar::from_processed(jpeg_bytes))
     };
     Ok(match (typ, is_list) {
         (AttributeType::String, false) => value[0].clone().into(),

@@ -189,6 +189,9 @@ pub fn make_test_avatar_value() -> crate::types::AttributeValue {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::deserialize::deserialize_attribute_value;
+    use crate::types::{AttributeType, Avatar};
+    use base64::{Engine, engine::general_purpose::STANDARD};
     use image::{ImageBuffer, Rgb, RgbImage};
     use pretty_assertions::assert_eq;
 
@@ -218,12 +221,18 @@ mod tests {
 
     #[test]
     fn test_process_avatar_input() {
-        let out = process_avatar_input(&make_test_jpeg(512)).unwrap();
+        let jpeg = make_test_jpeg(512);
+        let out = process_avatar_input(&jpeg).unwrap();
         assert!(
             !out.is_empty() && out.len() < MAX_AVATAR_JPEG_SIZE,
             "jpeg under the size cap"
         );
         assert_eq!(&out[0..2], &[0xFF, 0xD8], "jpeg stays jpeg");
+        assert_ne!(out, process_avatar_input(&out).unwrap());
+        assert_eq!(Avatar::try_from(jpeg.as_slice()).unwrap().as_bytes(), out);
+        let b64 = STANDARD.encode(&jpeg);
+        let got = deserialize_attribute_value(&[b64], AttributeType::Avatar, false).unwrap();
+        assert_eq!(got, Avatar::from_processed(out).into());
         let out = process_avatar_input(&make_test_png(512)).unwrap();
         assert_eq!(&out[0..2], &[0xFF, 0xD8], "png converts to jpeg");
         assert!(

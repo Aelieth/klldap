@@ -261,6 +261,10 @@ impl Avatar {
         }
     }
 
+    pub(crate) fn from_processed(bytes: Vec<u8>) -> Self {
+        Self(bytes)
+    }
+
     pub fn from_bytes(bytes: Bytes) -> Self {
         let _ = images::validate_stored_avatar_bytes(&bytes);
         Self::new(bytes.into())
@@ -300,7 +304,7 @@ impl TryFrom<&[u8]> for Avatar {
         let jpeg_bytes =
             images::process_avatar_input(bytes).map_err(|e| anyhow::anyhow!("{}", e))?;
 
-        Ok(Self::new(jpeg_bytes))
+        Ok(Self(jpeg_bytes))
     }
 }
 

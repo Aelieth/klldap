@@ -5,8 +5,6 @@ use std::time::Duration;
 
 pub const STATEMENT_CACHE_CAPACITY: usize = 256;
 const SQLITE_BUSY_TIMEOUT: Duration = Duration::from_secs(9);
-const SQLITE_MAIN_CACHE_KIB: &str = "-8000";
-const SQLITE_READ_CACHE_KIB: &str = "-4000";
 const SQLITE_OPTIMIZE_ANALYSIS_LIMIT: u32 = 400;
 
 pub const POSTGRESQL_RUNTIME_CONFIG_WAL: &str =
@@ -23,7 +21,6 @@ pub fn sqlite_main_options(options: SqliteConnectOptions) -> SqliteConnectOption
     sqlite_extra_synchronous(options)
         .statement_cache_capacity(STATEMENT_CACHE_CAPACITY)
         .busy_timeout(SQLITE_BUSY_TIMEOUT)
-        .pragma("cache_size", SQLITE_MAIN_CACHE_KIB)
         .pragma("temp_store", "MEMORY")
         .optimize_on_close(true, Some(SQLITE_OPTIMIZE_ANALYSIS_LIMIT))
 }
@@ -33,7 +30,6 @@ pub fn sqlite_read_options(options: SqliteConnectOptions) -> SqliteConnectOption
         .read_only(true)
         .statement_cache_capacity(STATEMENT_CACHE_CAPACITY)
         .busy_timeout(SQLITE_BUSY_TIMEOUT)
-        .pragma("cache_size", SQLITE_READ_CACHE_KIB)
         .pragma("temp_store", "MEMORY")
 }
 

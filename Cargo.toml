@@ -26,6 +26,7 @@ rust-version = "1.95.0"
 [profile.release]
 lto = true
 strip = "symbols"
+codegen-units = 1
 
 [profile.release.package.lldap_app]
 opt-level = 's'

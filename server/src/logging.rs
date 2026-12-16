@@ -16,7 +16,7 @@ impl RootSpanBuilder for CustomRootSpanBuilder {
     fn on_request_start(request: &ServiceRequest) -> Span {
         tracing::debug_span!(
             "HTTP request",
-            method = request.method().to_string(),
+            method = request.method().as_str(),
             uri = request.path()
         )
     }

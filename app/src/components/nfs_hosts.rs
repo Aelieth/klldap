@@ -1,7 +1,9 @@
+use crate::components::table_sort::{Sort, compare_cells, compare_text, sort_header};
 use crate::infra::common_component::{CommonComponent, CommonComponentParts};
 use anyhow::Result;
 use chrono::{DateTime, Utc};
 use graphql_client::GraphQLQuery;
+use std::cmp::Ordering;
 use yew::prelude::*;
 
 #[derive(GraphQLQuery)]
@@ -22,13 +24,24 @@ const GET_HOST: &str = "Get NFS-KLLDAP-host";
 const HOST_RELEASES: &str = "https://github.com/Aelieth/nfs-klldap-host/releases/latest";
 const RELEASE_HOVER: &str = "Opens the latest release on GitHub.";
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Column {
+    Host,
+    Account,
+    Address,
+    Seen,
+    Revision,
+}
+
 pub struct NfsHosts {
     common: CommonComponentParts<Self>,
     hosts: Option<Vec<Host>>,
+    sort: Sort<Column>,
 }
 
 pub enum Msg {
     Hosts(Result<ResponseData>),
+    Sort(Column),
 }
 
 impl CommonComponent<NfsHosts> for NfsHosts {
@@ -36,6 +49,10 @@ impl CommonComponent<NfsHosts> for NfsHosts {
         match msg {
             Msg::Hosts(response) => {
                 self.hosts = Some(response?.nfs_hosts);
+                Ok(true)
+            }
+            Msg::Sort(column) => {
+                self.sort = self.sort.clicked(column);
                 Ok(true)
             }
         }
@@ -54,6 +71,7 @@ impl Component for NfsHosts {
         let mut table = NfsHosts {
             common: CommonComponentParts::<Self>::create(),
             hosts: None,
+            sort: Sort::ascending(Column::Host),
         };
         table.common.call_graphql::<GetNfsHosts, _>(
             ctx,
@@ -68,18 +86,18 @@ impl Component for NfsHosts {
         CommonComponentParts::<Self>::update(self, ctx, msg)
     }
 
-    fn view(&self, _ctx: &Context<Self>) -> Html {
+    fn view(&self, ctx: &Context<Self>) -> Html {
         html! {
             <>
-                {self.error_line()}
-                {self.table()}
+                {self.table(ctx)}
+                {self.view_errors()}
             </>
         }
     }
 }
 
 impl NfsHosts {
-    fn error_line(&self) -> Html {
+    fn view_errors(&self) -> Html {
         match &self.common.error {
             None => html! {},
             Some(error) => html! {
@@ -88,22 +106,32 @@ impl NfsHosts {
         }
     }
 
-    fn table(&self) -> Html {
+    fn shown(&self) -> Vec<&Host> {
+        let mut hosts: Vec<&Host> = self.hosts.iter().flatten().collect();
+        let sort = self.sort;
+        hosts.sort_by(|a, b| host_order(a, b, sort));
+        hosts
+    }
+
+    fn table(&self, ctx: &Context<Self>) -> Html {
+        let on_sort = ctx.link().callback(Msg::Sort);
+        let head = |label, column| sort_header(label, None, column, self.sort, &on_sort, "", None);
         let empty = match &self.hosts {
             None => Some("Loading..."),
             Some(hosts) if hosts.is_empty() => Some(EMPTY),
             Some(_) => None,
         };
+        let shown = self.shown();
         html! {
             <div class="table-responsive">
-                <table class="table">
+                <table class="table table-hover">
                     <thead>
                         <tr>
-                            <th>{"Host"}</th>
-                            <th>{"Account"}</th>
-                            <th>{"Address"}</th>
-                            <th>{"Last seen"}</th>
-                            <th>{"Revision"}</th>
+                            {head("Host", Column::Host)}
+                            {head("Account", Column::Account)}
+                            {head("Address", Column::Address)}
+                            {head("Last seen", Column::Seen)}
+                            {head("Revision", Column::Revision)}
                         </tr>
                     </thead>
                     <tbody>
@@ -128,7 +156,7 @@ impl NfsHosts {
                             },
                             None => html! {},
                         }}
-                        {for self.hosts.iter().flatten().map(host_rows)}
+                        {for shown.iter().map(|host| host_rows(host))}
                     </tbody>
                 </table>
             </div>
@@ -158,6 +186,27 @@ fn host_rows(host: &Host) -> Html {
     }
 }
 
+fn host_order(a: &Host, b: &Host, sort: Sort<Column>) -> Ordering {
+    let by_column = match sort.key {
+        Column::Host => compare_cells(&a.name, &b.name, sort),
+        Column::Account => compare_cells(&a.account, &b.account, sort),
+        Column::Address => compare_cells(
+            a.address.as_deref().unwrap_or(""),
+            b.address.as_deref().unwrap_or(""),
+            sort,
+        ),
+        Column::Seen => sort.directed(a.last_seen.cmp(&b.last_seen)),
+        Column::Revision => sort.directed(revision_number(a).cmp(&revision_number(b))),
+    };
+    by_column
+        .then_with(|| compare_text(&a.name, &b.name))
+        .then_with(|| compare_text(&a.account, &b.account))
+}
+
+fn revision_number(host: &Host) -> u64 {
+    host.revision.parse().unwrap_or(0)
+}
+
 fn seen(when: &DateTime<Utc>) -> String {
     when.naive_local().format("%Y-%m-%d %H:%M").to_string()
 }
@@ -168,11 +217,36 @@ fn acl_word(acl: bool) -> &'static str {
 
 #[cfg(test)]
 mod tests {
-    use super::acl_word;
+    use super::{Column, Host, Sort, acl_word, host_order, seen};
+    use chrono::{DateTime, Utc};
+
+    fn host(name: &str, account: &str, seen_at: &str, revision: &str) -> Host {
+        Host {
+            name: name.into(),
+            account: account.into(),
+            address: None,
+            last_seen: DateTime::parse_from_rfc3339(seen_at)
+                .unwrap()
+                .with_timezone(&Utc),
+            revision: revision.into(),
+            shares: vec![],
+        }
+    }
 
     #[test]
     fn a_share_with_an_acl_says_so() {
         assert_eq!(acl_word(true), "ACL");
         assert_eq!(acl_word(false), "no ACL");
+    }
+
+    #[test]
+    fn hosts_order_through_the_shared_sort() {
+        let b = host("b", "a", "2026-06-01T15:00:40Z", "9");
+        let a = host("a", "b", "2026-06-01T15:00:01Z", "10");
+        assert!(host_order(&a, &b, Sort::ascending(Column::Host)).is_lt());
+        assert!(host_order(&a, &b, Sort::descending(Column::Host)).is_gt());
+        assert_eq!(seen(&a.last_seen), seen(&b.last_seen));
+        assert!(host_order(&a, &b, Sort::ascending(Column::Seen)).is_lt());
+        assert!(host_order(&b, &a, Sort::ascending(Column::Revision)).is_lt());
     }
 }

@@ -1,3 +1,4 @@
+use crate::components::toolbar::{page_title, tab_button, tab_row, toolbar};
 use crate::components::{
     keycloak_settings::KeycloakSettings, nfs_hosts::NfsHosts, posix_options::PosixOptions,
 };
@@ -16,34 +17,27 @@ pub fn federation() -> Html {
     let shown = use_state(|| Tab::Posix);
     let tab = |tab: Tab, label: &'static str| {
         let shown = shown.clone();
-        html! {
-          <li class="nav-item">
-            <button type="button"
-              class={classes!("nav-link", (*shown == tab).then_some("active"))}
-              aria-current={(*shown == tab).then_some("page")}
-              onclick={Callback::from(move |_| shown.set(tab))}>
-              {label}
-            </button>
-          </li>
-        }
+        let active = *shown == tab;
+        tab_button(
+            label,
+            active,
+            Callback::from(move |_: MouseEvent| shown.set(tab)),
+        )
     };
+    let lead = tab_row(html! {
+        <>
+            {tab(Tab::Posix, "POSIX")}
+            {tab(Tab::Keycloak, "Keycloak")}
+            {tab(Tab::NfsHost, "NFS-host")}
+        </>
+    });
     // Every tab stays mounted, so an untested connection or an unsaved table survives a look
     // at another tab; only the shown one is drawn.
     let pane = |tab: Tab| classes!((*shown != tab).then_some("d-none"));
     html! {
       <div>
-        <div class="d-flex justify-content-between align-items-baseline mb-2">
-          <h3>{"Federation"}</h3>
-        </div>
-        <div class="row g-3 align-items-end mb-3 flex-xl-nowrap">
-          <div class="col-12 col-xl-auto tb-lead">
-            <ul class="nav nav-tabs tab-row flex-nowrap">
-              {tab(Tab::Posix, "POSIX")}
-              {tab(Tab::Keycloak, "Keycloak")}
-              {tab(Tab::NfsHost, "NFS-host")}
-            </ul>
-          </div>
-        </div>
+        {page_title("Federation", html! {})}
+        {toolbar(lead, html! {})}
         <div class={pane(Tab::Posix)}>
           <PosixOptions on_status_update={Callback::noop()} />
         </div>

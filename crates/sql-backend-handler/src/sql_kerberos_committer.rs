@@ -754,7 +754,19 @@ async fn write_batch(
             sent.store(true, Ordering::Release);
             txn.commit()
                 .await
-                .map_err(|err| WriteError::Unanswered(err.to_string()))
+                .map_err(|err| WriteError::Unanswered(err.to_string()))?;
+            if host.iter().any(|row| {
+                matches!(
+                    row,
+                    HostRow::CreateUser(_)
+                        | HostRow::UpdateUser(_)
+                        | HostRow::DeleteUser(_)
+                        | HostRow::Membership { .. }
+                )
+            }) {
+                lldap_domain_handlers::logging::move_directory_revision();
+            }
+            Ok(())
         }
         Err(err) => {
             let _ = txn.rollback().await;

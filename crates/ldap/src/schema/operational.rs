@@ -15,6 +15,7 @@ const SYN_GEN_TIME: &str = "1.3.6.1.4.1.1466.115.121.1.24";
 const SYN_BOOLEAN: &str = "1.3.6.1.4.1.1466.115.121.1.7";
 const SYN_OID: &str = "1.3.6.1.4.1.1466.115.121.1.38";
 const SYN_IA5: &str = "1.3.6.1.4.1.1466.115.121.1.26";
+const SYN_INTEGER: &str = "1.3.6.1.4.1.1466.115.121.1.27";
 const SYN_UUID: &str = "1.3.6.1.1.16.1";
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -379,6 +380,24 @@ pub static OPERATIONAL_ATTRS: &[OperationalAttr] = &[
             usage: OpUsage::DirectoryOperation,
         }),
     },
+    OperationalAttr {
+        wire_name: "directoryRevision",
+        aliases: &[],
+        resolver_aliases: &[],
+        logical: OpLogical::Operational,
+        always_operational: false,
+        published: Some(AttributeTypeDef {
+            oid: "10.4",
+            syntax: SYN_INTEGER,
+            equality: "integerMatch",
+            ordering: Some("integerOrderingMatch"),
+            substr: None,
+            desc: "Monotonic directory revision counter on the base entry",
+            single_value: true,
+            no_user_modification: true,
+            usage: OpUsage::DirectoryOperation,
+        }),
+    },
 ];
 
 pub fn all() -> &'static [OperationalAttr] {
@@ -476,7 +495,7 @@ mod tests {
                 .iter()
                 .filter(|o| o.published.is_some())
                 .count(),
-            13
+            14
         );
     }
 

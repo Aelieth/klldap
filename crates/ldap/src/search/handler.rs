@@ -17,9 +17,11 @@ use lldap_domain_handlers::handler::{
     GroupListerBackendHandler, GroupRequestFilter, ReadSchemaBackendHandler,
     UserListerBackendHandler, UserRequestFilter,
 };
-use lldap_domain_handlers::warn_limited;
+use lldap_domain_handlers::{logging, warn_limited};
 use lldap_schema::PublicSchema;
 use tracing::{debug, instrument};
+
+const DIRECTORY_REVISION: &str = "directoryRevision";
 
 #[instrument(skip_all, level = "debug", fields(ldap_filter, request_groups))]
 pub(crate) async fn get_user_list<Backend: UserListerBackendHandler>(
@@ -218,8 +220,19 @@ where
     match scope {
         crate::search::scope::SearchScope::Root => {
             if request.scope == LdapSearchScope::Base {
+                let mut entry = root_base_entry(base_dn, &ldap_info.base_dn_str);
+                if request
+                    .attrs
+                    .iter()
+                    .any(|a| a == "+" || a.eq_ignore_ascii_case(DIRECTORY_REVISION))
+                {
+                    entry.attributes.push(LdapPartialAttribute {
+                        atype: DIRECTORY_REVISION.to_string(),
+                        vals: vec![logging::directory_revision().to_string().into_bytes()],
+                    });
+                }
                 return Ok(vec![
-                    LdapOp::SearchResultEntry(root_base_entry(base_dn, &ldap_info.base_dn_str)),
+                    LdapOp::SearchResultEntry(entry),
                     make_search_success(),
                 ]);
             }
@@ -827,6 +840,13 @@ pub(crate) mod tests {
             entry_dns(&ops),
             vec!["uid=test,ou=people,dc=example,dc=com"]
         );
+        let mut r = request("dc=example,dc=com", LdapSearchScope::Base, present_filter());
+        r.attrs[0] = DIRECTORY_REVISION.into();
+        let u = crate::LdapHandler::new_for_tests(MockTestBackendHandler::new(), &r.base);
+        assert!(u.do_search_or_dse(&r).await.is_err());
+        let a = h.do_search_or_dse(&r).await.unwrap();
+        logging::move_directory_revision();
+        assert_ne!(a, h.do_search_or_dse(&r).await.unwrap());
     }
 
     #[tokio::test]

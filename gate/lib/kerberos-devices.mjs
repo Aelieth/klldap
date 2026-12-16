@@ -330,7 +330,7 @@ async function addHost(name, tag) {
     "device page",
   );
   await waitFor(
-    `[...document.querySelectorAll("h3")].some((h) => h.textContent.trim() === ${JSON.stringify(local)})`,
+    `[...document.querySelectorAll("h5")].some((h) => h.textContent.trim() === ${JSON.stringify(local)})`,
     "device name",
   );
   pass(tag === "made" ? "added" : "spare-added", principal);

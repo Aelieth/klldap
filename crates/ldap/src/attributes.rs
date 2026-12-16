@@ -398,7 +398,7 @@ pub fn get_group_attribute(
 pub fn make_ldap_search_user_result_entry(
     user: User,
     base_dn_str: &str,
-    expanded_attributes: ExpandedAttributes,
+    expanded_attributes: &ExpandedAttributes,
     groups: Option<&[GroupRef]>,
     ignored_user_attributes: &[AttributeName],
     schema: &PublicSchema,
@@ -431,7 +431,7 @@ pub fn make_ldap_search_user_result_entry(
 pub fn make_ldap_search_group_result_entry(
     group: Group,
     base_dn_str: &str,
-    expanded_attributes: ExpandedAttributes,
+    expanded_attributes: &ExpandedAttributes,
     user_filter: &Option<UserId>,
     ignored_group_attributes: &[AttributeName],
     schema: &PublicSchema,
@@ -471,12 +471,20 @@ struct EntryShape<'a> {
 
 fn build_entry(
     dn: String,
-    mut expanded_attributes: ExpandedAttributes,
+    expanded_attributes: &ExpandedAttributes,
     shape: EntryShape<'_>,
     value_of: impl Fn(&AttributeName) -> Option<Vec<Vec<u8>>>,
 ) -> LdapSearchResultEntry {
-    if expanded_attributes.include_custom_attributes {
-        expanded_attributes.attribute_keys.extend(
+    let mut owned;
+    let keys = if expanded_attributes.include_custom_attributes
+        && (!shape.extra_wires.is_empty()
+            || shape
+                .custom_attributes
+                .iter()
+                .any(|a| !shape.schema_names.contains(a.name.as_str())))
+    {
+        owned = expanded_attributes.attribute_keys.clone();
+        owned.extend(
             shape
                 .custom_attributes
                 .iter()
@@ -484,23 +492,23 @@ fn build_entry(
                 .map(|a| (a.name.clone(), a.name.to_string())),
         );
         for wire in shape.extra_wires {
-            expanded_attributes
-                .attribute_keys
-                .insert(AttributeName::from(*wire), wire.to_string());
+            owned.insert(AttributeName::from(*wire), wire.to_string());
         }
-    }
+        &owned
+    } else {
+        &expanded_attributes.attribute_keys
+    };
     let include_operational = expanded_attributes.include_operational_attributes;
-    let mut attributes: Vec<LdapPartialAttribute> = expanded_attributes
-        .attribute_keys
-        .into_iter()
+    let mut attributes: Vec<LdapPartialAttribute> = keys
+        .iter()
         .filter(|(attribute, _)| {
             include_operational
                 || !crate::schema::get_schema_manager().is_operational(attribute.as_str())
         })
         .filter_map(|(attribute, name)| {
             Some(LdapPartialAttribute {
-                atype: name,
-                vals: value_of(&attribute)?,
+                atype: name.clone(),
+                vals: value_of(attribute)?,
             })
         })
         .collect();
@@ -565,7 +573,7 @@ mod tests {
         make_ldap_search_user_result_entry(
             sample_user(),
             "dc=example,dc=com",
-            expanded(attrs),
+            &expanded(attrs),
             None,
             &[],
             PublicSchema::shared(),
@@ -576,7 +584,7 @@ mod tests {
         make_ldap_search_group_result_entry(
             sample_group(),
             "dc=example,dc=com",
-            expanded(attrs),
+            &expanded(attrs),
             &None,
             &[],
             PublicSchema::shared(),
@@ -636,7 +644,7 @@ mod tests {
         let ue = make_ldap_search_user_result_entry(
             u,
             "dc=example,dc=com",
-            custom_only(),
+            &custom_only(),
             None,
             &[],
             PublicSchema::shared(),
@@ -648,7 +656,7 @@ mod tests {
         let ge = make_ldap_search_group_result_entry(
             g,
             "dc=example,dc=com",
-            custom_only(),
+            &custom_only(),
             &None,
             &[],
             PublicSchema::shared(),
@@ -797,7 +805,7 @@ mod tests {
             make_ldap_search_group_result_entry(
                 group.clone(),
                 "dc=example,dc=com",
-                expanded(attrs),
+                &expanded(attrs),
                 &None,
                 &[],
                 schema,
@@ -845,7 +853,7 @@ mod tests {
         let e = make_ldap_search_user_result_entry(
             u,
             "dc=example,dc=com",
-            expanded(&["gecos"]),
+            &expanded(&["gecos"]),
             None,
             &[],
             PublicSchema::shared(),

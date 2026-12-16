@@ -11,7 +11,7 @@ use lldap_domain::types::{
 };
 use lldap_schema::public_schema::{BUILTIN_GROUP_OBJECT_CLASSES, BUILTIN_USER_OBJECT_CLASSES};
 use lldap_schema::{AttributeList, PublicSchema};
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::sync::LazyLock;
 
 static USER_SCHEMA_ATTRIBUTE_NAMES: LazyLock<HashSet<String>> =
@@ -19,6 +19,18 @@ static USER_SCHEMA_ATTRIBUTE_NAMES: LazyLock<HashSet<String>> =
 
 static GROUP_SCHEMA_ATTRIBUTE_NAMES: LazyLock<HashSet<String>> =
     LazyLock::new(|| schema_names(PublicSchema::shared().group_attributes()));
+
+// Sorted by AttributeName so build_entry can merge without cloning attribute_keys.
+static USER_EXTRA_WIRES: LazyLock<[(AttributeName, &'static str); 1]> =
+    LazyLock::new(|| [(AttributeName::from("gecos"), "gecos")]);
+
+static GROUP_EXTRA_WIRES: LazyLock<[(AttributeName, &'static str); 3]> = LazyLock::new(|| {
+    [
+        (AttributeName::from("member"), "member"),
+        (AttributeName::from("memberUid"), "memberUid"),
+        (AttributeName::from("uniqueMember"), "uniqueMember"),
+    ]
+});
 
 fn schema_names(attributes: &AttributeList) -> HashSet<String> {
     attributes
@@ -413,7 +425,7 @@ pub fn make_ldap_search_user_result_entry(
         EntryShape {
             custom_attributes: &user.attributes,
             schema_names: &USER_SCHEMA_ATTRIBUTE_NAMES,
-            extra_wires: &["gecos"],
+            extra_wires: USER_EXTRA_WIRES.as_slice(),
             structural_class: "inetOrgPerson",
             base_dn_str,
         },
@@ -446,7 +458,7 @@ pub fn make_ldap_search_group_result_entry(
         EntryShape {
             custom_attributes: &group.attributes,
             schema_names: &GROUP_SCHEMA_ATTRIBUTE_NAMES,
-            extra_wires: &["member", "uniqueMember", "memberUid"],
+            extra_wires: GROUP_EXTRA_WIRES.as_slice(),
             structural_class: "groupOfUniqueNames",
             base_dn_str,
         },
@@ -466,9 +478,29 @@ pub fn make_ldap_search_group_result_entry(
 struct EntryShape<'a> {
     custom_attributes: &'a [Attribute],
     schema_names: &'a HashSet<String>,
-    extra_wires: &'a [&'a str],
+    extra_wires: &'static [(AttributeName, &'static str)],
     structural_class: &'a str,
     base_dn_str: &'a str,
+}
+
+fn merge_emit<'a>(
+    base: &BTreeMap<AttributeName, String>,
+    extras: impl IntoIterator<Item = (&'a AttributeName, &'a str)>,
+    mut emit: impl FnMut(&AttributeName, &str),
+) {
+    let mut extras = extras.into_iter().peekable();
+    for (bk, bv) in base {
+        while let Some((ek, ev)) = extras.next_if(|&(ek, _)| ek < bk) {
+            emit(ek, ev);
+        }
+        match extras.next_if(|&(ek, _)| ek == bk) {
+            Some((ek, ev)) => emit(ek, ev),
+            None => emit(bk, bv),
+        }
+    }
+    for (ek, ev) in extras {
+        emit(ek, ev);
+    }
 }
 
 fn build_entry(
@@ -477,47 +509,40 @@ fn build_entry(
     shape: EntryShape<'_>,
     value_of: impl Fn(&AttributeName) -> Option<Vec<Vec<u8>>>,
 ) -> LdapSearchResultEntry {
-    let mut owned;
-    let keys = if expanded_attributes.include_custom_attributes
-        && (!shape.extra_wires.is_empty()
-            || shape
-                .custom_attributes
-                .iter()
-                .any(|a| !shape.schema_names.contains(a.name.as_str())))
-    {
-        owned = expanded_attributes.attribute_keys.clone();
-        owned.extend(
-            shape
-                .custom_attributes
-                .iter()
-                .filter(|a| !shape.schema_names.contains(a.name.as_str()))
-                .map(|a| (a.name.clone(), a.name.to_string())),
-        );
-        for wire in shape.extra_wires {
-            owned.insert(AttributeName::from(*wire), wire.to_string());
-        }
-        &owned
-    } else {
-        &expanded_attributes.attribute_keys
-    };
+    let base = &expanded_attributes.attribute_keys;
     let include_operational = expanded_attributes.include_operational_attributes;
-    let mut attributes: Vec<LdapPartialAttribute> = keys
-        .iter()
-        .filter(|(attribute, _)| {
-            include_operational
-                || !crate::schema::get_schema_manager().is_operational(attribute.as_str())
-        })
-        .filter_map(|(attribute, name)| {
-            Some(LdapPartialAttribute {
-                atype: name.clone(),
-                vals: value_of(attribute)?,
-            })
-        })
-        .collect();
+    let mut attributes = Vec::new();
+    let emit = |attribute: &AttributeName, name: &str| {
+        if (include_operational
+            || !crate::schema::get_schema_manager().is_operational(attribute.as_str()))
+            && let Some(vals) = value_of(attribute)
+        {
+            attributes.push(LdapPartialAttribute {
+                atype: name.to_owned(),
+                vals,
+            });
+        }
+    };
+    if !expanded_attributes.include_custom_attributes {
+        merge_emit(base, [], emit);
+    } else {
+        let mut custom = BTreeMap::new();
+        for a in shape.custom_attributes {
+            if !shape.schema_names.contains(a.name.as_str()) {
+                custom.insert(&a.name, a.name.as_str());
+            }
+        }
+        if custom.is_empty() {
+            merge_emit(base, shape.extra_wires.iter().map(|(k, v)| (k, *v)), emit);
+        } else {
+            custom.extend(shape.extra_wires.iter().map(|(k, v)| (k, *v)));
+            merge_emit(base, custom, emit);
+        }
+    }
     if include_operational {
         inject_operational_attributes(
             &mut attributes,
-            keys,
+            base,
             shape.structural_class,
             shape.base_dn_str,
         );

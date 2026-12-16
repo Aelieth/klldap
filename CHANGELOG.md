@@ -19,6 +19,12 @@
 - **LDAPS offers post-quantum key exchange.** A client that supports the hybrid X25519MLKEM768 group gets it; older clients connect as before. No setting changes.
 - **Device principals follow the realm's ticket lifetimes at each start,** as user principals already did.
 - **The `uidNumber` and `gidNumber` fields say on hover** that files and ACLs on other machines follow the number, and that a number used before brings them with it.
+- **Listing users is far faster.** A full listing of 10,000 users took almost two minutes and now takes about a fifth of a second; of 1,000 users, about a second and now about 20 ms. A search that stops at its size limit is as much faster. The large listing also needs about 100 MiB less memory at its peak.
+- **Lookups are faster, most on a large directory.** With 10,000 users, finding a user by `uidNumber` went from about 10 ms to 0.2 ms and a group by `gidNumber` from about 4.5 ms to 0.2 ms. A single-entry read and a Compare take half the time or less. A listing of 200 groups with 50,000 memberships takes about 0.1 s.
+- **The first start after the upgrade adds eleven indexes,** so it takes longer on a large database. Nothing else is needed.
+- **The image is about 39 MiB smaller than 0.8.5's,** at 238 MiB, and the server binary about 10 MiB smaller, at 38 MiB.
+- **The image no longer contains `wget`, `gnupg` or `shadow-utils`.** Anything of yours that calls one of them inside the container must bring its own.
+- **The release binaries are stripped.** A crash trace shows addresses in place of function names; the panic message keeps its file and line.
 
 ### Fixed
 

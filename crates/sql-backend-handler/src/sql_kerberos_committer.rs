@@ -30,6 +30,7 @@ use sea_orm::{
     ColumnTrait, ConnectionTrait, DatabaseTransaction, DbBackend, DbErr, EntityTrait, QueryFilter,
     QuerySelect, TransactionTrait,
 };
+use std::collections::HashSet;
 use std::future::Future;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -1044,35 +1045,38 @@ async fn statuses_in(db: &impl ConnectionTrait) -> Result<Vec<(UserId, SyncedSta
         .filter(model::GroupColumn::LowercaseDisplayName.eq(DISABLED_GROUP))
         .one(db)
         .await?;
-    let disabled: Vec<UserId> = match group {
+    let disabled: HashSet<UserId> = match group {
         Some(group) => model::Membership::find()
+            .select_only()
+            .column(model::MembershipColumn::UserId)
             .filter(model::MembershipColumn::GroupId.eq(group.group_id))
+            .into_tuple()
             .all(db)
             .await?
             .into_iter()
-            .map(|membership| membership.user_id)
             .collect(),
-        None => Vec::new(),
+        None => HashSet::new(),
     };
-    let offered: Vec<UserId> = model::User::find()
+    let offered: HashSet<UserId> = model::User::find()
         .select_only()
         .column(UserColumn::UserId)
         .filter(ColumnTrait::eq(&UserColumn::MfaType, MFA_TYPE_TOTP))
         .filter(ColumnTrait::eq(&UserColumn::CodeAtKinit, true))
         .into_tuple()
         .all(db)
-        .await?;
+        .await?
+        .into_iter()
+        .collect();
     Ok(synced
         .into_iter()
         .filter_map(|row| {
-            let user = row.user_id.clone();
             let sync = codec::decode_attribute(row.attribute_name, &row.value, schema).ok()?;
             kerberos_sync_enabled(&[sync]).then(|| {
                 let status = SyncedStatus {
-                    disabled: disabled.contains(&user),
-                    code_offered: offered.contains(&user),
+                    disabled: disabled.contains(&row.user_id),
+                    code_offered: offered.contains(&row.user_id),
                 };
-                (user, status)
+                (row.user_id, status)
             })
         })
         .collect())

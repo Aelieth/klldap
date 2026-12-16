@@ -121,10 +121,9 @@ impl SqlBackendHandler {
     async fn transaction_read(&self, read: Read<'_>) -> Result<Found> {
         let txn = self.sql_pool.begin().await?;
         if txn.get_database_backend() == DbBackend::Postgres {
-            for bound in ["lock_timeout", "statement_timeout"] {
-                let set = format!("SET LOCAL {bound} = {}", SERVER_BOUND.as_millis());
-                txn.execute_unprepared(&set).await?;
-            }
+            let ms = SERVER_BOUND.as_millis();
+            let set = format!("SET LOCAL lock_timeout = {ms}; SET LOCAL statement_timeout = {ms}");
+            txn.execute_unprepared(&set).await?;
         }
         let answer = read_on(&txn, read).await;
         let _ = txn.rollback().await;

@@ -167,96 +167,76 @@ impl GroupListerBackendHandler for SqlBackendHandler {
     ) -> Result<Vec<Group>> {
         let backend = self.sql_pool.get_database_backend();
         let filter_expr = filters.map(|f| get_group_filter_expr(f, backend));
-        let mut groups: Vec<_> = if include_members {
-            let filters = filter_expr
-                .as_ref()
-                .map(|expr| {
-                    GroupColumn::GroupId
-                        .in_subquery(
-                            model::Group::find()
-                                .select_only()
-                                .column(GroupColumn::GroupId)
-                                .filter(expr.clone())
-                                .into_query(),
-                        )
-                        .into_condition()
-                })
-                .unwrap_or_else(|| SimpleExpr::Value(true.into()).into_condition());
-            let results = model::Group::find()
-                .order_by_asc(GroupColumn::GroupId)
-                .find_with_related(model::Membership)
-                .filter(filters)
-                .all(&self.sql_pool)
-                .await?;
-            if results.is_empty() {
-                return Ok(Vec::new());
+        let query = model::Group::find().order_by_asc(GroupColumn::GroupId);
+        let group_rows = match &filter_expr {
+            Some(expr) => query.filter(expr.clone()).all(&self.sql_pool).await?,
+            None => query.all(&self.sql_pool).await?,
+        };
+        if group_rows.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut groups: Vec<_> = group_rows
+            .into_iter()
+            .map(|group| Group {
+                users: Vec::new(),
+                ..group.into()
+            })
+            .collect();
+        if include_members {
+            let group_ids: Vec<GroupId> = groups.iter().map(|g| g.id).collect();
+            let mut memberships = Vec::new();
+            for ids in group_ids.chunks(IDS_PER_QUERY) {
+                memberships.extend(
+                    model::Membership::find()
+                        .select_only()
+                        .columns([MembershipColumn::GroupId, MembershipColumn::UserId])
+                        .filter(MembershipColumn::GroupId.is_in(ids.iter().copied()))
+                        .order_by_asc(MembershipColumn::GroupId)
+                        .order_by_asc(MembershipColumn::UserId)
+                        .into_tuple::<(GroupId, UserId)>()
+                        .all(&self.sql_pool)
+                        .await?,
+                );
             }
-            let all_user_ids: std::collections::BTreeSet<UserId> = results
+            let distinct_users: Vec<&UserId> = memberships
                 .iter()
-                .flat_map(|(_, memberships)| memberships.iter().map(|m| m.user_id.clone()))
+                .map(|(_, user_id)| user_id)
+                .collect::<std::collections::BTreeSet<_>>()
+                .into_iter()
                 .collect();
-            let all_user_ids = Vec::from_iter(all_user_ids);
-
             let mut member_ous = std::collections::HashMap::new();
-            for user_ids in all_user_ids.chunks(IDS_PER_QUERY) {
+            for user_ids in distinct_users.chunks(IDS_PER_QUERY) {
                 let ou_attrs = model::UserAttributes::find()
-                    .filter(model::UserAttributesColumn::UserId.is_in(user_ids.iter().cloned()))
+                    .select_only()
+                    .columns([
+                        model::UserAttributesColumn::UserId,
+                        model::UserAttributesColumn::Value,
+                    ])
+                    .filter(
+                        model::UserAttributesColumn::UserId
+                            .is_in(user_ids.iter().copied().cloned()),
+                    )
                     .filter(model::UserAttributesColumn::AttributeName.eq("ou"))
+                    .into_tuple::<(UserId, Serialized)>()
                     .all(&self.sql_pool)
                     .await?;
-
-                member_ous.extend(ou_attrs.into_iter().filter_map(|attr| {
-                    String::from_utf8(attr.value.0.clone())
-                        .ok()
-                        .map(|ou| (attr.user_id, ou))
+                member_ous.extend(ou_attrs.into_iter().filter_map(|(user_id, value)| {
+                    String::from_utf8(value.0).ok().map(|ou| (user_id, ou))
                 }));
             }
-
-            results
-                .into_iter()
-                .map(|(group, memberships)| {
-                    use std::collections::BTreeSet;
-
-                    let mut seen = BTreeSet::new();
-                    let mut unique_users = Vec::new();
-
-                    for m in memberships {
-                        if seen.insert(m.user_id.clone()) {
-                            let ou = member_ous
-                                .get(&m.user_id)
-                                .cloned()
-                                .unwrap_or_else(|| "people".to_string());
-
-                            unique_users.push(lldap_domain::types::GroupMember {
-                                user_id: m.user_id,
-                                ou,
-                            });
-                        }
-                    }
-
-                    Group {
-                        users: unique_users,
-                        ..group.into()
-                    }
-                })
-                .collect()
-        } else {
-            let query = model::Group::find().order_by_asc(GroupColumn::GroupId);
-            let results = match &filter_expr {
-                Some(expr) => query.filter(expr.clone()).all(&self.sql_pool).await?,
-                None => query.all(&self.sql_pool).await?,
-            };
-            if results.is_empty() {
-                return Ok(Vec::new());
+            let mut members_iter = memberships.into_iter().peekable();
+            for group in groups.iter_mut() {
+                while let Some((_, user_id)) = members_iter.next_if(|(gid, _)| *gid == group.id) {
+                    let ou = member_ous
+                        .get(&user_id)
+                        .cloned()
+                        .unwrap_or_else(|| "people".to_string());
+                    group
+                        .users
+                        .push(lldap_domain::types::GroupMember { user_id, ou });
+                }
             }
-            results
-                .into_iter()
-                .map(|group| Group {
-                    users: Vec::new(),
-                    ..group.into()
-                })
-                .collect()
-        };
+        }
         // TODO: should be wrapped in a transaction
         let schema = self.get_schema().await?;
         let attr_filter =

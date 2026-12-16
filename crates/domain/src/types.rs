@@ -81,7 +81,7 @@ impl std::fmt::Debug for Serialized {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         if self.0.is_empty() {
             f.debug_tuple("Serialized").field(&"empty").finish()
-        } else if let Ok(s) = String::from_utf8(self.0.clone()) {
+        } else if let Ok(s) = std::str::from_utf8(&self.0) {
             if let Ok(i) = s.parse::<i64>() {
                 f.debug_tuple("Serialized").field(&i).finish()
             } else {

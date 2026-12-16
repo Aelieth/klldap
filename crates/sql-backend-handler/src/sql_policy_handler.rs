@@ -23,7 +23,7 @@ use lldap_domain_model::{
 };
 use sea_orm::{
     ActiveModelTrait, ActiveValue, ColumnTrait, ConnectionTrait, DatabaseTransaction, EntityTrait,
-    QueryFilter, QueryOrder, Set, TransactionTrait,
+    JoinType, QueryFilter, QueryOrder, QuerySelect, Set, TransactionTrait,
     sea_query::{Expr, OnConflict},
 };
 use std::collections::{BTreeMap, HashMap};
@@ -111,29 +111,42 @@ pub async fn unlink_ou_policy_on(pool: &DbConnection, ou: &str) -> Result<LogEve
     Ok(row)
 }
 
-async fn attached_by_id_on(
+fn ou_policy_query() -> sea_orm::Select<model::OuPolicies> {
+    let join = model::OuPolicies::belongs_to(model::Policies)
+        .from(OuPoliciesColumn::PolicyId)
+        .to(PoliciesColumn::Id)
+        .into();
+    model::OuPolicies::find()
+        .select_only()
+        .columns([OuPoliciesColumn::OuKey, OuPoliciesColumn::BlockInheritance])
+        .columns([
+            PoliciesColumn::Id,
+            PoliciesColumn::Name,
+            PoliciesColumn::Items,
+        ])
+        .join(JoinType::LeftJoin, join)
+}
+
+type PolicyJoinRow = (String, bool, Option<i32>, Option<String>, Option<String>);
+
+async fn ou_policy_rows_on(
     db: &impl ConnectionTrait,
-    ids: &[i32],
-) -> Result<HashMap<i32, AttachedPolicy>> {
-    if ids.is_empty() {
-        return Ok(HashMap::new());
-    }
-    let mut map = HashMap::new();
-    for row in model::Policies::find()
-        .filter(PoliciesColumn::Id.is_in(ids.iter().copied()))
-        .all(db)
-        .await?
-    {
-        map.insert(
-            row.id,
-            AttachedPolicy {
-                id: PolicyId(row.id),
-                name: row.name,
-                items: decode_items(&row.items)?,
-            },
-        );
-    }
-    Ok(map)
+    query: sea_orm::Select<model::OuPolicies>,
+) -> Result<Vec<(String, bool, Option<AttachedPolicy>)>> {
+    let rows: Vec<PolicyJoinRow> = query.into_tuple().all(db).await?;
+    rows.into_iter()
+        .map(|(ou_key, blocked, id, name, items)| {
+            let policy = match (id, name, items) {
+                (Some(id), Some(name), Some(items)) => Some(AttachedPolicy {
+                    id: PolicyId(id),
+                    name,
+                    items: decode_items(&items)?,
+                }),
+                _ => None,
+            };
+            Ok((ou_key, blocked, policy))
+        })
+        .collect()
 }
 
 /// Root-first levels for `ou`, every read on `db`.
@@ -142,21 +155,23 @@ pub(crate) async fn policy_levels_on(
     ou: &str,
 ) -> Result<Vec<PolicyLevel>> {
     let keys = ou_chain(ou);
-    let rows = model::OuPolicies::find()
-        .filter(OuPoliciesColumn::OuKey.is_in(keys.clone()))
-        .all(db)
-        .await?;
-    let by_key: HashMap<_, _> = rows.into_iter().map(|r| (r.ou_key.clone(), r)).collect();
-    let ids: Vec<i32> = by_key.values().filter_map(|r| r.policy_id).collect();
-    let attached = attached_by_id_on(db, &ids).await?;
+    let rows = ou_policy_rows_on(
+        db,
+        ou_policy_query().filter(OuPoliciesColumn::OuKey.is_in(keys.clone())),
+    )
+    .await?;
+    let mut by_key: HashMap<_, _> = rows
+        .into_iter()
+        .map(|(ou_key, blocked, policy)| (ou_key, (blocked, policy)))
+        .collect();
     Ok(keys
         .into_iter()
-        .map(|key| {
-            let row = by_key.get(&key);
+        .map(|ou_key| {
+            let (blocked, policy) = by_key.remove(&ou_key).unwrap_or((false, None));
             PolicyLevel {
-                blocked: row.is_some_and(|r| r.block_inheritance),
-                policy: row.and_then(|r| r.policy_id.and_then(|id| attached.get(&id).cloned())),
-                ou_key: key,
+                ou_key,
+                blocked,
+                policy,
             }
         })
         .collect())
@@ -390,22 +405,18 @@ impl PolicyBackendHandler for SqlBackendHandler {
 
     #[instrument(skip_all, level = "debug", err(level = "debug"))]
     async fn list_ou_policy_states(&self) -> Result<Vec<OuPolicyState>> {
-        let rows = model::OuPolicies::find()
-            .order_by_asc(OuPoliciesColumn::OuKey)
-            .all(&self.sql_pool)
-            .await?;
-        let ids: Vec<i32> = rows.iter().filter_map(|r| r.policy_id).collect();
-        let attached = attached_by_id_on(&self.sql_pool, &ids).await?;
+        let rows = ou_policy_rows_on(
+            &self.sql_pool,
+            ou_policy_query().order_by_asc(OuPoliciesColumn::OuKey),
+        )
+        .await?;
         Ok(rows
             .into_iter()
-            .map(|row| {
-                let policy = row.policy_id.and_then(|id| attached.get(&id));
-                OuPolicyState {
-                    ou_key: row.ou_key,
-                    policy_id: policy.map(|p| p.id),
-                    policy_name: policy.map(|p| p.name.clone()),
-                    block_inheritance: row.block_inheritance,
-                }
+            .map(|(ou_key, block_inheritance, policy)| OuPolicyState {
+                ou_key,
+                policy_id: policy.as_ref().map(|p| p.id),
+                policy_name: policy.map(|p| p.name),
+                block_inheritance,
             })
             .collect())
     }
@@ -852,6 +863,10 @@ mod tests {
             "NULL,false root row is normalized away: {states:?}"
         );
 
+        let sql = "UPDATE ou_policies SET policy_id = 99999 WHERE ou_key = 'people\\labs'";
+        handler.sql_pool.execute_unprepared(sql).await.unwrap();
+        let orphan = handler.get_policy_levels("people\\labs").await.unwrap();
+        assert!(orphan[2].blocked && orphan[2].policy.is_none());
         handler
             .delete_ou_policy_state("people\\labs")
             .await

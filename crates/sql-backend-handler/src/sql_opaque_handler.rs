@@ -274,36 +274,20 @@ async fn member_of_exactly(
     user_id: &UserId,
     group_name: &str,
 ) -> std::result::Result<bool, DbErr> {
-    use lldap_domain_model::model::groups;
-    use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
+    use lldap_domain::types::GroupName;
+    use lldap_domain_model::model::{groups, memberships};
+    use sea_orm::{ColumnTrait, JoinType, QueryFilter, RelationTrait};
 
-    let named = groups::Entity::find()
+    let names: Vec<GroupName> = memberships::Entity::find()
+        .select_only()
+        .column(groups::Column::DisplayName)
+        .join(JoinType::InnerJoin, memberships::Relation::Groups.def())
+        .filter(memberships::Column::UserId.eq(user_id.as_str()))
         .filter(groups::Column::DisplayName.eq(group_name))
+        .into_tuple()
         .all(db)
         .await?;
-    let exact = named
-        .into_iter()
-        .find(|g| g.display_name.as_str() == group_name);
-    match exact {
-        Some(group) => in_group(db, user_id, group.group_id).await,
-        None => Ok(false),
-    }
-}
-
-async fn in_group(
-    db: &impl ConnectionTrait,
-    user_id: &UserId,
-    group_id: GroupId,
-) -> std::result::Result<bool, DbErr> {
-    use lldap_domain_model::model::memberships;
-    use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
-
-    Ok(memberships::Entity::find()
-        .filter(memberships::Column::UserId.eq(user_id.as_str()))
-        .filter(memberships::Column::GroupId.eq(group_id))
-        .one(db)
-        .await?
-        .is_some())
+    Ok(names.iter().any(|name| name.as_str() == group_name))
 }
 
 pub(crate) fn invalid_credentials(user_id: &UserId) -> DomainError {

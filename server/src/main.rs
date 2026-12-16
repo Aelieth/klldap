@@ -48,7 +48,9 @@ use tracing::{Instrument, Level, debug, error, info, instrument, span, warn};
 
 use lldap_auth::PASSWORD_LENGTH_UNIT;
 use lldap_domain::requests::{CreateGroupRequest, CreateUserRequest};
-use lldap_domain::types::{Attribute, BUILTIN_GROUPS, UserId, kerberos_sync_enabled};
+use lldap_domain::types::{
+    Attribute, BUILTIN_GROUPS, UserAndGroups, UserId, kerberos_sync_enabled,
+};
 use lldap_domain_handlers::enforcement::{
     CacheFollower, StartWarning, exempt_group_twin, policy_cache, start_policy_cache,
 };
@@ -707,9 +709,13 @@ async fn set_up_server(
                         format!("reconciling the principals of the Kerberos realm {realm} failed");
                     let passing = format!("the start pass of the Kerberos realm {realm} failed");
                     let passes = async || {
-                        let reconciled = reconcile_principals(&backend_handler, &embedded).await;
+                        let users = backend_handler
+                            .list_users(None, false)
+                            .await
+                            .context(CauseClass::StartPass.said(reconciling.clone()))?;
+                        let reconciled = reconcile_principals(&users, &embedded).await;
                         reconciled.context(CauseClass::StartPass.said(reconciling.clone()))?;
-                        let passed = start_pass(&backend_handler, &embedded).await;
+                        let passed = start_pass(users, &embedded).await;
                         passed.context(CauseClass::StartPass.said(passing.clone()))
                     };
                     let with_realm = async |sync: PasswordSync| {
@@ -1026,31 +1032,24 @@ async fn lay_saved_settings(
     Ok((Some(version), None))
 }
 
-async fn reconcile_principals(
-    handler: &SqlBackendHandler,
-    embedded: &EmbeddedKerberos,
-) -> Result<()> {
-    let users = handler
-        .list_users(None, false)
-        .await?
-        .into_iter()
+async fn reconcile_principals(users: &[UserAndGroups], embedded: &EmbeddedKerberos) -> Result<()> {
+    let users = users
+        .iter()
         .filter(|u| {
             u.user
                 .krb_principal_name
                 .as_deref()
                 .is_some_and(|n| !n.is_empty())
         })
-        .map(|u| u.user.user_id)
+        .map(|u| u.user.user_id.clone())
         .collect();
     let (updated, missing) = embedded.reconcile(users).await?;
     info!("🎟️ Kerberos reconcile: {updated} principals updated, {missing} without a principal");
     Ok(())
 }
 
-async fn start_pass(handler: &SqlBackendHandler, embedded: &EmbeddedKerberos) -> Result<()> {
-    let users = handler
-        .list_users(None, false)
-        .await?
+async fn start_pass(users: Vec<UserAndGroups>, embedded: &EmbeddedKerberos) -> Result<()> {
+    let users = users
         .into_iter()
         .map(|u| {
             let sync = kerberos_sync_enabled(&u.user.attributes);

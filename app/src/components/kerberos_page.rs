@@ -3,6 +3,7 @@ use crate::components::{
     router::{AppRoute, Link},
     search::SearchControls,
     table_sort::{Sort, compare_text, sort_header},
+    toolbar::{page_title, tab_row, toolbar},
 };
 use crate::infra::{
     form_utils::select_value,
@@ -107,22 +108,17 @@ pub fn kerberos_heading(props: &HeadingProps) -> Html {
           </li>
         }
     };
+    let tabs = tab_row(html! {
+      <>
+        {tab(KerberosTab::Devices, AppRoute::KerberosDevices, "Principals")}
+        {tab(KerberosTab::AdminRights, AppRoute::KerberosAdminRights, "Access")}
+        {tab(KerberosTab::Overview, AppRoute::Kerberos, "Overview")}
+      </>
+    });
     html! {
       <>
-        <div class="d-flex justify-content-between align-items-baseline mb-2">
-          <h3>{"Kerberos"}</h3>
-          {realm}
-        </div>
-        <div class="row g-3 align-items-end mb-3 flex-xl-nowrap">
-          <div class="col-12 col-xl-auto tb-lead">
-            <ul class="nav nav-tabs tab-row flex-nowrap">
-              {tab(KerberosTab::Devices, AppRoute::KerberosDevices, "Principals")}
-              {tab(KerberosTab::AdminRights, AppRoute::KerberosAdminRights, "Access")}
-              {tab(KerberosTab::Overview, AppRoute::Kerberos, "Overview")}
-            </ul>
-          </div>
-          { for props.children.iter() }
-        </div>
+        {page_title("Kerberos", realm)}
+        {toolbar(tabs, html! { for props.children.iter() })}
       </>
     }
 }

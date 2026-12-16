@@ -502,6 +502,14 @@ impl<Handler: GroupListerBackendHandler + ReadSchemaBackendHandler + Sync> Group
     for UserRestrictedListerBackendHandler<'_, Handler>
 {
     async fn list_groups(&self, filters: Option<GroupRequestFilter>) -> Result<Vec<Group>> {
+        self.list_groups_with_members(filters, true).await
+    }
+
+    async fn list_groups_with_members(
+        &self,
+        filters: Option<GroupRequestFilter>,
+        include_members: bool,
+    ) -> Result<Vec<Group>> {
         let group_filter = self
             .user_filter
             .as_ref()
@@ -512,7 +520,10 @@ impl<Handler: GroupListerBackendHandler + ReadSchemaBackendHandler + Sync> Group
             (f, None) => f,
             (Some(f), Some(u)) => Some(GroupRequestFilter::And(vec![f, u])),
         };
-        let mut groups = self.handler.list_groups(filters).await?;
+        let mut groups = self
+            .handler
+            .list_groups_with_members(filters, include_members)
+            .await?;
         let carried = groups
             .iter()
             .flat_map(|g| g.attributes.iter().map(|a| &a.name));

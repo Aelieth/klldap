@@ -47,10 +47,11 @@ pub(crate) async fn get_user_list<Backend: UserListerBackendHandler>(
         })
 }
 
-#[instrument(skip_all, level = "debug", fields(ldap_filter))]
+#[instrument(skip_all, level = "debug", fields(ldap_filter, request_members))]
 pub(crate) async fn get_groups_list<Backend: GroupListerBackendHandler>(
     ldap_info: &LdapInfo,
     ldap_filter: &LdapFilter,
+    request_members: bool,
     base: &str,
     backend: &Backend,
     schema: &PublicSchema,
@@ -61,7 +62,7 @@ pub(crate) async fn get_groups_list<Backend: GroupListerBackendHandler>(
         return Ok(vec![]);
     }
     backend
-        .list_groups(Some(filters))
+        .list_groups_with_members(Some(filters), request_members)
         .await
         .map_err(|e| LdapError {
             code: LdapResultCode::Other,
@@ -113,6 +114,17 @@ fn attrs_need_groups(attrs: &[String]) -> bool {
                 || a.eq_ignore_ascii_case("logindisabled")
                 || a.eq_ignore_ascii_case(lldap_domain::types::ACCOUNT_ENABLED)
                 || a.eq_ignore_ascii_case("sudohost")
+        })
+}
+
+fn attrs_need_members(attrs: &[String]) -> bool {
+    attrs.is_empty()
+        || attrs.iter().any(|a| {
+            a == "*"
+                || a == "+"
+                || a.eq_ignore_ascii_case("member")
+                || a.eq_ignore_ascii_case("uniquemember")
+                || a.eq_ignore_ascii_case("memberuid")
         })
 }
 
@@ -241,9 +253,15 @@ where
                     &schema,
                 ));
 
-                let group_results =
-                    get_groups_list(ldap_info, &request.filter, &request.base, backend, &schema)
-                        .await?;
+                let group_results = get_groups_list(
+                    ldap_info,
+                    &request.filter,
+                    attrs_need_members(&request.attrs),
+                    &request.base,
+                    backend,
+                    &schema,
+                )
+                .await?;
                 results.extend(convert_groups_to_ldap_op(
                     group_results,
                     &request.attrs,
@@ -315,9 +333,15 @@ where
                     convert_users_to_ldap_op(user_results, &request.attrs, ldap_info, &schema)
                         .collect();
 
-                let group_results =
-                    get_groups_list(ldap_info, &request.filter, &request.base, backend, &schema)
-                        .await?;
+                let group_results = get_groups_list(
+                    ldap_info,
+                    &request.filter,
+                    attrs_need_members(&request.attrs),
+                    &request.base,
+                    backend,
+                    &schema,
+                )
+                .await?;
                 let mut group_ops: Vec<LdapOp> = convert_groups_to_ldap_op(
                     group_results,
                     &request.attrs,
@@ -405,9 +429,18 @@ where
             };
             let schema = read_schema(backend).await?;
             let req_filter = convert_group_filter(ldap_info, &request.filter, &schema);
+            let trivial = matches!(req_filter, Ok(GroupRequestFilter::True));
             let probe = LdapFilter::Equality("cn".to_string(), group_name.to_string());
-            let probed =
-                get_groups_list(ldap_info, &probe, &request.base, backend, &schema).await?;
+            let need_members = trivial && attrs_need_members(&request.attrs);
+            let probed = get_groups_list(
+                ldap_info,
+                &probe,
+                need_members,
+                &request.base,
+                backend,
+                &schema,
+            )
+            .await?;
             if !probed.iter().any(|g| {
                 let dn = crate::attributes::group_dn(&GroupRef::from(g), &ldap_info.base_dn_str);
                 dn_matches_parts(&dn, &dn_parts)
@@ -419,7 +452,15 @@ where
                 GroupRequestFilter::False => vec![],
                 _ => {
                     let filter = LdapFilter::And(vec![probe, request.filter.clone()]);
-                    get_groups_list(ldap_info, &filter, &request.base, backend, &schema).await?
+                    get_groups_list(
+                        ldap_info,
+                        &filter,
+                        attrs_need_members(&request.attrs),
+                        &request.base,
+                        backend,
+                        &schema,
+                    )
+                    .await?
                 }
             };
             let mut results: Vec<LdapOp> =
@@ -457,7 +498,7 @@ where
     .map_err(|_| no_such_object())?;
     let schema = read_schema(backend).await?;
     let probe = LdapFilter::Equality("cn".to_string(), group_name.to_string());
-    let groups = get_groups_list(ldap_info, &probe, &request.base, backend, &schema).await?;
+    let groups = get_groups_list(ldap_info, &probe, false, &request.base, backend, &schema).await?;
     let group = groups
         .into_iter()
         .find(|g| {
@@ -718,6 +759,10 @@ pub(crate) mod tests {
         assert!(!attrs_need_groups(&["uid".into()]));
         for a in ["loginDisabled", "accountEnabled", "sudoHost"] {
             assert!(attrs_need_groups(&[a.into()]), "{a}");
+        }
+        assert!(!attrs_need_members(&["cn".into(), "gidNumber".into()]));
+        for a in ["member", "uniqueMember", "memberUid"] {
+            assert!(attrs_need_members(&[a.into()]), "{a}");
         }
     }
 

@@ -156,85 +156,116 @@ fn get_group_filter_expr(filter: GroupRequestFilter, backend: DbBackend) -> Cond
 impl GroupListerBackendHandler for SqlBackendHandler {
     #[instrument(skip(self), level = "debug", ret, err)]
     async fn list_groups(&self, filters: Option<GroupRequestFilter>) -> Result<Vec<Group>> {
-        let backend = self.sql_pool.get_database_backend();
-        let filters = filters
-            .map(|f| {
-                GroupColumn::GroupId
-                    .in_subquery(
-                        model::Group::find()
-                            .select_only()
-                            .column(GroupColumn::GroupId)
-                            .filter(get_group_filter_expr(f, backend))
-                            .into_query(),
-                    )
-                    .into_condition()
-            })
-            .unwrap_or_else(|| SimpleExpr::Value(true.into()).into_condition());
-        let results = model::Group::find()
-            .order_by_asc(GroupColumn::GroupId)
-            .find_with_related(model::Membership)
-            .filter(filters.clone())
-            .all(&self.sql_pool)
-            .await?;
-        if results.is_empty() {
-            return Ok(Vec::new());
-        }
-        let all_user_ids: std::collections::BTreeSet<UserId> = results
-            .iter()
-            .flat_map(|(_, memberships)| memberships.iter().map(|m| m.user_id.clone()))
-            .collect();
-        let all_user_ids = Vec::from_iter(all_user_ids);
+        self.list_groups_with_members(filters, true).await
+    }
 
-        let mut member_ous = std::collections::HashMap::new();
-        for user_ids in all_user_ids.chunks(IDS_PER_QUERY) {
-            let ou_attrs = model::UserAttributes::find()
-                .filter(model::UserAttributesColumn::UserId.is_in(user_ids.iter().cloned()))
-                .filter(model::UserAttributesColumn::AttributeName.eq("ou"))
+    #[instrument(skip(self), level = "debug", ret, err)]
+    async fn list_groups_with_members(
+        &self,
+        filters: Option<GroupRequestFilter>,
+        include_members: bool,
+    ) -> Result<Vec<Group>> {
+        let backend = self.sql_pool.get_database_backend();
+        let filter_expr = filters.map(|f| get_group_filter_expr(f, backend));
+        let mut groups: Vec<_> = if include_members {
+            let filters = filter_expr
+                .as_ref()
+                .map(|expr| {
+                    GroupColumn::GroupId
+                        .in_subquery(
+                            model::Group::find()
+                                .select_only()
+                                .column(GroupColumn::GroupId)
+                                .filter(expr.clone())
+                                .into_query(),
+                        )
+                        .into_condition()
+                })
+                .unwrap_or_else(|| SimpleExpr::Value(true.into()).into_condition());
+            let results = model::Group::find()
+                .order_by_asc(GroupColumn::GroupId)
+                .find_with_related(model::Membership)
+                .filter(filters)
                 .all(&self.sql_pool)
                 .await?;
+            if results.is_empty() {
+                return Ok(Vec::new());
+            }
+            let all_user_ids: std::collections::BTreeSet<UserId> = results
+                .iter()
+                .flat_map(|(_, memberships)| memberships.iter().map(|m| m.user_id.clone()))
+                .collect();
+            let all_user_ids = Vec::from_iter(all_user_ids);
 
-            member_ous.extend(ou_attrs.into_iter().filter_map(|attr| {
-                String::from_utf8(attr.value.0.clone())
-                    .ok()
-                    .map(|ou| (attr.user_id, ou))
-            }));
-        }
+            let mut member_ous = std::collections::HashMap::new();
+            for user_ids in all_user_ids.chunks(IDS_PER_QUERY) {
+                let ou_attrs = model::UserAttributes::find()
+                    .filter(model::UserAttributesColumn::UserId.is_in(user_ids.iter().cloned()))
+                    .filter(model::UserAttributesColumn::AttributeName.eq("ou"))
+                    .all(&self.sql_pool)
+                    .await?;
 
-        let mut groups: Vec<_> = results
-            .into_iter()
-            .map(|(group, memberships)| {
-                use std::collections::BTreeSet;
+                member_ous.extend(ou_attrs.into_iter().filter_map(|attr| {
+                    String::from_utf8(attr.value.0.clone())
+                        .ok()
+                        .map(|ou| (attr.user_id, ou))
+                }));
+            }
 
-                let mut seen = BTreeSet::new();
-                let mut unique_users = Vec::new();
+            results
+                .into_iter()
+                .map(|(group, memberships)| {
+                    use std::collections::BTreeSet;
 
-                for m in memberships {
-                    if seen.insert(m.user_id.clone()) {
-                        let ou = member_ous
-                            .get(&m.user_id)
-                            .cloned()
-                            .unwrap_or_else(|| "people".to_string());
+                    let mut seen = BTreeSet::new();
+                    let mut unique_users = Vec::new();
 
-                        unique_users.push(lldap_domain::types::GroupMember {
-                            user_id: m.user_id,
-                            ou,
-                        });
+                    for m in memberships {
+                        if seen.insert(m.user_id.clone()) {
+                            let ou = member_ous
+                                .get(&m.user_id)
+                                .cloned()
+                                .unwrap_or_else(|| "people".to_string());
+
+                            unique_users.push(lldap_domain::types::GroupMember {
+                                user_id: m.user_id,
+                                ou,
+                            });
+                        }
                     }
-                }
 
-                Group {
-                    users: unique_users,
+                    Group {
+                        users: unique_users,
+                        ..group.into()
+                    }
+                })
+                .collect()
+        } else {
+            let query = model::Group::find().order_by_asc(GroupColumn::GroupId);
+            let results = match &filter_expr {
+                Some(expr) => query.filter(expr.clone()).all(&self.sql_pool).await?,
+                None => query.all(&self.sql_pool).await?,
+            };
+            if results.is_empty() {
+                return Ok(Vec::new());
+            }
+            results
+                .into_iter()
+                .map(|group| Group {
+                    users: Vec::new(),
                     ..group.into()
-                }
-            })
-            .collect();
+                })
+                .collect()
+        };
         // TODO: should be wrapped in a transaction
         let schema = self.get_schema().await?;
+        let attr_filter =
+            filter_expr.unwrap_or_else(|| SimpleExpr::Value(true.into()).into_condition());
         let attributes = model::GroupAttributes::find()
             .filter(
                 model::GroupAttributesColumn::GroupId.in_subquery(
                     model::Group::find()
-                        .filter(filters)
+                        .filter(attr_filter)
                         .select_only()
                         .column(model::groups::Column::GroupId)
                         .into_query(),
@@ -672,6 +703,19 @@ mod tests {
                 "Worst Group".into()
             ]
         );
+        let bare = fixture
+            .handler
+            .list_groups_with_members(None, false)
+            .await
+            .unwrap();
+        assert!(bare.len() == 3 && bare.iter().all(|g| g.users.is_empty()));
+        let bob_groups = fixture
+            .handler
+            .list_groups_with_members(Some(GroupRequestFilter::Member(UserId::new("bob"))), false)
+            .await
+            .unwrap();
+        assert_eq!(bob_groups.len(), 1);
+        assert!(bob_groups[0].users.is_empty());
     }
 
     #[tokio::test]

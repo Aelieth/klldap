@@ -1,4 +1,6 @@
-use crate::components::{keycloak_settings::KeycloakSettings, posix_options::PosixOptions};
+use crate::components::{
+    keycloak_settings::KeycloakSettings, nfs_hosts::NfsHosts, posix_options::PosixOptions,
+};
 use yew::prelude::*;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -49,9 +51,7 @@ pub fn federation() -> Html {
           <KeycloakSettings />
         </div>
         <div class={pane(Tab::NfsHost)}>
-          <div class="card mb-4">
-            <div class="card-body text-center text-muted py-5">{"NFS-host is coming later."}</div>
-          </div>
+          <NfsHosts />
         </div>
       </div>
     }

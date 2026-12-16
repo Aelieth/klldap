@@ -1,0 +1,14 @@
+query GetNfsHosts {
+  nfsHosts {
+    name
+    account
+    address
+    lastSeen
+    revision
+    shares {
+      name
+      pseudo
+      acl
+    }
+  }
+}

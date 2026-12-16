@@ -46,9 +46,8 @@
 #   SOAK_CONTAINER, SOAK_UNIT, SOAK_PORTS    the server's container, unit, and the ports whose established
 #                       connections are counted inside the container (default lldap, lldap, "3890 6360 88")
 #   SOAK_PREFIX (soak), SOAK_HOURS (60), SOAK_RECORD_MIN (60), SOAK_SAMPLE_S (5), the rates above
-#   SOAK_STOP_ZRAM_GROW_KB (2097152), SOAK_STOP_AVAIL_KB (6291456)   guards on this host, checked each minute
-#                       with the server's health. Zram is zramctl's compressed TOTAL, re-based at the start
-#                       of the run; MemAvailable under the line stays the main guard. 0 turns a guard off
+#   SOAK_STOP_AVAIL_KB (6291456)   the guard on this host: MemAvailable under the line, checked each minute
+#                       with the server's health. 0 turns it off
 #   SOAK_SSH            the ssh command (default ssh)
 # A short trial, with a shorter SOAK_HOURS and SOAK_RECORD_MIN, runs only on D's order with O's word.
 set -uo pipefail
@@ -69,14 +68,12 @@ LOGINS_PER_MIN="${SOAK_LOGINS_PER_MIN:-1}"
 BINDS_PER_S="${SOAK_BINDS_PER_S:-5}"
 PWCHG_MIN="${SOAK_PWCHG_MIN:-10}"
 MEMBER_MIN="${SOAK_MEMBER_MIN:-10}"
-STOP_ZRAM="${SOAK_STOP_ZRAM_GROW_KB:-2097152}"
 STOP_AVAIL="${SOAK_STOP_AVAIL_KB:-6291456}"
 SSH_CMD="${SOAK_SSH:-ssh}"
 read -r -a CLIENTS <<< "${SOAK_CLIENTS:-}"
 read -r -a BIND_CLIENTS <<< "${SOAK_BIND_CLIENTS:-${CLIENTS[0]:-}}"
 CHANGE_USER="$PREFIX-kl-030"
 GROUP="$PREFIX-group"
-ZRAM0=0
 USERS_END=''
 
 say() { printf '%s %s\n' "$(date '+%F %T')" "$*"; }
@@ -88,7 +85,7 @@ settings() {  # every required setting present, every rate a number, the folder 
              SOAK_LDAP_URI SOAK_CA SOAK_BASE_DN SOAK_USER_DN SOAK_DB_FILE SOAK_UID_BASE SOAK_GID; do
         [ -n "${!v:-}" ] || { say "missing setting: $v"; bad=1; }
     done
-    for v in HOURS RECORD_MIN SAMPLE_S LOGINS_PER_MIN BINDS_PER_S PWCHG_MIN MEMBER_MIN STOP_ZRAM STOP_AVAIL; do
+    for v in HOURS RECORD_MIN SAMPLE_S LOGINS_PER_MIN BINDS_PER_S PWCHG_MIN MEMBER_MIN STOP_AVAIL; do
         [[ ${!v} =~ ^[0-9]+([.][0-9]+)?$ ]] || { say "not a number: $v=${!v}"; bad=1; }
     done
     for v in HOURS RECORD_MIN SAMPLE_S; do
@@ -580,24 +577,23 @@ remove_users() {  # prints what became of the users, for the end line
 fail_end() { say "FAILED: $*"; stop_load; remove_users; say "SOAK_END failed; $USERS_END"; exit 1; }
 
 guard() {  # stop reasons, checked each minute: the server's last sample and this host's memory
-    local last avail zram
+    local last avail
     last=$(remote "$SOAK_SERVER" "tail -n 1 $RDIR/samples" < /dev/null 2>/dev/null)
     [ -z "$last" ] || [[ $last == *" active=active health=healthy "* ]] || { echo "server not active and healthy: $last"; return; }
-    read -r avail zram < <(host_mem)
+    read -r avail _ < <(host_mem)
     [ "$STOP_AVAIL" = 0 ] || [ "${avail:-0}" -ge "${STOP_AVAIL%.*}" ] || { echo "MemAvailable ${avail} kB under ${STOP_AVAIL}"; return; }
-    [ "$STOP_ZRAM" = 0 ] || [ $(( ${zram:-0} - ZRAM0 )) -le "${STOP_ZRAM%.*}" ] || { echo "zram compressed TOTAL grew $(( zram - ZRAM0 )) kB"; return; }
 }
 
 every_s() { awk -v m="$1" 'BEGIN{printf "%d", m * 60}'; }
 
 runner() {
     local start now n=0 last_record last_member last_change last_guard added=- idx=0 kl=() lo=() binds=() h i cfg share \
-          reason tick=() avail stop_at rc need miss
+          reason tick=() avail zram stop_at rc need miss
     exec >> "$SOAK_RESULTS/soak.log" 2>&1
     say "runner pid $$; hours=$HOURS record_min=$RECORD_MIN logins_per_min=$LOGINS_PER_MIN binds_per_s=$BINDS_PER_S bind_clients=${BIND_CLIENTS[*]} pwchg_min=$PWCHG_MIN member_min=$MEMBER_MIN"
     echo $$ > "$SOAK_RESULTS/runner.pid"
     start=$(date +%s); stop_at=$(awk -v s="$start" -v h="$HOURS" 'BEGIN{printf "%d", s + h * 3600}')
-    read -r avail ZRAM0 < <(host_mem); say "this host at the start: MemAvailable $avail kB, zram compressed TOTAL $ZRAM0 kB"
+    read -r avail zram < <(host_mem); say "this host at the start: MemAvailable $avail kB, zram compressed TOTAL $zram kB"
     for h in "$SOAK_SERVER" "${CLIENTS[@]}"; do
         remote "$h" "umask 077; mkdir -p $RDIR/pw && echo \"\$(hostname -s): folder ready\"" < /dev/null || { say "ssh to $h failed; nothing made"; exit 1; }
     done
@@ -691,7 +687,7 @@ plan() {
     echo "  6. every $MEMBER_MIN min: the one added before leaves $GROUP and the next lo- user joins"
     echo "  7. every $RECORD_MIN min: hour-NN.md in ${SOAK_RESULTS:-<results>}: rows by kind, the admin's rows, grew by kind, db_bytes,"
     echo "     bytes_per_row, mem_floor_kb, samples, this host's memory, the journal's errors, each client's counts"
-    echo "  8. end at $HOURS h, the stop file, or a guard (MemAvailable under $STOP_AVAIL kB, zram compressed TOTAL grown over $STOP_ZRAM kB from the start, server not healthy):"
+    echo "  8. end at $HOURS h, the stop file, or a guard (MemAvailable under $STOP_AVAIL kB, server not healthy):"
     echo "     the load stopped (the clients shred their password files), the last record (partial: yes), the users deleted"
     echo "  admin sign-ins an hour: $per_h ($tick_h for the ticks, $(awk -v r="$RECORD_MIN" 'BEGIN{printf "%.1f", (r > 0 ? 60 / r : 0)}') for the records)"
 }

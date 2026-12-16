@@ -35,6 +35,10 @@
 - **A user who is not an admin and opens another user's change-password page** is sent to their own page.
 - **The POSIX tab shows "Saving..." and "Reassigning..."** while it works, and its reassign dialog closes when confirmed.
 - **Listing groups no longer fails on a large directory.** Once the groups' members outgrew one database statement (32,766 on SQLite, 65,535 on PostgreSQL, MySQL and MariaDB), a listing was refused with a database error. The members are now looked up in parts.
+- **A search for `+` returns only operational attributes,** and one that names an operational attribute returns that one alone. Before, other attributes came with them. A client that wants both sets asks for `*` and `+`.
+- **The filter `(krbPrincipalName=*)` matches only users who have a principal.** Before, it matched every user.
+- **The subschema defines every matching rule it names,** and lists each attribute name once.
+- **Custom attributes are in the subschema.** One marked not visible is listed only for accounts that may read it.
 
 ### Dependencies
 

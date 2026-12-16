@@ -279,22 +279,6 @@ impl Avatar {
     pub fn as_bytes(&self) -> &[u8] {
         &self.0
     }
-
-    #[cfg(any(feature = "test", test))]
-    pub fn for_tests() -> Self {
-        use image::{ImageFormat, Rgb, RgbImage};
-        let img = RgbImage::from_fn(TARGET_AVATAR_SIZE, TARGET_AVATAR_SIZE, |x, y| {
-            if (x + y) % 2 == 0 {
-                Rgb([0, 0, 0])
-            } else {
-                Rgb([255, 255, 255])
-            }
-        });
-        let mut buf = Vec::new();
-        img.write_to(&mut std::io::Cursor::new(&mut buf), ImageFormat::Jpeg)
-            .unwrap();
-        Self::new(buf)
-    }
 }
 
 impl From<&Avatar> for Value {
@@ -359,15 +343,6 @@ pub enum Cardinality<T: Clone> {
     Unbounded(Vec<T>),
 }
 
-impl<T: Clone> Cardinality<T> {
-    pub fn into_vec(self) -> Vec<T> {
-        match self {
-            Self::Singleton(v) => vec![v],
-            Self::Unbounded(l) => l,
-        }
-    }
-}
-
 #[derive(PartialEq, Eq, Debug, Clone, Serialize, Deserialize, Hash)]
 pub enum AttributeValue {
     String(Cardinality<String>),
@@ -395,13 +370,6 @@ impl AttributeValue {
     pub fn into_string(self) -> Option<String> {
         if let AttributeValue::String(Cardinality::Singleton(s)) = self {
             Some(s)
-        } else {
-            None
-        }
-    }
-    pub fn as_avatar(&self) -> Option<&Avatar> {
-        if let AttributeValue::Avatar(Cardinality::Singleton(p)) = self {
-            Some(p)
         } else {
             None
         }

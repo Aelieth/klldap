@@ -151,10 +151,6 @@ pub fn validate_stored_avatar_bytes(bytes: &[u8]) -> Result<(), AvatarError> {
     ))
 }
 
-pub fn is_valid_avatar_dimensions(width: u32, height: u32) -> bool {
-    width <= TARGET_AVATAR_SIZE && height <= TARGET_AVATAR_SIZE
-}
-
 #[cfg(feature = "test")]
 pub fn make_test_jpeg_bytes() -> Vec<u8> {
     vec![

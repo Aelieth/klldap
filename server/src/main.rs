@@ -406,7 +406,10 @@ async fn create_admin_user(handler: &SqlBackendHandler, config: &Configuration) 
         .await
         .context("Error creating admin user")?;
     let groups = handler
-        .list_groups(Some(GroupRequestFilter::DisplayName("lldap_admin".into())))
+        .list_groups_with_members(
+            Some(GroupRequestFilter::DisplayName("lldap_admin".into())),
+            false,
+        )
         .await?;
     assert_eq!(groups.len(), 1);
     handler
@@ -436,7 +439,10 @@ async fn warn_exempt_group_twin(handler: &SqlBackendHandler) {
 
 async fn ensure_group_exists(handler: &SqlBackendHandler, group_name: &str) -> Result<()> {
     if handler
-        .list_groups(Some(GroupRequestFilter::DisplayName(group_name.into())))
+        .list_groups_with_members(
+            Some(GroupRequestFilter::DisplayName(group_name.into())),
+            false,
+        )
         .await?
         .is_empty()
     {

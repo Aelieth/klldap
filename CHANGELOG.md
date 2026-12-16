@@ -25,6 +25,7 @@
 - **The image is about 39 MiB smaller than 0.8.5's,** at 238 MiB, and the server binary about 10 MiB smaller, at 38 MiB.
 - **The image no longer contains `wget`, `gnupg` or `shadow-utils`.** Anything of yours that calls one of them inside the container must bring its own.
 - **The release binaries are stripped.** A crash trace shows addresses in place of function names; the panic message keeps its file and line.
+- **A search for `*`, or with no attribute list, returns ordinary attributes only.** Operational attributes come when asked for by name or with `+`, as the LDAP standard has it. Three entries answer differently. The root DSE returns only `objectClass`: ask for `+`, or for `namingContexts`, `supportedControl` and the others by name. `cn=Subschema` returns only `objectClass` and `cn`: ask for `attributeTypes`, `objectClasses`, `matchingRules` and `ldapSyntaxes` by name. The domain entry no longer returns `hasSubordinates`, `structuralObjectClass` and `subschemaSubentry`. User and group entries answer `*` as before.
 
 ### Fixed
 

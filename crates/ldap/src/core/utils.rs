@@ -67,6 +67,17 @@ pub const BUILTIN_IGNORED_ATTRIBUTES: &[&str] = &[
     "shadowwarning",
     "shadowinactive",
     "shadowexpire",
+    "shadowflag",
+    "krblastpwdchange",
+    "krbpasswordexpiration",
+    "pwdattribute",
+    "accountexpires",
+    "useraccountcontrol",
+    "nsaccountlock",
+    "loginexpirationtime",
+    "loginallowedtimemap",
+    "usercertificate;binary",
+    "passkey",
     "authorizedservice",
     "host",
     "rhost",
@@ -98,14 +109,9 @@ mod tests {
     #[test]
     fn test_builtin_ignored_attributes_recognized() {
         let none: Vec<AttributeName> = vec![];
-        assert!(is_ignored_attribute(
-            &AttributeName::from("shadowLastChange"),
-            &none
-        ));
-        assert!(is_ignored_attribute(
-            &AttributeName::from("userPassword"),
-            &none
-        ));
+        for a in ["shadowLastChange", "userPassword", "userCertificate;binary"] {
+            assert!(is_ignored_attribute(&AttributeName::from(a), &none), "{a}");
+        }
         assert!(!is_ignored_attribute(&AttributeName::from("uid"), &none));
         // uid is a known user attribute: a group-side NoMatch must not log.
         assert!(!is_unrecognized_attribute(

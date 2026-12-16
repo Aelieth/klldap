@@ -267,7 +267,11 @@ impl<Backend: BackendHandler + LoginHandler + OpaqueHandler> LdapHandler<Backend
             debug!("rootDSE request");
             return Ok((
                 vec![
-                    root_dse_response(&self.ldap_info.base_dn_str, self.ldap_info.starttls),
+                    root_dse_response(
+                        &self.ldap_info.base_dn_str,
+                        self.ldap_info.starttls,
+                        &request.attrs,
+                    ),
                     make_search_success(),
                 ],
                 None,
@@ -287,7 +291,7 @@ impl<Backend: BackendHandler + LoginHandler + OpaqueHandler> LdapHandler<Backend
                 })?;
             return Ok((
                 vec![
-                    make_ldap_subschema_entry(&schema, &self.ldap_info.base_dn_str),
+                    make_ldap_subschema_entry(&schema, &self.ldap_info.base_dn_str, &request.attrs),
                     make_search_success(),
                 ],
                 Some((rights.user, read_all)),

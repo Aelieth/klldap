@@ -4,23 +4,21 @@ use lldap_domain::types::ACCOUNT_ENABLED;
 use lldap_schema::PublicSchema;
 use std::collections::HashSet;
 
-fn attr_type_to_ldap_syntax(attr: &lldap_schema::AttributeSchema) -> (String, bool, bool) {
-    let (syntax, is_single) = match attr.attribute_type {
-        lldap_schema::AttributeType::String => ("1.3.6.1.4.1.1466.115.121.1.15", !attr.is_list),
-        lldap_schema::AttributeType::Integer => ("1.3.6.1.4.1.1466.115.121.1.27", !attr.is_list),
-        lldap_schema::AttributeType::DateTime => ("1.3.6.1.4.1.1466.115.121.1.24", !attr.is_list),
-        lldap_schema::AttributeType::Avatar => ("1.3.6.1.4.1.1466.115.121.1.28", !attr.is_list),
+fn attr_type_to_ldap_syntax(attr: &lldap_schema::AttributeSchema) -> (&'static str, bool) {
+    let syntax = match attr.attribute_type {
+        lldap_schema::AttributeType::String => "1.3.6.1.4.1.1466.115.121.1.15",
+        lldap_schema::AttributeType::Integer => "1.3.6.1.4.1.1466.115.121.1.27",
+        lldap_schema::AttributeType::DateTime => "1.3.6.1.4.1.1466.115.121.1.24",
+        lldap_schema::AttributeType::Avatar => "1.3.6.1.4.1.1466.115.121.1.28",
     };
-    let name_lower = attr.name.to_ascii_lowercase();
-    let is_operational = attr.is_readonly
-        || matches!(
-            name_lower.as_str(),
-            "creationdate" | "modifieddate" | "passwordmodifieddate" | "uuid" | "entryuuid"
-        );
-    (syntax.to_string(), is_single, is_operational)
+    (syntax, !attr.is_list)
 }
 
-pub fn make_ldap_subschema_entry(schema: &PublicSchema, base_dn_str: &str) -> LdapOp {
+pub fn make_ldap_subschema_entry(
+    schema: &PublicSchema,
+    base_dn_str: &str,
+    requested: &[String],
+) -> LdapOp {
     let current_time_utc = Utc::now().format("%Y%m%d%H%M%SZ").to_string().into_bytes();
     let full_subschema_dn = format!("cn=Subschema,{}", base_dn_str);
 
@@ -48,7 +46,7 @@ pub fn make_ldap_subschema_entry(schema: &PublicSchema, base_dn_str: &str) -> Ld
         ("1.3.6.1.1.1.1.3", b"( 1.3.6.1.1.1.1.3 NAME ( 'homeDirectory' 'homedirectory' 'home_directory' ) DESC 'RFC2307 homeDirectory' EQUALITY caseIgnoreMatch SYNTAX 1.3.6.1.4.1.1466.115.121.1.15{256} SINGLE-VALUE )".to_vec()),
         ("1.3.6.1.1.1.1.4", b"( 1.3.6.1.1.1.1.4 NAME ( 'loginShell' 'loginshell' 'login_shell' ) DESC 'RFC2307 loginShell' EQUALITY caseIgnoreMatch SYNTAX 1.3.6.1.4.1.1466.115.121.1.15{256} SINGLE-VALUE )".to_vec()),
         ("1.3.6.1.1.1.1.8", b"( 1.3.6.1.1.1.1.8 NAME ( 'sshPublicKey' 'sshpublickey' 'ssHPublicKey' ) DESC 'OpenSSH/LDAP sshPublicKey' EQUALITY caseIgnoreMatch SYNTAX 1.3.6.1.4.1.1466.115.121.1.15 )".to_vec()),
-        ("1.3.6.1.4.1.5322.1.1.2", b"( 1.3.6.1.4.1.5322.1.1.2 NAME ( 'krbPrincipalName' 'krb_principal_name' ) DESC 'Kerberos principal name' EQUALITY caseIgnoreMatch SUBSTR caseIgnoreSubstringsMatch SYNTAX 1.3.6.1.4.1.1466.115.121.1.15{256} SINGLE-VALUE NO-USER-MODIFICATION USAGE directoryOperation )".to_vec()),
+        ("1.3.6.1.4.1.5322.1.1.2", b"( 1.3.6.1.4.1.5322.1.1.2 NAME ( 'krbPrincipalName' 'krb_principal_name' ) DESC 'Kerberos principal name' EQUALITY caseIgnoreMatch SUBSTR caseIgnoreSubstringsMatch SYNTAX 1.3.6.1.4.1.1466.115.121.1.15{256} SINGLE-VALUE NO-USER-MODIFICATION )".to_vec()),
         ("0.9.2342.19200300.100.1.60", b"( 0.9.2342.19200300.100.1.60 NAME ( 'jpegPhoto' 'jpegphoto' 'avatar' ) DESC 'RFC2798 jpegPhoto' EQUALITY caseIgnoreMatch SYNTAX 1.3.6.1.4.1.1466.115.121.1.28 )".to_vec()),
         ("1.3.6.1.1.1.1.12", b"( 1.3.6.1.1.1.1.12 NAME ( 'memberUid' 'memberuid' ) DESC 'RFC2307 memberUid' EQUALITY caseExactIA5Match SUBSTR caseExactIA5SubstringsMatch SYNTAX 1.3.6.1.4.1.1466.115.121.1.26 )".to_vec()),
         ("1.3.6.1.1.1.1.2", b"( 1.3.6.1.1.1.1.2 NAME 'gecos' DESC 'RFC2307 gecos (POSIX full name; synthesized from displayName)' EQUALITY caseIgnoreIA5Match SUBSTR caseIgnoreIA5SubstringsMatch SYNTAX 1.3.6.1.4.1.1466.115.121.1.26 SINGLE-VALUE )".to_vec()),
@@ -97,10 +95,16 @@ pub fn make_ldap_subschema_entry(schema: &PublicSchema, base_dn_str: &str) -> Ld
         }
 
         let preferred = attr.preferred_ldap_name();
-        let (syntax, is_single, is_operational) = attr_type_to_ldap_syntax(attr);
+        let (syntax, is_single) = attr_type_to_ldap_syntax(attr);
         let single_str = if is_single { " SINGLE-VALUE" } else { "" };
-        let op_str = if is_operational {
-            " NO-USER-MODIFICATION USAGE directoryOperation"
+        let is_operational = crate::schema::operational::is_operational(attr.name.as_str());
+        let nomod_str = if attr.is_readonly || is_operational {
+            " NO-USER-MODIFICATION"
+        } else {
+            ""
+        };
+        let usage_str = if is_operational {
+            " USAGE directoryOperation"
         } else {
             ""
         };
@@ -141,8 +145,8 @@ pub fn make_ldap_subschema_entry(schema: &PublicSchema, base_dn_str: &str) -> Ld
         };
 
         let entry = format!(
-            "( {} NAME ( {} ) DESC '{}' EQUALITY {} SYNTAX {}{}{} )",
-            oid, name_list, desc, equality, syntax, single_str, op_str
+            "( {} NAME ( {} ) DESC '{}' EQUALITY {} SYNTAX {}{}{}{} )",
+            oid, name_list, desc, equality, syntax, single_str, nomod_str, usage_str
         );
         dynamic_attr_types.push(entry.into_bytes());
         seen_attr_oids.insert(oid);
@@ -208,7 +212,7 @@ pub fn make_ldap_subschema_entry(schema: &PublicSchema, base_dn_str: &str) -> Ld
     );
     let posix_group_may = "userPassword $ memberUid $ description $ gidNumber".to_string();
 
-    LdapOp::SearchResultEntry(LdapSearchResultEntry {
+    let mut op = LdapOp::SearchResultEntry(LdapSearchResultEntry {
         dn: full_subschema_dn.clone(),
         attributes: vec![
             LdapPartialAttribute {
@@ -307,7 +311,13 @@ pub fn make_ldap_subschema_entry(schema: &PublicSchema, base_dn_str: &str) -> Ld
                 vals: vec![full_subschema_dn.into_bytes()],
             },
         ],
-    })
+    });
+    if let LdapOp::SearchResultEntry(entry) = &mut op {
+        crate::search::retain_requested_attrs(&mut entry.attributes, requested, |name| {
+            !name.eq_ignore_ascii_case("objectClass") && !name.eq_ignore_ascii_case("cn")
+        });
+    }
+    op
 }
 
 /// The attribute types of sudo's schema (docs/schema.OpenLDAP), with its numbers and names;
@@ -363,9 +373,11 @@ mod tests {
 
     #[test]
     fn test_subschema_entry_publishes_the_schema() {
-        let LdapOp::SearchResultEntry(entry) =
-            make_ldap_subschema_entry(PublicSchema::shared(), "dc=example,dc=com")
-        else {
+        let LdapOp::SearchResultEntry(entry) = make_ldap_subschema_entry(
+            PublicSchema::shared(),
+            "dc=example,dc=com",
+            &["*".into(), "+".into()],
+        ) else {
             panic!("expected SearchResultEntry");
         };
         assert_eq!(entry.dn, "cn=Subschema,dc=example,dc=com");
@@ -408,5 +420,12 @@ mod tests {
                 "{name} attributeType missing from subschema"
             );
         }
+        for name in ["'krbPrincipalName'", "'groupid'"] {
+            let def = blobs.iter().find(|b| b.contains(name)).unwrap();
+            assert!(def.ends_with("NO-USER-MODIFICATION )"), "{def}");
+        }
+        let star =
+            make_ldap_subschema_entry(PublicSchema::shared(), "dc=example,dc=com", &["*".into()]);
+        assert!(matches!(star, LdapOp::SearchResultEntry(e) if e.attributes.len() == 2));
     }
 }

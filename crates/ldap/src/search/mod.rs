@@ -16,9 +16,28 @@ pub use scope::{build_ou_entries, get_search_scope, make_ou_entry};
 pub use subschema::make_ldap_subschema_entry;
 
 use ldap3_proto::{
-    LdapFilter, LdapResultCode, LdapSearchScope,
+    LdapFilter, LdapPartialAttribute, LdapResultCode, LdapSearchScope,
     proto::{LdapDerefAliases, LdapOp, LdapResult, LdapSearchRequest},
 };
+
+pub(crate) fn retain_requested_attrs(
+    attributes: &mut Vec<LdapPartialAttribute>,
+    requested: &[String],
+    is_operational: impl Fn(&str) -> bool,
+) {
+    let has_star = requested.is_empty() || requested.iter().any(|a| a == "*");
+    let has_plus = requested.iter().any(|a| a == "+");
+    attributes.retain(|attr| {
+        requested
+            .iter()
+            .any(|r| r.eq_ignore_ascii_case(&attr.atype))
+            || if is_operational(&attr.atype) {
+                has_plus
+            } else {
+                has_star
+            }
+    });
+}
 
 pub fn make_search_request<S: Into<String>>(
     base: &str,

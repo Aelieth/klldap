@@ -6,7 +6,7 @@ fn values<'a>(values: impl Iterator<Item = &'a str>) -> Vec<Vec<u8>> {
     values.map(|v| v.as_bytes().to_vec()).collect()
 }
 
-pub fn root_dse_response(base_dn: &str, starttls: bool) -> LdapOp {
+pub fn root_dse_response(base_dn: &str, starttls: bool, requested: &[String]) -> LdapOp {
     let realm_bytes = kerberos_backend().realm().as_bytes().to_vec();
     let full_subschema_dn = format!("cn=Subschema,{}", base_dn);
 
@@ -81,6 +81,9 @@ pub fn root_dse_response(base_dn: &str, starttls: bool) -> LdapOp {
             vals: values(registry::SASL_MECHANISMS.iter().copied()),
         });
     }
+    crate::search::retain_requested_attrs(&mut attributes, requested, |name| {
+        !name.eq_ignore_ascii_case("objectClass")
+    });
     LdapOp::SearchResultEntry(ldap3_proto::LdapSearchResultEntry {
         dn: "".to_string(),
         attributes,
@@ -131,11 +134,13 @@ mod tests {
     #[test]
     #[serial]
     fn test_root_dse_always_emits_subschema_and_realm() {
-        let LdapOp::SearchResultEntry(entry) = root_dse_response("dc=example,dc=com", false) else {
+        let LdapOp::SearchResultEntry(entry) =
+            root_dse_response("dc=example,dc=com", false, &["+".into()])
+        else {
             panic!("expected SearchResultEntry");
         };
         let names: Vec<&str> = entry.attributes.iter().map(|a| a.atype.as_str()).collect();
-        assert!(names.contains(&"subschemaSubentry"));
+        assert!(names.contains(&"subschemaSubentry") && !names.contains(&"objectClass"));
         assert!(names.contains(&"krb5RealmName"));
         assert!(names.contains(&"namingContexts"));
         let subschema = entry
@@ -147,6 +152,8 @@ mod tests {
             subschema.vals,
             vec![b"cn=Subschema,dc=example,dc=com".to_vec()]
         );
+        let star = root_dse_response("dc=example,dc=com", false, &["*".into()]);
+        assert!(matches!(star, LdapOp::SearchResultEntry(e) if e.attributes.len() == 1));
     }
 
     // What the root DSE lists, with StartTLS off and on: what the server serves, and nothing else.
@@ -167,7 +174,8 @@ mod tests {
             (false, "supportedSASLMechanisms", None),
         ];
         for (starttls, name, want) in rows {
-            let LdapOp::SearchResultEntry(entry) = root_dse_response("dc=example,dc=com", starttls)
+            let LdapOp::SearchResultEntry(entry) =
+                root_dse_response("dc=example,dc=com", starttls, &[name.into()])
             else {
                 panic!("expected SearchResultEntry");
             };

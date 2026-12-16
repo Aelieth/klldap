@@ -39,7 +39,7 @@ where
             timelimit: 0,
             typesonly: false,
             filter: LdapFilter::Present("objectClass".to_string()),
-            attrs: vec!["supportedExtension".to_string()],
+            attrs: vec!["objectClass".to_string(), "supportedExtension".to_string()],
         }),
         ctrl: vec![],
     })

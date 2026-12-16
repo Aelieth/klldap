@@ -678,11 +678,10 @@ fn emit(event: &LogEvent) {
 }
 
 fn truncate(s: &str, max_chars: usize) -> String {
-    let cleaned: String = s.chars().filter(|c| !c.is_control()).collect();
-    match cleaned.char_indices().nth(max_chars) {
-        Some((end, _)) => cleaned[..end].to_owned(),
-        None => cleaned,
-    }
+    s.chars()
+        .filter(|c| !c.is_control())
+        .take(max_chars)
+        .collect()
 }
 
 #[cfg(any(test, feature = "test-backend-scope"))]

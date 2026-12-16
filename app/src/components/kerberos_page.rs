@@ -7,7 +7,7 @@ use crate::components::{
 };
 use crate::infra::{
     form_utils::select_value,
-    functional::{LoadableResult, use_graphql_call, use_graphql_reload},
+    functional::{LoadableResult, use_graphql_reload},
 };
 use graphql_client::GraphQLQuery;
 use serde::{Deserialize, Serialize};
@@ -77,8 +77,7 @@ pub enum KerberosTab {
 #[derive(Properties, PartialEq)]
 pub struct HeadingProps {
     pub tab: KerberosTab,
-    #[prop_or_default]
-    pub info: Option<Option<(String, String)>>,
+    pub info: Option<(String, String)>,
     /// The tab's own toolbar controls, each a column of the row the tabs lead.
     #[prop_or_default]
     pub children: Children,
@@ -88,17 +87,7 @@ pub struct HeadingProps {
 /// every Kerberos page. The row stands at the same height on each tab.
 #[function_component(KerberosHeading)]
 pub fn kerberos_heading(props: &HeadingProps) -> Html {
-    let fetch = props.info.is_none();
-    let info =
-        use_graphql_call::<GetKerberosHeading>(fetch.then_some(get_kerberos_heading::Variables {}));
-    let shown = match (&props.info, &*info) {
-        (Some(Some((realm, state))), _) => Some((realm, state)),
-        (None, LoadableResult::Loaded(Ok(d))) => {
-            Some((&d.kerberos_info.realm, &d.kerberos_info.state))
-        }
-        _ => None,
-    };
-    let realm = match shown {
+    let realm = match &props.info {
         Some((realm, state)) => {
             html! {
               <span class="text-muted">
@@ -328,9 +317,16 @@ pub fn kerberos_overview() -> Html {
             )
         }
     };
+    let info = match &*overview {
+        LoadableResult::Loaded(Ok(data)) => Some((
+            data.kerberos_overview.realm.clone(),
+            data.kerberos_overview.state.clone(),
+        )),
+        _ => None,
+    };
     html! {
       <div>
-        <KerberosHeading tab={KerberosTab::Overview}>{controls}</KerberosHeading>
+        <KerberosHeading tab={KerberosTab::Overview} {info}>{controls}</KerberosHeading>
         {body}
       </div>
     }

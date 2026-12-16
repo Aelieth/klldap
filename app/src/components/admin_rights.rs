@@ -423,6 +423,7 @@ pub struct AdminRights {
     common: CommonComponentParts<Self>,
     modal: ModalHandle,
     rights: Option<Rights>,
+    heading: Option<(String, String)>,
     enabled: bool,
     draft: String,
     mode: Mode,
@@ -677,6 +678,7 @@ impl CommonComponent<AdminRights> for AdminRights {
             Msg::Loaded(response) => {
                 let data = (*response)?;
                 self.enabled = data.kerberos_info.enabled;
+                self.heading = Some((data.kerberos_info.realm, data.kerberos_info.state));
                 if !std::mem::take(&mut self.keep_draft) {
                     self.draft = data.kerberos_admin_rights.text.clone();
                     self.editing = None;
@@ -920,6 +922,7 @@ impl Component for AdminRights {
             common: CommonComponentParts::<Self>::create(),
             modal: ModalHandle::new(),
             rights: None,
+            heading: None,
             enabled: true,
             draft: String::new(),
             mode: Mode::Explained,
@@ -967,7 +970,7 @@ impl Component for AdminRights {
         };
         html! {
           <div>
-            <KerberosHeading tab={KerberosTab::AdminRights}>{controls}</KerberosHeading>
+            <KerberosHeading tab={KerberosTab::AdminRights} info={self.heading.clone()}>{controls}</KerberosHeading>
             {body}
             { match &self.common.error {
                 Some(e) => html! { <div class="alert alert-danger mt-3">{"Error: "}{e.to_string()}</div> },

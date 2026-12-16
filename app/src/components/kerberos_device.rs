@@ -314,7 +314,7 @@ impl Component for KerberosDeviceDetails {
         };
         html! {
           <div>
-            <KerberosHeading tab={KerberosTab::Devices} info={Some(self.heading.clone())} />
+            <KerberosHeading tab={KerberosTab::Devices} info={self.heading.clone()} />
             {body}
             { match &self.common.error {
                 Some(e) => html! { <div class="alert alert-danger mt-3">{"Error: "}{e.to_string()}</div> },

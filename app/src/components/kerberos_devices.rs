@@ -324,7 +324,7 @@ impl Component for KerberosDevices {
         if self.disabled {
             return html! {
               <div>
-                <KerberosHeading tab={KerberosTab::Devices} info={Some(self.heading.clone())} />
+                <KerberosHeading tab={KerberosTab::Devices} info={self.heading.clone()} />
                 <p>{DISABLED}</p>
               </div>
             };
@@ -337,7 +337,7 @@ impl Component for KerberosDevices {
             .collect();
         html! {
           <div>
-            <KerberosHeading tab={KerberosTab::Devices} info={Some(self.heading.clone())}>
+            <KerberosHeading tab={KerberosTab::Devices} info={self.heading.clone()}>
               <div class="col-auto">
                 <Link
                   classes={classes!("btn", "btn-primary", (!self.ready).then_some("disabled"))}

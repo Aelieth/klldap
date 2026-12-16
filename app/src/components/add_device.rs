@@ -183,7 +183,7 @@ impl Component for AddDevice {
         };
         html! {
           <div>
-            <KerberosHeading tab={KerberosTab::Devices} info={Some(self.heading.clone())} />
+            <KerberosHeading tab={KerberosTab::Devices} info={self.heading.clone()} />
             <h5 class="fw-bold">{"Add a device"}</h5>
             {body}
             { match &self.common.error {

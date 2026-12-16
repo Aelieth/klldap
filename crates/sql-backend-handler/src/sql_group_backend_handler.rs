@@ -276,18 +276,14 @@ impl GroupListerBackendHandler for SqlBackendHandler {
             .all(&self.sql_pool)
             .await?;
         let mut attributes_iter = attributes.into_iter().peekable();
-        use itertools::Itertools;
         for group in groups.iter_mut() {
-            let mut attrs: Vec<_> = attributes_iter
-                .take_while_ref(|u| u.group_id == group.id)
-                .map(|a| {
-                    codec::decode_attribute(a.attribute_name, &a.value, schema.group_attributes())
-                })
-                .collect::<Result<Vec<_>>>()?;
-
-            for attr in &mut attrs {
+            let mut attrs = Vec::new();
+            while let Some(a) = attributes_iter.next_if(|u| u.group_id == group.id) {
+                let mut attr =
+                    codec::decode_attribute(a.attribute_name, &a.value, schema.group_attributes())?;
                 attr.name =
                     SqlBackendHandler::canonical_group_attribute_name(&schema, attr.name.as_str());
+                attrs.push(attr);
             }
             group.attributes = attrs;
         }

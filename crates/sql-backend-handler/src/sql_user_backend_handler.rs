@@ -380,19 +380,15 @@ impl UserListerBackendHandler for SqlBackendHandler {
 
         let mut attributes_iter = attributes.into_iter().peekable();
         for user in users.iter_mut() {
-            let mut attrs: Vec<_> = attributes_iter
-                .take_while_ref(|u| u.user_id == user.user.user_id)
-                .map(|a| {
-                    codec::decode_attribute(a.attribute_name, &a.value, schema.user_attributes())
-                })
-                .collect::<Result<Vec<_>>>()?;
-
-            // Canonical names on the read path, whatever alias legacy rows carry.
-            for attr in &mut attrs {
+            let mut attrs = Vec::new();
+            while let Some(a) = attributes_iter.next_if(|u| u.user_id == user.user.user_id) {
+                let mut attr =
+                    codec::decode_attribute(a.attribute_name, &a.value, schema.user_attributes())?;
+                // Canonical names on the read path, whatever alias legacy rows carry.
                 attr.name = Self::canonical_user_attribute_name(&schema, attr.name.as_str());
+                attrs.push(attr);
             }
             user.user.attributes = attrs;
-
             user.user.materialize_protected_fields();
         }
         Ok(users)

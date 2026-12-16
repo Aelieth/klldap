@@ -1255,7 +1255,7 @@ impl AdminRights {
                 </thead>
                 <tbody>
                   {self.view_built_in(rights)}
-                  { if nothing { html! { <tr><td colspan="13">{"No rule matches."}</td></tr> } } else { html! {} } }
+                  { if nothing { html! { <tr><td colspan="13" class="text-muted">{"No rule matches."}</td></tr> } } else { html! {} } }
                   { for rows.iter().map(|row| match &self.editing {
                       Some(editing) if editing.at == Some(row.at) => self.view_editing_row(ctx, editing, row.at),
                       _ => self.view_row(ctx, row, as_written),

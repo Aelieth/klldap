@@ -392,7 +392,7 @@ fn view_log(
             </thead>
             <tbody>
               { match empty {
-                  Some(text) => html! { <tr><td colspan="4">{text}</td></tr> },
+                  Some(text) => html! { <tr><td colspan="4" class="text-muted">{text}</td></tr> },
                   None => html! { for rows.iter().map(|row| {
                       let (words, icon) = change_words(&row.kind, row.success);
                       html! {

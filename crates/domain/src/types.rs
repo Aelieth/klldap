@@ -343,14 +343,7 @@ impl From<&Avatar> for String {
 
 impl std::fmt::Debug for Avatar {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let mut encoded = general_purpose::STANDARD.encode(&self.0);
-        if encoded.len() > 100 {
-            encoded.truncate(100);
-            encoded.push_str(" ...");
-        }
-        f.debug_tuple("Avatar")
-            .field(&format!("b64[{} bytes]", self.0.len()))
-            .finish()
+        write!(f, r#"Avatar("b64[{} bytes]")"#, self.0.len())
     }
 }
 

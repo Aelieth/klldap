@@ -256,13 +256,6 @@ impl<Handler: BackendHandler + OpaqueHandler> AccessControlledBackendHandler<Han
         Self { handler }
     }
 
-    pub fn get_schema_only_handler(
-        &self,
-        _validation_result: &ValidationResults,
-    ) -> Option<&impl ReadSchemaBackendHandler> {
-        Some(&self.handler)
-    }
-
     pub fn get_admin_handler<'a>(
         &'a self,
         validation_results: &ValidationResults,

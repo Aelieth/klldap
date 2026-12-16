@@ -86,35 +86,36 @@ pub(crate) fn inject_operational_attributes(
     structural_class: &str,
     base_dn_str: &str,
 ) {
-    let existing: std::collections::HashSet<String> =
-        attrs.iter().map(|a| a.atype.to_ascii_lowercase()).collect();
+    let has = |attrs: &[LdapPartialAttribute], name: &str| {
+        attrs.iter().any(|a| a.atype.eq_ignore_ascii_case(name))
+    };
 
-    if !existing.contains("hassubordinates") {
+    if !has(attrs, "hasSubordinates") {
         attrs.push(LdapPartialAttribute {
             atype: "hasSubordinates".to_string(),
             vals: vec![b"FALSE".to_vec()],
         });
     }
-    if !existing.contains("structuralobjectclass") {
+    if !has(attrs, "structuralObjectClass") {
         attrs.push(LdapPartialAttribute {
             atype: "structuralObjectClass".to_string(),
             vals: vec![structural_class.as_bytes().to_vec()],
         });
     }
-    if !existing.contains("subschemasubentry") {
+    if !has(attrs, "subschemaSubentry") {
         attrs.push(LdapPartialAttribute {
             atype: "subschemaSubentry".to_string(),
             vals: vec![format!("cn=Subschema,{}", base_dn_str).into_bytes()],
         });
     }
     // lldap tracks no per-entry creators/modifiers, so the admin DN stands in.
-    if !existing.contains("creatorsname") {
+    if !has(attrs, "creatorsName") {
         attrs.push(LdapPartialAttribute {
             atype: "creatorsName".to_string(),
             vals: vec![format!("cn=admin,ou=people,{}", base_dn_str).into_bytes()],
         });
     }
-    if !existing.contains("modifiersname") {
+    if !has(attrs, "modifiersName") {
         attrs.push(LdapPartialAttribute {
             atype: "modifiersName".to_string(),
             vals: vec![format!("cn=admin,ou=people,{}", base_dn_str).into_bytes()],
@@ -506,8 +507,6 @@ fn build_entry(
     if include_operational {
         inject_operational_attributes(&mut attributes, shape.structural_class, shape.base_dn_str);
     }
-    let mut seen = HashSet::new();
-    attributes.retain(|attr| seen.insert(attr.atype.clone()));
     LdapSearchResultEntry { dn, attributes }
 }
 

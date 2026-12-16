@@ -159,6 +159,9 @@ macro_rules! make_case_insensitive_comparable_string {
             pub fn as_str(&self) -> &str {
                 self.0.as_str()
             }
+            pub fn eq_str(&self, other: &str) -> bool {
+                compare_str_case_insensitive(&self.0, other) == Ordering::Equal
+            }
             pub fn into_string(self) -> String {
                 self.0
             }
@@ -634,7 +637,7 @@ pub const BUILTIN_GROUPS: &[&str] = &[
 ];
 
 pub fn is_disabled_group(name: &GroupName) -> bool {
-    *name == GroupName::from(DISABLED_GROUP)
+    name.eq_str(DISABLED_GROUP)
 }
 
 pub fn is_builtin_group(name: &str) -> bool {

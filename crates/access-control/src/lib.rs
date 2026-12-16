@@ -356,14 +356,14 @@ impl<Handler> AccessControlledBackendHandler<Handler> {
         Groups: Iterator<Item = T> + Clone,
         T: AsRef<GroupName>,
     {
-        let is_in_group = |name: GroupName| groups.clone().any(|g| *g.as_ref() == name);
+        let is_in_group = |name: &str| groups.clone().any(|g| g.as_ref().eq_str(name));
         ValidationResults {
             user: user_id,
-            permission: if is_in_group("lldap_admin".into()) {
+            permission: if is_in_group("lldap_admin") {
                 Permission::Admin
-            } else if is_in_group("lldap_password_manager".into()) {
+            } else if is_in_group("lldap_password_manager") {
                 Permission::PasswordManager
-            } else if is_in_group("lldap_strict_readonly".into()) {
+            } else if is_in_group("lldap_strict_readonly") {
                 Permission::Readonly
             } else {
                 Permission::Regular

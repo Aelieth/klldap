@@ -174,12 +174,12 @@ fn peer_text(peer: &HostAddress) -> String {
 mod tests {
     use super::*;
     use crate::admission::tests::{
-        Outcome, issued_for, kinit, name, s4u2self, s4u2self_request, service,
+        Outcome, issued_for, kinit, name, s4u2self, s4u2self_request, service, service_request,
+        user_key,
     };
     use crate::embedded::tests::{TempRealm, synced};
     use crate::policy::tests::{tgs_body, ticket};
     use krb5_asn1::{decode, encode};
-    use krb5_crypto::{EncryptionType, string_to_key};
     use krb5_kdc::admission::{AsReason, Mechanism, TgsClient, TgsKind};
     use krb5_kdc::{KDB_DISALLOW_ALL_TIX, Principal, PrincipalRead};
     use krb5_types::{KerberosString, KrbError, PrincipalName};
@@ -674,17 +674,11 @@ mod tests {
         }
     }
 
-    #[derive(Debug, PartialEq)]
-    enum Pin {
-        Stable,
-        ExpectedToChange,
-    }
-
     const STIME_SLACK: u32 = 5;
     const SUSEC: RangeInclusive<u32> = 0..=999_999;
     const CLIENT_TIME: &str = "absent";
 
-    type Field = (&'static str, String, Pin);
+    type Field = (&'static str, String);
 
     fn either(present: (bool, bool), both: &str) -> String {
         match present {
@@ -714,39 +708,33 @@ mod tests {
             e.susec.get().to_string()
         };
         vec![
-            ("error-code", e.error_code.to_string(), Pin::Stable),
-            ("realm", realm.clone(), Pin::Stable),
-            (
-                "sname",
-                e.sname.unparse_with_realm_lossy(&realm),
-                Pin::Stable,
-            ),
-            ("crealm/cname", client, Pin::Stable),
+            ("error-code", e.error_code.to_string()),
+            ("realm", realm.clone()),
+            ("sname", e.sname.unparse_with_realm_lossy(&realm)),
+            ("crealm/cname", client),
             (
                 "e-text",
                 e.e_text.as_ref().map_or("absent".to_owned(), text),
-                Pin::Stable,
             ),
-            ("stime", stime, Pin::Stable),
-            ("susec", susec, Pin::ExpectedToChange),
+            ("stime", stime),
+            ("susec", susec),
             (
                 "ctime/cusec",
                 either((e.ctime.is_some(), e.cusec.is_some()), "echoed"),
-                Pin::ExpectedToChange,
             ),
         ]
     }
 
     fn refusal_fields(sname: &str, client: &str) -> Vec<Field> {
         vec![
-            ("error-code", err::CLIENT_REVOKED.to_string(), Pin::Stable),
-            ("realm", REALM.to_owned(), Pin::Stable),
-            ("sname", sname.to_owned(), Pin::Stable),
-            ("crealm/cname", client.to_owned(), Pin::Stable),
-            ("e-text", "absent".to_owned(), Pin::Stable),
-            ("stime", "the server's clock".to_owned(), Pin::Stable),
-            ("susec", format!("{SUSEC:?}"), Pin::ExpectedToChange),
-            ("ctime/cusec", CLIENT_TIME.to_owned(), Pin::ExpectedToChange),
+            ("error-code", err::CLIENT_REVOKED.to_string()),
+            ("realm", REALM.to_owned()),
+            ("sname", sname.to_owned()),
+            ("crealm/cname", client.to_owned()),
+            ("e-text", "absent".to_owned()),
+            ("stime", "the server's clock".to_owned()),
+            ("susec", format!("{SUSEC:?}")),
+            ("ctime/cusec", CLIENT_TIME.to_owned()),
         ]
     }
 
@@ -770,23 +758,13 @@ mod tests {
             let module = from_vars(Some(refuse.clone().into()), None);
             guard.policy.plugins.set_host_admission(module);
         }
-        let salt = name("bob").default_salt(REALM);
-        let key = string_to_key(EncryptionType::Aes256CtsHmacSha196, PASSWORD, salt, None).unwrap();
+        let key = user_key("bob", PASSWORD);
         let as_request = |nonce| {
             let padata = vec![krb5_protocol::pa_enc_timestamp(&key).unwrap()];
             krb5_protocol::as_req(name("bob"), REALM, nonce, Some(padata)).unwrap()
         };
         let tgt = krb5_kdc::issue_as(&*store.read().unwrap(), &as_request(1)).unwrap();
-        let tgs_request = krb5_protocol::tgs_req(
-            tgt.rep.0.ticket.clone(),
-            &tgt.session_key,
-            REALM,
-            &name("bob"),
-            svc.name.clone(),
-            REALM,
-            2,
-        )
-        .unwrap();
+        let tgs_request = service_request(&tgt, "bob", &svc);
         fs::write(&refuse, "bob@EXAMPLE.COM\ncarol@EXAMPLE.COM\n").unwrap();
         let reply =
             |request: Vec<u8>| krb5_kdc::handle_request(&*store.read().unwrap(), &request).unwrap();

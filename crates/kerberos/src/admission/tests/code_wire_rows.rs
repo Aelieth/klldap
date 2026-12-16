@@ -142,13 +142,7 @@ fn pa_otp(key: &ProtocolKey, value: &[u8]) -> PaData {
 
 /// `kinit -T`: armored by the user's own short ticket, the value typed at the code prompt.
 fn code_ask(user: &str, armor: &IssuedAs, value: &[u8]) -> AsReq {
-    let sub = ProtocolKey::from_bytes(EncryptionType::Aes256CtsHmacSha196, &[0x4b; 32]);
-    let sub = sub.unwrap();
-    let (armor_ticket, session) = (armor.rep.0.ticket.clone(), &armor.session_key);
-    let crealm = ascii(REALM);
-    let shield = build_fast_armor(armor_ticket, session, &crealm, &name(user), Some(&sub));
-    let shield = shield.unwrap();
-    let key = armor_key(session, Some(&sub)).unwrap();
+    let (shield, key) = fast_armor(armor, &name(user), 0x4b);
     let mut request = krb5_protocol::as_req(name(user), REALM, nonce(), None).unwrap();
     renewable(&mut request, 86_400);
     attach_fast(&mut request, &shield, &key, vec![pa_otp(&key, value)]).unwrap();

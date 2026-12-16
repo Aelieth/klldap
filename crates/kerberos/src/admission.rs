@@ -718,7 +718,9 @@ pub(crate) mod tests {
         TgsReqParams, armor_key, attach_fast, build_fast_armor, fx_fast_padata_over, tgs_req_ex,
         unwrap_fast_rep,
     };
-    use krb5_types::{KdcOptions, KerberosTime, KrbError, MethodData, TgsRep, Ticket, ascii, pa};
+    use krb5_types::{
+        ApReq, KdcOptions, KerberosTime, KrbError, MethodData, TgsRep, Ticket, ascii, pa,
+    };
     use lldap_auth::opaque::server::generate_random_private_key;
     use lldap_domain::requests::CreateUserRequest;
     use lldap_domain::types::Attribute;
@@ -813,7 +815,7 @@ pub(crate) mod tests {
         }
     }
 
-    fn user_key(user: &str, password: &str) -> ProtocolKey {
+    pub(crate) fn user_key(user: &str, password: &str) -> ProtocolKey {
         let salt = name(user).default_salt(REALM);
         string_to_key(EncryptionType::Aes256CtsHmacSha196, password, salt, None).unwrap()
     }
@@ -891,20 +893,16 @@ pub(crate) mod tests {
         Service { name, key, tgt }
     }
 
-    fn service_ticket(store: &SharedDump, tgt: &IssuedAs, user: &str, svc: &Service) -> Answer {
+    /// A TGS request for the service, on the user's TGT.
+    pub(crate) fn service_request(tgt: &IssuedAs, user: &str, svc: &Service) -> krb5_types::TgsReq {
         let ticket = tgt.rep.0.ticket.clone();
         let sname = svc.name.clone();
-        let request = krb5_protocol::tgs_req(
-            ticket,
-            &tgt.session_key,
-            REALM,
-            &name(user),
-            sname,
-            REALM,
-            nonce(),
-        )
-        .unwrap();
-        answer(store, &encode(&request).unwrap())
+        let session = &tgt.session_key;
+        krb5_protocol::tgs_req(ticket, session, REALM, &name(user), sname, REALM, nonce()).unwrap()
+    }
+
+    fn service_ticket(store: &SharedDump, tgt: &IssuedAs, user: &str, svc: &Service) -> Answer {
+        answer(store, &encode(&service_request(tgt, user, svc)).unwrap())
     }
 
     /// The reply's client, the ticket's client and server; or the error code and e-text.
@@ -1368,12 +1366,7 @@ pub(crate) mod tests {
                 .map(|p| p.padata_type)
                 .collect();
         }
-        let sub = ProtocolKey::from_bytes(EncryptionType::Aes256CtsHmacSha196, &[0x53; 32]);
-        let sub = sub.unwrap();
-        let (ticket, session) = (svc.tgt.rep.0.ticket.clone(), &svc.tgt.session_key);
-        let realm = ascii(REALM);
-        let armor = build_fast_armor(ticket, session, &realm, &svc.name, Some(&sub)).unwrap();
-        let akey = armor_key(session, Some(&sub)).unwrap();
+        let (armor, akey) = fast_armor(&svc.tgt, &svc.name, 0x53);
         attach_fast(&mut request, &armor, &akey, Vec::new()).unwrap();
         let outer = decode::<KrbError>(&reply(store, &encode(&request).unwrap())).unwrap();
         let padata: MethodData = decode(outer.e_data.unwrap().as_ref()).unwrap();
@@ -2178,13 +2171,17 @@ pub(crate) mod tests {
         [said(&outer), said(&inner)]
     }
 
-    fn fast_kinit(store: &SharedDump, svc: &Service, user: &str) -> [Said; 2] {
-        let sub = ProtocolKey::from_bytes(EncryptionType::Aes256CtsHmacSha196, &[0x47; 32]);
+    /// FAST armor from `armor`'s ticket and session key, with a subkey of `byte`s, and its armor key.
+    fn fast_armor(armor: &IssuedAs, cname: &PrincipalName, byte: u8) -> (ApReq, ProtocolKey) {
+        let sub = ProtocolKey::from_bytes(EncryptionType::Aes256CtsHmacSha196, &[byte; 32]);
         let sub = sub.unwrap();
-        let (ticket, session) = (svc.tgt.rep.0.ticket.clone(), &svc.tgt.session_key);
-        let realm = ascii(REALM);
-        let armor = build_fast_armor(ticket, session, &realm, &svc.name, Some(&sub)).unwrap();
-        let akey = armor_key(session, Some(&sub)).unwrap();
+        let (ticket, session) = (armor.rep.0.ticket.clone(), &armor.session_key);
+        let shield = build_fast_armor(ticket, session, &ascii(REALM), cname, Some(&sub)).unwrap();
+        (shield, armor_key(session, Some(&sub)).unwrap())
+    }
+
+    fn fast_kinit(store: &SharedDump, svc: &Service, user: &str) -> [Said; 2] {
+        let (armor, akey) = fast_armor(&svc.tgt, &svc.name, 0x47);
         let mut request = krb5_protocol::as_req(name(user), REALM, nonce(), None).unwrap();
         let inner = vec![krb5_protocol::pa_enc_timestamp(&user_key(user, PASSWORD)).unwrap()];
         attach_fast(&mut request, &armor, &akey, inner).unwrap();

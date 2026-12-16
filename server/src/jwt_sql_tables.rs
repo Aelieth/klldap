@@ -4,10 +4,7 @@ use sea_orm::{
 };
 
 use lldap_sql_backend_handler::sql_migrations::{add_column_if_missing, ensure_indexes_on};
-pub use lldap_sql_backend_handler::{
-    sql_migrations::Users,
-    sql_tables::{self, DbConnection},
-};
+pub use lldap_sql_backend_handler::{sql_migrations::Users, sql_tables::DbConnection};
 
 /// Contains the refresh tokens for a given user.
 #[derive(DeriveIden)]
@@ -202,6 +199,7 @@ pub async fn init_table(pool: &DbConnection) -> std::result::Result<(), sea_orm:
 #[cfg(test)]
 mod tests {
     use super::*;
+    use lldap_sql_backend_handler::sql_tables;
     use sea_orm::{ConnectOptions, Database, DbBackend, Statement};
 
     #[tokio::test]

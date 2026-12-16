@@ -1978,6 +1978,7 @@ mod tests {
                 "{url}"
             );
             let lite = url.starts_with("sqlite:");
+            assert_eq!(opts.get_test_before_acquire(), !lite);
             assert_eq!(opts.get_idle_timeout(), lite.then_some(None));
         }
         for (spec, want) in [("sqlx=warn,info", false), ("sqlx::query=debug,warn", true)] {

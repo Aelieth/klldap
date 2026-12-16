@@ -14,8 +14,24 @@ use juniper::{
 use lldap_domain_handlers::enforcement::{mfa_can_be_on, policy_cache};
 use lldap_domain_handlers::handler::BackendHandler;
 use lldap_domain_handlers::logging::{Protocol, current_request, with_actor, with_request};
-use lldap_graphql_server::api::Context;
-use lldap_graphql_server::api::{query_schema, schema};
+use lldap_graphql_server::{
+    api::{Context, FullHandler, query_schema, schema},
+    mutation::Mutation,
+    query::Query,
+};
+
+struct GraphQLSchemas<Handler: FullHandler> {
+    full: juniper::RootNode<
+        Query<Handler>,
+        Mutation<Handler>,
+        juniper::EmptySubscription<Context<Handler>>,
+    >,
+    query: juniper::RootNode<
+        Query<Handler>,
+        juniper::EmptyMutation<Context<Handler>>,
+        juniper::EmptySubscription<Context<Handler>>,
+    >,
+}
 
 async fn graphiql_route() -> Result<HttpResponse, Error> {
     let html = graphiql_source("/api/graphql", None);
@@ -174,6 +190,7 @@ async fn graphql_route<
     req: actix_web::HttpRequest,
     payload: actix_web::web::Payload,
     data: web::Data<AppState<Handler>>,
+    schemas: web::Data<GraphQLSchemas<Handler>>,
 ) -> Result<HttpResponse, Error> {
     let mut inner_payload = payload.into_inner();
     let meta = current_request().with_protocol(Protocol::Graphql);
@@ -194,13 +211,9 @@ async fn graphql_route<
         with_actor(Some(actor), async {
             match *req.method() {
                 actix_http::Method::POST => {
-                    let schema = &schema();
-                    post_graphql_handler(schema, context, req, inner_payload).await
+                    post_graphql_handler(&schemas.full, context, req, inner_payload).await
                 }
-                actix_http::Method::GET => {
-                    let schema = &query_schema();
-                    get_graphql_handler(schema, context, req).await
-                }
+                actix_http::Method::GET => get_graphql_handler(&schemas.query, context, req).await,
                 _ => Err(actix_web::error::UrlGenerationError::ResourceNotFound.into()),
             }
         })
@@ -230,6 +243,10 @@ where
             .into()
         });
     cfg.app_data(json_config);
+    cfg.app_data(web::Data::new(GraphQLSchemas {
+        full: schema::<Backend>(),
+        query: query_schema::<Backend>(),
+    }));
     cfg.app_data(web::PayloadConfig::new(1 << 24)); // Max payload size: 16MB, allows for a 12MB image.
     cfg.service(
         web::resource("/graphql")

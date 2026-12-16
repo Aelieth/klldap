@@ -214,81 +214,20 @@ impl SchemaManager {
         ldap_attributes: &[String],
         schema: &PublicSchema,
     ) -> ExpandedAttributes {
-        let mut include_custom_attributes = false;
-
-        let mut standard_keys: Vec<String> = Vec::new();
-        let mut operational_keys: Vec<String> = Vec::new();
-
-        let always_operational: HashSet<String> = operational::all()
-            .iter()
-            .filter(|o| o.always_operational)
-            .map(|o| o.key())
-            .collect();
-
-        let ignore_set: HashSet<&str> = operational::SUBSCHEMA_PUBLISHED_NAMES
-            .iter()
-            .copied()
-            .collect();
-
-        for attr in schema
-            .user_attributes()
-            .attributes
-            .iter()
-            .chain(schema.group_attributes().attributes.iter())
-        {
-            let preferred_name = attr.preferred_ldap_name();
-
-            if self.resolve_attribute(preferred_name).is_some() {
-                let target = if operational::is_operational(preferred_name) {
-                    &mut operational_keys
-                } else {
-                    &mut standard_keys
-                };
-                if !target
-                    .iter()
-                    .any(|k| k.eq_ignore_ascii_case(preferred_name))
-                {
-                    target.push(preferred_name.to_string());
-                }
-            } else if !standard_keys
-                .iter()
-                .any(|k| k.eq_ignore_ascii_case(preferred_name))
-            {
-                standard_keys.push(preferred_name.to_string());
-            }
-        }
-
-        for name in &always_operational {
-            if !operational_keys
-                .iter()
-                .any(|k| k.eq_ignore_ascii_case(name))
-            {
-                operational_keys.push(name.to_string());
-            }
-        }
-
-        standard_keys.retain(|k| !always_operational.contains(k.to_ascii_lowercase().as_str()));
-
-        if !standard_keys
-            .iter()
-            .any(|k| k.eq_ignore_ascii_case("objectClass"))
-        {
-            standard_keys.push("objectClass".to_string());
-        }
-
-        let mut seen = HashSet::new();
-        standard_keys.retain(|k| seen.insert(k.to_ascii_lowercase()));
-        seen.clear();
-        operational_keys.retain(|k| seen.insert(k.to_ascii_lowercase()));
-
-        let mut attributes_out: BTreeMap<AttributeName, String> = BTreeMap::new();
-
         // displayName is emitted apart from cn.
         const DISPLAY_NAME_WIRE: &str = "displayName";
 
+        let has_star = ldap_attributes.iter().any(|x| x == "*") || ldap_attributes.is_empty();
+        let has_plus = ldap_attributes.iter().any(|x| x == "+");
+        let mut attributes_out: BTreeMap<AttributeName, String> = BTreeMap::new();
+
         for s in ldap_attributes.iter().filter(|&s| {
-            let lower = s.to_ascii_lowercase();
-            lower != "*" && lower != "+" && lower != "1.1" && !ignore_set.contains(lower.as_str())
+            s != "*"
+                && s != "+"
+                && s != "1.1"
+                && !operational::SUBSCHEMA_PUBLISHED_NAMES
+                    .iter()
+                    .any(|n| n.eq_ignore_ascii_case(s))
         }) {
             if s.eq_ignore_ascii_case(DISPLAY_NAME_WIRE) {
                 attributes_out.insert(
@@ -301,11 +240,68 @@ impl SchemaManager {
             }
         }
 
-        let has_star = ldap_attributes.iter().any(|x| x == "*") || ldap_attributes.is_empty();
-        let has_plus = ldap_attributes.iter().any(|x| x == "+");
+        let include_custom_attributes = has_star || has_plus;
+        if include_custom_attributes {
+            let mut standard_keys: Vec<String> = Vec::new();
+            let mut operational_keys: Vec<String> = Vec::new();
 
-        if has_star || has_plus {
-            include_custom_attributes = true;
+            let always_operational: HashSet<String> = operational::all()
+                .iter()
+                .filter(|o| o.always_operational)
+                .map(|o| o.key())
+                .collect();
+
+            for attr in schema
+                .user_attributes()
+                .attributes
+                .iter()
+                .chain(schema.group_attributes().attributes.iter())
+            {
+                let preferred_name = attr.preferred_ldap_name();
+
+                if self.resolve_attribute(preferred_name).is_some() {
+                    let target = if operational::is_operational(preferred_name) {
+                        &mut operational_keys
+                    } else {
+                        &mut standard_keys
+                    };
+                    if !target
+                        .iter()
+                        .any(|k| k.eq_ignore_ascii_case(preferred_name))
+                    {
+                        target.push(preferred_name.to_string());
+                    }
+                } else if !standard_keys
+                    .iter()
+                    .any(|k| k.eq_ignore_ascii_case(preferred_name))
+                {
+                    standard_keys.push(preferred_name.to_string());
+                }
+            }
+
+            for name in &always_operational {
+                if !operational_keys
+                    .iter()
+                    .any(|k| k.eq_ignore_ascii_case(name))
+                {
+                    operational_keys.push(name.to_string());
+                }
+            }
+
+            standard_keys.retain(|k| !always_operational.contains(k.to_ascii_lowercase().as_str()));
+
+            if !standard_keys
+                .iter()
+                .any(|k| k.eq_ignore_ascii_case("objectClass"))
+            {
+                standard_keys.push("objectClass".to_string());
+            }
+
+            let mut seen = HashSet::new();
+            standard_keys.retain(|k| seen.insert(k.to_ascii_lowercase()));
+            seen.clear();
+            operational_keys.retain(|k| seen.insert(k.to_ascii_lowercase()));
+
             for s in &standard_keys {
                 attributes_out.insert(AttributeName::from(s), s.clone());
             }
@@ -316,11 +312,10 @@ impl SchemaManager {
                     DISPLAY_NAME_WIRE.to_string(),
                 );
             }
-        }
-
-        if has_plus {
-            for s in &operational_keys {
-                attributes_out.insert(AttributeName::from(s), s.clone());
+            if has_plus {
+                for s in &operational_keys {
+                    attributes_out.insert(AttributeName::from(s), s.clone());
+                }
             }
         }
 

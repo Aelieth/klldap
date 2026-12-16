@@ -210,12 +210,6 @@ impl PublicSchema {
             .map(AttributeSchema::matching_rule)
     }
 
-    pub fn matching_rule_for_group_attribute(&self, name: &str) -> Option<MatchingRule> {
-        self.group_attributes()
-            .get_by_name_or_alias(name)
-            .map(AttributeSchema::matching_rule)
-    }
-
     pub fn get_schema(&self) -> &Schema {
         &self.0
     }
@@ -234,10 +228,6 @@ impl PublicSchema {
 
     pub fn posix_settings(&self) -> &PosixSettings {
         &self.0.posix_settings
-    }
-
-    pub fn posix_settings_mut(&mut self) -> &mut PosixSettings {
-        &mut self.0.posix_settings
     }
 
     pub fn resolve_user_canonical_name(&self, name_or_alias: &str) -> Option<&str> {

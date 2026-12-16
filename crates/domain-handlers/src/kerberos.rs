@@ -144,11 +144,6 @@ pub fn device_parts<'a>(name: &'a str, realm: &str) -> Result<(&'a str, &'a str)
     }
 }
 
-/// `name@realm`, as the store and the `kerberos_principals` table write a principal.
-pub fn device_principal(service: &str, host: &str, realm: &str) -> String {
-    format!("{service}/{host}@{realm}")
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PrincipalClass {
     User,

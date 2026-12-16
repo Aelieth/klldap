@@ -146,7 +146,10 @@ macro_rules! make_case_insensitive_comparable_string {
         }
         impl std::hash::Hash for $c {
             fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-                self.0.to_lowercase().hash(state)
+                for c in self.0.chars().flat_map(char::to_lowercase) {
+                    c.hash(state);
+                }
+                state.write_u8(0xff);
             }
         }
         impl $c {
@@ -642,7 +645,20 @@ pub fn is_builtin_group(name: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{Attribute, AttributeValue, Cardinality, is_builtin_group, user_ou};
+    use super::{Attribute, AttributeValue, Cardinality, GroupName, is_builtin_group, user_ou};
+
+    #[test]
+    fn test_case_insensitive_hash_matches_eq() {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        let hash = |v: &GroupName| {
+            let mut h = DefaultHasher::new();
+            v.hash(&mut h);
+            h.finish()
+        };
+        let (a, b) = (GroupName::new("ΟΣ"), GroupName::new("οσ"));
+        assert_eq!(a, b);
+        assert_eq!(hash(&a), hash(&b));
+    }
 
     #[test]
     fn test_is_builtin_group_is_case_insensitive() {

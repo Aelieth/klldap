@@ -1,4 +1,4 @@
-use crate::infra::queries::{AddUserToGroup, GetGroupList, add_user_to_group, get_group_list};
+use crate::infra::queries::{AddUserToGroup, add_user_to_group};
 use crate::{
     components::{
         select::{Select, SelectOption, SelectOptionProps},
@@ -10,27 +10,13 @@ use anyhow::{Error, Result};
 use std::collections::HashSet;
 use yew::prelude::*;
 
-type GroupListGroup = get_group_list::GetGroupListGroups;
-
-impl From<GroupListGroup> for Group {
-    fn from(group: GroupListGroup) -> Self {
-        Self {
-            id: group.id,
-            display_name: group.display_name,
-        }
-    }
-}
-
 pub struct AddUserToGroupComponent {
     common: CommonComponentParts<Self>,
-    /// The list of existing groups, initially not loaded.
-    group_list: Option<Vec<Group>>,
     /// The currently selected group.
     selected_group: Option<Group>,
 }
 
 pub enum Msg {
-    GroupListResponse(Result<get_group_list::ResponseData>),
     SubmitAddGroup,
     AddGroupResponse(Result<add_user_to_group::ResponseData>),
     SelectionChanged(Option<SelectOptionProps>),
@@ -40,6 +26,7 @@ pub enum Msg {
 pub struct Props {
     pub username: String,
     pub groups: Vec<Group>,
+    pub group_list: Option<Vec<Group>>,
     pub on_user_added_to_group: Callback<Group>,
     pub on_error: Callback<Error>,
 }
@@ -51,9 +38,6 @@ impl CommonComponent<AddUserToGroupComponent> for AddUserToGroupComponent {
         msg: <Self as Component>::Message,
     ) -> Result<bool> {
         match msg {
-            Msg::GroupListResponse(response) => {
-                self.group_list = Some(response?.groups.into_iter().map(Into::into).collect());
-            }
             Msg::SubmitAddGroup => return self.submit_add_group(ctx),
             Msg::AddGroupResponse(response) => {
                 response?;
@@ -85,15 +69,6 @@ impl CommonComponent<AddUserToGroupComponent> for AddUserToGroupComponent {
 }
 
 impl AddUserToGroupComponent {
-    fn get_group_list(&mut self, ctx: &Context<Self>) {
-        self.common.call_graphql::<GetGroupList, _>(
-            ctx,
-            get_group_list::Variables,
-            Msg::GroupListResponse,
-            "Error trying to fetch group list",
-        );
-    }
-
     fn submit_add_group(&mut self, ctx: &Context<Self>) -> Result<bool> {
         let group_id = match &self.selected_group {
             None => return Ok(false),
@@ -124,14 +99,11 @@ impl AddUserToGroupComponent {
 impl Component for AddUserToGroupComponent {
     type Message = Msg;
     type Properties = Props;
-    fn create(ctx: &Context<Self>) -> Self {
-        let mut res = Self {
+    fn create(_ctx: &Context<Self>) -> Self {
+        Self {
             common: CommonComponentParts::<Self>::create(),
-            group_list: None,
             selected_group: None,
-        };
-        res.get_group_list(ctx);
-        res
+        }
     }
 
     fn update(&mut self, ctx: &Context<Self>, msg: Self::Message) -> bool {
@@ -145,7 +117,7 @@ impl Component for AddUserToGroupComponent {
 
     fn view(&self, ctx: &Context<Self>) -> Html {
         let link = ctx.link();
-        if let Some(group_list) = &self.group_list {
+        if let Some(group_list) = &ctx.props().group_list {
             let to_add_group_list = Self::get_selectable_group_list(ctx.props(), group_list);
             #[allow(unused_braces)]
             let make_select_option = |group: Group| {

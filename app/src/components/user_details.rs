@@ -62,6 +62,7 @@ impl From<&AttributeSchema> for GraphQlAttributeSchema {
 pub struct UserDetails {
     common: CommonComponentParts<Self>,
     user_and_schema: Option<(User, Vec<AttributeSchema>)>,
+    group_list: Option<Vec<Group>>,
     lldap_disabled_group_id: Option<i64>,
     sign_in_result: Option<String>,
 }
@@ -256,12 +257,20 @@ impl CommonComponent<UserDetails> for UserDetails {
                 return Ok(true);
             }
             Msg::GroupListResponse(Ok(data)) => {
-                // Always store the lldap_disabled group id even if user is not a member
-                self.lldap_disabled_group_id = data
+                let groups: Vec<Group> = data
                     .groups
                     .into_iter()
+                    .map(|g| Group {
+                        id: g.id,
+                        display_name: g.display_name,
+                    })
+                    .collect();
+                // Always store the lldap_disabled group id even if user is not a member
+                self.lldap_disabled_group_id = groups
+                    .iter()
                     .find(|g| is_group(&g.display_name, "lldap_disabled"))
                     .map(|g| g.id);
+                self.group_list = Some(groups);
                 return Ok(true);
             }
             Msg::GroupListResponse(Err(_)) => {
@@ -312,16 +321,19 @@ impl Component for UserDetails {
         let mut component = Self {
             common: CommonComponentParts::<Self>::create(),
             user_and_schema: None,
+            group_list: None,
             lldap_disabled_group_id: None,
             sign_in_result: None,
         };
         component.get_user_details(ctx);
-        component.common.call_graphql::<GetGroupList, _>(
-            ctx,
-            get_group_list::Variables {},
-            Msg::GroupListResponse,
-            "Error trying to fetch group list for disabled toggle",
-        );
+        if ctx.props().is_admin {
+            component.common.call_graphql::<GetGroupList, _>(
+                ctx,
+                get_group_list::Variables {},
+                Msg::GroupListResponse,
+                "Error trying to fetch group list",
+            );
+        }
         component
     }
 
@@ -581,6 +593,7 @@ impl UserDetails {
                 <AddUserToGroupComponent
                 username={u.id.clone()}
                 groups={u.groups.clone()}
+                group_list={self.group_list.clone()}
                 on_error={link.callback(Msg::OnError)}
                 on_user_added_to_group={link.callback(Msg::OnUserAddedToGroup)}/>
             }

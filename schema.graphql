@@ -202,6 +202,20 @@ input LogFilter {
   memberOfId: Int
 }
 
+input NfsHostCheckInInput {
+  name: String!
+  revision: String!
+  shares: [NfsShareInput!]!
+}
+
+input NfsShareInput {
+  name: String!
+  pseudo: String!
+  security: String!
+  rw: Boolean!
+  acl: Boolean!
+}
+
 input PolicyChangeInput {
   kind: PolicyChangeKind!
   policyId: Int
@@ -645,6 +659,24 @@ type Mutation {
   setCodeAtKinit(on: Boolean!): Success!
   unlockUser(userId: String!): Success!
   reenableUser(userId: String!): Success!
+  checkInNfsHost(input: NfsHostCheckInInput!): Success!
+}
+
+type NfsHost {
+  name: String!
+  account: String!
+  address: String
+  lastSeen: DateTime!
+  revision: String!
+  shares: [NfsShare!]!
+}
+
+type NfsShare {
+  name: String!
+  pseudo: String!
+  security: String!
+  rw: Boolean!
+  acl: Boolean!
 }
 
 type ObjectClassInfo {
@@ -768,6 +800,7 @@ type Query {
     failures since that success.
   """
   logActivity(actor: String!, kinds: [LogKind!], since: DateTime): LogActivity!
+  nfsHosts: [NfsHost!]!
 }
 
 type RightsCheckResponse {

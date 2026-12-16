@@ -4,7 +4,10 @@ use lldap_access_control::{
     AccessControlledBackendHandler, AdminBackendHandler, PolicyReadBackendHandler,
     ReadonlyBackendHandler, UserReadableBackendHandler, UserWriteableBackendHandler,
 };
-use lldap_auth::{access_control::ValidationResults, types::UserId};
+use lldap_auth::{
+    access_control::{Permission, ValidationResults},
+    types::UserId,
+};
 use lldap_domain_handlers::handler::{BackendHandler, MfaBackendHandler};
 use lldap_domain_handlers::logging::{self, LogKind};
 use lldap_domain_handlers::mfa::MfaPolicy;
@@ -89,6 +92,14 @@ impl<Handler: FullHandler> Context<Handler> {
         }
         self.handler
             .get_policy_read_handler(&self.validation_result)
+    }
+
+    pub fn can_check_in_nfs_host(&self) -> bool {
+        !self.mfa_enrollment_pending
+            && matches!(
+                self.validation_result.permission,
+                Permission::Admin | Permission::Readonly
+            )
     }
 
     pub fn get_writeable_handler(

@@ -23,6 +23,7 @@ pub use schema::{AttributeList, ObjectClassInfo, Schema};
 pub use user::User;
 
 use crate::api::{Context, FullHandler, field_error_callback};
+use crate::nfs_hosts::{NfsHost, list_nfs_hosts};
 use anyhow::anyhow;
 use juniper::{FieldResult, GraphQLObject, ID, graphql_object};
 use lldap_access_control::{ReadonlyBackendHandler, UserReadableBackendHandler};
@@ -450,6 +451,10 @@ impl<Handler: FullHandler + OpaqueHandler> Query<Handler> {
         since: Option<chrono::DateTime<chrono::Utc>>,
     ) -> FieldResult<LogActivity> {
         logs::log_activity(context, actor, kinds, since).await
+    }
+
+    fn nfs_hosts(context: &Context<Handler>) -> FieldResult<Vec<NfsHost>> {
+        list_nfs_hosts(context)
     }
 }
 

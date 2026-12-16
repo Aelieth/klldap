@@ -13,6 +13,7 @@ pub use inputs::{
 };
 
 use crate::api::{Context, FullHandler, field_error_callback};
+use crate::nfs_hosts::{NfsHostCheckInInput, check_in_nfs_host};
 use crate::query::GraphQLAttributeType;
 use anyhow::anyhow;
 use helpers::{
@@ -897,6 +898,13 @@ impl<Handler: FullHandler + OpaqueHandler> Mutation<Handler> {
             .instrument(span)
             .await?;
         Ok(Success::new())
+    }
+
+    fn check_in_nfs_host(
+        context: &Context<Handler>,
+        input: NfsHostCheckInInput,
+    ) -> FieldResult<Success> {
+        check_in_nfs_host(context, input)
     }
 }
 fn validate_new_attribute_name(

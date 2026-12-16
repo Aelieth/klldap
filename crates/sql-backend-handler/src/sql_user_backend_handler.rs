@@ -213,6 +213,10 @@ fn get_user_filter_expr(filter: UserRequestFilter, backend: DbBackend) -> Cond {
             backend,
         ),
         CustomAttributePresent(name) => attribute_condition(name, None, backend),
+        // LDAP has no empty values, so column presence excludes both NULL and "".
+        ColumnPresent(column) => Cond::all()
+            .add(ColumnTrait::is_not_null(&column))
+            .add(ColumnTrait::ne(&column, "")),
 
         GreaterOrEqual(column, value) => match column {
             UserColumn::CreationDate

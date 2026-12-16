@@ -188,6 +188,8 @@ mod tests {
         for (f, want) in extra {
             assert_eq!(run(f.clone()), want, "{f:?}");
         }
+        let p = U::ColumnPresent(C::KrbPrincipalName);
+        assert_eq!(run(pres("krbPrincipalName")), Ok(p));
     }
 
     #[test]

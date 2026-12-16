@@ -133,6 +133,7 @@ pub enum UserRequestFilter {
     MemberOfId(GroupId),
     MemberOfAnyGroup,
     CustomAttributePresent(AttributeName),
+    ColumnPresent(UserColumn),
     GreaterOrEqual(UserColumn, chrono::NaiveDateTime),
     LessOrEqual(UserColumn, chrono::NaiveDateTime),
     // Lets clients that filter by DN under admin searches (Keycloak among them) work.

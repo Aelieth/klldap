@@ -416,6 +416,17 @@ fn simplify_user_and(filters: Vec<UserRequestFilter>) -> UserRequestFilter {
                         |o| matches!(o, UserRequestFilter::CustomAttributePresent(p) if p == k),
                     )
             }
+            UserRequestFilter::ColumnPresent(c) => {
+                out.iter().any(|o| {
+                    matches!(
+                        o,
+                        UserRequestFilter::Equality(k, _) | UserRequestFilter::SubString(k, _)
+                            if k == c
+                    )
+                }) || out[..i]
+                    .iter()
+                    .any(|o| matches!(o, UserRequestFilter::ColumnPresent(p) if p == c))
+            }
             _ => false,
         };
         if redundant {
@@ -766,6 +777,9 @@ fn compile_user_with(
                 Backing::LoginDisabled => UserRequestFilter::MemberOf(DISABLED_GROUP.into()),
                 Backing::SudoHost => UserRequestFilter::MemberOf(SUDO_HOST_GROUP.into()),
                 Backing::MemberOf => UserRequestFilter::MemberOfAnyGroup,
+                Backing::KrbPrincipalName => {
+                    UserRequestFilter::ColumnPresent(UserColumn::KrbPrincipalName)
+                }
                 _ => UserRequestFilter::True,
             }),
             AttrLookup::Custom { canonical, .. } => {

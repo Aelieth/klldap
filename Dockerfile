@@ -58,35 +58,21 @@ RUN cargo install wasm-bindgen-cli --locked
 # Build the frontend
 RUN ./app/build.sh
 
-# Runtime base, shared by the default and the rootless image (upstream's debian-base)
-FROM quay.io/almalinuxorg/10-minimal AS runtime
-
-# Recreate lldap user (shadow-utils provides groupadd and useradd). useradd makes its home /app
-# 0700; upstream's /app is readable by all, which the -rootless image needs under another user.
-RUN microdnf install -y --assumeyes shadow-utils && microdnf clean all && \
-    groupadd -g 1000 lldap && \
-    useradd -u 1000 -g lldap -d /app -s /bin/bash lldap && \
-    chown -R lldap:lldap /app && \
-    chmod 0755 /app
-
-# Runtime deps: Kerberos and LDAP client tools for docker exec
-RUN microdnf install -y --assumeyes \
-    tzdata bash openssl cyrus-sasl-gssapi krb5-libs krb5-workstation openldap-clients procps-ng ca-certificates \
-    && microdnf clean all
-# tini as init, as upstream's image has it. AlmaLinux 10 does not package it, so the release
-# binary is checked against its signing key, as gosu's is: the README names subkey
+# Fetch and GPG-verify tini and gosu in a build-only stage so wget and gnupg stay out of runtime.
+# AlmaLinux 10 does not package tini; its README names subkey
 # 595E85A6B1B4779EA4DAAEC70B588DFF0527A9B7, fetched by its primary key from keys.openpgp.org.
-ENV TINI_VERSION=v0.19.0
-RUN microdnf install -y --assumeyes wget gnupg && \
+FROM quay.io/almalinuxorg/10-minimal AS runtime-tools
+ENV TINI_VERSION=v0.19.0 GOSU_VERSION=1.17
+RUN microdnf install -y --assumeyes ca-certificates wget gnupg && \
     arch="$(uname -m)" && \
     case "${arch}" in \
-        x86_64) tiniArch='amd64' ;; \
-        aarch64) tiniArch='arm64' ;; \
+        x86_64) binArch='amd64' ;; \
+        aarch64) binArch='arm64' ;; \
         *) echo >&2 "error: unsupported architecture: '${arch}'"; exit 1 ;; \
     esac && \
-    wget -O /usr/local/bin/tini "https://github.com/krallin/tini/releases/download/${TINI_VERSION}/tini-static-${tiniArch}" && \
-    wget -O /usr/local/bin/tini.asc "https://github.com/krallin/tini/releases/download/${TINI_VERSION}/tini-static-${tiniArch}.asc" && \
-    export GNUPGHOME="$(mktemp -d)" && \
+    wget -O /usr/local/bin/tini "https://github.com/krallin/tini/releases/download/${TINI_VERSION}/tini-static-${binArch}" && \
+    wget -O /usr/local/bin/tini.asc "https://github.com/krallin/tini/releases/download/${TINI_VERSION}/tini-static-${binArch}.asc" && \
+    GNUPGHOME="$(mktemp -d)" && export GNUPGHOME && \
     gpg --batch --keyserver hkps://keys.openpgp.org --recv-keys 6380DC428747F6C393FEACA59A84159D7001A4E5 && \
     gpg --batch --status-fd 1 --verify /usr/local/bin/tini.asc /usr/local/bin/tini \
         | grep -q '^\[GNUPG:\] VALIDSIG 595E85A6B1B4779EA4DAAEC70B588DFF0527A9B7 ' && \
@@ -94,7 +80,36 @@ RUN microdnf install -y --assumeyes wget gnupg && \
     rm -rf "$GNUPGHOME" /usr/local/bin/tini.asc && \
     chmod +x /usr/local/bin/tini && \
     tini --version && \
+    wget -O /usr/local/bin/gosu "https://github.com/tianon/gosu/releases/download/${GOSU_VERSION}/gosu-${binArch}" && \
+    wget -O /usr/local/bin/gosu.asc "https://github.com/tianon/gosu/releases/download/${GOSU_VERSION}/gosu-${binArch}.asc" && \
+    GNUPGHOME="$(mktemp -d)" && export GNUPGHOME && \
+    gpg --batch --keyserver hkps://keys.openpgp.org --recv-keys B42F6819007F00F88E364FD4036A9C25BF357DD4 && \
+    gpg --batch --verify /usr/local/bin/gosu.asc /usr/local/bin/gosu && \
+    gpgconf --kill all && \
+    rm -rf "$GNUPGHOME" /usr/local/bin/gosu.asc && \
+    chmod +x /usr/local/bin/gosu && \
+    gosu --version && \
+    gosu nobody true && \
     microdnf clean all
+
+# Runtime base, shared by the default and the rootless image (upstream's debian-base)
+FROM quay.io/almalinuxorg/10-minimal AS runtime
+
+# Recreate lldap user (shadow-utils provides groupadd and useradd, removed right after so it does
+# not stay in the image). useradd makes /app 0700; -rootless needs it readable by another user.
+RUN microdnf install -y --assumeyes shadow-utils && \
+    groupadd -g 1000 lldap && \
+    useradd -u 1000 -g lldap -d /app -s /bin/bash lldap && \
+    chown -R lldap:lldap /app && \
+    chmod 0755 /app && \
+    microdnf remove -y shadow-utils && \
+    microdnf clean all
+
+# Runtime deps: Kerberos and LDAP client tools for docker exec
+RUN microdnf install -y --assumeyes \
+    tzdata bash openssl cyrus-sasl-gssapi krb5-libs krb5-workstation openldap-clients procps-ng ca-certificates \
+    && microdnf clean all
+COPY --from=runtime-tools /usr/local/bin/tini /usr/local/bin/tini
 
 # Pre-create persistent directories with correct ownership
 RUN mkdir -p /data/cert /var/kerberos/krb5kdc && \
@@ -158,24 +173,6 @@ USER lldap
 
 # Default image, last so a plain build gives it: a root start, ownership repair, then gosu.
 FROM runtime AS default
-ENV GOSU_VERSION=1.17
-RUN microdnf install -y --assumeyes ca-certificates wget gnupg && \
-    arch="$(uname -m)" && \
-    case "${arch}" in \
-        x86_64) gosuArch='amd64' ;; \
-        aarch64) gosuArch='arm64' ;; \
-        *) echo >&2 "error: unsupported architecture: '${arch}'"; exit 1 ;; \
-    esac && \
-    wget -O /usr/local/bin/gosu "https://github.com/tianon/gosu/releases/download/${GOSU_VERSION}/gosu-${gosuArch}" && \
-    wget -O /usr/local/bin/gosu.asc "https://github.com/tianon/gosu/releases/download/${GOSU_VERSION}/gosu-${gosuArch}.asc" && \
-    export GNUPGHOME="$(mktemp -d)" && \
-    gpg --batch --keyserver hkps://keys.openpgp.org --recv-keys B42F6819007F00F88E364FD4036A9C25BF357DD4 && \
-    gpg --batch --verify /usr/local/bin/gosu.asc /usr/local/bin/gosu && \
-    gpgconf --kill all && \
-    rm -rf "$GNUPGHOME" /usr/local/bin/gosu.asc && \
-    chmod +x /usr/local/bin/gosu && \
-    gosu --version && \
-    gosu nobody true && \
-    microdnf clean all
+COPY --from=runtime-tools /usr/local/bin/gosu /usr/local/bin/gosu
 COPY --chown=lldap:lldap docker-entrypoint.sh /docker-entrypoint.sh
 RUN chmod +x /docker-entrypoint.sh

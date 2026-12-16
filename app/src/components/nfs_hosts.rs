@@ -18,6 +18,9 @@ pub type Host = get_nfs_hosts::GetNfsHostsNfsHosts;
 
 const EMPTY: &str = "No hosts yet.";
 const EMPTY_HOVER: &str = "A host appears here when it checks in.";
+const GET_HOST: &str = "Get NFS-KLLDAP-host";
+const HOST_RELEASES: &str = "https://github.com/Aelieth/nfs-klldap-host/releases/latest";
+const RELEASE_HOVER: &str = "Opens the latest release on GitHub.";
 
 pub struct NfsHosts {
     common: CommonComponentParts<Self>,
@@ -107,7 +110,17 @@ impl NfsHosts {
                         {match empty {
                             Some(EMPTY) => html! {
                                 <tr>
-                                    <td colspan="5" class="text-muted" title={EMPTY_HOVER}>{EMPTY}</td>
+                                    <td colspan="5" class="text-muted" title={EMPTY_HOVER}>
+                                        {EMPTY}{" "}
+                                        <a
+                                            href={HOST_RELEASES}
+                                            target="_blank"
+                                            rel="noopener noreferrer"
+                                            title={RELEASE_HOVER}
+                                        >
+                                            {GET_HOST}
+                                        </a>
+                                    </td>
                                 </tr>
                             },
                             Some(text) => html! {

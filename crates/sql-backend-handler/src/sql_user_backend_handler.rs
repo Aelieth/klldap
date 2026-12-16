@@ -55,12 +55,25 @@ fn attribute_condition(
     value: Option<&AttributeValue>,
     backend: DbBackend,
 ) -> Cond {
+    let Some(value) = value else {
+        return Expr::exists(
+            model::UserAttributes::find()
+                .select_only()
+                .column(model::UserAttributesColumn::UserId)
+                .filter(
+                    Expr::col(model::UserAttributesColumn::UserId.as_column_ref())
+                        .equals(UserColumn::UserId.as_column_ref()),
+                )
+                .filter(model::UserAttributesColumn::AttributeName.eq(name))
+                .into_query(),
+        )
+        .into_condition();
+    };
     let value_expr = match value {
-        Some(AttributeValue::String(Cardinality::Singleton(s))) => {
+        AttributeValue::String(Cardinality::Singleton(s)) => {
             lower_value_text(model::UserAttributesColumn::Value, backend).eq(s.to_lowercase())
         }
-        Some(v) => model::UserAttributesColumn::Value.eq(attribute_value_to_db_bytes(v)),
-        None => SimpleExpr::Constant(true.into()),
+        v => model::UserAttributesColumn::Value.eq(attribute_value_to_db_bytes(v)),
     };
     Expr::in_subquery(
         Expr::col(UserColumn::UserId.as_column_ref()),

@@ -213,6 +213,6 @@ mod tests {
         }
         let sql = "SELECT name FROM sqlite_master WHERE type='index' AND sql IS NOT NULL";
         let q = Statement::from_string(DbBackend::Sqlite, sql);
-        assert_eq!(pool.query_all_raw(q).await.unwrap().len(), 23);
+        assert_eq!(pool.query_all_raw(q).await.unwrap().len(), 25);
     }
 }

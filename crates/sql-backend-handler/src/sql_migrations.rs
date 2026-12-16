@@ -1977,6 +1977,25 @@ async fn ensure_lookup_indexes(
     for index in indexes {
         ensure_index(transaction, backend, index).await?;
     }
+    let posix_value_indexes = match backend {
+        sea_orm::DbBackend::MySql => [
+            "CREATE INDEX `user-attributes-value-prefix` ON `user_attributes` \
+             (`user_attribute_name`, `user_attribute_value`(32), `user_attribute_user_id`)",
+            "CREATE INDEX `group-attributes-value-prefix` ON `group_attributes` \
+             (`group_attribute_name`, `group_attribute_value`(32), `group_attribute_group_id`)",
+        ],
+        _ => [
+            "CREATE INDEX IF NOT EXISTS \"user-attributes-posix-value\" ON \"user_attributes\" \
+             (\"user_attribute_name\", \"user_attribute_value\", \"user_attribute_user_id\") \
+             WHERE user_attribute_name IN ('uidnumber', 'gidnumber')",
+            "CREATE INDEX IF NOT EXISTS \"group-attributes-posix-value\" ON \"group_attributes\" \
+             (\"group_attribute_value\", \"group_attribute_group_id\") \
+             WHERE group_attribute_name = 'gidnumber'",
+        ],
+    };
+    for sql in posix_value_indexes {
+        ensure_index_stmt(transaction, backend, Statement::from_string(backend, sql)).await?;
+    }
     Ok(())
 }
 
@@ -1985,8 +2004,16 @@ async fn ensure_index(
     backend: sea_orm::DbBackend,
     index: sea_orm::sea_query::IndexCreateStatement,
 ) -> Result<(), DbErr> {
+    ensure_index_stmt(transaction, backend, backend.build(&index)).await
+}
+
+async fn ensure_index_stmt(
+    transaction: &DatabaseTransaction,
+    backend: sea_orm::DbBackend,
+    stmt: Statement,
+) -> Result<(), DbErr> {
     let scope = open_probe(transaction, backend).await?;
-    let created = scope.transaction().execute_raw(backend.build(&index)).await;
+    let created = scope.transaction().execute_raw(stmt).await;
     match created {
         Ok(_) => scope.close(true).await,
         // 1061 is duplicate key name. Postgres and SQLite still treat any error as "left as is".

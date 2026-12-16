@@ -35,19 +35,26 @@ use tracing::instrument;
 /// User ids per `ou` lookup, well under every engine's limit on bound values (SQLite's is 32,766).
 const IDS_PER_QUERY: usize = 1_000;
 
+const POSIX_GROUP_ATTR_PREDICATE: &str = "group_attribute_name = 'gidnumber'";
+
 fn attribute_condition(name: AttributeName, value: Option<&AttributeValue>) -> Cond {
+    let posix_predicate = (value.is_some() && name.as_str() == "gidnumber")
+        .then(|| Expr::cust(POSIX_GROUP_ATTR_PREDICATE));
+    let mut query = model::GroupAttributes::find()
+        .select_only()
+        .column(model::GroupAttributesColumn::GroupId)
+        .filter(model::GroupAttributesColumn::AttributeName.eq(name))
+        .filter(
+            value
+                .map(|v| model::GroupAttributesColumn::Value.eq(attribute_value_to_db_bytes(v)))
+                .unwrap_or_else(|| SimpleExpr::Constant(true.into())),
+        );
+    if let Some(predicate) = posix_predicate {
+        query = query.filter(predicate);
+    }
     Expr::in_subquery(
         Expr::col(GroupColumn::GroupId.as_column_ref()),
-        model::GroupAttributes::find()
-            .select_only()
-            .column(model::GroupAttributesColumn::GroupId)
-            .filter(model::GroupAttributesColumn::AttributeName.eq(name))
-            .filter(
-                value
-                    .map(|v| model::GroupAttributesColumn::Value.eq(attribute_value_to_db_bytes(v)))
-                    .unwrap_or_else(|| SimpleExpr::Constant(true.into())),
-            )
-            .into_query(),
+        query.into_query(),
     )
     .into_condition()
 }

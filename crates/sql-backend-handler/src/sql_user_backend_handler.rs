@@ -50,6 +50,8 @@ use sea_orm::{
 use std::collections::HashSet;
 use tracing::{debug, instrument};
 
+const POSIX_USER_ATTR_PREDICATE: &str = "user_attribute_name IN ('uidnumber', 'gidnumber')";
+
 fn attribute_condition(
     name: AttributeName,
     value: Option<&AttributeValue>,
@@ -75,14 +77,19 @@ fn attribute_condition(
         }
         v => model::UserAttributesColumn::Value.eq(attribute_value_to_db_bytes(v)),
     };
+    let posix_predicate = matches!(name.as_str(), "uidnumber" | "gidnumber")
+        .then(|| Expr::cust(POSIX_USER_ATTR_PREDICATE));
+    let mut query = model::UserAttributes::find()
+        .select_only()
+        .column(model::UserAttributesColumn::UserId)
+        .filter(model::UserAttributesColumn::AttributeName.eq(name))
+        .filter(value_expr);
+    if let Some(predicate) = posix_predicate {
+        query = query.filter(predicate);
+    }
     Expr::in_subquery(
         Expr::col(UserColumn::UserId.as_column_ref()),
-        model::UserAttributes::find()
-            .select_only()
-            .column(model::UserAttributesColumn::UserId)
-            .filter(model::UserAttributesColumn::AttributeName.eq(name))
-            .filter(value_expr)
-            .into_query(),
+        query.into_query(),
     )
     .into_condition()
 }
@@ -3865,5 +3872,20 @@ pub(crate) mod tests {
     #[serial]
     async fn test_a_profile_change_and_its_password_are_written_whole_or_not_at_all() {
         whole_or_not_at_all(&TestFixture::new().await.handler).await;
+    }
+
+    #[tokio::test]
+    async fn test_posix_index_plan() {
+        let db = DbBackend::Sqlite;
+        let cond = attribute_condition("uidnumber".into(), Some(&1000.into()), db);
+        let mut plan = model::User::find().filter(cond).build(db);
+        plan.sql.insert_str(0, "EXPLAIN QUERY PLAN ");
+        let pool = get_initialized_db().await;
+        let rows = pool.query_all_raw(plan).await.unwrap();
+        assert!(rows.iter().any(|r| {
+            r.try_get::<String>("", "detail")
+                .unwrap()
+                .contains("user-attributes-posix-value")
+        }));
     }
 }

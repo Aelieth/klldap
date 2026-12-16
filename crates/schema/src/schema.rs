@@ -135,7 +135,7 @@ impl AttributeSchema {
     pub fn preferred_ldap_name(&self) -> &str {
         self.aliases
             .iter()
-            .find(|alias| is_standard_ldap_name(&alias.to_ascii_lowercase()))
+            .find(|alias| is_standard_ldap_name(alias))
             .map(String::as_str)
             .unwrap_or(&self.name)
     }
@@ -249,5 +249,7 @@ const STANDARD_LDAP_NAMES: &[&str] = &[
 ];
 
 fn is_standard_ldap_name(name: &str) -> bool {
-    STANDARD_LDAP_NAMES.contains(&name)
+    STANDARD_LDAP_NAMES
+        .iter()
+        .any(|standard| standard.eq_ignore_ascii_case(name))
 }

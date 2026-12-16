@@ -45,8 +45,9 @@ impl<K: Copy + PartialEq> Sort<K> {
 
 /// Text compared without regard to case, then by case so that the order is total.
 pub fn compare_text(a: &str, b: &str) -> Ordering {
-    a.to_lowercase()
-        .cmp(&b.to_lowercase())
+    a.chars()
+        .flat_map(char::to_lowercase)
+        .cmp(b.chars().flat_map(char::to_lowercase))
         .then_with(|| a.cmp(b))
 }
 

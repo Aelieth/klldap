@@ -7,7 +7,7 @@ use crate::{
         router::{AppRoute, Link},
         search::SearchControls,
         table_bulk_selection::TableBulkSelection,
-        table_sort::{Sort, compare_cells, sort_header, status_header},
+        table_sort::{Sort, compare_cells, compare_text, sort_header, status_header},
         toolbar::{page_title, toolbar},
     },
     infra::common_component::{CommonComponent, CommonComponentParts},
@@ -68,7 +68,7 @@ impl Cells {
             Column::Members => sort.directed(self.members.cmp(&other.members)),
         };
         order
-            .then_with(|| self.name.to_lowercase().cmp(&other.name.to_lowercase()))
+            .then_with(|| compare_text(&self.name, &other.name))
             .then_with(|| self.id.cmp(&other.id))
     }
 }

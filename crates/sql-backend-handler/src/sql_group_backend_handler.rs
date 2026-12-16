@@ -35,7 +35,7 @@ use tracing::instrument;
 /// User ids per `ou` lookup, well under every engine's limit on bound values (SQLite's is 32,766).
 const IDS_PER_QUERY: usize = 1_000;
 
-const POSIX_GROUP_ATTR_PREDICATE: &str = "group_attribute_name = 'gidnumber'";
+pub(crate) const POSIX_GROUP_ATTR_PREDICATE: &str = "group_attribute_name = 'gidnumber'";
 
 fn attribute_condition(name: AttributeName, value: Option<&AttributeValue>) -> Cond {
     let posix_predicate = (value.is_some() && name.as_str() == "gidnumber")

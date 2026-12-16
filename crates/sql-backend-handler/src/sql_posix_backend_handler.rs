@@ -1,5 +1,7 @@
 use crate::sql_backend_handler::SqlBackendHandler;
+use crate::sql_group_backend_handler::POSIX_GROUP_ATTR_PREDICATE;
 use crate::sql_migrations::PosixNumberMarks as Marks;
+use crate::sql_user_backend_handler::POSIX_USER_ATTR_PREDICATE;
 use async_trait::async_trait;
 use lldap_domain::types::{
     Attribute, AttributeName, AttributeValue, Cardinality, GroupId, Serialized, UserId,
@@ -14,8 +16,8 @@ use lldap_domain_model::{
     model::{self, system_config},
 };
 use sea_orm::{
-    ActiveModelTrait, ColumnTrait, ConnectionTrait, DatabaseTransaction, EntityTrait,
-    PaginatorTrait, QueryFilter, QueryOrder, Set, TransactionTrait,
+    ActiveModelTrait, ColumnTrait, ConnectionTrait, DatabaseTransaction, EntityTrait, QueryFilter,
+    QueryOrder, QuerySelect, Set, TransactionTrait,
     sea_query::{Expr, ExprTrait, Query, query::OnConflict},
 };
 use tracing::instrument;
@@ -51,6 +53,7 @@ impl PosixBackendHandler for SqlBackendHandler {
         let mut warnings = Vec::new();
         let gid = settings.user_gidnumber_start;
         let holder = model::GroupAttributes::find()
+            .filter(Expr::cust(POSIX_GROUP_ATTR_PREDICATE))
             .filter(model::GroupAttributesColumn::AttributeName.eq("gidnumber"))
             .filter(model::GroupAttributesColumn::Value.eq(gid.to_string().into_bytes()))
             .find_also_related(model::Group)
@@ -344,11 +347,15 @@ impl SqlBackendHandler {
         loop {
             let gid = take_above_mark(transaction, GID_MARK, start, max).await?;
             let held_by_a_user = model::UserAttributes::find()
+                .filter(Expr::cust(POSIX_USER_ATTR_PREDICATE))
                 .filter(model::UserAttributesColumn::AttributeName.eq("gidnumber"))
                 .filter(model::UserAttributesColumn::Value.eq(gid.to_string().into_bytes()))
-                .count(transaction)
+                .select_only()
+                .column(model::UserAttributesColumn::UserId)
+                .into_tuple::<UserId>()
+                .one(transaction)
                 .await?
-                > 0;
+                .is_some();
             if gid != settings.user_gidnumber_start
                 && !held_by_a_user
                 && !Self::is_gidnumber_taken(transaction, gid, None).await?
@@ -364,12 +371,19 @@ impl SqlBackendHandler {
         except_user: Option<&UserId>,
     ) -> Result<bool> {
         let mut taken = model::UserAttributes::find()
+            .filter(Expr::cust(POSIX_USER_ATTR_PREDICATE))
             .filter(model::UserAttributesColumn::AttributeName.eq("uidnumber"))
             .filter(model::UserAttributesColumn::Value.eq(uid.to_string().into_bytes()));
         if let Some(user_id) = except_user {
             taken = taken.filter(model::UserAttributesColumn::UserId.ne(user_id.clone()));
         }
-        Ok(taken.count(transaction).await? > 0)
+        Ok(taken
+            .select_only()
+            .column(model::UserAttributesColumn::UserId)
+            .into_tuple::<UserId>()
+            .one(transaction)
+            .await?
+            .is_some())
     }
 
     pub(crate) async fn is_gidnumber_taken(
@@ -378,12 +392,19 @@ impl SqlBackendHandler {
         except_group: Option<GroupId>,
     ) -> Result<bool> {
         let mut taken = model::GroupAttributes::find()
+            .filter(Expr::cust(POSIX_GROUP_ATTR_PREDICATE))
             .filter(model::GroupAttributesColumn::AttributeName.eq("gidnumber"))
             .filter(model::GroupAttributesColumn::Value.eq(gid.to_string().into_bytes()));
         if let Some(group_id) = except_group {
             taken = taken.filter(model::GroupAttributesColumn::GroupId.ne(group_id));
         }
-        Ok(taken.count(transaction).await? > 0)
+        Ok(taken
+            .select_only()
+            .column(model::GroupAttributesColumn::GroupId)
+            .into_tuple::<GroupId>()
+            .one(transaction)
+            .await?
+            .is_some())
     }
 
     /// Rejects group gidNumbers outside 3000..=60000 or held by another group.

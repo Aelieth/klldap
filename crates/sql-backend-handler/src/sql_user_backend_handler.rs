@@ -50,7 +50,8 @@ use sea_orm::{
 use std::collections::HashSet;
 use tracing::{debug, instrument};
 
-const POSIX_USER_ATTR_PREDICATE: &str = "user_attribute_name IN ('uidnumber', 'gidnumber')";
+pub(crate) const POSIX_USER_ATTR_PREDICATE: &str =
+    "user_attribute_name IN ('uidnumber', 'gidnumber')";
 
 fn attribute_condition(
     name: AttributeName,

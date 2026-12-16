@@ -5,7 +5,7 @@ use crate::sql_opaque_handler::invalid_credentials;
 use crate::sql_totp_steps::{Mark, clear_used, mark_in, mark_used, refund, reserve};
 use crate::sql_used_proofs::take_proof_id;
 use async_trait::async_trait;
-use lldap_domain::types::{MFA_TYPE_TOTP, TotpEnrollmentStart, UserId};
+use lldap_domain::types::{MFA_TYPE_TOTP, TotpEnrollmentStart, UserId, Uuid};
 use lldap_domain_handlers::enforcement::{
     UNREADABLE, before_credential, door_read, mfa_item_matters, resolve_items,
 };
@@ -29,7 +29,7 @@ use lldap_mfa::{
 };
 use sea_orm::{
     ActiveModelTrait, ActiveValue, ColumnTrait, ConnectionTrait, DbBackend, EntityTrait,
-    IsolationLevel, QueryFilter, Statement, TransactionTrait, Value, sea_query::Expr,
+    IsolationLevel, QueryFilter, QuerySelect, Statement, TransactionTrait, Value, sea_query::Expr,
 };
 #[cfg(any(test, feature = "test-clock"))]
 use std::cell::Cell;
@@ -255,14 +255,17 @@ impl SqlBackendHandler {
         &self,
         user_id: &UserId,
     ) -> Result<Option<MfaEnrollmentStatus>> {
-        let Some(user) = model::User::find_by_id(user_id.clone())
+        let Some(mfa_type) = model::User::find_by_id(user_id.clone())
+            .select_only()
+            .column(UserColumn::MfaType)
+            .into_tuple::<Option<String>>()
             .one(&self.sql_pool)
             .await?
         else {
             return Ok(None);
         };
         Ok(Some(MfaEnrollmentStatus {
-            enrolled: user.mfa_type.as_deref() == Some(MFA_TYPE_TOTP),
+            enrolled: mfa_type.as_deref() == Some(MFA_TYPE_TOTP),
             exempt: self
                 .is_member_of_exactly(user_id, MFA_DISABLED_GROUP)
                 .await?,
@@ -345,17 +348,24 @@ impl SqlBackendHandler {
         user_id: &UserId,
         code: &str,
     ) -> Result<TotpVerdict> {
-        let Some(user) = model::User::find_by_id(user_id.clone())
+        let Some((mfa_type, totp_secret, uuid)) = model::User::find_by_id(user_id.clone())
+            .select_only()
+            .columns([
+                UserColumn::MfaType,
+                UserColumn::TotpSecret,
+                UserColumn::Uuid,
+            ])
+            .into_tuple::<(Option<String>, Option<String>, Uuid)>()
             .one(&self.sql_pool)
             .await?
         else {
             return Ok(Err(TotpRejection::NotEnrolled));
         };
-        let enrolled = user.mfa_type.as_deref() == Some(MFA_TYPE_TOTP);
-        let Some(sealed) = user.totp_secret.filter(|_| enrolled) else {
+        let enrolled = mfa_type.as_deref() == Some(MFA_TYPE_TOTP);
+        let Some(sealed) = totp_secret.filter(|_| enrolled) else {
             return Ok(Err(TotpRejection::NotEnrolled));
         };
-        let uuid = user.uuid.as_str();
+        let uuid = uuid.as_str();
         // A decrypt failure means the server key changed: ask for re-enrollment.
         let Ok(seed) = lldap_mfa::open_totp_secret(&self.sealing_key(), uuid, &sealed) else {
             return Ok(Err(TotpRejection::ReenrollmentRequired));
@@ -1448,6 +1458,13 @@ pub(crate) mod tests {
                 .await
                 .unwrap(),
             Err(TotpRejection::NotEnrolled)
+        );
+        assert_eq!(
+            handler
+                .mfa_enrollment_status(&UserId::new("nobody"))
+                .await
+                .unwrap(),
+            None
         );
 
         for _ in 0..TOTP_MAX_ATTEMPTS_PER_STEP {

@@ -574,7 +574,9 @@ impl UserDetails {
             {if u.groups.is_empty() {
                 html! {
                     <tr key="EmptyRow">
-                    <td>{"This user is not a member of any groups."}</td>
+                    <td colspan={if ctx.props().is_admin { "2" } else { "1" }} class="text-muted">
+                    {"This user is not a member of any groups."}
+                    </td>
                     </tr>
                 }
             } else {

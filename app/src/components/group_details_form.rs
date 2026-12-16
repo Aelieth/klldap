@@ -143,7 +143,7 @@ impl Component for GroupDetailsForm {
             {
               if let Some(e) = &self.common.error {
                 html! {
-                  <div class="alert alert-danger">
+                  <div class="alert alert-danger mt-3">
                     {e.to_string() }
                   </div>
                 }

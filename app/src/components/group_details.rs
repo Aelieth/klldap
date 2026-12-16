@@ -145,8 +145,7 @@ impl GroupDetails {
                   {if g.users.is_empty() {
                     html! {
                       <tr key="EmptyRow">
-                        <td>{"There are no users in this group."}</td>
-                        <td/>
+                        <td colspan="3" class="text-muted">{"There are no users in this group."}</td>
                       </tr>
                     }
                   } else {

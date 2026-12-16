@@ -75,9 +75,9 @@ pub fn kerberos_switch(props: &KerberosSwitchProps) -> Html {
             { if props.show_banner {
                 html! {
                     <div class="alert alert-info mt-2 col-12">
-                        {"After Save Changes "}
-                        {props.username.as_deref().unwrap_or("user")}
-                        {" password must be changed by admin or self to finish the sync."}
+                        {"After you save, "}
+                        {props.username.as_deref().unwrap_or("the user")}
+                        {"'s password must be changed by an admin or by the user to finish the sync."}
                     </div>
                 }
             } else { html! {} }}

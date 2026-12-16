@@ -191,7 +191,7 @@ impl Component for UserDetailsForm {
             </form>
 
             { if let Some(e) = &self.common.error {
-                html! { <div class="alert alert-danger">{e.to_string()}</div> }
+                html! { <div class="alert alert-danger mt-3">{e.to_string()}</div> }
             } else { html! {} }}
 
             <div hidden={!self.just_updated}>

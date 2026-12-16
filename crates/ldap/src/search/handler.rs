@@ -1174,6 +1174,23 @@ pub(crate) mod tests {
                 Ok(node) => assert!(got.as_ref().is_ok_and(|f| f.contains(node)), "{got:?}"),
                 Err(code) => assert_eq!(got.map(drop), Err(code)),
             }
+            let sub = request(
+                "cn=Subschema,dc=example,dc=com",
+                LdapSearchScope::Base,
+                present_filter(),
+            );
+            let LdapOp::SearchResultEntry(entry) = &h.do_search_or_dse(&sub).await.unwrap()[0]
+            else {
+                panic!("expected subschema entry")
+            };
+            let raw: Vec<u8> = entry
+                .attributes
+                .iter()
+                .flat_map(|a| a.vals.concat())
+                .collect();
+            let txt = String::from_utf8(raw).unwrap();
+            assert!(txt.contains("nickname") && !txt.contains("allowedous"));
+            assert_eq!(txt.contains("secret"), group == "lldap_admin");
         }
     }
 

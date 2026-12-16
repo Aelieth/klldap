@@ -332,14 +332,6 @@ impl SchemaManager {
             include_operational_attributes: has_plus || has_explicit_operational,
         }
     }
-
-    pub fn get_all_user_attributes(&self) -> Vec<lldap_schema::AttributeSchema> {
-        PublicSchema::shared().user_attributes().attributes.clone()
-    }
-
-    pub fn get_all_group_attributes(&self) -> Vec<lldap_schema::AttributeSchema> {
-        PublicSchema::shared().group_attributes().attributes.clone()
-    }
 }
 
 impl Default for SchemaManager {

@@ -24,7 +24,9 @@ use lldap_access_control::AccessControlledBackendHandler;
 use lldap_auth::access_control::ValidationResults;
 use lldap_domain::types::UserId;
 use lldap_domain_handlers::enforcement::door_read;
-use lldap_domain_handlers::handler::{BackendHandler, LoginHandler, SessionRefusal, SessionUse};
+use lldap_domain_handlers::handler::{
+    BackendHandler, LoginHandler, ReadSchemaBackendHandler, SessionRefusal, SessionUse,
+};
 use lldap_domain_handlers::logging::{self, LogKind, NO_PASSWORD, RequestMeta, with_request};
 use lldap_mfa::without_password;
 use lldap_opaque_handler::OpaqueHandler;
@@ -274,12 +276,18 @@ impl<Backend: BackendHandler + LoginHandler + OpaqueHandler> LdapHandler<Backend
             debug!("Schema request");
             let rights = self.bound_rights().await?;
             let read_all = rights.can_read_all();
+            let schema = self
+                .backend_handler
+                .get_user_restricted_lister_handler(&rights)
+                .get_schema()
+                .await
+                .map_err(|e| LdapError {
+                    code: LdapResultCode::Other,
+                    message: format!("Unable to read the schema: {e:#}"),
+                })?;
             return Ok((
                 vec![
-                    make_ldap_subschema_entry(
-                        crate::schema::get_schema_manager(),
-                        &self.ldap_info.base_dn_str,
-                    ),
+                    make_ldap_subschema_entry(&schema, &self.ldap_info.base_dn_str),
                     make_search_success(),
                 ],
                 Some((rights.user, read_all)),

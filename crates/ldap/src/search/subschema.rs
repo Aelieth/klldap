@@ -1,7 +1,7 @@
-use crate::schema::SchemaManager;
 use chrono::Utc;
 use ldap3_proto::{LdapPartialAttribute, LdapSearchResultEntry, proto::LdapOp};
 use lldap_domain::types::ACCOUNT_ENABLED;
+use lldap_schema::PublicSchema;
 use std::collections::HashSet;
 
 fn attr_type_to_ldap_syntax(attr: &lldap_schema::AttributeSchema) -> (String, bool, bool) {
@@ -20,7 +20,7 @@ fn attr_type_to_ldap_syntax(attr: &lldap_schema::AttributeSchema) -> (String, bo
     (syntax.to_string(), is_single, is_operational)
 }
 
-pub fn make_ldap_subschema_entry(schema_manager: &SchemaManager, base_dn_str: &str) -> LdapOp {
+pub fn make_ldap_subschema_entry(schema: &PublicSchema, base_dn_str: &str) -> LdapOp {
     let current_time_utc = Utc::now().format("%Y%m%d%H%M%SZ").to_string().into_bytes();
     let full_subschema_dn = format!("cn=Subschema,{}", base_dn_str);
 
@@ -86,10 +86,11 @@ pub fn make_ldap_subschema_entry(schema_manager: &SchemaManager, base_dn_str: &s
     .cloned()
     .collect();
 
-    for attr in schema_manager
-        .get_all_user_attributes()
+    for attr in schema
+        .user_attributes()
+        .attributes
         .iter()
-        .chain(schema_manager.get_all_group_attributes().iter())
+        .chain(schema.group_attributes().attributes.iter())
     {
         if static_covered_attrs.contains(attr.name.as_str()) {
             continue;
@@ -176,7 +177,7 @@ pub fn make_ldap_subschema_entry(schema_manager: &SchemaManager, base_dn_str: &s
         })
         .collect();
 
-    for attr in schema_manager.get_all_user_attributes() {
+    for attr in &schema.user_attributes().attributes {
         let pref = attr.preferred_ldap_name();
         let lower = pref.to_ascii_lowercase();
         if !operational_names.contains(lower.as_str()) && seen.insert(lower) {
@@ -358,14 +359,12 @@ fn sudo_types(seen: &HashSet<String>) -> impl Iterator<Item = Vec<u8>> + '_ {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::schema::SchemaManager;
     use pretty_assertions::assert_eq;
 
     #[test]
     fn test_subschema_entry_publishes_the_schema() {
-        let schema = SchemaManager::default();
         let LdapOp::SearchResultEntry(entry) =
-            make_ldap_subschema_entry(&schema, "dc=example,dc=com")
+            make_ldap_subschema_entry(PublicSchema::shared(), "dc=example,dc=com")
         else {
             panic!("expected SearchResultEntry");
         };

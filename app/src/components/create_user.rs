@@ -509,11 +509,11 @@ fn get_custom_attribute_input(
 
     let name_lower = attribute_schema.name.to_lowercase();
     let auto_assign = match name_lower.as_str() {
-        "uidnumber" | "uid_number" => user_uidnumber_assign,
-        "gidnumber" | "gid_number" => user_gidnumber_assign,
-        "loginshell" | "login_shell" => user_loginshell_assign,
-        "homedirectory" | "home_directory" => user_homedirectory_assign,
-        _ => false,
+        "uidnumber" | "uid_number" => Some(user_uidnumber_assign),
+        "gidnumber" | "gid_number" => Some(user_gidnumber_assign),
+        "loginshell" | "login_shell" => Some(user_loginshell_assign),
+        "homedirectory" | "home_directory" => Some(user_homedirectory_assign),
+        _ => None,
     };
 
     if attribute_schema.is_list {
@@ -522,7 +522,6 @@ fn get_custom_attribute_input(
             name={attribute_schema.name.clone()}
             attribute_type={attribute_schema.attribute_type}
             required={mail_is_required}
-            auto_assign={auto_assign}
             />
         }
     } else {

@@ -1,8 +1,12 @@
 use crate::{
     components::form::{date_input::DateTimeInput, file_input::AvatarFileInput},
-    infra::{form_utils::input_value, schema::AttributeType, tooltip::Tooltip},
+    infra::{
+        form_utils::{input_checked, input_value},
+        schema::AttributeType,
+        tooltip::Tooltip,
+    },
 };
-use web_sys::{Element, FocusEvent};
+use web_sys::{Element, InputEvent};
 use yew::{
     Callback, Component, Context, Event, Html, Properties, function_component, html,
     use_effect_with_deps, use_node_ref, use_state, virtual_dom::AttrValue,
@@ -20,30 +24,24 @@ fn attribute_display_name(name: &str) -> String {
     }
 }
 
+fn auto_assign_active(configured: Option<bool>, checked: bool) -> bool {
+    configured.is_some_and(|on| on && checked)
+}
+
 #[derive(Properties, PartialEq)]
 struct AttributeInputProps {
     name: AttrValue,
     attribute_type: AttributeType,
     #[prop_or(None)]
     value: Option<String>,
-    #[prop_or(false)]
-    auto_assign: bool,
+    #[prop_or_default]
+    auto_assign: Option<bool>,
 }
 
 #[function_component(AttributeInput)]
 fn attribute_input(props: &AttributeInputProps) -> Html {
-    let current_value = use_state(|| {
-        if props.auto_assign
-            && props
-                .value
-                .as_ref()
-                .is_none_or(|v| v.is_empty() || *v == "Auto-assign")
-        {
-            "Auto-assign".to_string()
-        } else {
-            props.value.clone().unwrap_or_default()
-        }
-    });
+    let current_value = use_state(|| props.value.clone().unwrap_or_default());
+    let auto_checked = use_state(|| props.auto_assign == Some(true));
 
     let name_lower = props.name.to_lowercase();
     if props.attribute_type == AttributeType::Avatar
@@ -55,7 +53,7 @@ fn attribute_input(props: &AttributeInputProps) -> Html {
         };
     }
 
-    let is_auto_assign = *current_value == "Auto-assign";
+    let is_auto_assign = auto_assign_active(props.auto_assign, *auto_checked);
     let input_type = if is_auto_assign {
         "text"
     } else {
@@ -72,19 +70,10 @@ fn attribute_input(props: &AttributeInputProps) -> Html {
         }
     };
 
-    let onchange = {
+    let oninput = {
         let current_value = current_value.clone();
-        Callback::from(move |e: Event| {
+        Callback::from(move |e: InputEvent| {
             current_value.set(input_value(&e));
-        })
-    };
-
-    let onfocus = {
-        let current_value = current_value.clone();
-        Callback::from(move |_: FocusEvent| {
-            if *current_value == "Auto-assign" {
-                current_value.set("".to_string());
-            }
         })
     };
 
@@ -93,11 +82,16 @@ fn attribute_input(props: &AttributeInputProps) -> Html {
     } else {
         "form-control"
     };
+    let display_value = if is_auto_assign {
+        "Auto-assigned".to_string()
+    } else {
+        (*current_value).clone()
+    };
     let number_field = matches!(
         name_lower.as_str(),
         "uidnumber" | "uid_number" | "gidnumber" | "gid_number"
     );
-    let auto_hover = "Auto-assigned by POSIX config if left unchanged";
+    let auto_hover = "Auto-assigned by POSIX config";
     let number_hover = "Files and ACLs on other machines follow this number. A number used before brings them with it.";
     let title = match (number_field, is_auto_assign) {
         (true, true) => format!("{auto_hover}. {number_hover}"),
@@ -106,15 +100,50 @@ fn attribute_input(props: &AttributeInputProps) -> Html {
         (false, false) => String::new(),
     };
 
-    html! {
+    let input = html! {
         <input
             type={input_type}
             name={props.name.clone()}
             class={input_class}
-            value={(*current_value).clone()}
-            onchange={onchange}
-            onfocus={onfocus}
+            value={display_value}
+            disabled={is_auto_assign}
+            oninput={oninput}
             title={title} />
+    };
+
+    let Some(configured) = props.auto_assign else {
+        return input;
+    };
+
+    let checkbox_id = format!("{}-auto-assign", props.name);
+    let on_toggle = {
+        let auto_checked = auto_checked.clone();
+        Callback::from(move |e: Event| {
+            auto_checked.set(input_checked(&e));
+        })
+    };
+    let checkbox_title = if configured {
+        "Auto-assign from POSIX settings"
+    } else {
+        "Auto-assign is off in POSIX settings"
+    };
+
+    html! {
+        <div class="d-flex align-items-center gap-3">
+            {input}
+            <div class="form-check text-nowrap flex-shrink-0 mb-0" title={checkbox_title}>
+                <input
+                    type="checkbox"
+                    class="form-check-input"
+                    id={checkbox_id.clone()}
+                    checked={is_auto_assign}
+                    disabled={!configured}
+                    onchange={on_toggle} />
+                <label class="form-check-label" for={checkbox_id}>
+                    {"Auto-assign"}
+                </label>
+            </div>
+        </div>
     }
 }
 
@@ -167,8 +196,8 @@ pub struct SingleAttributeInputProps {
     pub value: Option<String>,
     #[prop_or(false)]
     pub required: bool,
-    #[prop_or(false)]
-    pub auto_assign: bool,
+    #[prop_or_default]
+    pub auto_assign: Option<bool>,
 }
 
 #[function_component(SingleAttributeInput)]
@@ -195,8 +224,6 @@ pub struct ListAttributeInputProps {
     pub values: Vec<String>,
     #[prop_or(false)]
     pub required: bool,
-    #[prop_or(false)]
-    pub auto_assign: bool,
 }
 
 pub enum ListAttributeInputMsg {
@@ -256,8 +283,7 @@ impl Component for ListAttributeInput {
                     <AttributeInput
                         attribute_type={props.attribute_type}
                         name={props.name.clone()}
-                        value={props.values.get(i).cloned().unwrap_or_default()}
-                        auto_assign={props.auto_assign} />
+                        value={props.values.get(i).cloned().unwrap_or_default()} />
                     <button
                         class="btn btn-danger"
                         type="button"
@@ -280,7 +306,7 @@ impl Component for ListAttributeInput {
 }
 #[cfg(test)]
 mod tests {
-    use super::attribute_display_name;
+    use super::{attribute_display_name, auto_assign_active};
 
     #[test]
     fn test_attribute_display_name() {
@@ -294,5 +320,13 @@ mod tests {
         ] {
             assert_eq!(attribute_display_name(input), expected, "{input:?}");
         }
+    }
+
+    #[test]
+    fn test_auto_assign_active() {
+        assert!(!auto_assign_active(None, true));
+        assert!(!auto_assign_active(Some(false), true));
+        assert!(!auto_assign_active(Some(true), false));
+        assert!(auto_assign_active(Some(true), true));
     }
 }

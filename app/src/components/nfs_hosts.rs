@@ -141,6 +141,7 @@ impl NfsHosts {
                                     <td colspan="5" class="text-muted" title={EMPTY_HOVER}>
                                         {EMPTY}{" "}
                                         <a
+                                            class="ext-link"
                                             href={HOST_RELEASES}
                                             target="_blank"
                                             rel="noopener noreferrer"

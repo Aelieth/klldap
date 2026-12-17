@@ -286,18 +286,14 @@ impl Component for CreateGroupForm {
 
 fn get_custom_attribute_input(attribute_schema: &Attribute, group_gidnumber_assign: bool) -> Html {
     let name_lower = attribute_schema.name.to_lowercase();
-    let auto_assign = if name_lower == "gidnumber" || name_lower == "gid_number" {
-        group_gidnumber_assign
-    } else {
-        false
-    };
+    let auto_assign =
+        (name_lower == "gidnumber" || name_lower == "gid_number").then_some(group_gidnumber_assign);
 
     if attribute_schema.is_list {
         html! {
             <ListAttributeInput
             name={attribute_schema.name.clone()}
             attribute_type={attribute_schema.attribute_type}
-            auto_assign={auto_assign}
             />
         }
     } else {

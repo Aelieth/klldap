@@ -94,7 +94,7 @@ pub fn read_all_form_attributes(
                 .get_all(attr.name.as_str())
                 .iter()
                 .map(|js_val| js_val.as_string().unwrap_or_default())
-                .filter(|val| !val.is_empty() && val != "Auto-assign")
+                .filter(|val| !val.is_empty() && val != "Auto-assign" && val != "Auto-assigned")
                 .collect::<Vec<String>>();
             ensure!(
                 val.len() <= 1 || attr.is_list,

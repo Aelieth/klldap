@@ -8,7 +8,6 @@ use crate::{
         info_tip::InfoTip,
         kerberos_sync_cell::KerberosSyncCell,
         memberships::{Holder, Memberships},
-        modal_dialog::ModalDialog,
         reset_mfa::ResetMfa,
         router::{AppRoute, Link},
         row_list::Change,
@@ -20,7 +19,6 @@ use crate::{
     infra::{
         common_component::{CommonComponent, CommonComponentParts},
         form_utils::GraphQlAttributeSchema,
-        modal::ModalHandle,
         schema::AttributeType,
     },
 };
@@ -80,8 +78,6 @@ pub struct UserDetails {
     memberships: Memberships<Cells>,
     lldap_disabled_group_id: Option<i64>,
     sign_in_result: Option<String>,
-    /// Asks before the account is disabled.
-    disable_modal: ModalHandle,
 }
 
 pub enum Msg {
@@ -98,8 +94,6 @@ pub enum Msg {
     OnSignInAction(String),
     OnSignInActionStarted,
     Refresh,
-    AskDisable,
-    DismissDisable,
     AddToLldapDisabled,
     AddToLldapDisabledResponse(Result<add_user_to_group::ResponseData>),
     RemoveFromLldapDisabled,
@@ -221,16 +215,7 @@ impl CommonComponent<UserDetails> for UserDetails {
                 return Ok(false);
             }
             Msg::Refresh => self.get_user_details(ctx),
-            Msg::AskDisable => {
-                self.disable_modal.show();
-                return Ok(false);
-            }
-            Msg::DismissDisable => {
-                self.disable_modal.hide();
-                return Ok(false);
-            }
             Msg::AddToLldapDisabled => {
-                self.disable_modal.hide();
                 if let Some(group_id) = self.lldap_disabled_group_id {
                     self.common.call_graphql::<AddUserToGroup, _>(
                         ctx,
@@ -340,7 +325,6 @@ impl Component for UserDetails {
             memberships: Memberships::default(),
             lldap_disabled_group_id: None,
             sign_in_result: None,
-            disable_modal: ModalHandle::new(),
         };
         component.get_user_details(ctx);
         if ctx.props().is_admin {
@@ -360,10 +344,6 @@ impl Component for UserDetails {
             self.sign_in_result = None;
         }
         CommonComponentParts::<Self>::update(self, ctx, msg)
-    }
-
-    fn rendered(&mut self, _: &Context<Self>, _: bool) {
-        self.disable_modal.init_once();
     }
 
     fn view(&self, ctx: &Context<Self>) -> Html {
@@ -491,24 +471,10 @@ impl UserDetails {
             false => html! {
               <button type="button" class="btn btn-sm btn-outline-secondary" id="disable-user" disabled={busy}
                 title="Add to lldap_disabled group (disable user)"
-                onclick={link.callback(|_| Msg::AskDisable)}>{"Disable"}</button>
+                onclick={link.callback(|_| Msg::AddToLldapDisabled)}>{"Disable"}</button>
             },
         };
-        html! {
-          <>
-            {strip_cell("Account", state, action)}
-            <ModalDialog
-              id="disableUserModal"
-              node_ref={self.disable_modal.node_ref()}
-              title={format!("Disable {}?", u.id)}
-              on_close={link.callback(|_| Msg::DismissDisable)}
-              confirm_label="Disable"
-              confirm_disabled={busy}
-              on_confirm={link.callback(|_| Msg::AddToLldapDisabled)}>
-              <span>{format!("{} cannot sign in until the account is enabled again. Nothing is deleted.", u.id)}</span>
-            </ModalDialog>
-          </>
-        }
+        strip_cell("Account", state, action)
     }
 
     fn view_two_factor(&self, ctx: &Context<Self>, u: &User) -> Html {

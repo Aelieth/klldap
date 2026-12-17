@@ -2000,7 +2000,7 @@ impl PolicyWorkbench {
             })
         };
         html! {
-          <div class="d-flex flex-column align-items-end gap-1 lh-windows">
+          <div class="d-flex flex-column align-items-end gap-2 lh-windows">
             { if windows.is_empty() {
                 html! {
                   <div class="d-flex align-items-center gap-2">
@@ -2055,42 +2055,46 @@ impl PolicyWorkbench {
                         let starts = login_time_options(false, &win.start);
                         let ends = login_time_options(true, &win.end);
                         html! {
-                          <div class="d-flex flex-wrap align-items-center gap-1 lh-window">
-                            <select class="form-select form-select-sm w-auto lh-from"
-                              aria-label={format!("{label}, from day")} disabled={task}
-                              onchange={change_day(true)}>
-                              { for LOGIN_DAYS.iter().enumerate().map(|(d, name)| html! {
-                                <option value={d.to_string()} selected={d == win.from_day}>{*name}</option>
-                              }) }
-                            </select>
-                            <span class="text-muted">{"–"}</span>
-                            <select class="form-select form-select-sm w-auto lh-to"
-                              aria-label={format!("{label}, to day")} disabled={task}
-                              onchange={change_day(false)}>
-                              { for LOGIN_DAYS.iter().enumerate().map(|(d, name)| html! {
-                                <option value={d.to_string()} selected={d == win.to_day}>{*name}</option>
-                              }) }
-                            </select>
-                            <select class="form-select form-select-sm w-auto lh-start"
-                              aria-label={format!("{label}, start time")} disabled={task}
-                              onchange={change_time(true)}>
-                              { for starts.iter().map(|t| html! {
-                                <option value={t.clone()} selected={t == &win.start}>{t}</option>
-                              }) }
-                            </select>
-                            <span class="text-muted">{"–"}</span>
-                            <select class="form-select form-select-sm w-auto lh-end"
-                              aria-label={format!("{label}, end time")} disabled={task}
-                              onchange={change_time(false)}>
-                              { for ends.iter().map(|t| html! {
-                                <option value={t.clone()} selected={t == &win.end}>{t}</option>
-                              }) }
-                            </select>
-                            <button type="button" class="btn btn-sm btn-outline-secondary lh-remove"
-                              disabled={task} aria-label="Remove window"
-                              title="Remove window (empty means always)" onclick={on_remove}>
-                              <i class="bi-x-lg" aria-hidden="true"></i>
-                            </button>
+                          <div class="d-flex flex-column align-items-end gap-1 lh-window">
+                            <div class="d-flex align-items-center gap-1 lh-days">
+                              <select class="form-select form-select-sm w-auto lh-from"
+                                aria-label={format!("{label}, from day")} disabled={task}
+                                onchange={change_day(true)}>
+                                { for LOGIN_DAYS.iter().enumerate().map(|(d, name)| html! {
+                                  <option value={d.to_string()} selected={d == win.from_day}>{*name}</option>
+                                }) }
+                              </select>
+                              <span class="text-muted">{"–"}</span>
+                              <select class="form-select form-select-sm w-auto lh-to"
+                                aria-label={format!("{label}, to day")} disabled={task}
+                                onchange={change_day(false)}>
+                                { for LOGIN_DAYS.iter().enumerate().map(|(d, name)| html! {
+                                  <option value={d.to_string()} selected={d == win.to_day}>{*name}</option>
+                                }) }
+                              </select>
+                            </div>
+                            <div class="d-flex align-items-center gap-1 lh-times">
+                              <select class="form-select form-select-sm w-auto lh-start"
+                                aria-label={format!("{label}, start time")} disabled={task}
+                                onchange={change_time(true)}>
+                                { for starts.iter().map(|t| html! {
+                                  <option value={t.clone()} selected={t == &win.start}>{t}</option>
+                                }) }
+                              </select>
+                              <span class="text-muted">{"–"}</span>
+                              <select class="form-select form-select-sm w-auto lh-end"
+                                aria-label={format!("{label}, end time")} disabled={task}
+                                onchange={change_time(false)}>
+                                { for ends.iter().map(|t| html! {
+                                  <option value={t.clone()} selected={t == &win.end}>{t}</option>
+                                }) }
+                              </select>
+                              <button type="button" class="btn btn-sm btn-outline-secondary lh-remove"
+                                disabled={task} aria-label="Remove window"
+                                title="Remove window (empty means always)" onclick={on_remove}>
+                                <i class="bi-x-lg" aria-hidden="true"></i>
+                              </button>
+                            </div>
                           </div>
                         }
                     }) }

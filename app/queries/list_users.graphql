@@ -14,10 +14,3 @@ query ListUsersQuery($where: RequestFilter) {
     }
   }
 }
-
-query ListUserNames($where: RequestFilter) {
-  users(where: $where) {
-    id
-    displayName
-  }
-}

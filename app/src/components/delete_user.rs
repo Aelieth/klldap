@@ -259,17 +259,15 @@ impl DeleteUser {
 
     fn show_modal(&self, ctx: &Context<Self>) -> Html {
         let link = ctx.link();
+        let count = ctx.props().selected_users.len();
+        let noun = if count == 1 { "user" } else { "users" };
         let (title, body, footer) = match self.asking.first() {
             Some(user_id) => (
                 format!("Delete {user_id}?"),
                 self.ask_by_name(ctx, user_id),
                 Some(self.footer_by_name(ctx, user_id)),
             ),
-            None => (
-                format!("Delete {} users?", ctx.props().selected_users.len()),
-                self.ask_all(ctx),
-                None,
-            ),
+            None => (format!("Delete {count} {noun}?"), self.ask_all(ctx), None),
         };
         html! {
           <ModalDialog
@@ -293,19 +291,24 @@ impl DeleteUser {
             &props.synced_users,
             self.directory_only,
         );
+        let count = props.selected_users.len();
+        let noun = if count == 1 { "user" } else { "users" };
+        let sync_note = match (count, asking.len()) {
+            (1, 1) => "This user has Kerberos sync and is asked for by name next.".to_owned(),
+            (_, 1) => "1 of them has Kerberos sync and is asked for by name next.".to_owned(),
+            (_, n) => format!("{n} of them have Kerberos sync: each is asked for by name next."),
+        };
         html! {
           <>
             <span>
               {"Are you sure you want to permanently delete "}
-              <b>{props.selected_users.len()}</b>{" selected users? This action cannot be undone."}
+              <b>{count}</b>{format!(" selected {noun}? This action cannot be undone.")}
             </span>
             { if asking.is_empty() {
               html! {}
             } else {
               html! {
-                <p class="mt-2 mb-0">
-                  {format!("{} of them have Kerberos sync: each is asked for by name next.", asking.len())}
-                </p>
+                <p class="mt-2 mb-0">{sync_note}</p>
               }
             }}
           </>

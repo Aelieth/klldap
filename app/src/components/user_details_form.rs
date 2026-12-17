@@ -2,23 +2,23 @@ use crate::components::fragments::attribute_order::attribute_priority;
 use crate::{
     components::{
         avatar::Avatar,
-        create_user::{GetKerberosInfo, get_kerberos_info},
         form::{
             attribute_input::{ListAttributeInput, SingleAttributeInput},
             static_value::StaticValue,
             submit::Submit,
         },
-        kerberos_switch::{KerberosSwitch, prepare_kerberos_update, sync_locked},
         user_details::{Attribute, AttributeSchema, User},
     },
     infra::{
         common_component::{CommonComponent, CommonComponentParts},
-        form_utils::{AttributeValue, EmailIsRequired, IsAdmin, read_all_form_attributes},
+        form_utils::{
+            AttributeValue, EmailIsRequired, IsAdmin, format_static_attribute_value,
+            read_all_form_attributes,
+        },
         schema::AttributeType,
     },
 };
 use anyhow::Result;
-use chrono::NaiveDateTime;
 use graphql_client::GraphQLQuery;
 use yew::Callback;
 use yew::prelude::*;
@@ -34,23 +34,19 @@ use yew::virtual_dom::AttrValue;
 )]
 pub struct UpdateUser;
 
+/// The attributes the status strip shows in the form's place.
+const IN_STRIP: [&str; 3] = ["kerberossync", "krbprincipalname", "passwordmodifieddate"];
+
 pub struct UserDetailsForm {
     common: CommonComponentParts<Self>,
     just_updated: bool,
     user: User,
     form_ref: NodeRef,
-    kerberossync_enabled: bool,
-    original_kerberossync_enabled: bool,
-    show_kerberos_banner: bool,
-    kerberos_enabled: Option<bool>,
-    sync_locked: bool,
 }
 
 pub enum Msg {
     SubmitClicked,
     UserUpdated(Result<update_user::ResponseData>),
-    ToggleKerberosSync(bool),
-    KerberosInfoResponse(Result<get_kerberos_info::ResponseData>),
 }
 
 #[derive(yew::Properties, Clone, PartialEq)]
@@ -75,23 +71,9 @@ impl CommonComponent<UserDetailsForm> for UserDetailsForm {
             Msg::UserUpdated(response) => {
                 response?;
                 self.just_updated = true;
-                self.show_kerberos_banner = false;
-                self.original_kerberossync_enabled = self.kerberossync_enabled;
                 if let Some(cb) = &ctx.props().on_updated {
                     cb.emit(());
                 }
-                Ok(true)
-            }
-            Msg::ToggleKerberosSync(value) => {
-                self.kerberossync_enabled = value;
-                self.show_kerberos_banner = value;
-                Ok(true)
-            }
-            Msg::KerberosInfoResponse(info) => {
-                let info = info.map(|data| data.kerberos_info);
-                self.sync_locked = info.as_ref().is_ok_and(|info| sync_locked(&info.state));
-                let enabled = info.map(|info| info.enabled);
-                self.kerberos_enabled = Some(enabled.unwrap_or(true));
                 Ok(true)
             }
         }
@@ -107,35 +89,16 @@ impl Component for UserDetailsForm {
     type Properties = Props;
 
     fn create(ctx: &Context<Self>) -> Self {
-        let kerberossync_enabled = ctx.props().user.attributes.iter().any(|attr| {
-            attr.schema.name.to_lowercase() == "kerberossync" && attr.value == vec!["1"]
-        });
         Self {
             common: CommonComponentParts::<Self>::create(),
             just_updated: false,
             user: ctx.props().user.clone(),
             form_ref: NodeRef::default(),
-            kerberossync_enabled,
-            original_kerberossync_enabled: kerberossync_enabled,
-            show_kerberos_banner: false,
-            kerberos_enabled: None,
-            sync_locked: false,
         }
     }
 
     fn update(&mut self, ctx: &Context<Self>, msg: Self::Message) -> bool {
         CommonComponentParts::<Self>::update(self, ctx, msg)
-    }
-
-    fn rendered(&mut self, ctx: &Context<Self>, first_render: bool) {
-        if first_render && ctx.props().is_admin {
-            self.common.call_graphql::<GetKerberosInfo, _>(
-                ctx,
-                get_kerberos_info::Variables {},
-                Msg::KerberosInfoResponse,
-                "Error trying to fetch the Kerberos configuration",
-            );
-        }
     }
 
     fn view(&self, ctx: &Context<Self>) -> Html {
@@ -158,7 +121,7 @@ impl Component for UserDetailsForm {
             .props()
             .user_attributes_schema
             .iter()
-            .filter(|a| a.name != "userid" && a.name != "kerberossync")
+            .filter(|a| a.name != "userid" && !IN_STRIP.contains(&a.name.as_str()))
             .collect();
         all_attrs.sort_by_key(|a| attribute_priority(&a.name));
 
@@ -170,19 +133,6 @@ impl Component for UserDetailsForm {
             </StaticValue>
 
             { all_attrs.iter().map(|&a| display_field(a)).collect::<Vec<_>>() }
-
-            { if is_admin && shows_sync_switch(self.kerberos_enabled, self.original_kerberossync_enabled) {
-                html! {
-                    <KerberosSwitch
-                    enabled={self.kerberossync_enabled}
-                    on_toggle={link.callback(Msg::ToggleKerberosSync)}
-                    show_banner={self.show_kerberos_banner}
-                    username={Some(self.user.id.clone())}
-                    kerberos_disabled={self.kerberos_enabled == Some(false)}
-                    locked={self.sync_locked}
-                    />
-                }
-            } else { html! {} }}
 
             <Submit
             text="Save changes"
@@ -200,11 +150,6 @@ impl Component for UserDetailsForm {
             </div>
         }
     }
-}
-
-/// With Kerberos disabled, the switch shows only for a user whose sync is on, to turn it off.
-fn shows_sync_switch(kerberos_enabled: Option<bool>, synced: bool) -> bool {
-    kerberos_enabled != Some(false) || synced
 }
 
 impl UserDetailsForm {
@@ -231,7 +176,7 @@ impl UserDetailsForm {
         for attr in form_values {
             let name_lower = attr.name.to_lowercase();
 
-            // kerberossync is handled separately via the Kerberos switch below.
+            // Kerberos sync is changed in the status strip, not here.
             if name_lower == "kerberossync" {
                 continue;
             }
@@ -261,14 +206,6 @@ impl UserDetailsForm {
                 to_insert.push(attr);
             }
         }
-
-        // Kerberos sync toggle (see kerberos_switch.rs).
-        let (kerberos_insert, kerberos_remove) = prepare_kerberos_update(
-            self.kerberossync_enabled,
-            self.original_kerberossync_enabled,
-        );
-        to_insert.extend(kerberos_insert);
-        to_remove.extend(kerberos_remove);
 
         let remove_attributes = if to_remove.is_empty() {
             None
@@ -392,46 +329,9 @@ fn get_custom_attribute_static(
         };
     }
 
-    let value_to_str = match attribute_schema.attribute_type {
-        AttributeType::String | AttributeType::Integer => |v: String| v,
-        AttributeType::DateTime => |v: String| {
-            if let Ok(dt) = NaiveDateTime::parse_from_str(&v, "%Y-%m-%d %H:%M:%S%.f") {
-                dt.format("%Y-%m-%d %H:%M:%S").to_string()
-            } else if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(&v) {
-                dt.naive_utc().format("%Y-%m-%d %H:%M:%S").to_string()
-            } else {
-                v
-            }
-        },
-        AttributeType::Avatar => unreachable!("Avatar handled above"),
-    };
-
     html! {
         <StaticValue label={attribute_schema.name.clone()} id={attribute_schema.name.clone()}>
-        {values.into_iter().map(|x| html!{<div>{value_to_str(x)}</div>}).collect::<Vec<_>>()}
+        {values.into_iter().map(|x| html!{<div>{format_static_attribute_value(attribute_schema.attribute_type, x)}</div>}).collect::<Vec<_>>()}
         </StaticValue>
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_with_kerberos_disabled_the_switch_shows_only_to_turn_sync_off() {
-        let rows = [
-            (Some(true), false, true),
-            (Some(true), true, true),
-            (None, false, true),
-            (Some(false), true, true),
-            (Some(false), false, false),
-        ];
-        for (kerberos, synced, shown) in rows {
-            assert_eq!(
-                shows_sync_switch(kerberos, synced),
-                shown,
-                "Kerberos {kerberos:?}, sync {synced}"
-            );
-        }
     }
 }

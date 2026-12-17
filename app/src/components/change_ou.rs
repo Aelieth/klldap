@@ -1,8 +1,11 @@
-use crate::components::{modal_dialog::ModalDialog, ou_tree::OuTree, status_modal::StatusModal};
+use crate::components::{
+    modal_dialog::ModalDialog,
+    ou_tree::{OuTree, disabled_ous_for_groups, disabled_ous_for_users},
+    status_modal::StatusModal,
+};
 use crate::infra::{
     common_component::{CommonComponent, CommonComponentParts},
     modal::ModalHandle,
-    ou_policy::flatten_ou_rows,
 };
 use anyhow::{Error, Result};
 use graphql_client::GraphQLQuery;
@@ -62,19 +65,9 @@ pub enum Msg {
 /// The rows the tree turns off: the realm, and for groups every row that reads as users.
 fn turned_off(kind: &OuChangeKind, ous: &[String]) -> Vec<String> {
     match kind {
-        OuChangeKind::Users(_) => vec![String::new()],
-        OuChangeKind::Groups(_) => flatten_ou_rows(ous)
-            .into_iter()
-            .map(|row| row.key)
-            .filter(|key| reads_as_users(key))
-            .collect(),
+        OuChangeKind::Users(_) => disabled_ous_for_users(),
+        OuChangeKind::Groups(_) => disabled_ous_for_groups(ous),
     }
-}
-
-/// As the server reads an OU, where it refuses a group: the realm, `people` and every OU under it.
-fn reads_as_users(ou: &str) -> bool {
-    let top = ou.split('\\').map(str::trim).find(|part| !part.is_empty());
-    top.is_none_or(|top| top.eq_ignore_ascii_case("people"))
 }
 
 impl CommonComponent<ChangeOu> for ChangeOu {
@@ -154,9 +147,11 @@ impl CommonComponent<ChangeOu> for ChangeOu {
                             OuChangeKind::Users(ids) => ids.len(),
                             OuChangeKind::Groups(ids) => ids.len(),
                         };
-                        let entity = match &ctx.props().kind {
-                            OuChangeKind::Users(_) => "user(s)",
-                            OuChangeKind::Groups(_) => "group(s)",
+                        let entity = match (&ctx.props().kind, count) {
+                            (OuChangeKind::Users(_), 1) => "user",
+                            (OuChangeKind::Users(_), _) => "users",
+                            (OuChangeKind::Groups(_), 1) => "group",
+                            (OuChangeKind::Groups(_), _) => "groups",
                         };
                         let msg = format!(
                             "Successfully moved {} {} to OU: {}",
@@ -256,9 +251,11 @@ impl ChangeOu {
             OuChangeKind::Users(ids) => ids.len(),
             OuChangeKind::Groups(ids) => ids.len(),
         };
-        let entity = match &ctx.props().kind {
-            OuChangeKind::Users(_) => "users",
-            OuChangeKind::Groups(_) => "groups",
+        let entity = match (&ctx.props().kind, count) {
+            (OuChangeKind::Users(_), 1) => "user",
+            (OuChangeKind::Users(_), _) => "users",
+            (OuChangeKind::Groups(_), 1) => "group",
+            (OuChangeKind::Groups(_), _) => "groups",
         };
 
         html! {

@@ -498,7 +498,7 @@ impl SchemaPage {
             <table class="table table-hover">
               <thead>
                 <tr>
-                  <th>
+                  <th class="select-col">
                     // The built-in tab keeps the box's room, so the columns do not shift.
                     { if custom { html! {
                       <input type="checkbox" aria-label="Select all"

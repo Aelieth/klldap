@@ -1166,7 +1166,7 @@ the environment. Zero and a negative are refused: to the KDC a zero ticket life
 means no limit. A `ticket_lifetime` of ten minutes or less is refused too: that is the armor
 ticket of the code at kinit. `renew_lifetime` is also the KDC's longest renewable life. A
 principal keeps the ticket life it was created with. At every start the server
-brings krbtgt and the users to the configured lives. The Keycloak HTTP
+brings krbtgt, the users and the devices to the configured lives. The Keycloak HTTP
 principal, `admin/admin` and the kadmin services keep theirs, so a raised
 `ticket_lifetime` does not reach them. A lowered one still caps them through
 the realm's value.
@@ -1345,7 +1345,7 @@ of the new version.
 
 ## Upgrading from 0.7.2
 
-0.7.2 kept the realm in MIT's db2 format, which 0.8.5 cannot read. 0.8.5 keeps
+0.7.2 kept the realm in MIT's db2 format, which 0.8.6 cannot read. 0.8.6 keeps
 the realm in the directory database.
 
 Docker only, any tag: the script decides from the image itself.
@@ -1353,13 +1353,13 @@ Docker only, any tag: the script decides from the image itself.
 and changes nothing. `scripts/upgrade-0.7.2-to-0.8.0.sh --yes <container>`
 stops 0.7.2, backs up both volumes, writes the dump with the image that
 container runs, and prints the edits in the steps below. It does not pull,
-and it does not start 0.8.5. The script prints the edits for a compose file
-and for a `docker run` command. Start 0.8.5, then
+and it does not start 0.8.6. The script prints the edits for a compose file
+and for a `docker run` command. Start 0.8.6, then
 `scripts/upgrade-0.7.2-to-0.8.0.sh --verify <container> <backup-dir>`.
 Podman follows the steps below. Those steps are what the script does.
 
 1. Stop 0.7.2. Copy both volumes, the data directory and the KDC directory,
-   before the first 0.8.5 start. On MySQL or MariaDB, back up the database as
+   before the first 0.8.6 start. On MySQL or MariaDB, back up the database as
    well: schema changes are not transactional.
 
 2. Write a dump of the 0.7.2 realm into the KDC directory with the 0.7.2 image
@@ -1382,8 +1382,8 @@ Podman follows the steps below. Those steps are what the script does.
    `LLDAP_KERB_REALM_NAME` is ignored; set `LLDAP_KERBEROS_OPTIONS__REALM` to
    that realm, including when 0.7.2's `realm_name` in `kerberos_config.toml`
    was not the name the base DN gives. `LLDAP_KEYCLOAK_ADMIN_PASS` is ignored;
-   set `LLDAP_KEYCLOAK_OPTIONS__ADMIN_PASS`. Name the image `aelieth/klldap:0.8.5`
-   to get 0.8.5. 0.8.5's images are not published to a registry: build that image
+   set `LLDAP_KEYCLOAK_OPTIONS__ADMIN_PASS`. Name the image `aelieth/klldap:0.8.6`
+   to get 0.8.6. 0.8.6's images are not published to a registry: build that image
    first ([install.md](install.md)). `aelieth/klldap:latest` is still 0.7.2.
    A configuration that does not set `kerberos_options.enabled` now starts a
    realm; set `enabled = false` to stay without one. Start the image you built.

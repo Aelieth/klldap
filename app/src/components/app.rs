@@ -323,7 +323,7 @@ impl App {
                 <LoginForm on_logged_in={link.callback(Msg::Login)} password_reset_enabled={password_reset_enabled.unwrap_or(false)} mfa_enabled={mfa_enabled != Some(false)}/>
             },
             AppRoute::CreateUser => html! {
-                <CreateUserForm/>
+                <CreateUserForm domain={domain.clone()} />
             },
             AppRoute::Index | AppRoute::ListUsers => {
                 html! {
@@ -331,7 +331,7 @@ impl App {
                 }
             }
             AppRoute::CreateGroup => html! {
-                <CreateGroupForm/>
+                <CreateGroupForm domain={domain.clone()} />
             },
             AppRoute::CreateUserAttribute => html! {
                 <CreateAttributeForm kind={AttributeKind::User} />
@@ -387,15 +387,24 @@ impl App {
             AppRoute::KerberosAdminRights => html! {
                 <AdminRights />
             },
+            // Both keyed, so that going from one group or user to another starts the page afresh:
+            // without it the first stays on show while the buttons act on the second.
             AppRoute::GroupDetails { group_id } => html! {
-                <GroupDetails group_id={*group_id} is_admin={is_admin} />
+                <GroupDetails
+                    key={*group_id}
+                    group_id={*group_id}
+                    is_admin={is_admin}
+                    mfa_enabled={mfa_enabled.unwrap_or(false)}
+                    domain={domain.clone()} />
             },
             AppRoute::UserDetails { user_id } => html! {
                 <UserDetails
+                    key={user_id.clone()}
                     username={user_id.clone()}
                     is_admin={is_admin}
                     is_self={is_self(user_id)}
-                    mfa_enabled={mfa_enabled.unwrap_or(false)} />
+                    mfa_enabled={mfa_enabled.unwrap_or(false)}
+                    domain={domain.clone()} />
             },
             // Only an admin changes another user's password; anyone else goes to their own page.
             AppRoute::ChangePassword { user_id } if !is_admin && !is_self(user_id) => {
@@ -469,8 +478,8 @@ impl App {
               <span>{format!("KLLDAP version {}", env!("CARGO_PKG_VERSION"))}</span>
             </div>
             <div>
-              <a href="https://github.com/Aelieth/klldap" class="me-4 text-reset">
-                <i class="bi-github"></i>
+              <a href="https://github.com/Aelieth/klldap" class="text-reset" aria-label="GitHub">
+                <i class="bi-github" aria-hidden="true"></i>
               </a>
             </div>
             <div>

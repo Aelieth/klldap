@@ -94,8 +94,7 @@ pub struct OuRow {
     pub leaf: String,
 }
 
-/// Root first, then the glyph scheme shared with `OuSelector`: primaries bare,
-/// secondaries prefixed `├── `/`└── ` — one source so the pages cannot drift.
+/// Root first, then primaries bare and secondaries prefixed `├── `/`└── ` — one source for `OuTree`.
 pub fn flatten_ou_rows(ous: &[String]) -> Vec<OuRow> {
     let mut rows = vec![OuRow {
         key: ROOT_OU_WIRE.to_owned(),
@@ -196,7 +195,7 @@ pub fn catalog_text(key: &str) -> Option<CatalogText> {
         ),
         "login-hours" => (
             "Login hours",
-            "DAY[-DAY] HH:MM-HH:MM; separate several with a semicolon. Empty: always.",
+            "Allowed sign-in days and times. No windows means always.",
             "mon-fri 08:00-18:00",
         ),
         "allowed-networks" => (
@@ -352,6 +351,115 @@ pub fn zone_note(zone: Option<&str>) -> Option<String> {
     zone.map(str::trim)
         .filter(|zone| !zone.is_empty())
         .map(|zone| format!("judged in {zone}"))
+}
+
+pub const LOGIN_DAYS: [&str; 7] = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
+pub const DEFAULT_LOGIN_HOURS: &str = "Mon-Fri 09:00-17:00";
+
+/// One structured login-hours window (`DAY[-DAY] HH:MM-HH:MM`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LoginWindow {
+    pub from_day: usize,
+    pub to_day: usize,
+    pub start: String,
+    pub end: String,
+}
+
+impl Default for LoginWindow {
+    fn default() -> Self {
+        Self {
+            from_day: 0,
+            to_day: 4,
+            start: "09:00".to_owned(),
+            end: "17:00".to_owned(),
+        }
+    }
+}
+
+fn parse_login_day(name: &str) -> Option<usize> {
+    LOGIN_DAYS
+        .iter()
+        .position(|day| day.eq_ignore_ascii_case(name))
+}
+
+fn valid_hhmm(value: &str, allow_24: bool) -> bool {
+    if allow_24 && value == "24:00" {
+        return true;
+    }
+    let Some((h, m)) = value.split_once(':') else {
+        return false;
+    };
+    if h.len() != 2
+        || m.len() != 2
+        || !h.bytes().all(|b| b.is_ascii_digit())
+        || !m.bytes().all(|b| b.is_ascii_digit())
+    {
+        return false;
+    }
+    matches!((h.parse::<u8>(), m.parse::<u8>()), (Ok(0..=23), Ok(0..=59)))
+}
+
+/// Parses a `login-hours` string into dropdown rows, or `None` if malformed.
+pub fn parse_login_windows(value: &str) -> Option<Vec<LoginWindow>> {
+    if value.trim().is_empty() {
+        return Some(Vec::new());
+    }
+    value
+        .split(';')
+        .map(|part| {
+            let (days, times) = part.trim().rsplit_once(' ')?;
+            let mut day_parts = days.split('-');
+            let from_day = parse_login_day(day_parts.next()?)?;
+            let to_day = match day_parts.next() {
+                None => from_day,
+                Some(last) => parse_login_day(last)?,
+            };
+            if day_parts.next().is_some() {
+                return None;
+            }
+            let (start, end) = times.split_once('-')?;
+            if !valid_hhmm(start, false) || !valid_hhmm(end, true) {
+                return None;
+            }
+            Some(LoginWindow {
+                from_day,
+                to_day,
+                start: start.to_owned(),
+                end: end.to_owned(),
+            })
+        })
+        .collect()
+}
+
+pub fn format_login_windows(windows: &[LoginWindow]) -> String {
+    windows
+        .iter()
+        .map(|w| {
+            let from = LOGIN_DAYS[w.from_day];
+            let to = LOGIN_DAYS[w.to_day];
+            if w.from_day == w.to_day {
+                format!("{from} {}-{}", w.start, w.end)
+            } else {
+                format!("{from}-{to} {}-{}", w.start, w.end)
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
+/// Half-hour options for login-hours dropdowns, preserving any exact stored minute.
+pub fn login_time_options(include_end: bool, current: &str) -> Vec<String> {
+    let mut options: Vec<String> = (usize::from(include_end)..48)
+        .map(|slot| format!("{:02}:{:02}", slot / 2, (slot % 2) * 30))
+        .collect();
+    if include_end {
+        options.push("24:00".to_owned());
+    }
+    if !current.is_empty() && !options.iter().any(|t| t == current) {
+        options.push(current.to_owned());
+        options.sort();
+    }
+    options
 }
 
 pub fn seen_as_note(address: Option<&str>) -> String {
@@ -650,6 +758,15 @@ mod tests {
         ] {
             assert_eq!(zone_note(zone).as_deref(), expected, "{zone:?}");
         }
+        let parsed = parse_login_windows("mon-fri 08:15-18:00; sat 09:00-24:00").unwrap();
+        assert_eq!(
+            format_login_windows(&parsed),
+            "Mon-Fri 08:15-18:00; Sat 09:00-24:00"
+        );
+        assert_eq!(parse_login_windows(""), Some(Vec::new()));
+        assert_eq!(parse_login_windows("nope"), None);
+        assert!(login_time_options(false, "08:15").contains(&"08:15".to_owned()));
+        assert!(login_time_options(true, "24:00").last().map(String::as_str) == Some("24:00"));
     }
 
     #[test]

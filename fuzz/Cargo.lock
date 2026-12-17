@@ -2251,7 +2251,7 @@ dependencies = [
 
 [[package]]
 name = "lldap_ldap"
-version = "0.8.5"
+version = "0.8.6"
 dependencies = [
  "chrono",
  "ldap3_proto",

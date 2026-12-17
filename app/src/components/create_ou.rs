@@ -1,5 +1,6 @@
 use crate::components::{
-    modal_dialog::ModalDialog, ou_selector::OuSelector, status_modal::StatusModal,
+    modal_dialog::ModalDialog, ou_dropdown::OuPicker, ou_tree::disabled_ous_for_users,
+    status_modal::StatusModal,
 };
 use crate::infra::form_utils::input_value;
 use crate::infra::{
@@ -36,6 +37,8 @@ pub struct CreateOuProps {
     pub on_ou_created: Callback<String>,
     pub on_error: Callback<Error>,
     pub ous: Vec<String>,
+    #[prop_or_default]
+    pub domain: Option<String>,
     pub default_primary: String, // "people" or "groups"
     /// The dialog has no button of its own: it opens each time this number changes.
     #[prop_or_default]
@@ -258,12 +261,14 @@ impl CreateOu {
             html! {
                 <div class="mb-3">
                     <label class="form-label" for="co-parent">{"Primary OU"}</label>
-                    <OuSelector
+                    <OuPicker
                         id="co-parent"
                         ous={primaries}
-                        current_ou={self.selected_primary.clone()}
-                        on_ou_changed={link.callback(Msg::PrimarySelected)}
-                        show_all={false} />
+                        domain={ctx.props().domain.clone()}
+                        current={self.selected_primary.clone()}
+                        off={disabled_ous_for_users()}
+                        full_width=true
+                        on_pick={link.callback(Msg::PrimarySelected)} />
                 </div>
             }
         } else {

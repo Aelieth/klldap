@@ -169,14 +169,40 @@ async function login(who, password) {
   );
 }
 
-// What the page shows of a sign-in state: each badge's and each button's text, or none.
+// One state line of the Sign-in cell in the status strip ("Locked", "Inactive", ...), or null.
+function stripStateExpr(word) {
+  return `(() => {
+    const cell = [...document.querySelectorAll(".card-body .row > div")].find(
+      (c) => c.firstElementChild?.textContent.trim() === "Sign-in",
+    );
+    const box = cell?.children[1];
+    if (!box) return null;
+    for (const item of box.children) {
+      const label = [...item.childNodes]
+        .filter((n) => n.nodeType === Node.TEXT_NODE)
+        .map((n) => n.textContent)
+        .join("")
+        .replace(/\\s+/g, " ")
+        .trim();
+      if (label !== ${JSON.stringify(word)}) continue;
+      const detail = (item.querySelector(".text-muted.small")?.textContent || "")
+        .replace(/\\s+/g, " ")
+        .trim();
+      return detail ? label + " " + detail : label;
+    }
+    return null;
+  })()`;
+}
+
+// What the page shows of a sign-in state: each state line and each button's text, or none.
 async function seen() {
   return evalValue(`(() => {
+    const q = (v) => (v ? "'" + v + "'" : "none");
     const t = (id) => {
       const el = document.getElementById(id);
       return el ? "'" + el.textContent.replace(/\\s+/g, " ").trim() + "'" : "none";
     };
-    return "locked=" + t("sign-in-locked") + " inactive=" + t("sign-in-inactive") +
+    return "locked=" + q(${stripStateExpr("Locked")}) + " inactive=" + q(${stripStateExpr("Inactive")}) +
       " unlock=" + t("unlock-user") + " reenable=" + t("reenable-user");
   })()`);
 }
@@ -208,14 +234,20 @@ async function waitResult() {
   throw fail("#sign-in-action-result", "waited for #sign-in-action-result");
 }
 
-// After an action the state is read again: wait until its badge and its button have gone.
-async function gone(badge, button) {
+// After an action the state is read again: wait until its state line and its button have gone.
+async function gone(word, button) {
+  const state = stripStateExpr(word);
   try {
-    await waitFor(`!document.getElementById(${JSON.stringify(badge)}) && !document.getElementById(${JSON.stringify(button)})`, `${badge} gone`, 15000);
+    await waitFor(`!${state} && !document.getElementById(${JSON.stringify(button)})`, `${word} gone`, 15000);
   } catch {
     // The row says what is still there.
   }
-  const still = await evalValue(`[${JSON.stringify(badge)}, ${JSON.stringify(button)}].filter((id) => document.getElementById(id)).join(",")`);
+  const still = await evalValue(`(() => {
+    const left = [];
+    if (${state}) left.push(${JSON.stringify(word)});
+    if (document.getElementById(${JSON.stringify(button)})) left.push(${JSON.stringify(button)});
+    return left.join(",");
+  })()`);
   return still ? `still shown: ${still}` : "the badge and the button are gone";
 }
 
@@ -237,7 +269,7 @@ async function adminPage() {
   await waitFor(`!!document.getElementById("unlock-user")`, "#unlock-user");
   await evalValue(`document.getElementById("unlock-user").click()`);
   const unlocked = await waitResult();
-  row("unlock-page", "SEEN", `${unlocked} | ${await gone("sign-in-locked", "unlock-user")}`);
+  row("unlock-page", "SEEN", `${unlocked} | ${await gone("Locked", "unlock-user")}`);
   if (!idle) return;
   currentStep = "reenable-modal";
   await openUser(idle, true);
@@ -314,7 +346,7 @@ async function reenablePage() {
   await waitFor(`!!document.querySelector(${JSON.stringify(modal)})?.classList.contains("show")`, `${modal} shown`);
   await clickWithin(modal, "Yes, re-enable");
   const reenabled = await waitResult();
-  row("reenable-page", "SEEN", `${reenabled} | ${await gone("sign-in-inactive", "reenable-user")}`);
+  row("reenable-page", "SEEN", `${reenabled} | ${await gone("Inactive", "reenable-user")}`);
 }
 
 async function connect() {

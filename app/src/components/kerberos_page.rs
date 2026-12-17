@@ -166,8 +166,9 @@ const CHANGES: [(LogKind, &str, &str); 6] = [
 ];
 const ALL_CHANGES: &str = "All changes";
 const LOG_FIELDS: [&str; 4] = ["Principal", "Change", "By", "When"];
-/// How many changes the log shows at first, and how many more "Show older" adds.
-const LOG_PAGE: i64 = 12;
+/// Maximum changes shown per page in the overview log table.
+const LOG_PAGE: usize = 20;
+const LOG_LIMIT: i64 = LOG_PAGE as i64;
 
 /// The words and the icon of one change; a refused one says so.
 pub fn change_words(kind: &LogKind, success: bool) -> (String, &'static str) {
@@ -225,42 +226,68 @@ fn log_text(row: &LogRow, column: LogColumn) -> String {
     }
 }
 
+pub fn log_pages(total: i64) -> usize {
+    usize::try_from((total.max(1) - 1) / LOG_LIMIT + 1).unwrap_or(1)
+}
+
 /// What the line under the log says of how much of it is on the page.
-pub fn log_count(shown: usize, loaded: usize, total: i64, searching: bool) -> String {
+pub fn log_count(shown: usize, loaded: usize, page: usize, total: i64, searching: bool) -> String {
     let changes = |n: i64| if n == 1 { "change" } else { "changes" };
-    match searching {
-        true => format!(
-            "{shown} of the {loaded} loaded match · {total} {} in all",
+    if searching {
+        return format!(
+            "{shown} of {loaded} on page {} · {total} {} in all",
+            page + 1,
             changes(total)
-        ),
-        false => format!("{shown} of {total} {}", changes(total)),
+        );
+    }
+    if shown == 0 {
+        return format!("0 of {total} {}", changes(total));
+    }
+    let first = page * LOG_PAGE + 1;
+    let last = page * LOG_PAGE + shown;
+    if first == last {
+        format!("{first} of {total} {}", changes(total))
+    } else {
+        format!("{first}–{last} of {total} {}", changes(total))
     }
 }
 
 #[function_component(KerberosOverview)]
 pub fn kerberos_overview() -> Html {
-    let limit = use_state(|| LOG_PAGE);
+    let cursors = use_state(|| vec![None::<String>]);
     let only = use_state(|| None::<String>);
     let field = use_state(|| LOG_FIELDS[0].to_owned());
     let term = use_state(String::new);
     let sort = use_state(|| Sort::descending(LogColumn::When));
     let reload = use_state(|| 0_u32);
     let editing = use_state(|| None::<Part>);
+    let page = cursors.len().saturating_sub(1);
     let variables = kerberos_overview_query::Variables {
         recent: recent_kinds(only.as_deref()),
-        limit: *limit,
+        limit: LOG_LIMIT,
+        before_id: cursors.last().cloned().flatten(),
     };
     let overview = use_graphql_reload::<KerberosOverviewQuery>(Some(variables), *reload);
     let on_only = {
-        let (only, limit) = (only.clone(), limit.clone());
+        let (only, cursors) = (only.clone(), cursors.clone());
         Callback::from(move |e: Event| {
             only.set(Some(select_value(&e)).filter(|words| words != ALL_CHANGES));
-            limit.set(LOG_PAGE);
+            cursors.set(vec![None]);
         })
     };
-    let on_older = {
-        let limit = limit.clone();
-        Callback::from(move |_: MouseEvent| limit.set(*limit + LOG_PAGE))
+    let on_page = {
+        let cursors = cursors.clone();
+        Callback::from(move |next_before: Option<String>| {
+            let mut next = (*cursors).clone();
+            match next_before {
+                Some(before) => next.push(Some(before)),
+                None if next.len() > 1 => {
+                    next.pop();
+                }
+                None => return,
+            }
+            cursors.set(next);
+        })
     };
     let on_sort = {
         let sort = sort.clone();
@@ -271,12 +298,13 @@ pub fn kerberos_overview() -> Html {
         Callback::from(move |part: Part| editing.set(Some(part)))
     };
     let on_done = {
-        let (editing, reload) = (editing.clone(), reload.clone());
+        let (editing, reload, cursors) = (editing.clone(), reload.clone(), cursors.clone());
         Callback::from(move |done: Done| {
             if done != Done::Reload {
                 editing.set(None);
             }
             if done != Done::Cancelled {
+                cursors.set(vec![None]);
                 reload.set(*reload + 1);
             }
         })
@@ -310,7 +338,7 @@ pub fn kerberos_overview() -> Html {
                   on_search_term_changed={{ let term = term.clone(); Callback::from(move |t| term.set(t)) }} />
               </>
             };
-            let log = view_log(data, &field, &term, *sort, &on_sort, &on_older);
+            let log = view_log(data, &field, &term, *sort, page, &on_sort, &on_page);
             (
                 controls,
                 view_overview(data, log, *editing, &on_edit, &on_done),
@@ -332,14 +360,15 @@ pub fn kerberos_overview() -> Html {
     }
 }
 
-/// The change log: the Users table, sorted and searched on the page, with older rows on demand.
+/// The change log: up to 20 rows per page, sorted and searched on the page, with pagination.
 fn view_log(
     data: &kerberos_overview_query::ResponseData,
     field: &str,
     term: &str,
     sort: Sort<LogColumn>,
+    page: usize,
     on_sort: &Callback<LogColumn>,
-    on_older: &Callback<MouseEvent>,
+    on_page: &Callback<Option<String>>,
 ) -> Html {
     let column = match field {
         "Change" => LogColumn::Change,
@@ -348,6 +377,7 @@ fn view_log(
         _ => LogColumn::Principal,
     };
     let needle = term.trim().to_lowercase();
+    let next_cursor = data.logs.last().map(|row| row.id.clone());
     let mut rows: Vec<&LogRow> = data
         .logs
         .iter()
@@ -366,8 +396,24 @@ fn view_log(
         .iter()
         .map(|bucket| bucket.count)
         .sum::<i64>()
-        .max(i64::try_from(loaded).unwrap_or(i64::MAX));
-    let no_older = i64::try_from(loaded).is_ok_and(|loaded| loaded >= total);
+        .max(i64::try_from(page * LOG_PAGE + loaded).unwrap_or(i64::MAX));
+    let pages = log_pages(total);
+    let has_prev = page > 0;
+    let has_next = loaded == LOG_PAGE
+        && next_cursor.is_some()
+        && i64::try_from((page + 1) * LOG_PAGE).is_ok_and(|shown_so_far| shown_so_far < total);
+    let on_prev_click = {
+        let on_page = on_page.clone();
+        Callback::from(move |_: MouseEvent| on_page.emit(None))
+    };
+    let on_next_click = {
+        let on_page = on_page.clone();
+        Callback::from(move |_: MouseEvent| {
+            if let Some(id) = next_cursor.clone() {
+                on_page.emit(Some(id));
+            }
+        })
+    };
     let head = |label, key| sort_header(label, None, key, sort, on_sort, "", None);
     let empty = match (loaded, rows.len()) {
         (0, _) => Some("None yet."),
@@ -407,16 +453,32 @@ fn view_log(
             </tbody>
           </table>
         </div>
-        <div class="row justify-content-start align-items-center mt-3">
+        <div class="row justify-content-between align-items-center g-2 mt-3">
           <div class="col-auto">
-            <button type="button" class="btn btn-outline-secondary" disabled={no_older}
-              onclick={on_older.clone()}>
-              <i class="bi-clock-history me-2" aria-hidden="true"></i>
-              {"Show older"}
-            </button>
+            <nav aria-label="Changes pages">
+              <ul class="pagination pagination-sm mb-0">
+                <li class={classes!("page-item", (!has_prev).then_some("disabled"))}>
+                  <button type="button" class="page-link" disabled={!has_prev}
+                    onclick={on_prev_click}>
+                    <i class="bi-chevron-left me-1" aria-hidden="true"></i>
+                    {"Previous"}
+                  </button>
+                </li>
+                <li class="page-item disabled">
+                  <span class="page-link text-muted">{format!("Page {} of {pages}", page + 1)}</span>
+                </li>
+                <li class={classes!("page-item", (!has_next).then_some("disabled"))}>
+                  <button type="button" class="page-link" disabled={!has_next}
+                    onclick={on_next_click}>
+                    {"Next"}
+                    <i class="bi-chevron-right ms-1" aria-hidden="true"></i>
+                  </button>
+                </li>
+              </ul>
+            </nav>
           </div>
           <div class="col-auto text-muted small">
-            {log_count(rows.len(), loaded, total, !needle.is_empty())}
+            {log_count(rows.len(), loaded, page, total, !needle.is_empty())}
           </div>
         </div>
       </>
@@ -628,16 +690,19 @@ mod tests {
         );
         assert_eq!(
             [
-                log_count(12, 12, 16, false),
-                log_count(1, 1, 1, false),
-                log_count(2, 12, 16, true),
+                log_count(20, 20, 0, 45, false),
+                log_count(5, 5, 2, 45, false),
+                log_count(1, 1, 0, 1, false),
+                log_count(2, 20, 1, 45, true),
             ],
             [
-                "12 of 16 changes",
+                "1–20 of 45 changes",
+                "41–45 of 45 changes",
                 "1 of 1 change",
-                "2 of the 12 loaded match · 16 changes in all",
+                "2 of 20 on page 2 · 45 changes in all",
             ]
         );
+        assert_eq!([log_pages(0), log_pages(20), log_pages(21)], [1, 1, 2]);
     }
 
     #[test]

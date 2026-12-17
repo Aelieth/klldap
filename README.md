@@ -1,14 +1,14 @@
 <h1 align="center">KLLDAP - Light LDAP with an integrated Kerberos KDC</h1>
 
-0.8.5 is a code release, with no published pre-release. It is not merged to `main`, and its images are not published to a registry.
+0.8.6 is a code release, with no published pre-release. It is not merged to `main`, and its images are not published to a registry.
 
 
 <p align="center">
-  <a href="https://github.com/Aelieth/klldap/actions/workflows/rust.yml?query=branch%3A0.8.5">
-    <img src="https://github.com/Aelieth/klldap/actions/workflows/rust.yml/badge.svg?branch=0.8.5" alt="Build"/>
+  <a href="https://github.com/Aelieth/klldap/actions/workflows/rust.yml?query=branch%3A0.8.6">
+    <img src="https://github.com/Aelieth/klldap/actions/workflows/rust.yml/badge.svg?branch=0.8.6" alt="Build"/>
   </a>
-  <a href="https://github.com/Aelieth/klldap/actions/workflows/gate.yml?query=branch%3A0.8.5">
-    <img src="https://github.com/Aelieth/klldap/actions/workflows/gate.yml/badge.svg?branch=0.8.5" alt="Gate"/>
+  <a href="https://github.com/Aelieth/klldap/actions/workflows/gate.yml?query=branch%3A0.8.6">
+    <img src="https://github.com/Aelieth/klldap/actions/workflows/gate.yml/badge.svg?branch=0.8.6" alt="Gate"/>
   </a>
 </p>
 
@@ -23,7 +23,7 @@
 ## About
 
 KLLDAP is a hard fork of [LLDAP](https://github.com/lldap/lldap), the lightweight
-LDAP authentication server. In 0.8.5 the KDC and kadmin are kerber-rust (v1.3.1)
+LDAP authentication server. In 0.8.6 the KDC and kadmin are kerber-rust (v1.3.1)
 inside the `lldap` process, and MIT's KDC is no longer in the image's running system.
 Users, groups and passwords are managed once, through the web UI, LDAP or
 GraphQL; the KDC follows.
@@ -60,16 +60,16 @@ move to KLLDAP with their data (users set a new password), see the
 
 KLLDAP runs from a Docker image, `aelieth/klldap`, that you build, or from the release
 tarball on a host. See [docs/install.md](docs/install.md). A 0.7.2 install follows
-[Upgrading from 0.7.2](docs/kerberos.md#upgrading-from-072) before its first 0.8.5 start.
+[Upgrading from 0.7.2](docs/kerberos.md#upgrading-from-072) before its first 0.8.6 start.
 
-0.8.5 is a code release, with no published pre-release, and its images are not published to a registry. Build the image from
-the `Dockerfile` at the `v0.8.5` tag and name it `aelieth/klldap:0.8.5`, the name the examples
+0.8.6 is a code release, with no published pre-release, and its images are not published to a registry. Build the image from
+the `Dockerfile` at the `v0.8.6` tag and name it `aelieth/klldap:0.8.6`, the name the examples
 use ([docs/install.md](docs/install.md)). It builds for amd64 and arm64; the arm64 image is built
 under emulation and is not tested by us.
 
-The rootless image is the `Dockerfile`'s `rootless` target, named `aelieth/klldap:0.8.5-rootless`, for the same platforms as the default image.
+The rootless image is the `Dockerfile`'s `rootless` target, named `aelieth/klldap:0.8.6-rootless`, for the same platforms as the default image.
 
-KLLDAP 0.8.5 is 64-bit only (x86_64 and arm64); there is no 32-bit or ARMv7 build.
+KLLDAP 0.8.6 is 64-bit only (x86_64 and arm64); there is no 32-bit or ARMv7 build.
 
 ## Usage
 
@@ -85,11 +85,7 @@ The Kerberos realm is derived from the base DN (`dc=example,dc=com` →
 is set, and it is disabled while they are in `lldap_disabled`. See
 [docs/kerberos.md](docs/kerberos.md).
 
-Admins manage the realm's other principals in the web interface: the **Kerberos** page adds
-hosts and services and hands each its keytab once, rotates, suspends and removes them, and
-shows and changes who may administer the realm with kadmin, in plain sentences, with a save
-that applies while the realm runs. See
-[docs/kerberos.md](docs/kerberos.md#the-kerberos-page).
+Admins manage the realm in the web interface: the **Kerberos** page edits the realm's ticket lifetimes, key types and listener addresses (saved to the database for the next realm start), adds hosts and services and hands each its keytab once, rotates, suspends and removes them, and shows and changes who may administer the realm with kadmin, in plain sentences, with a save that applies while the realm runs. See [docs/kerberos.md](docs/kerberos.md#the-kerberos-page).
 
 ## Client configuration
 
@@ -146,11 +142,11 @@ read from a file instead by appending `_FILE` to the variable name
 | `LLDAP_SMTP_OPTIONS__RESET_REQUEST_INTERVAL_SECONDS` | `300` | A user's reset request sends mail at most once in this many seconds, and never while a reset link of theirs is still open (10 minutes). A request inside the interval answers as one that sent mail, stores nothing, and is logged once an interval (`inside the reset interval: no token, no mail`). `0` turns this off |
 | `LLDAP_HEALTHCHECK_OPTIONS__HTTP_HOST` / `__LDAP_HOST` | `localhost` | What `lldap healthcheck` probes |
 | `LLDAP_LOG_OPTIONS__PERSIST` / `__RETENTION_DAYS` / `__MAX_ENTRIES` / `__BIND_COALESCE_SECONDS` | `true` / `30` / `50000` / `300` | Persistent event log (logins, binds, directory changes, denials) in the `logs` table, see [docs/logging.md](docs/logging.md); `0` removes an age or size limit; the trim also runs with `PERSIST=false`; repeated successful binds are stored once per coalescing window (`0` stores all) |
-| `LLDAP_KERBEROS_OPTIONS__ENABLED` / `__REALM` / `__TICKET_LIFETIME` / `__RENEW_LIFETIME` / `__FORWARDABLE` / `__CLIENT_CASE_FOLD` / `__SUPPORTED_ENCTYPES` | `true` / from the base DN / `24h` / `7d` / `true` / `true` / `aes256-cts-hmac-sha1-96` | Kerberos inside the server. `enabled` defaults to true; set it to `false` to run without a realm. Lifetimes take a Kerberos duration (`24h`, `7d`, `36000s`) or a bare number of seconds (`36000`), quoted or not; `ticket_lifetime` must be more than `10m`. When enabled, the healthcheck of a ready realm also requires the KDC, and `client_case_fold` defaults to true. See [docs/kerberos.md](docs/kerberos.md) |
+| `LLDAP_KERBEROS_OPTIONS__ENABLED` / `__REALM` / `__TICKET_LIFETIME` / `__RENEW_LIFETIME` / `__FORWARDABLE` / `__CLIENT_CASE_FOLD` / `__SUPPORTED_ENCTYPES` | `true` / from the base DN / `24h` / `7d` / `true` / `true` / `aes256-cts-hmac-sha1-96` | Kerberos inside the server. `enabled` defaults to true; set it to `false` to run without a realm. Lifetimes take a Kerberos duration (`24h`, `7d`, `36000s`) or a bare number of seconds (`36000`), quoted or not; `ticket_lifetime` must be more than `10m`. Lifetimes, `forwardable`, `supported_enctypes` and listener addresses follow the config file and environment until saved on the Kerberos page; from then on the database's values apply at the realm's next start. When enabled, the healthcheck of a ready realm also requires the KDC, and `client_case_fold` defaults to true. See [docs/kerberos.md](docs/kerberos.md) |
 | `LLDAP_KERBEROS_OPTIONS__ON_REALM_FAILURE` | `directory-only` | What a server goes on serving when its Kerberos realm does not open at start. `directory-only`: the directory to everyone as configured, with the KDC and kadmin closed and every change that needs a principal refused; `/health` answers 200 and `lldap healthcheck --kerberos` fails. `admin-only`: loopback only, admins only. **The default changed in 0.8.2** (until 0.8.1 it was what `admin-only` is). See [docs/kerberos.md](docs/kerberos.md#when-the-realm-cannot-open) |
 | `LLDAP_KERBEROS_OPTIONS__MFA_PROOF_WINDOW` / `__MFA_PROOF_SAME_ADDRESS` | unset / unset | How long a sign-in with password and code at a directory door opens kinit for a user who must give a second factor, and whether the kinit must come from that sign-in's address. `0` opens no window. Unset, each OU's `mfa-proof-window-seconds` (default `600`) and `mfa-proof-address` (default `any-address`) decide; set, they override every OU. See [docs/kerberos.md](docs/kerberos.md#a-second-factor-and-kinit) |
 | `LLDAP_KERBEROS_OPTIONS__KDC_HOST` / `__KDC_PORT` / `__KADMIN_HOST` / `__KADMIN_PORT` / `__ENABLE_KPASSWD` / `__KPASSWD_HOST` / `__KPASSWD_PORT` / `__DATA_DIR` / `__ADMIN_KEYTAB` / `__CLIENT_CONFIG` / `__KADMIN_ACL` | `0.0.0.0` / `1088` / `127.0.0.1` / `1749` / `true` / `0.0.0.0` / `1464` / `krb5kdc` / `kadm5.keytab` / `krb5.conf` / none | KDC, kadmin and kpasswd listeners, the database directory, the admin keytab and the client config. The image sets the three paths to `/var/kerberos/krb5kdc`, `/data/kadm5.keytab` and `/data/krb5.conf`. `KADMIN_ACL` is read until kadmin rights are saved on the Kerberos page; then the database's are used. |
-| `LLDAP_KEYCLOAK_OPTIONS__CONFIG_FILE` / `__KEYTAB` / `__CA_FILE` | `keycloak_config.toml` / `keytab/keycloak-http.keytab` / none | Where the Federation tab stores URL, realm, admin user and Keycloak's host names; the Keycloak HTTP keytab; and PEM certificates trusted for Keycloak besides the bundled roots and the system's store. The image sets `/data/keycloak_config.toml` and `/data/keytab/keycloak-http.keytab` |
+| `LLDAP_KEYCLOAK_OPTIONS__CONFIG_FILE` / `__KEYTAB` / `__CA_FILE` | `keycloak_config.toml` / `keytab/keycloak-http.keytab` / none | Seed file for the Federation tab's URL, realm, admin user and Keycloak host names (once saved on the Federation tab, those settings live in the database); the Keycloak HTTP keytab; and PEM certificates trusted for Keycloak besides the bundled roots and the system's store. The image sets `/data/keycloak_config.toml` and `/data/keytab/keycloak-http.keytab` |
 | `LLDAP_KEYCLOAK_OPTIONS__ADMIN_PASS` | none | Keycloak admin password used by the Federation tab. `LLDAP_KEYCLOAK_OPTIONS__ADMIN_PASS_FILE` reads it from a file; if both are set, the plain value wins |
 | `UID` / `GID` | `1000` / `1000` | User the server runs as. `LLDAP_UID` / `LLDAP_GID` still work and win when set |
 | `LLDAP_CONFIG_FILE`, `LLDAP_SERVER_KEY_FILE`, `LLDAP_SERVER_KEY_SEED` | | Command-line equivalents of the config file / key settings |

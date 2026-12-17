@@ -204,6 +204,34 @@ async function syncSwitch() {
   })()`);
 }
 
+// The Kerberos cell of the user's status strip: its state word, the button's label and
+// disabled state, and its tooltip. Waits up to ten seconds for the realm state read to lock it.
+async function syncCell() {
+  const btnExpr = `document.getElementById("kerberos-sync")`;
+  await waitFor(`!!${btnExpr}`, "#kerberos-sync");
+  try {
+    await waitFor(`${btnExpr}?.disabled === true`, "a locked Kerberos cell", 10000);
+  } catch {
+    // The row says it is not locked.
+  }
+  return evalValue(`(() => {
+    const b = ${btnExpr};
+    const cell = b.closest(".row > div");
+    const item = cell?.children[1]?.firstElementChild;
+    const state = item
+      ? [...item.childNodes]
+          .filter((n) => n.nodeType === Node.TEXT_NODE)
+          .map((n) => n.textContent)
+          .join("")
+          .replace(/\\s+/g, " ")
+          .trim()
+      : "none";
+    const label = b.textContent.replace(/\\s+/g, " ").trim();
+    const hint = (b.getAttribute("title") || "").replace(/\\s+/g, " ").trim();
+    return state + " " + label + "=" + (b.disabled ? "disabled" : "enabled") + " | " + hint;
+  })()`);
+}
+
 async function adminPages() {
   currentStep = "notice-admin";
   await login("admin", adminPass);
@@ -237,7 +265,7 @@ async function adminPages() {
   currentStep = "details-switch";
   await goto(`/user/${synced}`, true);
   await waitFor(`[...document.querySelectorAll("h3")].some((h) => h.textContent.trim() === ${JSON.stringify(synced)})`, `h3 ${synced}`);
-  row("details-switch", "SEEN", await syncSwitch());
+  row("details-switch", "SEEN", await syncCell());
 
   currentStep = "details-save";
   await fill("input[name=displayname]", `${synced} saved`);

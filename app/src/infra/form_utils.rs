@@ -1,4 +1,6 @@
+use crate::infra::schema::AttributeType;
 use anyhow::{Result, anyhow, ensure};
+use chrono::NaiveDateTime;
 use validator::validate_email;
 use wasm_bindgen::JsCast;
 use web_sys::{FormData, HtmlFormElement, HtmlInputElement, HtmlSelectElement};
@@ -58,6 +60,22 @@ fn validate_email_attributes(all_values: &[AttributeValue]) -> Result<()> {
 pub struct IsAdmin(pub bool);
 pub struct EmailIsRequired(pub bool);
 
+pub(crate) fn format_static_attribute_value(
+    attribute_type: AttributeType,
+    value: String,
+) -> String {
+    if attribute_type != AttributeType::DateTime {
+        return value;
+    }
+    if let Ok(dt) = NaiveDateTime::parse_from_str(&value, "%Y-%m-%d %H:%M:%S%.f") {
+        dt.format("%Y-%m-%d %H:%M:%S").to_string()
+    } else if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(&value) {
+        dt.naive_utc().format("%Y-%m-%d %H:%M:%S").to_string()
+    } else {
+        value
+    }
+}
+
 pub fn read_all_form_attributes(
     schema: impl IntoIterator<Item = impl Into<GraphQlAttributeSchema>>,
     form_ref: &NodeRef,
@@ -96,7 +114,9 @@ pub fn read_all_form_attributes(
 }
 #[cfg(test)]
 mod tests {
-    use super::{AttributeValue, validate_email_attributes};
+    use super::{
+        AttributeType, AttributeValue, format_static_attribute_value, validate_email_attributes,
+    };
 
     fn attr(name: &str, values: &[&str]) -> AttributeValue {
         AttributeValue {
@@ -116,5 +136,14 @@ mod tests {
         ] {
             assert!(validate_email_attributes(&attrs).is_err(), "{label}");
         }
+    }
+
+    #[test]
+    fn test_format_static_attribute_value() {
+        use AttributeType::{DateTime, String};
+        let f = |k, s: &str| format_static_attribute_value(k, s.into());
+        assert_eq!(f(DateTime, "2025-03-04T09:30:00Z"), "2025-03-04 09:30:00");
+        assert_eq!(f(DateTime, "2025-03-04 09:30:00.1"), "2025-03-04 09:30:00");
+        assert_eq!(f(String, "2025-03-04T09:30:00Z"), "2025-03-04T09:30:00Z");
     }
 }

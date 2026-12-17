@@ -40,7 +40,7 @@ const ITEMS = [
   ["enable-mfa", "Require MFA", "always", "Everyone", "select"],
   ["lockout-threshold", "Lock after", "3", "3 tries", "number"],
   ["lockout-duration-seconds", "Lockout lasts", "120", "2 min", "seconds"],
-  ["login-hours", "Login hours", "Mon-Fri 09:00-17:00", "Mon-Fri 09:00-17:00", "text"],
+  ["login-hours", "Login hours", "Mon-Fri 09:00-17:00", "Mon-Fri 09:00-17:00", "hours"],
   ["allowed-networks", "Allowed networks", "10.0.0.0/8", "10.0.0.0/8", "text"],
   ["inactivity-days", "Disable after idle", "30", "30 days", "number"],
 ];
@@ -332,6 +332,29 @@ async function enableRule(key) {
 
 async function setRule(key, kind, value) {
   await enableRule(key);
+  if (kind === "hours") {
+    const days = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"];
+    const [dayPart, timePart] = value.split(" ");
+    const [fromName, toName = fromName] = dayPart.toLowerCase().split("-");
+    const [start, end] = timePart.split("-");
+    const picks = [
+      [".lh-from", String(days.indexOf(fromName))],
+      [".lh-to", String(days.indexOf(toName))],
+      [".lh-start", start],
+      [".lh-end", end],
+    ];
+    for (const [sel, val] of picks) {
+      const ok = await evalValue(`(() => {
+        const el = document.querySelector(${JSON.stringify(`#wb-rule-${key}`)}).closest(".wb-rule").querySelector(${JSON.stringify(sel)});
+        const desc = Object.getOwnPropertyDescriptor(window.HTMLSelectElement.prototype, "value");
+        desc.set.call(el, ${JSON.stringify(val)});
+        el.dispatchEvent(new Event("change", { bubbles: true }));
+        return el.value === ${JSON.stringify(val)};
+      })()`);
+      if (!ok) throw fail(`#wb-rule-${key} ${sel}`, val);
+    }
+    return;
+  }
   if (kind === "seconds") {
     const unit = `document.querySelector(${JSON.stringify(`#wb-rule-${key}`)}).closest(".wb-rule").querySelector("select.pe-unit")`;
     const set = await evalValue(`(() => {
@@ -438,17 +461,14 @@ async function createChild() {
     "#createOuModal",
   );
   await evalValue(`document.querySelector("#secondary-mode").click()`);
+  await waitFor(`!!document.querySelector("#co-parent")`, "#co-parent");
+  await evalValue(`document.querySelector("#co-parent").click()`);
+  await waitFor(`!!document.querySelector("#createOuModal .ou-menu")`, "#createOuModal .ou-menu");
+  await clickWithin("#createOuModal .ou-menu", primary);
   await waitFor(
-    `[...document.querySelectorAll("#createOuModal option")].some((o) => o.value === ${JSON.stringify(primary)})`,
-    "option primary",
+    `document.querySelector("#co-parent")?.textContent.includes(${JSON.stringify(primary)})`,
+    "#co-parent primary",
   );
-  const picked = await evalValue(`(() => {
-    const sel = document.querySelector("#createOuModal select.form-select");
-    sel.value = ${JSON.stringify(primary)};
-    sel.dispatchEvent(new Event("change", { bubbles: true }));
-    return sel.value;
-  })()`);
-  if (picked !== primary) throw fail("primary select", picked);
   await fill(
     'input[placeholder="Enter secondary OU name (e.g. accounting)"]',
     CHILD,
@@ -848,11 +868,11 @@ async function invalidString() {
   await openTab("Policy Editor");
   await clickNamed("#pe-list", "New policy");
   await fill('input[placeholder="e.g. Front Desk"]', badHoursName);
-  await setRule("login-hours", "text", "nope");
+  await setRule("login-hours", "hours", "Mon-Fri 18:00-08:00");
   await clickNamed("#pe-main", "Save");
   await waitFor(
-    `document.querySelector(".alert-danger")?.textContent.includes("login-hours entries must be DAY[-DAY] HH:MM-HH:MM")`,
-    "login-hours entries must be DAY[-DAY] HH:MM-HH:MM",
+    `document.querySelector(".alert-danger")?.textContent.includes("time range start must be before end")`,
+    "time range start must be before end",
   );
   await evalValue(`document.querySelector("#wb-rule-login-hours").click()`);
   await waitFor(`!document.querySelector("#wb-rule-login-hours").checked`, "#wb-rule-login-hours");
@@ -870,7 +890,7 @@ async function invalidString() {
   row(
     "invalid-string",
     "PASS",
-    "login-hours nope refused; allowed-networks not-a-cidr refused",
+    "login-hours reversed range refused; allowed-networks not-a-cidr refused",
   );
 }
 

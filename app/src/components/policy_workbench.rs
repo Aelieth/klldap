@@ -17,10 +17,11 @@ use crate::{
         common_component::{CommonComponent, CommonComponentParts},
         form_utils::{input_checked, input_value, select_value},
         ou_policy::{
-            DraftEntry, DurationUnit, ROOT_OU_WIRE, RuleGroup, after_save, catalog_text,
-            format_item_value, governing_policy, is_duration, kept_error, note_refusal,
-            option_label, ou_display_name, policy_color, rule_group, seen_as_note,
-            validate_draft_items, value_suffix, zone_note,
+            DEFAULT_LOGIN_HOURS, DraftEntry, DurationUnit, LOGIN_DAYS, LoginWindow, ROOT_OU_WIRE,
+            RuleGroup, after_save, catalog_text, format_item_value, format_login_windows,
+            governing_policy, is_duration, kept_error, login_time_options, note_refusal,
+            option_label, ou_display_name, parse_login_windows, policy_color, rule_group,
+            seen_as_note, validate_draft_items, value_suffix, zone_note,
         },
         queries::{ListOusQuery, list_ous_query},
         schema::{PolicyScope, PolicyValueKind},
@@ -544,8 +545,14 @@ impl CommonComponent<PolicyWorkbench> for PolicyWorkbench {
             }
             Msg::DraftRuleToggled(key) => {
                 if let Some(draft) = &mut self.draft {
-                    let enabled = draft.enabled.entry(key).or_insert(false);
+                    let enabled = draft.enabled.entry(key.clone()).or_insert(false);
                     *enabled = !*enabled;
+                    if *enabled
+                        && key == "login-hours"
+                        && draft.values.get(&key).is_none_or(|v| v.trim().is_empty())
+                    {
+                        draft.values.insert(key, DEFAULT_LOGIN_HOURS.to_owned());
+                    }
                     draft.error = None;
                 }
                 Ok(true)
@@ -960,6 +967,7 @@ impl Component for PolicyWorkbench {
             // that opened it.
             <CreateOu
               ous={self.ous.clone().unwrap_or_default()}
+              domain={ctx.props().domain.clone()}
               default_primary="people"
               open={self.create_ou}
               on_ou_created={link.callback(Msg::OuCreated)}
@@ -1919,6 +1927,9 @@ impl PolicyWorkbench {
                     }
                 }
             },
+            (true, _) if entry.key == "login-hours" => {
+                self.view_login_hours(ctx, &entry.value, &label, task, sets)
+            }
             (true, _) => {
                 let placeholder = catalog_text(&entry.key).map_or("", |text| text.placeholder);
                 html! {
@@ -1957,6 +1968,141 @@ impl PolicyWorkbench {
                 None => html! {},
             } }
           </>
+        }
+    }
+
+    fn view_login_hours(
+        &self,
+        ctx: &Context<Self>,
+        value: &str,
+        label: &str,
+        task: bool,
+        sets: Callback<InputEvent>,
+    ) -> Html {
+        let Some(windows) = parse_login_windows(value) else {
+            let placeholder = catalog_text("login-hours").map_or("", |text| text.placeholder);
+            return html! {
+              <input type="text" class="form-control form-control-sm font-monospace pe-text"
+                aria-label={label.to_owned()} placeholder={placeholder} value={value.to_owned()}
+                disabled={task} oninput={sets} />
+            };
+        };
+        fn emit_windows(next: Vec<LoginWindow>) -> Msg {
+            Msg::DraftValueChanged("login-hours".to_owned(), format_login_windows(&next))
+        }
+        let link = ctx.link();
+        let on_add = {
+            let windows = windows.clone();
+            link.callback(move |_: MouseEvent| {
+                let mut next = windows.clone();
+                next.push(LoginWindow::default());
+                emit_windows(next)
+            })
+        };
+        html! {
+          <div class="d-flex flex-column align-items-end gap-1 lh-windows">
+            { if windows.is_empty() {
+                html! {
+                  <div class="d-flex align-items-center gap-2">
+                    <span class="text-muted">{"Always"}</span>
+                    <button type="button" class="btn btn-sm btn-outline-secondary lh-add"
+                      disabled={task} title="Add time window" onclick={on_add}>
+                      <i class="bi-plus-lg me-1" aria-hidden="true"></i>{"Add"}
+                    </button>
+                  </div>
+                }
+              } else {
+                html! {
+                  <>
+                    { for windows.iter().enumerate().map(|(idx, win)| {
+                        let change_day = |is_from: bool| {
+                            let windows = windows.clone();
+                            link.callback(move |e: Event| {
+                                let mut next = windows.clone();
+                                if let Ok(day) = select_value(&e).parse::<usize>()
+                                    && day < LOGIN_DAYS.len()
+                                {
+                                    if is_from {
+                                        next[idx].from_day = day;
+                                    } else {
+                                        next[idx].to_day = day;
+                                    }
+                                }
+                                emit_windows(next)
+                            })
+                        };
+                        let change_time = |is_start: bool| {
+                            let windows = windows.clone();
+                            link.callback(move |e: Event| {
+                                let mut next = windows.clone();
+                                let picked = select_value(&e);
+                                if is_start {
+                                    next[idx].start = picked;
+                                } else {
+                                    next[idx].end = picked;
+                                }
+                                emit_windows(next)
+                            })
+                        };
+                        let on_remove = {
+                            let windows = windows.clone();
+                            link.callback(move |_: MouseEvent| {
+                                let mut next = windows.clone();
+                                next.remove(idx);
+                                emit_windows(next)
+                            })
+                        };
+                        let starts = login_time_options(false, &win.start);
+                        let ends = login_time_options(true, &win.end);
+                        html! {
+                          <div class="d-flex flex-wrap align-items-center gap-1 lh-window">
+                            <select class="form-select form-select-sm w-auto lh-from"
+                              aria-label={format!("{label}, from day")} disabled={task}
+                              onchange={change_day(true)}>
+                              { for LOGIN_DAYS.iter().enumerate().map(|(d, name)| html! {
+                                <option value={d.to_string()} selected={d == win.from_day}>{*name}</option>
+                              }) }
+                            </select>
+                            <span class="text-muted">{"–"}</span>
+                            <select class="form-select form-select-sm w-auto lh-to"
+                              aria-label={format!("{label}, to day")} disabled={task}
+                              onchange={change_day(false)}>
+                              { for LOGIN_DAYS.iter().enumerate().map(|(d, name)| html! {
+                                <option value={d.to_string()} selected={d == win.to_day}>{*name}</option>
+                              }) }
+                            </select>
+                            <select class="form-select form-select-sm w-auto lh-start"
+                              aria-label={format!("{label}, start time")} disabled={task}
+                              onchange={change_time(true)}>
+                              { for starts.iter().map(|t| html! {
+                                <option value={t.clone()} selected={t == &win.start}>{t}</option>
+                              }) }
+                            </select>
+                            <span class="text-muted">{"–"}</span>
+                            <select class="form-select form-select-sm w-auto lh-end"
+                              aria-label={format!("{label}, end time")} disabled={task}
+                              onchange={change_time(false)}>
+                              { for ends.iter().map(|t| html! {
+                                <option value={t.clone()} selected={t == &win.end}>{t}</option>
+                              }) }
+                            </select>
+                            <button type="button" class="btn btn-sm btn-outline-secondary lh-remove"
+                              disabled={task} aria-label="Remove window"
+                              title="Remove window (empty means always)" onclick={on_remove}>
+                              <i class="bi-x-lg" aria-hidden="true"></i>
+                            </button>
+                          </div>
+                        }
+                    }) }
+                    <button type="button" class="btn btn-sm btn-outline-secondary lh-add"
+                      disabled={task} title="Add another time window" onclick={on_add}>
+                      <i class="bi-plus-lg me-1" aria-hidden="true"></i>{"Add"}
+                    </button>
+                  </>
+                }
+              }
+            }
+          </div>
         }
     }
 

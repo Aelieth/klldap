@@ -72,3 +72,12 @@ pub struct GetUserAttributesSchema;
     extern_enums("AttributeType")
 )]
 pub struct GetGroupAttributesSchema;
+
+#[derive(GraphQLQuery)]
+#[graphql(
+    schema_path = "../schema.graphql",
+    query_path = "queries/list_users.graphql",
+    response_derives = "Debug, Clone",
+    custom_scalars_module = "crate::infra::graphql"
+)]
+pub struct ListUsersQuery;

@@ -15,7 +15,7 @@ TimeoutStopSec=30
 [Container]
 # The image is built first (see docs/install.md); podman keeps a locally built image under localhost/.
 ContainerName=lldap
-Image=localhost/aelieth/klldap:0.8.5
+Image=localhost/aelieth/klldap:0.8.6
 # Above KLLDAP's shutdown_grace_seconds (default 5s); on Podman 5.4+ StopTimeout=15 is equivalent.
 PodmanArgs=--stop-timeout=15
 

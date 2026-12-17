@@ -906,8 +906,8 @@ d75_directory_only() {
     0 | absent) p_ok "[P.create-sync] the user the page made has kerberossync $sync" ;;
     *) p_bad "[P.create-sync] the user the page made reads kerberossync '$sync'; want 0 or absent" ;;
     esac
-    d75_page_want admin details-switch "On=disabled,active Off=disabled,idle | $D75_LOCKED" \
-        "on the synced user's page the switch is locked at On"
+    d75_page_want admin details-switch "Synced Turn off=disabled | $D75_LOCKED" \
+        "on the synced user's page the Kerberos cell is locked at Synced"
     d75_page_want admin details-save "User successfully updated!" "saving another attribute of the synced user works"
     d75_page user user "$user_pass"
     d75_page_want user notice-user "none" "a regular user sees no #kerberos-notice"

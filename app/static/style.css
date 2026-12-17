@@ -31,6 +31,16 @@ html.dark .nav-link {
   color: #212529
 }
 
+html.dark .btn-outline-secondary {
+  color: #b1b1b1;
+  border-color: #7e7e7e;
+}
+
+html.dark .btn-outline-secondary:hover {
+  color: #fafafa;
+  background-color: #626262;
+}
+
 .app-content {
   padding-bottom: 80px;
 }
@@ -345,8 +355,12 @@ button.ou-twist:hover {
   left: 0;
   z-index: 1001;
   width: 320px;
-  max-height: 360px;
-  overflow-y: auto;
+  max-height: min(var(--pt-box-height, 34.5rem), calc(100vh - 14rem));
+}
+
+.ou-menu-wide {
+  width: 100%;
+  min-width: 260px;
 }
 
 .ou-menu-backdrop {
@@ -359,7 +373,40 @@ button.ou-twist:hover {
   cursor: default;
 }
 
-/* The narrow column that marks a row's state with an icon */
+/* The narrow columns for row selection and row status icons */
+.select-col,
 .status-col {
-  width: 1.75rem;
+  width: 2rem;
+}
+
+/* A list to tick inside a dialog: it scrolls under its own header, and keeps its height while a
+   search shortens it, so that nothing below it moves. */
+.pick-list {
+  height: min(46vh, 380px);
+  overflow-y: auto;
+}
+
+/* The field's name in full: a column of a dialog is narrower than one of a toolbar. */
+@media (min-width: 768px) {
+  .pick-tools .col-md-2 {
+    width: auto;
+  }
+}
+
+.pick-list thead th {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  background-color: #fff;
+}
+
+html.dark .pick-list thead th {
+  background-color: #2f2f2f;
+}
+
+.picked {
+  margin-top: 1rem;
+  min-height: 2rem;
+  max-height: 5rem;
+  overflow-y: auto;
 }

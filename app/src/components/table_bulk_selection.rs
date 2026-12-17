@@ -23,6 +23,16 @@ impl<T: Clone + PartialEq> TableBulkSelection<T> {
         }
     }
 
+    /// What the box in a dialog's header does: it ticks or clears the rows on show, and leaves the
+    /// ticks made under another search or filter as they are.
+    pub fn toggle_shown(&mut self, shown: &[T]) {
+        let all = self.all_selected(shown);
+        self.selected.retain(|item| !shown.contains(item));
+        if !all {
+            self.selected.extend_from_slice(shown);
+        }
+    }
+
     pub fn clear(&mut self) {
         self.selected.clear();
     }
@@ -53,5 +63,15 @@ mod tests {
         assert!(selection.selected.is_empty());
         selection.toggle_all(&[1, 2]);
         assert!(selection.all_selected(&[1, 2]) && !selection.all_selected(&[]));
+    }
+
+    #[test]
+    fn test_a_dialogs_header_box_keeps_the_ticks_of_another_search() {
+        let mut selection = TableBulkSelection::<i64>::default();
+        selection.toggle(6);
+        selection.toggle_shown(&[8, 9]);
+        assert_eq!(selection.selected, [6, 8, 9]);
+        selection.toggle_shown(&[8, 9]);
+        assert_eq!(selection.selected, [6]);
     }
 }

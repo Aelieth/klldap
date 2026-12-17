@@ -885,7 +885,7 @@ pp_actions() {
         "an admin on $PP_FRESH's page, neither locked nor inactive, once its state has answered"
     if [ "$PP_ACT_AGED" = 1 ]; then
         pp_act_said admin state-inactive U1.actions-state-inactive \
-            "locked=none inactive='$PP_ACT_SINCE' unlock=none reenable='Re-enable after inactivity'" \
+            "locked=none inactive='$PP_ACT_SINCE' unlock=none reenable='Re-enable'" \
             "an admin on $PP_IDLE's page, idle past inactivity-days 1 (the latest start plus one day)"
     else
         p_skip "[U1.actions-state-inactive] $(pp_act_unaged)"

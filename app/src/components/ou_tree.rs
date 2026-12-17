@@ -67,6 +67,26 @@ pub fn key_of(filter: &str) -> String {
     }
 }
 
+/// As the server reads an OU, where it refuses a group: the realm, `people` and every OU under it.
+fn reads_as_users(ou: &str) -> bool {
+    let top = ou.split('\\').map(str::trim).find(|part| !part.is_empty());
+    top.is_none_or(|top| top.eq_ignore_ascii_case("people"))
+}
+
+/// Tree keys disabled when picking a user OU or parent primary OU (only the realm root).
+pub fn disabled_ous_for_users() -> Vec<String> {
+    vec![ROOT_OU_WIRE.to_owned()]
+}
+
+/// Tree keys disabled when picking a group OU: the realm, `people`, and every OU under it.
+pub fn disabled_ous_for_groups(ous: &[String]) -> Vec<String> {
+    flatten_ou_rows(ous)
+        .into_iter()
+        .map(|row| row.key)
+        .filter(|key| reads_as_users(key))
+        .collect()
+}
+
 /// An OU's path from the realm down, as the drop-down's button reads.
 pub fn path_words(key: &str, domain: Option<&str>) -> String {
     let realm = ou_display_name(ROOT_OU_WIRE, domain);

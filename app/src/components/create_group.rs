@@ -9,7 +9,8 @@ use crate::{
             field::Field,
             submit::Submit,
         },
-        ou_selector::OuSelector,
+        ou_dropdown::OuPicker,
+        ou_tree::disabled_ous_for_groups,
         router::AppRoute,
     },
     infra::{
@@ -170,9 +171,15 @@ impl CommonComponent<CreateGroupForm> for CreateGroupForm {
     }
 }
 
+#[derive(Properties, PartialEq, Clone, Default)]
+pub struct CreateGroupProps {
+    #[prop_or_default]
+    pub domain: Option<String>,
+}
+
 impl Component for CreateGroupForm {
     type Message = Msg;
-    type Properties = ();
+    type Properties = CreateGroupProps;
 
     fn create(ctx: &Context<Self>) -> Self {
         let mut component = Self {
@@ -180,7 +187,7 @@ impl Component for CreateGroupForm {
             form: yew_form::Form::<CreateGroupModel>::new(CreateGroupModel::default()),
             attributes_schema: None,
             form_ref: NodeRef::default(),
-            ous: vec![],
+            ous: vec!["groups".to_string()],
             selected_ou: "groups".to_string(),
             posix_config_loaded: false,
             group_gidnumber_assign: false,
@@ -240,11 +247,13 @@ impl Component for CreateGroupForm {
                 <div class="mb-3 row">
                 <label class="form-label col-4 col-form-label">{"Organizational Unit :"}</label>
                 <div class="col-8">
-                <OuSelector
+                <OuPicker
                 ous={self.ous.clone()}
-                current_ou={self.selected_ou.clone()}
-                on_ou_changed={link.callback(Msg::OuChanged)}
-                show_all={false} />
+                domain={ctx.props().domain.clone()}
+                current={self.selected_ou.clone()}
+                off={disabled_ous_for_groups(&self.ous)}
+                full_width=true
+                on_pick={link.callback(Msg::OuChanged)} />
                 </div>
                 </div>
 

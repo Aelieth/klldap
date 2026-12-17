@@ -3,23 +3,23 @@
 The Kerberos KDC runs inside the `lldap` process. You run the server from an image you build,
 or from the release tarball on a host.
 
-0.8.5 is a code release, with no published pre-release, and its images are not published to a
+0.8.6 is a code release, with no published pre-release, and its images are not published to a
 registry. To run it in a container, build the image yourself, at the root of a checkout of the
-`v0.8.5` tag:
+`v0.8.6` tag:
 
 ```sh
-docker build --build-arg VERSION=0.8.5 --tag aelieth/klldap:0.8.5 .
+docker build --build-arg VERSION=0.8.6 --tag aelieth/klldap:0.8.6 .
 ```
 
-`VERSION=0.8.5` sets the image's `version` label (`dev` without it), and `aelieth/klldap:0.8.5`
+`VERSION=0.8.6` sets the image's `version` label (`dev` without it), and `aelieth/klldap:0.8.6`
 is the name the examples on this page use. The build fetches its dependencies, kerber-rust
 v1.3.1 among them from GitHub, so it needs the network. The
 `Dockerfile`'s `rootless` target gives the rootless image; name it
-`aelieth/klldap:0.8.5-rootless`. The image builds for amd64 and arm64; the arm64 image is built
+`aelieth/klldap:0.8.6-rootless`. The image builds for amd64 and arm64; the arm64 image is built
 under emulation and is not tested by us. To install without building, use the
 [release tarball](#install-from-the-release-tarball).
 
-KLLDAP 0.8.5 is 64-bit only (x86_64 and arm64); there is no 32-bit or ARMv7 build.
+KLLDAP 0.8.6 is 64-bit only (x86_64 and arm64); there is no 32-bit or ARMv7 build.
 
 **Set a restart policy. If a Kerberos thread dies, or the server gives the
 Kerberos realm up because its writes stopped reaching the database, the process
@@ -42,6 +42,8 @@ a thirty-five-second watch.**
 - [Upgrading from KLLDAP 0.8.1](#upgrading-from-klldap-081)
 - [Upgrading from KLLDAP 0.8.2](#upgrading-from-klldap-082)
 - [Upgrading from KLLDAP 0.8.3](#upgrading-from-klldap-083)
+- [Upgrading from KLLDAP 0.8.4](#upgrading-from-klldap-084)
+- [Upgrading from KLLDAP 0.8.5](#upgrading-from-klldap-085)
 
 ### With Docker
 
@@ -56,7 +58,7 @@ names it; the server must still be able to read it, and a file it writes cannot 
 a mount. The simplest place for such a file is outside `/data`.
 `tini` is the init. The rootless image starts as user `lldap` and does not change
 ownership; `/data` must already be writable by that user. `--user` on the standard
-image fails, because `gosu` cannot switch user without root. Use `aelieth/klldap:0.8.5-rootless`,
+image fails, because `gosu` cannot switch user without root. Use `aelieth/klldap:0.8.6-rootless`,
 and the compose `user:` field in place of `UID` and `GID`.
 
 The KDC listens on 1088 and kadmin on `127.0.0.1:1749`. Publish the KDC as `88:1088`
@@ -87,7 +89,7 @@ volumes:
 
 services:
   klldap:
-    image: aelieth/klldap:0.8.5
+    image: aelieth/klldap:0.8.6
     container_name: klldap
     restart: unless-stopped
     ports:
@@ -253,7 +255,7 @@ Moving between database backends is in [database_migration.md](database_migratio
 
 ### Upgrading from KLLDAP 0.7.2
 
-Write a dump of the Kerberos realm with the 0.7.2 image before the first 0.8.5 start; 0.8.5
+Write a dump of the Kerberos realm with the 0.7.2 image before the first 0.8.6 start; 0.8.6
 loads it and keeps the MIT files: [kerberos.md](kerberos.md#upgrading-from-072).
 
 At each start, a principal of a directory user without `kerberosSync`, a migrated one
@@ -262,7 +264,7 @@ turn `kerberosSync` on for the user, then change the user's password: the passwo
 what brings kinit back. Or remove the principal with kadmin.
 
 On MySQL and MariaDB schema changes are not transactional (the server commits at each DDL
-statement), so take a backup before the first 0.8.5 start; if a start is interrupted
+statement), so take a backup before the first 0.8.6 start; if a start is interrupted
 mid-migration the next start completes it.
 
 **A 0.7.2 compose file that publishes `88:88` must publish `88:1088`, or the KDC is
@@ -527,3 +529,27 @@ may touch a client, a script, a supervisor or a container's memory limit.
   (present, `TRUE`, on a disabled user) and the new `accountEnabled` (`TRUE` or `FALSE` on every
   user). A push to Keycloak maps `accountEnabled` to Keycloak's `enabled`; a push over a realm
   made before 0.8.5 adds that mapper.
+
+### Upgrading from KLLDAP 0.8.5
+
+Existing databases from 0.7.2 or later upgrade in place; nothing has to be run by hand. Stop every
+KLLDAP server sharing a database before the first start of 0.8.6. A few changes may touch scripts,
+container tooling, or LDAP clients:
+
+- **The first start adds eleven database indexes,** so it takes longer on a large directory. Nothing
+  else is needed.
+- **LDAP searches for `*` (or with no attribute list) now return ordinary attributes only.**
+  Operational attributes are returned when asked for by name or with `+` (RFC 4511). The root DSE
+  now returns only `objectClass` for `*` (ask for `+`, or for `namingContexts`, `supportedControl`
+  and the others by name); `cn=Subschema` returns only `objectClass` and `cn` (ask for
+  `attributeTypes`, `objectClasses`, `matchingRules` and `ldapSyntaxes` by name); and the domain
+  entry no longer returns `hasSubordinates`, `structuralObjectClass` and `subschemaSubentry` for
+  `*`. User and group entries answer `*` as before.
+- **The container image no longer includes `wget`, `gnupg` or `shadow-utils`.** Any custom script
+  running inside the container that depends on them must bring its own. Release binaries are
+  stripped.
+- **Kerberos settings and Keycloak federation settings are saved in the database** once edited from
+  their pages. Until the first save, the config file and environment apply as before; saved
+  Kerberos settings take effect at the realm's next start.
+- **Dependencies:** `sea-orm` 2.0.4, `sqlx` 0.9.1 (with bundled SQLite 3.54.1), `actix-web` 4.23.1,
+  and `argon2` 0.5.3. Stored passwords are unchanged and existing sign-ins continue to work.

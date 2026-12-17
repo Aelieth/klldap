@@ -101,13 +101,18 @@ impl Component for ResetMfa {
         let link = &ctx.link();
         html! {
           <>
-          <button
-            class="btn btn-danger me-2"
-            disabled={ctx.props().disabled || self.common.is_task_running()}
-            onclick={link.callback(|_| Msg::ClickedResetMfa)}>
-            <i class="bi-qr-code me-2"></i>
-            {"Reset two-factor"}
-          </button>
+          // Without a factor there is no button, but the dialog stays, to finish closing.
+          { if ctx.props().disabled { html! {} } else { html! {
+            <button
+              type="button"
+              class="btn btn-sm btn-outline-danger"
+              aria-label="Reset two-factor"
+              title="Reset two-factor"
+              disabled={self.common.is_task_running()}
+              onclick={link.callback(|_| Msg::ClickedResetMfa)}>
+              {"Reset"}
+            </button>
+          } } }
           {self.show_modal(ctx)}
           </>
         }

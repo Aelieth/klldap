@@ -159,19 +159,20 @@ impl DeleteGroup {
     fn show_modal(&self, ctx: &Context<Self>) -> Html {
         let link = &ctx.link();
         let count = ctx.props().selected_groups.len();
+        let noun = if count == 1 { "group" } else { "groups" };
 
         html! {
           <ModalDialog
             id="deleteGroupsModal"
             node_ref={self.modal.node_ref()}
-            title={format!("Delete {} groups?", count)}
+            title={format!("Delete {count} {noun}?")}
             on_close={link.callback(|_| Msg::DismissModal)}
             confirm_label="Yes, delete them"
             confirm_disabled={self.common.is_task_running()}
             on_confirm={link.callback(|_| Msg::ConfirmDeleteGroup)}>
             <span>
               {"Are you sure you want to permanently delete "}
-              <b>{count}</b>{" selected groups? This action cannot be undone."}
+              <b>{count}</b>{format!(" selected {noun}? This action cannot be undone.")}
             </span>
           </ModalDialog>
         }

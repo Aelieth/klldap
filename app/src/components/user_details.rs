@@ -1,20 +1,26 @@
 use crate::infra::queries::{
-    AddUserToGroup, GetGroupList, RemoveUserFromGroup, add_user_to_group, get_group_list,
-    remove_user_from_group,
+    AddUserToGroup, GetGroupList, ListOusQuery, RemoveUserFromGroup, add_user_to_group,
+    get_group_list, list_ous_query, remove_user_from_group,
 };
 use crate::{
     components::{
-        add_user_to_group::AddUserToGroupComponent,
-        remove_user_from_group::RemoveUserFromGroupComponent,
+        group_list::{Cells, Columns},
+        info_tip::InfoTip,
+        kerberos_sync_cell::KerberosSyncCell,
+        memberships::{Holder, Memberships},
+        modal_dialog::ModalDialog,
         reset_mfa::ResetMfa,
         router::{AppRoute, Link},
+        row_list::Change,
         sign_in_actions::SignInActions,
-        toolbar::page_title,
+        status_strip::{Tone, state_line, status_strip, strip_cell},
+        toolbar::{page_title, tab_button, tab_row, toolbar},
         user_details_form::UserDetailsForm,
     },
     infra::{
         common_component::{CommonComponent, CommonComponentParts},
         form_utils::GraphQlAttributeSchema,
+        modal::ModalHandle,
         schema::AttributeType,
     },
 };
@@ -60,31 +66,40 @@ impl From<&AttributeSchema> for GraphQlAttributeSchema {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Tab {
+    Details,
+    Groups,
+}
+
 pub struct UserDetails {
     common: CommonComponentParts<Self>,
     user_and_schema: Option<(User, Vec<AttributeSchema>)>,
-    group_list: Option<Vec<Group>>,
+    tab: Tab,
+    /// The Group memberships tab.
+    memberships: Memberships<Cells>,
     lldap_disabled_group_id: Option<i64>,
     sign_in_result: Option<String>,
-}
-
-impl UserDetails {
-    fn mut_groups(&mut self) -> &mut Vec<Group> {
-        &mut self.user_and_schema.as_mut().unwrap().0.groups
-    }
+    /// Asks before the account is disabled.
+    disable_modal: ModalHandle,
 }
 
 pub enum Msg {
     UserDetailsResponse(Result<get_user_details::ResponseData>),
     OnError(Error),
-    OnUserAddedToGroup(Group),
-    OnUserRemovedFromGroup((String, i64)),
+    Show(Tab),
+    List(Change<Cells>),
+    ListOusResponse(Result<list_ous_query::ResponseData>),
+    /// Groups were added or removed, whole or with what failed.
+    MembershipsChanged(std::result::Result<(), String>),
     OnMfaReset,
     ToggleCodeAtKinit(bool),
     CodeAtKinitResponse(Result<set_code_at_kinit::ResponseData>),
     OnSignInAction(String),
     OnSignInActionStarted,
     Refresh,
+    AskDisable,
+    DismissDisable,
     AddToLldapDisabled,
     AddToLldapDisabledResponse(Result<add_user_to_group::ResponseData>),
     RemoveFromLldapDisabled,
@@ -99,6 +114,8 @@ pub struct Props {
     pub is_admin: bool,
     pub is_self: bool,
     pub mfa_enabled: bool,
+    #[prop_or_default]
+    pub domain: Option<String>,
 }
 
 pub fn blocks_own_reset(is_self: bool, mfa_mode: Option<&str>) -> bool {
@@ -151,12 +168,11 @@ impl CommonComponent<UserDetails> for UserDetails {
             Msg::UserDetailsResponse(response) => match response {
                 Ok(data) => {
                     let user = data.user;
-                    // Store the lldap_disabled group id if present (for toggle button)
-                    self.lldap_disabled_group_id = user
-                        .groups
-                        .iter()
-                        .find(|g| is_group(&g.display_name, "lldap_disabled"))
-                        .map(|g| g.id);
+                    let mut held = user.groups.iter();
+                    if let Some(g) = held.find(|g| is_group(&g.display_name, "lldap_disabled")) {
+                        self.lldap_disabled_group_id = Some(g.id);
+                    }
+                    self.memberships.keep_ticked(&names(&user));
                     self.user_and_schema = Some((user, data.schema.user_schema.attributes));
                 }
                 Err(e) => {
@@ -170,11 +186,20 @@ impl CommonComponent<UserDetails> for UserDetails {
                 self.sign_in_result = Some(result);
             }
             Msg::OnSignInActionStarted => {}
-            Msg::OnUserAddedToGroup(group) => {
-                self.mut_groups().push(group);
+            Msg::Show(tab) => {
+                self.tab = tab;
+                self.memberships.error = None;
             }
-            Msg::OnUserRemovedFromGroup((_, group_id)) => {
-                self.mut_groups().retain(|g| g.id != group_id);
+            Msg::List(change) => {
+                if let Some((u, _)) = &self.user_and_schema {
+                    self.memberships.change(change, &holder(ctx, u));
+                }
+            }
+            Msg::ListOusResponse(ous) => self.memberships.ous = ous?.list_ous,
+            Msg::MembershipsChanged(outcome) => {
+                self.memberships.error = outcome.err();
+                self.get_user_details(ctx);
+                self.get_groups(ctx);
             }
             Msg::OnMfaReset => {
                 let user = &mut self.user_and_schema.as_mut().unwrap().0;
@@ -195,17 +220,17 @@ impl CommonComponent<UserDetails> for UserDetails {
                 ctx.link().send_message(Msg::Refresh);
                 return Ok(false);
             }
-            Msg::Refresh => {
-                self.common.call_graphql::<GetUserDetails, _>(
-                    ctx,
-                    get_user_details::Variables {
-                        id: ctx.props().username.clone(),
-                    },
-                    Msg::UserDetailsResponse,
-                    "Error trying to fetch user details",
-                );
+            Msg::Refresh => self.get_user_details(ctx),
+            Msg::AskDisable => {
+                self.disable_modal.show();
+                return Ok(false);
+            }
+            Msg::DismissDisable => {
+                self.disable_modal.hide();
+                return Ok(false);
             }
             Msg::AddToLldapDisabled => {
+                self.disable_modal.hide();
                 if let Some(group_id) = self.lldap_disabled_group_id {
                     self.common.call_graphql::<AddUserToGroup, _>(
                         ctx,
@@ -228,7 +253,7 @@ impl CommonComponent<UserDetails> for UserDetails {
                 return Ok(false);
             }
             Msg::AddToLldapDisabledResponse(Ok(_)) => {
-                ctx.link().send_message(Msg::Refresh);
+                ctx.link().send_message(Msg::MembershipsChanged(Ok(())));
                 return Ok(true);
             }
             Msg::AddToLldapDisabledResponse(Err(e)) => {
@@ -250,33 +275,22 @@ impl CommonComponent<UserDetails> for UserDetails {
                 return Ok(false);
             }
             Msg::RemoveFromLldapDisabledResponse(Ok(_)) => {
-                ctx.link().send_message(Msg::Refresh);
+                ctx.link().send_message(Msg::MembershipsChanged(Ok(())));
                 return Ok(true);
             }
             Msg::RemoveFromLldapDisabledResponse(Err(e)) => {
                 self.common.error = Some(e);
                 return Ok(true);
             }
-            Msg::GroupListResponse(Ok(data)) => {
-                let groups: Vec<Group> = data
-                    .groups
-                    .into_iter()
-                    .map(|g| Group {
-                        id: g.id,
-                        display_name: g.display_name,
-                    })
-                    .collect();
-                // Always store the lldap_disabled group id even if user is not a member
+            Msg::GroupListResponse(response) => {
+                // Without the list the tab shows the names alone; the page says why.
+                let groups = response.inspect_err(|_| self.memberships.all = Some(vec![]))?;
+                let groups: Vec<Cells> = groups.groups.iter().map(Cells::from).collect();
                 self.lldap_disabled_group_id = groups
                     .iter()
-                    .find(|g| is_group(&g.display_name, "lldap_disabled"))
+                    .find(|g| is_group(&g.name, "lldap_disabled"))
                     .map(|g| g.id);
-                self.group_list = Some(groups);
-                return Ok(true);
-            }
-            Msg::GroupListResponse(Err(_)) => {
-                // Non-fatal; button will still work if user is already in the group
-                return Ok(true);
+                self.memberships.all = Some(groups);
             }
             Msg::GroupListResponseThenAdd(Ok(data)) => {
                 // Find the lldap_disabled group ID from the fresh list
@@ -322,17 +336,20 @@ impl Component for UserDetails {
         let mut component = Self {
             common: CommonComponentParts::<Self>::create(),
             user_and_schema: None,
-            group_list: None,
+            tab: Tab::Details,
+            memberships: Memberships::default(),
             lldap_disabled_group_id: None,
             sign_in_result: None,
+            disable_modal: ModalHandle::new(),
         };
         component.get_user_details(ctx);
         if ctx.props().is_admin {
-            component.common.call_graphql::<GetGroupList, _>(
+            component.get_groups(ctx);
+            component.common.call_graphql::<ListOusQuery, _>(
                 ctx,
-                get_group_list::Variables {},
-                Msg::GroupListResponse,
-                "Error trying to fetch group list",
+                list_ous_query::Variables {},
+                Msg::ListOusResponse,
+                "Error trying to fetch OUs",
             );
         }
         component
@@ -345,130 +362,38 @@ impl Component for UserDetails {
         CommonComponentParts::<Self>::update(self, ctx, msg)
     }
 
+    fn rendered(&mut self, _: &Context<Self>, _: bool) {
+        self.disable_modal.init_once();
+    }
+
     fn view(&self, ctx: &Context<Self>) -> Html {
         match (&self.user_and_schema, &self.common.error) {
             (Some((u, schema)), error) => {
-                let can_change_password = ctx.props().is_admin || ctx.props().is_self;
-                let is_disabled = u
-                    .groups
-                    .iter()
-                    .any(|g| is_group(&g.display_name, "lldap_disabled"));
-                let mfa_enrolled = u.mfa_enrolled.unwrap_or(false);
-                // Under "always" an account may not be left without a factor.
-                let own_reset_blocked =
-                    blocks_own_reset(ctx.props().is_self, u.mfa_mode.as_deref());
-                let kinit_factor = ctx.props().mfa_enabled
-                    && mfa_enrolled
-                    && offers_code_at_kinit(ctx.props().is_self, u.mfa_mode.as_deref());
-
                 let link = ctx.link();
-
-                // Its own row, whatever the two-factor buttons below it do.
-                let toggle_row = if ctx.props().is_admin {
-                    let onclick = if is_disabled {
-                        link.callback(|_| Msg::RemoveFromLldapDisabled)
-                    } else {
-                        link.callback(|_| Msg::AddToLldapDisabled)
-                    };
-                    let (label, btn_class) = if is_disabled {
-                        ("✖️ Disabled", "btn btn-outline-secondary")
-                    } else {
-                        ("🟢 Enabled", "btn btn-success")
-                    };
-                    html! {
-                        <div class="d-flex flex-row-reverse mb-2">
-                        <button
-                            class={btn_class}
-                            onclick={onclick}
-                            disabled={self.common.is_task_running()}
-                            title={if is_disabled { "Remove from lldap_disabled group (enable user)" } else { "Add to lldap_disabled group (disable user)" }}
-                        >
-                            {label}
-                        </button>
-                        <SignInActions
-                            username={u.id.clone()}
-                            on_start={link.callback(|_| Msg::OnSignInActionStarted)}
-                            on_done={link.callback(Msg::OnSignInAction)}
-                            on_error={link.callback(Msg::OnError)} />
-                        </div>
-                    }
-                } else {
-                    html! {}
-                };
-
                 html! {
                   <>
-                  {page_title(&u.id, html! {})}
-                  {toggle_row}
+                  {page_title(&u.id, html! { <span class="text-muted">{&u.display_name}</span> })}
+                  {self.view_strip(ctx, u)}
                   { if let Some(result) = &self.sign_in_result {
                     html! { <div class="alert alert-success" id="sign-in-action-result">{result}</div> }
                   } else { html! {} }}
-                  <div class="d-flex flex-row-reverse">
-                  { if can_change_password {
-                    html! {
-                      <Link
-                      to={AppRoute::ChangePassword{user_id: u.id.clone()}}
-                      classes="btn btn-secondary">
-                      <i class="bi-key me-2"></i>
-                      {"Modify password"}
-                      </Link>
-                    }
-                  } else { html! {} }}
-                  { if ctx.props().is_self && offers_enrolment(u.mfa_mode.as_deref()) {
-                    html! {
-                      <Link
-                      to={AppRoute::RegisterMfa{user_id: u.id.clone()}}
-                      classes="btn btn-secondary me-2">
-                      <i class="bi-qr-code me-2"></i>
-                      { if mfa_enrolled { "Reconfigure two-factor" } else { "Set up two-factor" }}
-                      </Link>
-                    }
-                  } else { html! {} }}
-                  { if ctx.props().is_admin && ctx.props().mfa_enabled && !own_reset_blocked {
-                    html! {
-                      <ResetMfa
-                      username={u.id.clone()}
-                      disabled={!mfa_enrolled}
-                      on_mfa_reset={link.callback(|_| Msg::OnMfaReset)}
-                      on_error={link.callback(Msg::OnError)} />
-                    }
-                  } else if ctx.props().is_self && mfa_enrolled && !own_reset_blocked {
-                    html! {
-                      <Link
-                      to={AppRoute::ResetOwnMfa{user_id: u.id.clone()}}
-                      classes="btn btn-danger me-2">
-                      <i class="bi-qr-code me-2"></i>
-                      {"Reset two-factor"}
-                      </Link>
-                    }
-                  } else { html! {} }}
+                  {self.view_toolbar(ctx, u)}
+                  // Both tabs stay mounted, so an unsaved edit survives a look at the other.
+                  <div class={self.only_on(Tab::Details)}>
+                    <UserDetailsForm
+                      user={u.clone()}
+                      user_attributes_schema={schema.clone()}
+                      is_admin={ctx.props().is_admin}
+                      is_edited_user_admin={u.groups.iter().any(|g| is_group(&g.display_name, "lldap_admin"))}
+                      on_updated={link.callback(|_| Msg::Refresh)} />
                   </div>
-
-                  <div class="d-flex justify-content-between align-items-center">
-                  <h5 class="row m-3 fw-bold">{"User details"}</h5>
-                  { if ctx.props().mfa_enabled && u.mfa_enrolled.is_some() {
-                    html! {
-                      <span class="my-3">
-                      {"Two-factor: "}
-                      <span class="border rounded px-1">
-                      { if mfa_enrolled { "Enabled" } else { "Disabled" }}
-                      </span>
-                      </span>
-                    }
-                  } else { html! {} }}
+                  <div class={self.only_on(Tab::Groups)}>
+                    {self.memberships.view(
+                      &holder(ctx, u),
+                      &link.callback(Msg::List),
+                      &link.callback(Msg::MembershipsChanged),
+                    )}
                   </div>
-                  { self.view_code_at_kinit(ctx, u, kinit_factor) }
-
-                  <UserDetailsForm
-                  user={u.clone()}
-                  user_attributes_schema={schema.clone()}
-                  is_admin={ctx.props().is_admin}
-                  is_edited_user_admin={u.groups.iter().any(|g| is_group(&g.display_name, "lldap_admin"))}
-                  on_updated={link.callback(|_| Msg::Refresh)}
-                  />
-
-                  {self.view_group_memberships(ctx, u)}
-                  {self.view_add_group_button(ctx, u)}
                   {self.view_messages(error)}
                   </>
                 }
@@ -493,19 +418,159 @@ impl UserDetails {
         );
     }
 
+    fn get_groups(&mut self, ctx: &Context<Self>) {
+        if ctx.props().is_admin {
+            self.common.call_graphql::<GetGroupList, _>(
+                ctx,
+                get_group_list::Variables {},
+                Msg::GroupListResponse,
+                "Error trying to fetch group list",
+            );
+        }
+    }
+
+    /// Everything that decides whether the user can sign in, each state with its own buttons.
+    fn view_strip(&self, ctx: &Context<Self>, u: &User) -> Html {
+        let link = ctx.link();
+        let Props {
+            is_admin, is_self, ..
+        } = *ctx.props();
+        let account = if is_admin {
+            html! {
+              <>
+                {self.view_account(ctx, u)}
+                <SignInActions
+                  username={u.id.clone()}
+                  on_start={link.callback(|_| Msg::OnSignInActionStarted)}
+                  on_done={link.callback(Msg::OnSignInAction)}
+                  on_error={link.callback(Msg::OnError)} />
+              </>
+            }
+        } else {
+            html! {}
+        };
+        let kerberos = if is_admin {
+            html! {
+              <KerberosSyncCell
+                username={u.id.clone()}
+                synced={attribute(u, "kerberossync") == Some("1")}
+                principal={attribute(u, "krbprincipalname").filter(|name| !name.is_empty()).map(str::to_owned)}
+                on_changed={link.callback(|_| Msg::Refresh)}
+                on_error={link.callback(Msg::OnError)} />
+            }
+        } else {
+            html! {}
+        };
+        status_strip(html! {
+          <>
+            {account}
+            { if is_admin || is_self { view_password(u) } else { html! {} } }
+            {self.view_two_factor(ctx, u)}
+            {kerberos}
+          </>
+        })
+    }
+
+    fn view_account(&self, ctx: &Context<Self>, u: &User) -> Html {
+        let link = ctx.link();
+        let busy = self.common.is_task_running();
+        let disabled = u
+            .groups
+            .iter()
+            .any(|g| is_group(&g.display_name, "lldap_disabled"));
+        let state = match disabled {
+            true => state_line(Tone::Off, "Disabled", html! {}),
+            false => state_line(Tone::Good, "Enabled", html! {}),
+        };
+        let action = match disabled {
+            true => html! {
+              <button type="button" class="btn btn-sm btn-primary" id="enable-user" disabled={busy}
+                title="Remove from lldap_disabled group (enable user)"
+                onclick={link.callback(|_| Msg::RemoveFromLldapDisabled)}>{"Enable"}</button>
+            },
+            false => html! {
+              <button type="button" class="btn btn-sm btn-outline-secondary" id="disable-user" disabled={busy}
+                title="Add to lldap_disabled group (disable user)"
+                onclick={link.callback(|_| Msg::AskDisable)}>{"Disable"}</button>
+            },
+        };
+        html! {
+          <>
+            {strip_cell("Account", state, action)}
+            <ModalDialog
+              id="disableUserModal"
+              node_ref={self.disable_modal.node_ref()}
+              title={format!("Disable {}?", u.id)}
+              on_close={link.callback(|_| Msg::DismissDisable)}
+              confirm_label="Disable"
+              confirm_disabled={busy}
+              on_confirm={link.callback(|_| Msg::AddToLldapDisabled)}>
+              <span>{format!("{} cannot sign in until the account is enabled again. Nothing is deleted.", u.id)}</span>
+            </ModalDialog>
+          </>
+        }
+    }
+
+    fn view_two_factor(&self, ctx: &Context<Self>, u: &User) -> Html {
+        let link = ctx.link();
+        let props = ctx.props();
+        let mode = u.mfa_mode.as_deref();
+        let Some(enrolled) = u.mfa_enrolled.filter(|_| props.mfa_enabled) else {
+            return html! {};
+        };
+        // Under "always" an account may not be left without a factor.
+        let own_reset_blocked = blocks_own_reset(props.is_self, mode);
+        let factor = enrolled && offers_code_at_kinit(props.is_self, mode);
+        let kinit = self.view_code_at_kinit(ctx, u, factor);
+        let state = match enrolled {
+            true => state_line(Tone::Good, "On", kinit),
+            false => state_line(Tone::Off, "Not set up", html! {}),
+        };
+        let enroll = if props.is_self && offers_enrolment(mode) {
+            html! {
+              <Link
+                to={AppRoute::RegisterMfa{user_id: u.id.clone()}}
+                classes="btn btn-sm btn-outline-secondary">
+                { if enrolled { "Reconfigure" } else { "Set up" }}
+              </Link>
+            }
+        } else {
+            html! {}
+        };
+        let reset = if own_reset_blocked {
+            html! {}
+        } else if props.is_admin {
+            html! {
+              <ResetMfa
+                username={u.id.clone()}
+                disabled={!enrolled}
+                on_mfa_reset={link.callback(|_| Msg::OnMfaReset)}
+                on_error={link.callback(Msg::OnError)} />
+            }
+        } else if enrolled {
+            html! {
+              <Link
+                to={AppRoute::ResetOwnMfa{user_id: u.id.clone()}}
+                classes="btn btn-sm btn-outline-danger">
+                {"Reset"}
+              </Link>
+            }
+        } else {
+            html! {}
+        };
+        strip_cell("Two-factor", state, html! { <>{enroll}{reset}</> })
+    }
+
     fn view_code_at_kinit(&self, ctx: &Context<Self>, u: &User, enrolled: bool) -> Html {
         match code_at_kinit(ctx.props().is_self, enrolled, u.code_at_kinit) {
             CodeAtKinit::Hidden => html! {},
-            CodeAtKinit::Shown(on) => html! {
-              <div class="mx-3 mb-3">
-                {"Code at kinit: "}
-                <span class="border rounded px-1">{ if on { "On" } else { "Off" } }</span>
-              </div>
-            },
+            CodeAtKinit::Shown(on) => {
+                html! { {if on { "Code at kinit: on" } else { "Code at kinit: off" }} }
+            }
             CodeAtKinit::Switch(on) => {
                 let toggle = ctx.link().callback(move |_| Msg::ToggleCodeAtKinit(!on));
                 html! {
-                  <div class="form-check form-switch mx-3 mb-3">
+                  <div class="form-check form-switch mb-0 mt-1">
                     <input
                       class="form-check-input"
                       type="checkbox"
@@ -515,7 +580,7 @@ impl UserDetails {
                       disabled={self.common.is_task_running()}
                       onchange={toggle} />
                     <label class="form-check-label" for="codeAtKinit">{"Code at kinit"}</label>
-                    <div class="form-text">{CODE_AT_KINIT}</div>
+                    <InfoTip text={CODE_AT_KINIT} />
                   </div>
                 }
             }
@@ -530,80 +595,78 @@ impl UserDetails {
         }
     }
 
-    fn view_group_memberships(&self, ctx: &Context<Self>, u: &User) -> Html {
-        let link = ctx.link();
-        let make_group_row = |group: &Group| {
-            let display_name = group.display_name.clone();
-            html! {
-                <tr key={format!("groupRow_{}", display_name)}>
-                {if ctx.props().is_admin {
-                    html! {
-                        <>
-                        <td>
-                        <Link to={AppRoute::GroupDetails{group_id: group.id}}>
-                        {&group.display_name}
-                        </Link>
-                        </td>
-                        <td>
-                        <RemoveUserFromGroupComponent
-                        username={u.id.clone()}
-                        group_id={group.id}
-                        on_user_removed_from_group={link.callback(Msg::OnUserRemovedFromGroup)}
-                        on_error={link.callback(Msg::OnError)}/>
-                        </td>
-                        </>
-                    }
-                } else {
-                    html! { <td>{&group.display_name}</td> }
-                }}
-                </tr>
-            }
-        };
-        html! {
-            <>
-            <h5 class="row m-3 fw-bold">{"Group memberships"}</h5>
-            <div class="table-responsive">
-            <table class="table table-hover">
-            <thead>
-            <tr key="headerRow">
-            <th>{"Group"}</th>
-            { if ctx.props().is_admin { html!{ <th></th> }} else { html!{} }}
-            </tr>
-            </thead>
-            <tbody>
-            {if u.groups.is_empty() {
-                html! {
-                    <tr key="EmptyRow">
-                    <td colspan={if ctx.props().is_admin { "2" } else { "1" }} class="text-muted">
-                    {"This user is not a member of any groups."}
-                    </td>
-                    </tr>
-                }
-            } else {
-                html! {<>{u.groups.iter().map(make_group_row).collect::<Vec<_>>()}</>}
-            }}
-            </tbody>
-            </table>
-            </div>
-            </>
-        }
+    /// Hides what belongs to another tab, and keeps it mounted.
+    fn only_on(&self, tab: Tab) -> Option<&'static str> {
+        (self.tab != tab).then_some("d-none")
     }
 
-    fn view_add_group_button(&self, ctx: &Context<Self>, u: &User) -> Html {
+    /// The tabs, and beside them the controls of the tab on show.
+    fn view_toolbar(&self, ctx: &Context<Self>, u: &User) -> Html {
         let link = ctx.link();
-        if ctx.props().is_admin {
-            html! {
-                <AddUserToGroupComponent
-                username={u.id.clone()}
-                groups={u.groups.clone()}
-                group_list={self.group_list.clone()}
-                on_error={link.callback(Msg::OnError)}
-                on_user_added_to_group={link.callback(Msg::OnUserAddedToGroup)}/>
-            }
-        } else {
-            html! {}
-        }
+        let tab = |tab: Tab, label: &str| {
+            tab_button(
+                label,
+                self.tab == tab,
+                link.callback(move |_| Msg::Show(tab)),
+            )
+        };
+        let tabs = tab_row(html! {
+          <>
+            {tab(Tab::Details, "User details")}
+            {tab(Tab::Groups, "Group memberships")}
+          </>
+        });
+        let controls = self.memberships.controls(
+            &holder(ctx, u),
+            self.tab == Tab::Groups,
+            &link.callback(Msg::List),
+            &link.callback(Msg::MembershipsChanged),
+        );
+        toolbar(tabs, controls)
     }
+}
+
+/// The user's groups, of which the page is told the names.
+fn names(u: &User) -> Vec<Cells> {
+    let groups = u.groups.iter().map(|g| Cells {
+        id: g.id,
+        name: g.display_name.clone(),
+        ..Cells::default()
+    });
+    groups.collect()
+}
+
+fn holder(ctx: &Context<UserDetails>, u: &User) -> Holder<Cells> {
+    Holder {
+        id: u.id.clone(),
+        name: u.id.clone(),
+        held: names(u),
+        domain: ctx.props().domain.clone(),
+        is_admin: ctx.props().is_admin,
+        columns: Columns::All,
+    }
+}
+
+/// The first value the user holds for `name`, if any.
+fn attribute<'a>(u: &'a User, name: &str) -> Option<&'a str> {
+    let held = u.attributes.iter().find(|a| a.schema.name == name)?;
+    held.value.first().map(String::as_str)
+}
+
+fn view_password(u: &User) -> Html {
+    let changed = attribute(u, "passwordmodifieddate").and_then(|at| at.get(..10));
+    let state = match changed {
+        Some(day) => html! { <div>{"Changed "}{day}</div> },
+        None => html! {},
+    };
+    let action = html! {
+      <Link
+        to={AppRoute::ChangePassword{user_id: u.id.clone()}}
+        classes="btn btn-sm btn-outline-secondary">
+        {"Change"}
+      </Link>
+    };
+    strip_cell("Password", state, action)
 }
 
 #[cfg(test)]

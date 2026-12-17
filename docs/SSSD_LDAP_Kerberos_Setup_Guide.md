@@ -696,7 +696,7 @@ sssctl domain-status klldap && getent passwd testuser && klist
 ```yaml
 services:
   klldap:
-    image: aelieth/klldap:0.8.5
+    image: aelieth/klldap:0.8.6
     volumes:
       - ./data:/data
       - ./krb5kdc:/var/kerberos/krb5kdc

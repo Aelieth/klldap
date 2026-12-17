@@ -1,4 +1,4 @@
-query KerberosOverviewQuery($recent: LogFilter!, $limit: Int!) {
+query KerberosOverviewQuery($recent: LogFilter!, $limit: Int!, $beforeId: ID) {
   kerberosOverview {
     enabled
     realm
@@ -30,7 +30,8 @@ query KerberosOverviewQuery($recent: LogFilter!, $limit: Int!) {
     realmPrincipals
     others
   }
-  logs(filter: $recent, limit: $limit) {
+  logs(filter: $recent, limit: $limit, beforeId: $beforeId) {
+    id
     timestamp
     kind
     success

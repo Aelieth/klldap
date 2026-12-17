@@ -1,4 +1,7 @@
-use crate::components::modal_dialog::ModalDialog;
+use crate::components::{
+    modal_dialog::ModalDialog,
+    status_strip::{Tone, state_line, strip_cell},
+};
 use crate::infra::{
     common_component::{CommonComponent, CommonComponentParts},
     modal::ModalHandle,
@@ -47,8 +50,10 @@ pub fn reenabled_line(user: &str) -> String {
     format!("Re-enabled {user}")
 }
 
+/// The states that keep a user out, each as the detail that stands under its word.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SignInView {
+    pub known: bool,
     pub locked: Option<String>,
     pub refused: Option<String>,
     pub inactive: Option<String>,
@@ -68,18 +73,18 @@ pub fn sign_in_view(read: Option<Option<&SignInState>>) -> SignInView {
         };
     };
     let locked = state.locked.then(|| match state.locked_until {
-        Some(until) => format!("Locked until {}", until.format("%Y-%m-%d %H:%M:%S UTC")),
-        None => "Locked until an admin unlocks".to_owned(),
+        Some(until) => format!("until {}", until.format("%Y-%m-%d %H:%M UTC")),
+        None => "until an admin unlocks".to_owned(),
     });
     let sources = state.refused_sources;
     let noun = if sources == 1 { "address" } else { "addresses" };
-    let refused = (sources > 0)
-        .then(|| format!("Sign-ins refused from {sources} {noun}; Unlock clears them"));
+    let refused = (sources > 0).then(|| format!("from {sources} {noun}"));
     let inactive = state.inactive.then(|| match state.inactive_since {
-        Some(since) => format!("Inactive since {}", since.format("%Y-%m-%d")),
-        None => "Inactive".to_owned(),
+        Some(since) => format!("since {}", since.format("%Y-%m-%d")),
+        None => String::new(),
     });
     SignInView {
+        known: true,
         locked,
         unlock: state.locked || refused.is_some(),
         refused,
@@ -198,38 +203,51 @@ impl Component for SignInActions {
         let link = &ctx.link();
         let task = self.common.is_task_running();
         let view = sign_in_view(self.read.as_ref().map(Option::as_ref));
-        let badge = |id: &'static str, line: Option<String>| {
-            line.map_or_else(|| html! {}, |line| html! {
-              <span class="badge bg-warning text-dark align-self-center me-2" id={id}>{line}</span>
-            })
+        let line = |word: &'static str, detail: &Option<String>| {
+            let detail = detail.clone();
+            detail.map(|detail| state_line(Tone::Attention, word, html! { {detail} }))
+        };
+        let held: Vec<Html> = [
+            line("Locked", &view.locked),
+            line("Refused", &view.refused),
+            line("Inactive", &view.inactive),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        let state = match (held.is_empty(), view.known, self.read.is_some()) {
+            (false, _, _) => html! { {for held} },
+            (true, true, _) => state_line(Tone::Good, "Not locked", html! {}),
+            (true, false, true) => state_line(Tone::Off, "Unknown", html! {}),
+            (true, false, false) => html! {},
+        };
+        let button =
+            |id: &'static str, label: &'static str, title: &'static str, msg: fn() -> Msg| {
+                html! {
+                  <button
+                    type="button"
+                    class="btn btn-sm btn-primary"
+                    id={id}
+                    title={title}
+                    disabled={task}
+                    onclick={link.callback(move |_| msg())}>
+                    {label}
+                  </button>
+                }
+            };
+        let actions = html! {
+          <>
+            { if view.unlock {
+              button("unlock-user", "Unlock", UNLOCK_TITLE, || Msg::ClickedUnlock)
+            } else { html! {} } }
+            { if view.reenable {
+              button("reenable-user", "Re-enable", REENABLE_CONFIRM, || Msg::ClickedReenable)
+            } else { html! {} } }
+          </>
         };
         html! {
           <>
-          { if view.unlock { html! {
-            <button
-              class="btn btn-outline-secondary me-2"
-              id="unlock-user"
-              title={UNLOCK_TITLE}
-              disabled={task}
-              onclick={link.callback(|_| Msg::ClickedUnlock)}>
-              <i class="bi-unlock me-2"></i>
-              {"Unlock"}
-            </button>
-          } } else { html! {} } }
-          {badge("sign-in-locked", view.locked)}
-          {badge("sign-in-refused", view.refused)}
-          { if view.reenable { html! {
-            <button
-              class="btn btn-outline-secondary me-2"
-              id="reenable-user"
-              title={REENABLE_CONFIRM}
-              disabled={task}
-              onclick={link.callback(|_| Msg::ClickedReenable)}>
-              <i class="bi-person-check me-2"></i>
-              {"Re-enable after inactivity"}
-            </button>
-          } } else { html! {} } }
-          {badge("sign-in-inactive", view.inactive)}
+          {strip_cell("Sign-in", state, actions)}
           {self.view_modal(ctx)}
           </>
         }
@@ -304,10 +322,11 @@ mod tests {
                 "refusedSources": refused
             }}})
         };
-        let locked_line = "Locked until 2027-01-15 08:10:00 UTC";
-        let held_line = "Locked until an admin unlocks";
-        let inactive_line = "Inactive since 2027-01-14";
+        let locked_line = "until 2027-01-15 08:10 UTC";
+        let held_line = "until an admin unlocks";
+        let inactive_line = "since 2027-01-14";
         let view = |locked: Option<&str>, inactive: Option<&str>| SignInView {
+            known: true,
             locked: locked.map(str::to_owned),
             inactive: inactive.map(str::to_owned),
             unlock: locked.is_some(),
@@ -350,7 +369,8 @@ mod tests {
                 "one refused source, which the unlock clears",
                 state(false, None, false, None, 1),
                 SignInView {
-                    refused: Some("Sign-ins refused from 1 address; Unlock clears them".into()),
+                    known: true,
+                    refused: Some("from 1 address".into()),
                     unlock: true,
                     ..SignInView::default()
                 },

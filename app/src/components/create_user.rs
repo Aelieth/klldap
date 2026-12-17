@@ -15,7 +15,8 @@ use crate::{
             submit::Submit,
         },
         kerberos_switch::{KerberosSwitch, sync_locked},
-        ou_selector::OuSelector,
+        ou_dropdown::OuPicker,
+        ou_tree::disabled_ous_for_users,
         router::AppRoute,
     },
     infra::{
@@ -307,9 +308,15 @@ impl CommonComponent<CreateUserForm> for CreateUserForm {
     }
 }
 
+#[derive(Properties, PartialEq, Clone, Default)]
+pub struct CreateUserProps {
+    #[prop_or_default]
+    pub domain: Option<String>,
+}
+
 impl Component for CreateUserForm {
     type Message = Msg;
-    type Properties = ();
+    type Properties = CreateUserProps;
 
     fn create(_: &YewContext<Self>) -> Self {
         CreateUserForm {
@@ -354,6 +361,9 @@ impl Component for CreateUserForm {
         html! {
             <div class="row justify-content-center">
             <form class="form py-3" ref={self.form_ref.clone()}>
+            <div class="row mb-3">
+            <h5 class="fw-bold">{"Create a user"}</h5>
+            </div>
             <Field<CreateUserModel>
             form={&self.form}
             required=true
@@ -389,11 +399,13 @@ impl Component for CreateUserForm {
                 </button>
                 </label>
                 <div class="col-8">
-                <OuSelector
+                <OuPicker
                 ous={self.ous.clone()}
-                current_ou={self.selected_ou.clone()}
-                on_ou_changed={link.callback(Msg::OuChanged)}
-                show_all={false} />
+                domain={ctx.props().domain.clone()}
+                current={self.selected_ou.clone()}
+                off={disabled_ous_for_users()}
+                full_width=true
+                on_pick={link.callback(Msg::OuChanged)} />
                 </div>
                 </div>
 

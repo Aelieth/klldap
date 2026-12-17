@@ -9,7 +9,10 @@ use crate::{
     },
     infra::{
         common_component::{CommonComponent, CommonComponentParts},
-        form_utils::{AttributeValue, EmailIsRequired, IsAdmin, read_all_form_attributes},
+        form_utils::{
+            AttributeValue, EmailIsRequired, IsAdmin, format_static_attribute_value,
+            read_all_form_attributes,
+        },
     },
 };
 use anyhow::{Ok, Result};
@@ -196,7 +199,7 @@ fn get_custom_attribute_static(
         .unwrap_or_default();
     html! {
         <StaticValue label={attribute_schema.name.clone()} id={attribute_schema.name.clone()}>
-            {values.into_iter().map(|x| html!{<div>{x}</div>}).collect::<Vec<_>>()}
+            {values.into_iter().map(|x| html!{<div>{format_static_attribute_value(attribute_schema.attribute_type, x)}</div>}).collect::<Vec<_>>()}
         </StaticValue>
     }
 }

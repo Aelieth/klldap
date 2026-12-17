@@ -6,6 +6,7 @@ use crate::components::{
     router::{AppRoute, Link},
     search::SearchControls,
     table_bulk_selection::TableBulkSelection,
+    table_pager::{PageAction, Pager},
     table_sort::{Sort, sort_header, status_header},
 };
 use std::{cmp::Ordering, fmt::Display};
@@ -72,6 +73,7 @@ pub enum Change<R: Row> {
     /// The header's box of a dialog: ticks or clears the rows on show, and keeps the ticks made
     /// under another search.
     TickShown,
+    Page(PageAction),
 }
 
 /// How a list is shown: kept by its page, which feeds it each `Change`.
@@ -81,6 +83,7 @@ pub struct RowList<R: Row> {
     term: String,
     sort: Sort<R::Column>,
     pub ticked: TableBulkSelection<R::Id>,
+    pub pager: Pager,
 }
 
 impl<R: Row> Default for RowList<R> {
@@ -91,6 +94,7 @@ impl<R: Row> Default for RowList<R> {
             term: String::new(),
             sort: Sort::ascending(R::NAME.2),
             ticked: TableBulkSelection { selected: vec![] },
+            pager: Pager::default(),
         }
     }
 }
@@ -118,20 +122,43 @@ impl<R: Row> RowList<R> {
     }
 
     pub fn change(&mut self, change: Change<R>, rows: &[R]) {
-        let ids = |list: &Self| list.shown(rows).iter().map(|r| r.id()).collect::<Vec<_>>();
+        let page_ids = |list: &Self| {
+            let shown = list.shown(rows);
+            list.pager
+                .slice(&shown)
+                .iter()
+                .map(|r| r.id())
+                .collect::<Vec<_>>()
+        };
         match change {
-            Change::Ou(ou) => self.ou = ou,
-            Change::Field(field) => self.field = field,
-            Change::Term(term) => self.term = term,
-            Change::Sort(column) => self.sort = self.sort.clicked(column),
+            Change::Ou(ou) => {
+                self.ou = ou;
+                self.pager.reset();
+            }
+            Change::Field(field) => {
+                self.field = field;
+                self.pager.reset();
+            }
+            Change::Term(term) => {
+                self.term = term;
+                self.pager.reset();
+            }
+            Change::Sort(column) => {
+                self.sort = self.sort.clicked(column);
+                self.pager.reset();
+            }
             Change::Tick(id) => self.ticked.toggle(id),
             Change::TickAll => {
-                let ids = ids(self);
+                let ids = page_ids(self);
                 self.ticked.toggle_all(&ids);
             }
             Change::TickShown => {
-                let ids = ids(self);
+                let ids = page_ids(self);
                 self.ticked.toggle_shown(&ids);
+            }
+            Change::Page(action) => {
+                let total = self.shown(rows).len();
+                self.pager.apply(action, total);
             }
         }
     }
@@ -188,7 +215,9 @@ impl<R: Row> RowList<R> {
         on_change: &Callback<Change<R>>,
     ) -> Html {
         let shown = self.shown(rows.unwrap_or_default());
-        let ids: Vec<R::Id> = shown.iter().map(|r| r.id()).collect();
+        let total = shown.len();
+        let visible = self.pager.slice(&shown);
+        let ids: Vec<R::Id> = visible.iter().map(|r| r.id()).collect();
         let on_sort = on_change.reform(Change::Sort);
         let head = |(label, words, column): Head<R::Column>| {
             sort_header(label, words, column, self.sort, &on_sort, "", None)
@@ -218,25 +247,32 @@ impl<R: Row> RowList<R> {
               </>
             }
         };
+        let pager = match rows {
+            Some(_) => self.pager.view(total, &on_change.reform(Change::Page)),
+            None => html! {},
+        };
         html! {
-          <div class={if place == Place::Dialog { "pick-list" } else { "table-responsive" }}>
-            <table class="table table-hover">
-              <thead>
-                <tr>
-                  {ticks}
-                  {head(R::NAME)}
-                  {for heads.into_iter().map(head)}
-                </tr>
-              </thead>
-              <tbody>
-                { match empty {
-                    Some(text) => html! { <tr><td colspan={span} class="text-muted">{text}</td></tr> },
-                    None => html! {},
-                } }
-                {for shown.iter().map(|r| self.row(r, columns, place, on_change))}
-              </tbody>
-            </table>
-          </div>
+          <>
+            <div class={if place == Place::Dialog { "pick-list" } else { "table-responsive" }}>
+              <table class="table table-hover">
+                <thead>
+                  <tr>
+                    {ticks}
+                    {head(R::NAME)}
+                    {for heads.into_iter().map(head)}
+                  </tr>
+                </thead>
+                <tbody>
+                  { match empty {
+                      Some(text) => html! { <tr><td colspan={span} class="text-muted">{text}</td></tr> },
+                      None => html! {},
+                  } }
+                  {for visible.iter().map(|r| self.row(r, columns, place, on_change))}
+                </tbody>
+              </table>
+            </div>
+            {pager}
+          </>
         }
     }
 

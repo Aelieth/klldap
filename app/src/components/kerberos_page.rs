@@ -2,15 +2,19 @@ use crate::components::{
     kerberos_settings_edit::{Done, KerberosSettingsEdit, Part, settings_notice},
     router::{AppRoute, Link},
     search::SearchControls,
+    table_pager::{PageAction, Pager, pager_bar},
     table_sort::{Sort, compare_text, sort_header},
     toolbar::{page_title, tab_row, toolbar},
 };
 use crate::infra::{
+    api::HostService,
     form_utils::select_value,
     functional::{LoadableResult, use_graphql_reload},
 };
 use graphql_client::GraphQLQuery;
 use serde::{Deserialize, Serialize};
+use std::{cell::Cell, rc::Rc};
+use wasm_bindgen_futures::spawn_local;
 use yew::prelude::*;
 
 #[derive(GraphQLQuery)]
@@ -167,8 +171,20 @@ const CHANGES: [(LogKind, &str, &str); 6] = [
 const ALL_CHANGES: &str = "All changes";
 const LOG_FIELDS: [&str; 4] = ["Principal", "Change", "By", "When"];
 /// Maximum changes shown per page in the overview log table.
-const LOG_PAGE: usize = 20;
-const LOG_LIMIT: i64 = LOG_PAGE as i64;
+/// Server's `MAX_PAGE` per request when walking the whole change log for search.
+const SEARCH_BATCH: usize = 1000;
+
+enum LogPage {
+    Server(PageAction, Option<String>),
+    Search(PageAction, usize),
+}
+
+#[derive(Clone, PartialEq)]
+enum SearchLogs {
+    Loading,
+    Ready { rows: Vec<LogRow>, total: i64 },
+    Failed(String),
+}
 
 /// The words and the icon of one change; a refused one says so.
 pub fn change_words(kind: &LogKind, success: bool) -> (String, &'static str) {
@@ -226,72 +242,226 @@ fn log_text(row: &LogRow, column: LogColumn) -> String {
     }
 }
 
-pub fn log_pages(total: i64) -> usize {
-    usize::try_from((total.max(1) - 1) / LOG_LIMIT + 1).unwrap_or(1)
+pub fn log_pages(total: i64, size: usize) -> usize {
+    let limit = i64::try_from(size.max(1)).unwrap_or(1);
+    usize::try_from((total.max(1) - 1) / limit + 1).unwrap_or(1)
 }
 
-/// What the line under the log says of how much of it is on the page.
-pub fn log_count(shown: usize, loaded: usize, page: usize, total: i64, searching: bool) -> String {
-    let changes = |n: i64| if n == 1 { "change" } else { "changes" };
-    if searching {
-        return format!(
-            "{shown} of {loaded} on page {} · {total} {} in all",
-            page + 1,
-            changes(total)
-        );
-    }
+/// What the line under the server-paged log says of how much of it is on the page.
+pub fn log_count(shown: usize, page: usize, size: usize, total: i64) -> String {
+    let changes = if total == 1 { "change" } else { "changes" };
     if shown == 0 {
-        return format!("0 of {total} {}", changes(total));
+        return format!("0 of {total} {changes}");
     }
-    let first = page * LOG_PAGE + 1;
-    let last = page * LOG_PAGE + shown;
+    let first = page * size + 1;
+    let last = page * size + shown;
     if first == last {
-        format!("{first} of {total} {}", changes(total))
+        format!("{first} of {total} {changes}")
     } else {
-        format!("{first}–{last} of {total} {}", changes(total))
+        format!("{first}–{last} of {total} {changes}")
     }
+}
+
+/// What the line under the searched log says of how many matches were found in the whole log.
+pub fn search_count(matched: usize, page: usize, size: usize, total: i64) -> String {
+    let changes = if total == 1 { "change" } else { "changes" };
+    if matched <= size {
+        return format!("{matched} of {total} {changes}");
+    }
+    let first = page * size + 1;
+    let last = (page * size + size).min(matched);
+    format!("{first}–{last} of {matched} matches ({total} {changes})")
+}
+
+fn filter_and_sort_logs<'a>(
+    logs: &'a [LogRow],
+    field: &str,
+    needle: &str,
+    sort: Sort<LogColumn>,
+) -> Vec<&'a LogRow> {
+    let column = match field {
+        "Change" => LogColumn::Change,
+        "By" => LogColumn::By,
+        "When" => LogColumn::When,
+        _ => LogColumn::Principal,
+    };
+    let mut rows: Vec<&LogRow> = logs
+        .iter()
+        .filter(|row| needle.is_empty() || log_text(row, column).to_lowercase().contains(needle))
+        .collect();
+    rows.sort_by(|a, b| {
+        let ordering = match sort.key {
+            LogColumn::When => a.timestamp.cmp(&b.timestamp),
+            key => compare_text(&log_text(a, key), &log_text(b, key)),
+        };
+        sort.directed(ordering)
+    });
+    rows
 }
 
 #[function_component(KerberosOverview)]
 pub fn kerberos_overview() -> Html {
     let cursors = use_state(|| vec![None::<String>]);
+    let pager = use_state(Pager::default);
     let only = use_state(|| None::<String>);
     let field = use_state(|| LOG_FIELDS[0].to_owned());
     let term = use_state(String::new);
     let sort = use_state(|| Sort::descending(LogColumn::When));
     let reload = use_state(|| 0_u32);
     let editing = use_state(|| None::<Part>);
-    let page = cursors.len().saturating_sub(1);
+    let search_logs = use_state(|| None::<SearchLogs>);
+    let server_page = cursors.len().saturating_sub(1);
+    let searching = !term.trim().is_empty();
     let variables = kerberos_overview_query::Variables {
         recent: recent_kinds(only.as_deref()),
-        limit: LOG_LIMIT,
+        limit: i64::try_from(pager.size).unwrap_or(25),
         before_id: cursors.last().cloned().flatten(),
     };
     let overview = use_graphql_reload::<KerberosOverviewQuery>(Some(variables), *reload);
+    {
+        let search_logs = search_logs.clone();
+        use_effect_with_deps(
+            move |(searching, only, _): &(bool, Option<String>, u32)| {
+                let cancelled = Rc::new(Cell::new(false));
+                if !*searching {
+                    search_logs.set(None);
+                } else {
+                    search_logs.set(Some(SearchLogs::Loading));
+                    let only = only.clone();
+                    let search_logs = search_logs.clone();
+                    let cancelled = cancelled.clone();
+                    spawn_local(async move {
+                        let mut collected: Vec<LogRow> = Vec::new();
+                        let mut before_id: Option<String> = None;
+                        let mut total: i64 = 0;
+                        loop {
+                            let variables = kerberos_overview_query::Variables {
+                                recent: recent_kinds(only.as_deref()),
+                                limit: i64::try_from(SEARCH_BATCH).unwrap_or(1000),
+                                before_id: before_id.clone(),
+                            };
+                            match HostService::graphql_query::<KerberosOverviewQuery>(
+                                variables,
+                                "Error loading change log for search",
+                            )
+                            .await
+                            {
+                                Ok(resp) => {
+                                    if cancelled.get() {
+                                        return;
+                                    }
+                                    let summary: i64 =
+                                        resp.log_summary.iter().map(|b| b.count).sum();
+                                    total = total.max(summary);
+                                    let count = resp.logs.len();
+                                    let next_before = resp.logs.last().map(|r| r.id.clone());
+                                    collected.extend(resp.logs);
+                                    let reached_total = total > 0
+                                        && i64::try_from(collected.len()).is_ok_and(|n| n >= total);
+                                    if count < SEARCH_BATCH
+                                        || reached_total
+                                        || next_before.is_none()
+                                        || next_before == before_id
+                                    {
+                                        break;
+                                    }
+                                    before_id = next_before;
+                                }
+                                Err(e) => {
+                                    if !cancelled.get() {
+                                        search_logs.set(Some(SearchLogs::Failed(e.to_string())));
+                                    }
+                                    return;
+                                }
+                            }
+                        }
+                        if cancelled.get() {
+                            return;
+                        }
+                        let loaded = i64::try_from(collected.len()).unwrap_or(i64::MAX);
+                        total = total.max(loaded);
+                        search_logs.set(Some(SearchLogs::Ready {
+                            rows: collected,
+                            total,
+                        }));
+                    });
+                }
+                move || cancelled.set(true)
+            },
+            (searching, (*only).clone(), *reload),
+        );
+    }
     let on_only = {
-        let (only, cursors) = (only.clone(), cursors.clone());
+        let (only, cursors, pager) = (only.clone(), cursors.clone(), pager.clone());
         Callback::from(move |e: Event| {
             only.set(Some(select_value(&e)).filter(|words| words != ALL_CHANGES));
             cursors.set(vec![None]);
+            let mut next = *pager;
+            next.reset();
+            pager.set(next);
+        })
+    };
+    let on_field = {
+        let (field, pager) = (field.clone(), pager.clone());
+        Callback::from(move |f: String| {
+            field.set(f);
+            let mut next = *pager;
+            next.reset();
+            pager.set(next);
+        })
+    };
+    let on_term = {
+        let (term, cursors, pager) = (term.clone(), cursors.clone(), pager.clone());
+        Callback::from(move |t: String| {
+            if t.trim().is_empty() {
+                cursors.set(vec![None]);
+            }
+            term.set(t);
+            let mut next = *pager;
+            next.reset();
+            pager.set(next);
         })
     };
     let on_page = {
-        let cursors = cursors.clone();
-        Callback::from(move |next_before: Option<String>| {
-            let mut next = (*cursors).clone();
-            match next_before {
-                Some(before) => next.push(Some(before)),
-                None if next.len() > 1 => {
-                    next.pop();
-                }
-                None => return,
+        let (cursors, pager) = (cursors.clone(), pager.clone());
+        Callback::from(move |action: LogPage| match action {
+            LogPage::Server(PageAction::Next, Some(before)) => {
+                let mut next = (*cursors).clone();
+                next.push(Some(before));
+                cursors.set(next);
             }
-            cursors.set(next);
+            LogPage::Server(PageAction::Prev, _) => {
+                let mut next = (*cursors).clone();
+                if next.len() > 1 {
+                    next.pop();
+                    cursors.set(next);
+                }
+            }
+            LogPage::Server(PageAction::Size(new_size), _) => {
+                let mut next = *pager;
+                next.set_size(new_size);
+                pager.set(next);
+                cursors.set(vec![None]);
+            }
+            LogPage::Server(PageAction::Next, None) => {}
+            LogPage::Search(action, total) => {
+                let mut next = *pager;
+                next.apply(action, total);
+                pager.set(next);
+                if matches!(action, PageAction::Size(_)) {
+                    cursors.set(vec![None]);
+                }
+            }
         })
     };
     let on_sort = {
-        let sort = sort.clone();
-        Callback::from(move |column: LogColumn| sort.set(sort.clicked(column)))
+        let (sort, pager) = (sort.clone(), pager.clone());
+        Callback::from(move |column: LogColumn| {
+            sort.set(sort.clicked(column));
+            let mut next = *pager;
+            next.reset();
+            pager.set(next);
+        })
     };
     let on_edit = {
         let editing = editing.clone();
@@ -334,11 +504,19 @@ pub fn kerberos_overview() -> Html {
                   search_field={(*field).clone()}
                   search_term={(*term).clone()}
                   search_fields={LOG_FIELDS.map(str::to_owned).to_vec()}
-                  on_search_field_changed={{ let field = field.clone(); Callback::from(move |f| field.set(f)) }}
-                  on_search_term_changed={{ let term = term.clone(); Callback::from(move |t| term.set(t)) }} />
+                  on_search_field_changed={on_field}
+                  on_search_term_changed={on_term} />
               </>
             };
-            let log = view_log(data, &field, &term, *sort, page, &on_sort, &on_page);
+            let log = view_log(
+                data,
+                (*search_logs).as_ref(),
+                (&field, &term),
+                *sort,
+                (server_page, *pager),
+                &on_sort,
+                &on_page,
+            );
             (
                 controls,
                 view_overview(data, log, *editing, &on_edit, &on_done),
@@ -360,66 +538,103 @@ pub fn kerberos_overview() -> Html {
     }
 }
 
-/// The change log: up to 20 rows per page, sorted and searched on the page, with pagination.
+/// The change log: server-paged (25 / 50 / 100) while browsing, and full-log searched + paged
+/// client-side while a search term is entered.
 fn view_log(
     data: &kerberos_overview_query::ResponseData,
-    field: &str,
-    term: &str,
+    search_logs: Option<&SearchLogs>,
+    (field, term): (&str, &str),
     sort: Sort<LogColumn>,
-    page: usize,
+    (server_page, pager): (usize, Pager),
     on_sort: &Callback<LogColumn>,
-    on_page: &Callback<Option<String>>,
+    on_page: &Callback<LogPage>,
 ) -> Html {
-    let column = match field {
-        "Change" => LogColumn::Change,
-        "By" => LogColumn::By,
-        "When" => LogColumn::When,
-        _ => LogColumn::Principal,
-    };
     let needle = term.trim().to_lowercase();
-    let next_cursor = data.logs.last().map(|row| row.id.clone());
-    let mut rows: Vec<&LogRow> = data
-        .logs
-        .iter()
-        .filter(|row| needle.is_empty() || log_text(row, column).to_lowercase().contains(&needle))
-        .collect();
-    rows.sort_by(|a, b| {
-        let ordering = match sort.key {
-            LogColumn::When => a.timestamp.cmp(&b.timestamp),
-            key => compare_text(&log_text(a, key), &log_text(b, key)),
-        };
-        sort.directed(ordering)
-    });
-    let loaded = data.logs.len();
-    let total = data
-        .log_summary
-        .iter()
-        .map(|bucket| bucket.count)
-        .sum::<i64>()
-        .max(i64::try_from(page * LOG_PAGE + loaded).unwrap_or(i64::MAX));
-    let pages = log_pages(total);
-    let has_prev = page > 0;
-    let has_next = loaded == LOG_PAGE
-        && next_cursor.is_some()
-        && i64::try_from((page + 1) * LOG_PAGE).is_ok_and(|shown_so_far| shown_so_far < total);
-    let on_prev_click = {
-        let on_page = on_page.clone();
-        Callback::from(move |_: MouseEvent| on_page.emit(None))
-    };
-    let on_next_click = {
-        let on_page = on_page.clone();
-        Callback::from(move |_: MouseEvent| {
-            if let Some(id) = next_cursor.clone() {
-                on_page.emit(Some(id));
-            }
-        })
-    };
+    let searching = !needle.is_empty();
+    let size = pager.size.max(1);
     let head = |label, key| sort_header(label, None, key, sort, on_sort, "", None);
-    let empty = match (loaded, rows.len()) {
-        (0, _) => Some("None yet."),
-        (_, 0) => Some("No change matches."),
-        _ => None,
+
+    let (visible, empty, footer) = if searching {
+        match search_logs {
+            None | Some(SearchLogs::Loading) => (vec![], Some("Searching..."), html! {}),
+            Some(SearchLogs::Failed(err)) => (
+                vec![],
+                None,
+                html! { <div class="alert alert-danger mt-3">{"Error: "}{err}</div> },
+            ),
+            Some(SearchLogs::Ready {
+                rows: all_rows,
+                total,
+            }) => {
+                let matched = filter_and_sort_logs(all_rows, field, &needle, sort);
+                let count = matched.len();
+                let page = pager.clamped_page(count);
+                let pages = Pager::page_count(count, size);
+                let slice: Vec<&LogRow> = pager.slice(&matched).to_vec();
+                let empty = slice.is_empty().then_some("No change matches.");
+                let summary = search_count(count, page, size, *total);
+                let on_bar = {
+                    let on_page = on_page.clone();
+                    Callback::from(move |action: PageAction| {
+                        on_page.emit(LogPage::Search(action, count));
+                    })
+                };
+                let bar = if *total > 0 {
+                    pager_bar(
+                        page,
+                        pages,
+                        size,
+                        page > 0,
+                        page + 1 < pages,
+                        summary,
+                        &on_bar,
+                    )
+                } else {
+                    html! {}
+                };
+                (slice, empty, bar)
+            }
+        }
+    } else {
+        let next_cursor = data.logs.last().map(|row| row.id.clone());
+        let rows = filter_and_sort_logs(&data.logs, field, "", sort);
+        let loaded = data.logs.len();
+        let total = data
+            .log_summary
+            .iter()
+            .map(|bucket| bucket.count)
+            .sum::<i64>()
+            .max(i64::try_from(server_page * size + loaded).unwrap_or(i64::MAX));
+        let pages = log_pages(total, size);
+        let has_prev = server_page > 0;
+        let has_next = loaded == size
+            && next_cursor.is_some()
+            && i64::try_from((server_page + 1) * size)
+                .is_ok_and(|shown_so_far| shown_so_far < total);
+        let on_bar = {
+            let on_page = on_page.clone();
+            Callback::from(move |action: PageAction| {
+                on_page.emit(LogPage::Server(action, next_cursor.clone()));
+            })
+        };
+        let empty = (loaded == 0).then_some("None yet.");
+        let summary = log_count(rows.len(), server_page, size, total);
+        let bar = if total > 0 {
+            pager_bar(
+                server_page,
+                pages,
+                size,
+                has_prev,
+                has_next,
+                summary,
+                &on_bar,
+            )
+        } else {
+            html! {}
+        };
+        (rows, empty, bar)
     };
+
     html! {
       <>
         <div class="table-responsive">
@@ -435,7 +650,7 @@ fn view_log(
             <tbody>
               { match empty {
                   Some(text) => html! { <tr><td colspan="4" class="text-muted">{text}</td></tr> },
-                  None => html! { for rows.iter().map(|row| {
+                  None => html! { for visible.iter().map(|row| {
                       let (words, icon) = change_words(&row.kind, row.success);
                       html! {
                         <tr>
@@ -453,34 +668,7 @@ fn view_log(
             </tbody>
           </table>
         </div>
-        <div class="row justify-content-between align-items-center g-2 mt-3">
-          <div class="col-auto">
-            <nav aria-label="Changes pages">
-              <ul class="pagination pagination-sm mb-0">
-                <li class={classes!("page-item", (!has_prev).then_some("disabled"))}>
-                  <button type="button" class="page-link" disabled={!has_prev}
-                    onclick={on_prev_click}>
-                    <i class="bi-chevron-left me-1" aria-hidden="true"></i>
-                    {"Previous"}
-                  </button>
-                </li>
-                <li class="page-item disabled">
-                  <span class="page-link text-muted">{format!("Page {} of {pages}", page + 1)}</span>
-                </li>
-                <li class={classes!("page-item", (!has_next).then_some("disabled"))}>
-                  <button type="button" class="page-link" disabled={!has_next}
-                    onclick={on_next_click}>
-                    {"Next"}
-                    <i class="bi-chevron-right ms-1" aria-hidden="true"></i>
-                  </button>
-                </li>
-              </ul>
-            </nav>
-          </div>
-          <div class="col-auto text-muted small">
-            {log_count(rows.len(), loaded, page, total, !needle.is_empty())}
-          </div>
-        </div>
+        {footer}
       </>
     }
 }
@@ -690,19 +878,59 @@ mod tests {
         );
         assert_eq!(
             [
-                log_count(20, 20, 0, 45, false),
-                log_count(5, 5, 2, 45, false),
-                log_count(1, 1, 0, 1, false),
-                log_count(2, 20, 1, 45, true),
+                log_count(25, 0, 25, 60),
+                log_count(10, 2, 25, 60),
+                log_count(1, 0, 25, 1),
+                search_count(3, 0, 25, 1204),
+                search_count(60, 1, 25, 1204),
             ],
             [
-                "1–20 of 45 changes",
-                "41–45 of 45 changes",
+                "1–25 of 60 changes",
+                "51–60 of 60 changes",
                 "1 of 1 change",
-                "2 of 20 on page 2 · 45 changes in all",
+                "3 of 1204 changes",
+                "26–50 of 60 matches (1204 changes)",
             ]
         );
-        assert_eq!([log_pages(0), log_pages(20), log_pages(21)], [1, 1, 2]);
+        assert_eq!(
+            [log_pages(0, 25), log_pages(25, 25), log_pages(26, 25)],
+            [1, 1, 2]
+        );
+    }
+
+    #[test]
+    fn test_log_search_filters_and_pages_whole_log() {
+        let base = chrono::DateTime::parse_from_rfc3339("2026-12-17T12:00:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        let logs: Vec<LogRow> = (1..=60)
+            .map(|i| LogRow {
+                id: i.to_string(),
+                timestamp: base + chrono::Duration::seconds(i),
+                kind: LogKind::KEYTAB_ROTATE,
+                success: true,
+                actor: Some("admin".to_owned()),
+                target: Some(if i % 2 == 0 {
+                    format!("host/web-{i:02}")
+                } else {
+                    format!("host/db-{i:02}")
+                }),
+                detail: None,
+            })
+            .collect();
+        let matched = filter_and_sort_logs(
+            &logs,
+            "Principal",
+            "web-",
+            Sort::descending(LogColumn::When),
+        );
+        assert_eq!(matched.len(), 30);
+        let mut pager = Pager::default();
+        assert_eq!(pager.slice(&matched).len(), 25);
+        assert_eq!(pager.slice(&matched)[0].id, "60");
+        pager.next(matched.len());
+        assert_eq!(pager.slice(&matched).len(), 5);
+        assert_eq!(pager.slice(&matched)[4].id, "2");
     }
 
     #[test]

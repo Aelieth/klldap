@@ -275,4 +275,23 @@ mod tests {
         assert_eq!(Cells::add_label(1), "Add to group");
         assert_eq!(Cells::add_label(2), "Add to 2 groups");
     }
+
+    #[test]
+    fn test_paging_searches_full_list_and_ticks_current_page_only() {
+        use crate::components::table_pager::PageAction;
+
+        let rows: Vec<Cells> = (1..=60)
+            .map(|i| cells(i, &format!("g-{i:02}"), "groups", 1))
+            .collect();
+        let mut list = RowList::<Cells>::default();
+        list.change(Change::TickAll, &rows);
+        assert_eq!(list.ticked.selected.len(), 25);
+        list.change(Change::Page(PageAction::Next), &rows);
+        assert_eq!(list.pager.page, 1);
+        list.change(Change::Term("g-55".to_owned()), &rows);
+        assert_eq!(list.pager.page, 0);
+        let shown = list.shown(&rows);
+        assert_eq!(shown.len(), 1);
+        assert_eq!(shown[0].id, 55);
+    }
 }

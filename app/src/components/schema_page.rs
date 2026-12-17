@@ -6,6 +6,7 @@ use crate::{
         search::SearchControls,
         status_modal::StatusModal,
         table_bulk_selection::TableBulkSelection,
+        table_pager::{PageAction, Pager},
         table_sort::{Sort, compare_cells, compare_flags, sort_header, status_header},
         toolbar::{page_title, tab_button, tab_row, toolbar},
     },
@@ -175,6 +176,7 @@ pub struct SchemaPage {
     search_term: String,
     sort: Sort<Column>,
     selection: TableBulkSelection<String>,
+    pager: Pager,
     modal: ModalHandle,
     /// Deletes asked for and not yet answered, then what each answered.
     pending: usize,
@@ -190,6 +192,7 @@ pub enum Msg {
     SearchField(String),
     SearchTerm(String),
     Sort(Column),
+    Page(PageAction),
     Toggle(String),
     ToggleAll,
     AskDelete,
@@ -232,17 +235,37 @@ impl CommonComponent<SchemaPage> for SchemaPage {
             }
             Msg::Tab(tab) => {
                 self.tab = tab;
+                self.pager.reset();
                 if !tab.fields().contains(&self.search_field.as_str()) {
                     self.search_field = tab.fields()[0].to_owned();
                 }
             }
-            Msg::SearchField(field) => self.search_field = field,
-            Msg::SearchTerm(term) => self.search_term = term,
-            Msg::Sort(column) => self.sort = self.sort.clicked(column),
+            Msg::SearchField(field) => {
+                self.search_field = field;
+                self.pager.reset();
+            }
+            Msg::SearchTerm(term) => {
+                self.search_term = term;
+                self.pager.reset();
+            }
+            Msg::Sort(column) => {
+                self.sort = self.sort.clicked(column);
+                self.pager.reset();
+            }
+            Msg::Page(action) => {
+                let total = self.shown().len();
+                self.pager.apply(action, total);
+            }
             Msg::Toggle(name) => self.selection.toggle(name),
             Msg::ToggleAll => {
-                let shown: Vec<String> = self.shown().into_iter().map(|a| a.name.clone()).collect();
-                self.selection.toggle_all(&shown);
+                let shown = self.shown();
+                let visible: Vec<String> = self
+                    .pager
+                    .slice(&shown)
+                    .iter()
+                    .map(|a| a.name.clone())
+                    .collect();
+                self.selection.toggle_all(&visible);
             }
             Msg::AskDelete => {
                 if self.selection.selected.is_empty() || self.pending > 0 {
@@ -309,6 +332,7 @@ impl Component for SchemaPage {
             search_term: String::new(),
             sort: Sort::ascending(Column::Name),
             selection: TableBulkSelection::default(),
+            pager: Pager::default(),
             modal: ModalHandle::new(),
             pending: 0,
             deleted: Vec::new(),
@@ -453,7 +477,9 @@ impl SchemaPage {
         let columns = ctx.props().kind.columns();
         let custom = self.tab == Tab::Custom;
         let shown = self.shown();
-        let names: Vec<String> = shown.iter().map(|a| a.name.clone()).collect();
+        let total = shown.len();
+        let visible = self.pager.slice(&shown);
+        let names: Vec<String> = visible.iter().map(|a| a.name.clone()).collect();
         let on_sort = link.callback(Msg::Sort);
         let empty = match (&self.attributes, shown.is_empty()) {
             (None, _) => Some("Loading..."),
@@ -494,6 +520,7 @@ impl SchemaPage {
             }
         };
         html! {
+          <>
           <div class="table-responsive">
             <table class="table table-hover">
               <thead>
@@ -521,10 +548,14 @@ impl SchemaPage {
                     },
                     None => html! {},
                 } }
-                { for shown.iter().map(row) }
+                { for visible.iter().map(row) }
               </tbody>
             </table>
           </div>
+          { if self.attributes.is_some() {
+              self.pager.view(total, &link.callback(Msg::Page))
+          } else { html! {} } }
+          </>
         }
     }
 

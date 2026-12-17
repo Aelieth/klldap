@@ -4,6 +4,7 @@ use crate::components::{
     router::{AppRoute, Link},
     search::SearchControls,
     table_bulk_selection::TableBulkSelection,
+    table_pager::{PageAction, Pager},
     table_sort::{Sort, compare_text, sort_header},
 };
 use crate::infra::{
@@ -187,6 +188,7 @@ pub struct KerberosDevices {
     search_term: String,
     sort: Sort<Column>,
     bulk_selection: TableBulkSelection<String>,
+    pager: Pager,
 }
 
 pub enum Msg {
@@ -195,6 +197,7 @@ pub enum Msg {
     SearchField(String),
     SearchTerm(String),
     Sort(Column),
+    Page(PageAction),
     Toggle(String),
     ToggleAll,
     Deleted(String),
@@ -264,14 +267,29 @@ impl CommonComponent<KerberosDevices> for KerberosDevices {
                 self.show = show;
                 self.principals = None;
                 self.bulk_selection.clear();
+                self.pager.reset();
                 self.fetch(ctx);
             }
-            Msg::SearchField(field) => self.search_field = field,
-            Msg::SearchTerm(term) => self.search_term = term,
-            Msg::Sort(column) => self.sort = self.sort.clicked(column),
+            Msg::SearchField(field) => {
+                self.search_field = field;
+                self.pager.reset();
+            }
+            Msg::SearchTerm(term) => {
+                self.search_term = term;
+                self.pager.reset();
+            }
+            Msg::Sort(column) => {
+                self.sort = self.sort.clicked(column);
+                self.pager.reset();
+            }
+            Msg::Page(action) => {
+                let total = self.filtered().len();
+                self.pager.apply(action, total);
+            }
             Msg::Toggle(name) => self.bulk_selection.toggle(name),
             Msg::ToggleAll => {
-                let names = Self::selectable(&self.filtered());
+                let filtered = self.filtered();
+                let names = Self::selectable(self.pager.slice(&filtered));
                 self.bulk_selection.toggle_all(&names);
             }
             Msg::Deleted(name) => {
@@ -310,6 +328,7 @@ impl Component for KerberosDevices {
             search_term: String::new(),
             sort: Sort::ascending(Column::Name),
             bulk_selection: TableBulkSelection::default(),
+            pager: Pager::default(),
         };
         table.fetch(ctx);
         table
@@ -390,7 +409,9 @@ impl Component for KerberosDevices {
 
 impl KerberosDevices {
     fn view_table(&self, ctx: &Context<Self>, rows: &[Principal]) -> Html {
-        let all = self.bulk_selection.all_selected(&Self::selectable(rows));
+        let total = rows.len();
+        let visible = self.pager.slice(rows);
+        let all = self.bulk_selection.all_selected(&Self::selectable(visible));
         let empty = match (&self.principals, self.show.as_str()) {
             (None, _) => Some(("Loading...", None)),
             (Some(_), _) if !rows.is_empty() => None,
@@ -403,32 +424,39 @@ impl KerberosDevices {
         let on_sort = ctx.link().callback(Msg::Sort);
         let head =
             |label, words, column| sort_header(label, words, column, self.sort, &on_sort, "", None);
+        let pager = match &self.principals {
+            Some(_) => self.pager.view(total, &ctx.link().callback(Msg::Page)),
+            None => html! {},
+        };
         html! {
-          <div class="table-responsive">
-            <table class="table table-hover">
-              <thead>
-                <tr>
-                  <th>
-                    <input type="checkbox" aria-label="Select all" checked={all}
-                      onclick={ctx.link().callback(|_| Msg::ToggleAll)} />
-                  </th>
-                  <th style="width: 1.75rem"><span class="visually-hidden">{"Status"}</span></th>
-                  {head("Name", None, Column::Name)}
-                  {head("Type", None, Column::Type)}
-                  {head("Keytab issuer", None, Column::Issuer)}
-                  {head("Keytab date", None, Column::Date)}
-                  {head("Keytab key", Some("keytab key version (kvno)"), Column::Key)}
-                  {head("Changed", None, Column::Changed)}
-                </tr>
-              </thead>
-              <tbody>
-                { match empty {
-                    Some((text, tip)) => html! { <tr><td colspan="8" class="text-muted" title={tip}>{text}</td></tr> },
-                    None => html! { for rows.iter().map(|p| self.view_row(ctx, p)) },
-                }}
-              </tbody>
-            </table>
-          </div>
+          <>
+            <div class="table-responsive">
+              <table class="table table-hover">
+                <thead>
+                  <tr>
+                    <th>
+                      <input type="checkbox" aria-label="Select all" checked={all}
+                        onclick={ctx.link().callback(|_| Msg::ToggleAll)} />
+                    </th>
+                    <th style="width: 1.75rem"><span class="visually-hidden">{"Status"}</span></th>
+                    {head("Name", None, Column::Name)}
+                    {head("Type", None, Column::Type)}
+                    {head("Keytab issuer", None, Column::Issuer)}
+                    {head("Keytab date", None, Column::Date)}
+                    {head("Keytab key", Some("keytab key version (kvno)"), Column::Key)}
+                    {head("Changed", None, Column::Changed)}
+                  </tr>
+                </thead>
+                <tbody>
+                  { match empty {
+                      Some((text, tip)) => html! { <tr><td colspan="8" class="text-muted" title={tip}>{text}</td></tr> },
+                      None => html! { for visible.iter().map(|p| self.view_row(ctx, p)) },
+                  }}
+                </tbody>
+              </table>
+            </div>
+            {pager}
+          </>
         }
     }
 

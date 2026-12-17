@@ -1,4 +1,7 @@
-use crate::components::table_sort::{Sort, compare_cells, compare_text, sort_header};
+use crate::components::{
+    table_pager::{PageAction, Pager},
+    table_sort::{Sort, compare_cells, compare_text, sort_header},
+};
 use crate::infra::common_component::{CommonComponent, CommonComponentParts};
 use anyhow::Result;
 use chrono::{DateTime, Utc};
@@ -37,11 +40,13 @@ pub struct NfsHosts {
     common: CommonComponentParts<Self>,
     hosts: Option<Vec<Host>>,
     sort: Sort<Column>,
+    pager: Pager,
 }
 
 pub enum Msg {
     Hosts(Result<ResponseData>),
     Sort(Column),
+    Page(PageAction),
 }
 
 impl CommonComponent<NfsHosts> for NfsHosts {
@@ -53,6 +58,12 @@ impl CommonComponent<NfsHosts> for NfsHosts {
             }
             Msg::Sort(column) => {
                 self.sort = self.sort.clicked(column);
+                self.pager.reset();
+                Ok(true)
+            }
+            Msg::Page(action) => {
+                let total = self.hosts.as_ref().map_or(0, Vec::len);
+                self.pager.apply(action, total);
                 Ok(true)
             }
         }
@@ -72,6 +83,7 @@ impl Component for NfsHosts {
             common: CommonComponentParts::<Self>::create(),
             hosts: None,
             sort: Sort::ascending(Column::Host),
+            pager: Pager::default(),
         };
         table.common.call_graphql::<GetNfsHosts, _>(
             ctx,
@@ -122,45 +134,54 @@ impl NfsHosts {
             Some(_) => None,
         };
         let shown = self.shown();
+        let total = shown.len();
+        let visible = self.pager.slice(&shown);
+        let pager = match &self.hosts {
+            Some(_) => self.pager.view(total, &ctx.link().callback(Msg::Page)),
+            None => html! {},
+        };
         html! {
-            <div class="table-responsive">
-                <table class="table table-hover">
-                    <thead>
-                        <tr>
-                            {head("Host", Column::Host)}
-                            {head("Account", Column::Account)}
-                            {head("Address", Column::Address)}
-                            {head("Last seen", Column::Seen)}
-                            {head("Revision", Column::Revision)}
-                        </tr>
-                    </thead>
-                    <tbody>
-                        {match empty {
-                            Some(EMPTY) => html! {
-                                <tr>
-                                    <td colspan="5" class="text-muted" title={EMPTY_HOVER}>
-                                        {EMPTY}{" "}
-                                        <a
-                                            class="ext-link"
-                                            href={HOST_RELEASES}
-                                            target="_blank"
-                                            rel="noopener noreferrer"
-                                            title={RELEASE_HOVER}
-                                        >
-                                            {GET_HOST}
-                                        </a>
-                                    </td>
-                                </tr>
-                            },
-                            Some(text) => html! {
-                                <tr><td colspan="5" class="text-muted">{text}</td></tr>
-                            },
-                            None => html! {},
-                        }}
-                        {for shown.iter().map(|host| host_rows(host))}
-                    </tbody>
-                </table>
-            </div>
+            <>
+                <div class="table-responsive">
+                    <table class="table table-hover">
+                        <thead>
+                            <tr>
+                                {head("Host", Column::Host)}
+                                {head("Account", Column::Account)}
+                                {head("Address", Column::Address)}
+                                {head("Last seen", Column::Seen)}
+                                {head("Revision", Column::Revision)}
+                            </tr>
+                        </thead>
+                        <tbody>
+                            {match empty {
+                                Some(EMPTY) => html! {
+                                    <tr>
+                                        <td colspan="5" class="text-muted" title={EMPTY_HOVER}>
+                                            {EMPTY}{" "}
+                                            <a
+                                                class="ext-link"
+                                                href={HOST_RELEASES}
+                                                target="_blank"
+                                                rel="noopener noreferrer"
+                                                title={RELEASE_HOVER}
+                                            >
+                                                {GET_HOST}
+                                            </a>
+                                        </td>
+                                    </tr>
+                                },
+                                Some(text) => html! {
+                                    <tr><td colspan="5" class="text-muted">{text}</td></tr>
+                                },
+                                None => html! {},
+                            }}
+                            {for visible.iter().map(|host| host_rows(host))}
+                        </tbody>
+                    </table>
+                </div>
+                {pager}
+            </>
         }
     }
 }

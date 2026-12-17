@@ -3,6 +3,7 @@ use crate::components::{
     kerberos_page::{DISABLED, KerberosHeading, KerberosTab},
     modal_dialog::ModalDialog,
     search::SearchControls,
+    table_pager::{PageAction, Pager},
     table_sort::{Sort, compare_text, sort_header},
 };
 use crate::infra::{
@@ -442,6 +443,7 @@ pub struct AdminRights {
     search_field: String,
     search_term: String,
     sort: Sort<RuleColumn>,
+    pager: Pager,
     try_actor: String,
     try_op: usize,
     try_target: String,
@@ -471,6 +473,7 @@ pub enum Msg {
     SearchField(String),
     SearchTerm(String),
     Sort(RuleColumn),
+    Page(PageAction),
     Review,
     Tick(usize, bool),
     Save,
@@ -717,6 +720,7 @@ impl CommonComponent<AdminRights> for AdminRights {
                     self.finish_editing();
                 }
                 self.mode = mode;
+                self.pager.reset();
                 if self.fresh().is_none() {
                     self.check(ctx);
                 }
@@ -839,9 +843,23 @@ impl CommonComponent<AdminRights> for AdminRights {
                 self.set_draft(saved.unwrap_or_default());
                 self.check(ctx);
             }
-            Msg::SearchField(field) => self.search_field = field,
-            Msg::SearchTerm(term) => self.search_term = term,
-            Msg::Sort(column) => self.sort = self.sort.clicked(column),
+            Msg::SearchField(field) => {
+                self.search_field = field;
+                self.pager.reset();
+            }
+            Msg::SearchTerm(term) => {
+                self.search_term = term;
+                self.pager.reset();
+            }
+            Msg::Sort(column) => {
+                self.sort = self.sort.clicked(column);
+                self.pager.reset();
+            }
+            Msg::Page(action) => {
+                let lines = shown_lines(&self.draft);
+                let total = self.explained_rows(&lines).len();
+                self.pager.apply(action, total);
+            }
             Msg::Review => {
                 if !self.reviewable() || !self.worth_saving() || self.editing.is_some() {
                     return Ok(false);
@@ -937,6 +955,7 @@ impl Component for AdminRights {
             search_field: SEARCH_FIELDS[0].to_owned(),
             search_term: String::new(),
             sort: Sort::ascending(RuleColumn::Line),
+            pager: Pager::default(),
             try_actor: String::new(),
             try_op: 0,
             try_target: String::new(),
@@ -1202,9 +1221,7 @@ impl AdminRights {
         }
     }
 
-    fn view_explained(&self, ctx: &Context<Self>, rights: &Rights) -> Html {
-        let on_sort = ctx.link().callback(Msg::Sort);
-        let lines = shown_lines(&self.draft);
+    fn explained_rows<'a>(&'a self, lines: &[&'a str]) -> Vec<Row<'a>> {
         let editing_at = self.editing.as_ref().and_then(|editing| editing.at);
         let field = self.search_field.as_str();
         let needle = self.search_term.trim().to_lowercase();
@@ -1236,6 +1253,17 @@ impl AdminRights {
                     .then(in_order),
             }
         });
+        rows
+    }
+
+    fn view_explained(&self, ctx: &Context<Self>, rights: &Rights) -> Html {
+        let on_sort = ctx.link().callback(Msg::Sort);
+        let lines = shown_lines(&self.draft);
+        let rows = self.explained_rows(&lines);
+        let total = rows.len();
+        let page = self.pager.clamped_page(total);
+        let visible = self.pager.slice(&rows);
+        let sort = self.sort;
         // With an error in the text the server's reading of the lines is not to be trusted:
         // each rule shows as it is written.
         let as_written = self.checked.as_ref().is_none_or(|c| !c.errors.is_empty());
@@ -1257,9 +1285,9 @@ impl AdminRights {
                   </tr>
                 </thead>
                 <tbody>
-                  {self.view_built_in(rights)}
+                  { if page == 0 { self.view_built_in(rights) } else { html! {} } }
                   { if nothing { html! { <tr><td colspan="13" class="text-muted">{"No rule matches."}</td></tr> } } else { html! {} } }
-                  { for rows.iter().map(|row| match &self.editing {
+                  { for visible.iter().map(|row| match &self.editing {
                       Some(editing) if editing.at == Some(row.at) => self.view_editing_row(ctx, editing, row.at),
                       _ => self.view_row(ctx, row, as_written),
                   })}
@@ -1270,6 +1298,7 @@ impl AdminRights {
                 </tbody>
               </table>
             </div>
+            {self.pager.view(total, &ctx.link().callback(Msg::Page))}
             {self.view_edit_panel(ctx)}
           </>
         }

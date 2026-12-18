@@ -319,6 +319,11 @@ impl CreateOu {
               {if self.is_primary { "Primary OU name" } else { "Secondary OU name" }}
             </label>
             {name_input}
+            {if self.missing_name() {
+                html! { <div class="form-text">{"Enter a name."}</div> }
+            } else {
+                html! {}
+            }}
           </ModalDialog>
         }
     }

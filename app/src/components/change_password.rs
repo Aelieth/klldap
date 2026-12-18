@@ -38,23 +38,11 @@ impl OpaqueData {
 
 #[derive(Model, Validate, PartialEq, Eq, Clone, Default)]
 pub struct FormModel {
-    #[validate(custom(
-        function = "empty_or_long",
-        message = "Password should be longer than 8 characters"
-    ))]
     old_password: String,
     #[validate(custom(function = "new_password_at_the_floor"))]
     password: String,
     #[validate(must_match(other = "password", message = "Passwords must match"))]
     confirm_password: String,
-}
-
-fn empty_or_long(value: &str) -> Result<(), validator::ValidationError> {
-    if value.is_empty() || value.len() >= 8 {
-        Ok(())
-    } else {
-        Err(validator::ValidationError::new(""))
-    }
 }
 
 pub struct ChangePasswordForm {
@@ -313,5 +301,23 @@ impl Component for ChangePasswordForm {
             </form>
             </>
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use lldap_auth::PASSWORD_MIN_LENGTH;
+    use validator::Validate;
+
+    #[test]
+    fn test_a_short_current_password_is_not_refused_on_the_page() {
+        let new_password = "x".repeat(PASSWORD_MIN_LENGTH);
+        let model = FormModel {
+            old_password: "x".repeat(PASSWORD_MIN_LENGTH - 1),
+            password: new_password.clone(),
+            confirm_password: new_password,
+        };
+        assert!(model.validate().is_ok());
     }
 }

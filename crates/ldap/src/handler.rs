@@ -449,7 +449,7 @@ impl<Backend: BackendHandler + LoginHandler + OpaqueHandler> LdapHandler<Backend
                 }
                 Err(e) => vec![make_extended_response(
                     LdapResultCode::ProtocolError,
-                    format!("Error while parsing password modify request: {e:#?}"),
+                    format!("Error while parsing password modify request: {e}"),
                 )],
             },
             Some(Extension::WhoAmI) => {

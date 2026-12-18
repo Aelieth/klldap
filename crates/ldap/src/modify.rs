@@ -270,7 +270,7 @@ async fn modify_user<Handler: BackendHandler + OpaqueHandler>(
         .await
         .map_err(|e| LdapError {
             code: LdapResultCode::OperationsError,
-            message: format!("Internal error while requesting user's groups: {e:#?}"),
+            message: format!("Internal error while requesting user's groups: {e}"),
         })?
         .iter()
         .any(|g| g.display_name == "lldap_admin".into());
@@ -359,7 +359,7 @@ async fn modify_user<Handler: BackendHandler + OpaqueHandler>(
         return writeable_handler.update_user(request).await.map_err(|e| {
             unavailable_in_directory_only(&e).unwrap_or_else(|| LdapError {
                 code: LdapResultCode::OperationsError,
-                message: format!("Error while updating user via LDAP Modify: {e:#?}"),
+                message: format!("Error while updating user via LDAP Modify: {e}"),
             })
         });
     };
@@ -862,7 +862,7 @@ mod tests {
             } else {
                 (
                     LdapResultCode::OperationsError,
-                    format!("Error while updating user via LDAP Modify: {err:#?}"),
+                    format!("Error while updating user via LDAP Modify: {err}"),
                 )
             };
             let mut mock = MockTestBackendHandler::new();

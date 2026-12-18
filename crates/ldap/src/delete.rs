@@ -60,7 +60,7 @@ async fn delete_user(
             },
             e => LdapError {
                 code: LdapResultCode::OperationsError,
-                message: format!("Error while finding user: {e:?}"),
+                message: format!("Error while finding user: {e}"),
             },
         })?;
     if !provided_ou.eq_ignore_ascii_case(&get_user_ou(&user)) {
@@ -73,7 +73,7 @@ async fn delete_user(
     let outcome = deleted.await.map_err(|e| {
         unavailable_in_directory_only(&e).unwrap_or_else(|| LdapError {
             code: LdapResultCode::OperationsError,
-            message: format!("Error while deleting user: {e:?}"),
+            message: format!("Error while deleting user: {e}"),
         })
     })?;
     Ok(vec![make_del_response(
@@ -93,7 +93,7 @@ async fn delete_group(
         .await
         .map_err(|e| LdapError {
             code: LdapResultCode::OperationsError,
-            message: format!("Error while finding group: {e:?}"),
+            message: format!("Error while finding group: {e}"),
         })?;
     let group_id = groups
         .iter()
@@ -110,7 +110,7 @@ async fn delete_group(
         .await
         .map_err(|e| LdapError {
             code: LdapResultCode::OperationsError,
-            message: format!("Error while deleting group: {e:?}"),
+            message: format!("Error while deleting group: {e}"),
         })?;
     Ok(vec![make_del_response(
         LdapResultCode::Success,
@@ -248,7 +248,7 @@ mod tests {
             ldap_handler.handle_ldap_message(request).await,
             Some(vec![make_del_response(
                 LdapResultCode::OperationsError,
-                r#"Error while finding user: InternalError("WTF?")"#.to_string()
+                "Error while finding user: Internal error: `WTF?`".to_string()
             )])
         );
     }
@@ -274,7 +274,7 @@ mod tests {
             ldap_handler.handle_ldap_message(request).await,
             Some(vec![make_del_response(
                 LdapResultCode::OperationsError,
-                r#"Error while deleting user: InternalError("WTF?")"#.to_string()
+                "Error while deleting user: Internal error: `WTF?`".to_string()
             )])
         );
     }
@@ -294,7 +294,7 @@ mod tests {
             (
                 false,
                 LdapResultCode::OperationsError,
-                format!("Error while deleting user: {:?}", refused(false)),
+                format!("Error while deleting user: {}", refused(false)),
             ),
             (true, LdapResultCode::Unavailable, refused(true).to_string()),
         ];
@@ -359,7 +359,7 @@ mod tests {
             ldap_handler.handle_ldap_message(request).await,
             Some(vec![make_del_response(
                 LdapResultCode::OperationsError,
-                r#"Error while finding group: InternalError("WTF?")"#.to_string()
+                "Error while finding group: Internal error: `WTF?`".to_string()
             )])
         );
     }
@@ -395,7 +395,7 @@ mod tests {
             ldap_handler.handle_ldap_message(request).await,
             Some(vec![make_del_response(
                 LdapResultCode::OperationsError,
-                r#"Error while deleting group: InternalError("WTF?")"#.to_string()
+                "Error while deleting group: Internal error: `WTF?`".to_string()
             )])
         );
     }

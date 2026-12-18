@@ -260,7 +260,7 @@ pub(crate) async fn check_password_modify_ou<Handler: BackendHandler + OpaqueHan
         .await
         .map_err(|e| LdapError {
             code: LdapResultCode::OperationsError,
-            message: format!("Internal error while requesting user's groups: {e:#?}"),
+            message: format!("Internal error while requesting user's groups: {e}"),
         })?
         .iter()
         .any(|g| g.display_name == "lldap_admin".into());
@@ -348,7 +348,7 @@ pub(crate) async fn do_password_modification<Handler: BackendHandler + OpaqueHan
         .await
         .map_err(|e| LdapError {
             code: LdapResultCode::OperationsError,
-            message: format!("Internal error while requesting user's groups: {e:#?}"),
+            message: format!("Internal error while requesting user's groups: {e}"),
         })?
         .iter()
         .any(|g| g.display_name == "lldap_admin".into());
@@ -778,7 +778,7 @@ pub mod tests {
                 cut,
                 answer(
                     LdapResultCode::ProtocolError,
-                    "Error while parsing password modify request: PasswordModifyRequestBer",
+                    "Error while parsing password modify request: Invalid BER in password modify request",
                 ),
             ),
             (

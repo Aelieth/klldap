@@ -83,6 +83,12 @@ fn take_password(attributes: &mut Vec<LdapAttribute>) -> Taken {
 }
 
 fn one_password(taken: Taken) -> LdapResult<Option<Zeroizing<Vec<u8>>>> {
+    if taken.len() > 1 {
+        return Err(LdapError {
+            code: LdapResultCode::ProtocolError,
+            message: "Duplicate attribute userpassword".to_owned(),
+        });
+    }
     let mut password = None;
     for (atype, mut vals) in taken {
         if vals.len() > 1 {
@@ -173,7 +179,7 @@ async fn schema_attributes(
     }
     let schema = backend_handler.get_schema().await.map_err(|e| LdapError {
         code: LdapResultCode::OperationsError,
-        message: format!("Could not read the schema: {e:#?}"),
+        message: format!("Could not read the schema: {e}"),
     })?;
     let mut result = Vec::new();
     for name in leftovers {
@@ -334,7 +340,7 @@ async fn create_user(
     backend_handler.create_user(request).await.map_err(|e| {
         unavailable_in_directory_only(&e).unwrap_or_else(|| LdapError {
             code: LdapResultCode::OperationsError,
-            message: format!("Could not create user: {e:#?}"),
+            message: format!("Could not create user: {e}"),
         })
     })?;
 
@@ -389,7 +395,7 @@ async fn create_group(
         .await
         .map_err(|e| LdapError {
             code: LdapResultCode::OperationsError,
-            message: format!("Could not create group: {e:#?}"),
+            message: format!("Could not create group: {e}"),
         })?;
     Ok(vec![make_add_response(
         LdapResultCode::Success,
@@ -532,7 +538,7 @@ mod tests {
                     pa("userpassword", &["first"]),
                     pa("USERPASSWORD", &["last"]),
                 ],
-                Ok(Some("last")),
+                Err("Duplicate attribute userpassword"),
             ),
             (vec![pa("userPassword", &["a", "b"])], Err(single_err)),
             (vec![pa("userPassword", &[])], Err(empty_err)),
@@ -1034,10 +1040,7 @@ mod tests {
             let want = if dir_only {
                 err(C::Unavailable, de.to_string())
             } else {
-                err(
-                    C::OperationsError,
-                    format!("Could not create user: {de:#?}"),
-                )
+                err(C::OperationsError, format!("Could not create user: {de}"))
             };
             let mut m = MockTestBackendHandler::new();
             m.expect_create_user()

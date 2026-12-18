@@ -15,7 +15,7 @@ use lldap_auth::opaque;
 pub use lldap_auth::{login, registration};
 
 pub const STRETCH_FAILED: &str = "OPAQUE key stretching did not complete";
-pub const STRETCH_BUSY: &str = "too many sign-ins are waiting for key stretching; try again";
+pub const STRETCH_BUSY: &str = "Server is busy handling sign-ins; try again.";
 
 /// One permit a core, never fewer than four; the gate keeps one more in reserve.
 fn ordinary_permits(cores: Option<NonZeroUsize>) -> usize {

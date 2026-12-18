@@ -8,7 +8,7 @@ use lldap_domain_handlers::kerberos_settings::{
 use tracing::{Instrument, debug_span};
 
 pub(crate) const SETTINGS_MOVED: &str =
-    "another admin saved the settings meanwhile: reload them and check again";
+    "Someone else saved these settings first; reload and try again.";
 
 #[derive(Clone, Debug, PartialEq, Eq, GraphQLObject)]
 #[graphql(name = "KerberosSettingsValues")]

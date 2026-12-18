@@ -2031,7 +2031,8 @@ fn the_server_refuses_what_kerberos_could_never_take() {
     std::thread::sleep(Duration::from_millis(500));
     assert_eq!(refusals(), 8, "one failure row for each refused change");
 
-    let rule = "Kerberos sync cannot be turned on for user jürgen: Kerberos username must be ASCII alphanumeric plus '.', '_' or '-'";
+    let rule = "Kerberos sync cannot be turned on for user jürgen: Kerberos usernames must start \
+                with an ASCII letter or digit and use only letters, digits, '.', '_' or '-'.";
     let (status, body) = gql_status(
         &http,
         &base,

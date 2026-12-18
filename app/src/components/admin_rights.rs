@@ -101,7 +101,7 @@ fn try_op(at: usize) -> RightsOperation {
 }
 
 /// The server's refusal when another admin saved first (`VERSION_MOVED`).
-const MOVED: &str = "another admin saved the rights meanwhile";
+const MOVED: &str = "Someone else saved these settings first; reload and try again.";
 
 const DIRECTORY_NOTE: &str = "The directory's own rules still apply: on a directory user's \
     principal, a kadmin client may change the password and unlock, nothing else.";

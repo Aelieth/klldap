@@ -3654,8 +3654,9 @@ pub(crate) mod tests {
             name: "kerberossync".into(),
             value: 1i64.into(),
         };
-        let rule = "Kerberos sync cannot be turned on for user -bob: Kerberos username must \
-                    be ASCII alphanumeric plus '.', '_' or '-'";
+        let rule = "Kerberos sync cannot be turned on for user -bob: Kerberos usernames must \
+                    start with an ASCII letter or digit and use only letters, digits, '.', '_' or \
+                    '-'.";
         let created = fixture
             .handler
             .create_user(CreateUserRequest {

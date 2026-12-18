@@ -157,7 +157,7 @@ impl<Handler: FullHandler + OpaqueHandler> Mutation<Handler> {
         let user = handler
             .get_user_details(&target_user_id)
             .await
-            .map_err(|e| anyhow!("Failed to fetch user for Kerberos sync check: {e}"))?;
+            .map_err(|e| anyhow!("Could not read user: {e}"))?;
         let sync_enabled = kerberos_sync_enabled(&user.attributes);
         let sync = PasswordSync::of(sync_enabled);
         let changed = match min_length_of(handler, &target_user_id).await {
@@ -915,12 +915,7 @@ fn validate_new_attribute_name(
     other_side: &str,
 ) -> FieldResult<()> {
     if other_schema.get_by_name_or_alias(name).is_some() {
-        return Err(anyhow!(
-            "Attribute '{}' already exists in the {} schema. Duplicate names are not allowed across user and group attributes.",
-            name,
-            other_side
-        )
-        .into());
+        return Err(anyhow!("That name is already a {other_side} attribute. Pick another.").into());
     }
     validate_attribute_name(name).map_err(|invalid_chars: Vec<char>| -> FieldError {
         let chars = String::from_iter(invalid_chars);

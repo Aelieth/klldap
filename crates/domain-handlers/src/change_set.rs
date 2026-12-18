@@ -49,8 +49,15 @@ impl std::fmt::Display for ChangeRefused {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let name = &self.attribute;
         match self.why {
-            Refused::NotYours => write!(f, "Permission denied: Attribute {name} of another user"),
-            Refused::NoPassword => f.write_str("Permission denied: the password of this user"),
+            Refused::NotYours => {
+                write!(
+                    f,
+                    "Permission denied: you cannot modify another user's {name}."
+                )
+            }
+            Refused::NoPassword => {
+                f.write_str("Permission denied: you cannot change this user's password.")
+            }
             Refused::Unknown => write!(f, "Attribute {name} is not defined in the schema"),
             Refused::ReadOnly => write!(f, "Permission denied: Attribute {name} is read-only"),
             Refused::NotEditable => write!(

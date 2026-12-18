@@ -38,17 +38,11 @@ fn one_type(
     other: &AttributeList,
     request: &CreateAttributeRequest,
     other_side: &str,
-    side: &str,
 ) -> Result<()> {
     match other.get_by_name_or_alias(request.name.as_str()) {
-        Some(held) if held.attribute_type != request.attribute_type => {
-            Err(DomainError::InternalError(format!(
-                "A {other_side} attribute '{}' already exists with type {:?}, cannot create a \
-                 {side} attribute with type {:?}. LDAP requires each attribute name to have a \
-                 single type.",
-                request.name, held.attribute_type, request.attribute_type
-            )))
-        }
+        Some(held) if held.attribute_type != request.attribute_type => Err(DomainError::Refused(
+            format!("That name is already a {other_side} attribute of another type. Pick another."),
+        )),
         _ => Ok(()),
     }
 }
@@ -62,12 +56,7 @@ impl SchemaBackendHandler for SqlBackendHandler {
             .transaction::<_, (), DomainError>(|transaction| {
                 Box::pin(async move {
                     let schema = Self::get_schema_with_transaction(transaction).await?;
-                    one_type(
-                        &schema.get_schema().group_attributes,
-                        &request,
-                        "group",
-                        "user",
-                    )?;
+                    one_type(&schema.get_schema().group_attributes, &request, "group")?;
                     let new_attribute = model::user_attribute_schema::ActiveModel {
                         attribute_name: Set(request.name),
                         attribute_type: Set(request.attribute_type),
@@ -99,12 +88,7 @@ impl SchemaBackendHandler for SqlBackendHandler {
             .transaction::<_, (), DomainError>(|transaction| {
                 Box::pin(async move {
                     let schema = Self::get_schema_with_transaction(transaction).await?;
-                    one_type(
-                        &schema.get_schema().user_attributes,
-                        &request,
-                        "user",
-                        "group",
-                    )?;
+                    one_type(&schema.get_schema().user_attributes, &request, "user")?;
                     let new_attribute = model::group_attribute_schema::ActiveModel {
                         attribute_name: Set(request.name),
                         attribute_type: Set(request.attribute_type),
@@ -427,7 +411,7 @@ mod tests {
             .add_group_attribute(attribute("room", AttributeType::Integer))
             .await
             .unwrap();
-        let refused = |r: Result<()>| r.err().map(|e| e.to_string().contains("single type"));
+        let refused = |r: Result<()>| r.err().map(|e| e.to_string().contains("Pick another."));
         assert_eq!(
             (
                 refused(

@@ -58,10 +58,10 @@ static REGISTRY: LazyLock<Registry> = LazyLock::new(Registry::default);
 fn check_text(value: &str, max: usize, label: &str) -> FieldResult<String> {
     let trimmed = value.trim();
     if trimmed.is_empty() {
-        return Err(format!("{label} must not be empty").into());
+        return Err(format!("{label} must not be empty.").into());
     }
     if trimmed.chars().count() > max {
-        return Err(format!("{label} exceeds {max} characters").into());
+        return Err(format!("{label} is too long ({max} characters at most).").into());
     }
     Ok(trimmed.to_owned())
 }
@@ -72,7 +72,7 @@ fn check_revision(value: &str) -> FieldResult<String> {
         || !trimmed.bytes().all(|b| b.is_ascii_digit())
         || trimmed.parse::<u64>().is_err()
     {
-        return Err("revision must be an unsigned integer".into());
+        return Err("Revision must be a whole number.".into());
     }
     Ok(trimmed.to_owned())
 }
@@ -90,17 +90,17 @@ impl Registry {
         input: NfsHostCheckInInput,
         now: DateTime<Utc>,
     ) -> FieldResult<()> {
-        let name = check_text(&input.name, MAX_NAME_CHARS, "host name")?;
+        let name = check_text(&input.name, MAX_NAME_CHARS, "Host name")?;
         let revision = check_revision(&input.revision)?;
         if input.shares.len() > MAX_SHARES {
-            return Err(format!("shares exceed limit of {MAX_SHARES}").into());
+            return Err(format!("Too many shares ({MAX_SHARES} at most).").into());
         }
         let mut shares = Vec::with_capacity(input.shares.len());
         for share in input.shares {
             shares.push(NfsShare {
-                name: check_text(&share.name, MAX_NAME_CHARS, "share name")?,
-                pseudo: check_text(&share.pseudo, MAX_PATH_CHARS, "share pseudo path")?,
-                security: check_text(&share.security, MAX_NAME_CHARS, "share security")?,
+                name: check_text(&share.name, MAX_NAME_CHARS, "Share name")?,
+                pseudo: check_text(&share.pseudo, MAX_PATH_CHARS, "Share path")?,
+                security: check_text(&share.security, MAX_NAME_CHARS, "Share security setting")?,
                 rw: share.rw,
                 acl: share.acl,
             });
@@ -112,7 +112,7 @@ impl Registry {
         prune(&mut rows, now);
         let key = (name.clone(), account.to_owned());
         if !rows.contains_key(&key) && rows.len() >= MAX_HOSTS {
-            return Err(format!("NFS host limit of {MAX_HOSTS} reached").into());
+            return Err(format!("Too many hosts ({MAX_HOSTS} at most).").into());
         }
         rows.insert(
             key,
@@ -146,7 +146,7 @@ pub fn check_in_nfs_host<Handler: FullHandler>(
     if !context.can_check_in_nfs_host() {
         return Err(field_error_callback(
             &span,
-            "Unauthorized NFS host check-in",
+            "You can't check in a host with this account.",
         )());
     }
     let address = current_request().client_address.map(|ip| ip.to_string());
@@ -165,7 +165,10 @@ pub fn list_nfs_hosts<Handler: FullHandler>(
     let span = debug_span!("[GraphQL query] nfs_hosts");
     context
         .get_admin_handler()
-        .ok_or_else(field_error_callback(&span, "Unauthorized NFS host list"))?;
+        .ok_or_else(field_error_callback(
+            &span,
+            "You can't see the host list with this account.",
+        ))?;
     Ok(REGISTRY.list(Utc::now()))
 }
 

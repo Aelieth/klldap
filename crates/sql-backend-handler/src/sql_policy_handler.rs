@@ -557,7 +557,7 @@ async fn delete_ou_in(
 ) -> Result<OuDelete> {
     let lower = ou.to_lowercase();
     if ["people", "groups", "all"].contains(&lower.as_str()) {
-        return Err(DomainError::InternalError(
+        return Err(DomainError::Refused(
             "Cannot delete built-in OU 'people', 'groups', or 'All'".to_owned(),
         ));
     }
@@ -566,7 +566,7 @@ async fn delete_ou_in(
         o.split_once('\\')
             .is_some_and(|(primary, _)| primary.to_lowercase() == lower)
     }) {
-        return Err(DomainError::InternalError(format!(
+        return Err(DomainError::Refused(format!(
             "Cannot delete primary OU '{ou}' because it still contains secondary OUs. Delete the secondary OUs first."
         )));
     }
@@ -623,7 +623,7 @@ async fn delete_ou_in(
         outcome.policies.push(line);
     }
     if !move_members && !outcome.moved.is_empty() {
-        return Err(DomainError::InternalError(format!(
+        return Err(DomainError::Refused(format!(
             "OU '{ou}' is not empty (users: {}, groups: {}): send members: MOVE to move them to people and groups, or move them out first; members: REFUSE, or no members, refuses",
             users.len(),
             groups.len()

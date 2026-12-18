@@ -42,15 +42,17 @@ pub fn validate_kerberos_username(username: &str) -> Result<(), String> {
     if !first.is_ascii_alphanumeric()
         || !chars.all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '_' || c == '-')
     {
-        return Err("Kerberos username must be ASCII alphanumeric plus '.', '_' or '-'".to_owned());
+        return Err(
+            "Kerberos usernames must start with an ASCII letter or digit and use only \
+             letters, digits, '.', '_' or '-'."
+                .to_owned(),
+        );
     }
     if RESERVED_PRINCIPALS
         .iter()
         .any(|reserved| username.eq_ignore_ascii_case(reserved))
     {
-        return Err(format!(
-            "Kerberos username '{username}' is reserved by the KDC"
-        ));
+        return Err("This username is reserved; choose another.".to_owned());
     }
     Ok(())
 }
@@ -76,9 +78,7 @@ pub fn validate_directory_username(username: &str) -> Result<(), String> {
         .iter()
         .any(|reserved| username.eq_ignore_ascii_case(reserved))
     {
-        return Err(format!(
-            "Kerberos username '{username}' is reserved by the KDC"
-        ));
+        return Err("This username is reserved; choose another.".to_owned());
     }
     Ok(())
 }
@@ -1908,8 +1908,8 @@ mod tests {
         let why = validate_kerberos_username("jürgen").unwrap_err();
         assert_eq!(
             sync_refused(&UserId::new("jürgen"), &why),
-            "Kerberos sync cannot be turned on for user jürgen: Kerberos username must be \
-             ASCII alphanumeric plus '.', '_' or '-'"
+            "Kerberos sync cannot be turned on for user jürgen: Kerberos usernames must start \
+             with an ASCII letter or digit and use only letters, digits, '.', '_' or '-'."
         );
     }
 

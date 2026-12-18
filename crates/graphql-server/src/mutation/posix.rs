@@ -57,15 +57,15 @@ pub(super) async fn set_posix_settings<Handler: FullHandler + OpaqueHandler>(
     if input.user_uidnumber_assign
         && !in_range(&[input.user_uidnumber_start, input.user_uidnumber_max])
     {
-        return Err("user_uidnumber must be between 3000 and 60000".into());
+        return Err("User uidNumber range must be between 3000 and 60000.".into());
     }
     if input.user_gidnumber_assign && !in_range(&[input.user_gidnumber_start]) {
-        return Err("user_gidnumber_start must be between 3000 and 60000".into());
+        return Err("User gidNumber must be between 3000 and 60000.".into());
     }
     if input.group_gidnumber_assign
         && !in_range(&[input.group_gidnumber_start, input.group_gidnumber_max])
     {
-        return Err("group_gidnumber must be between 3000 and 60000".into());
+        return Err("Group gidNumber range must be between 3000 and 60000.".into());
     }
     let settings = PosixSettings {
         user_uidnumber_assign: input.user_uidnumber_assign,

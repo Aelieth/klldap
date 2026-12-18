@@ -100,8 +100,7 @@ pub struct RightsVersion {
     pub saved_at: chrono::NaiveDateTime,
 }
 
-pub const VERSION_MOVED: &str =
-    "another admin saved the rights meanwhile: reload them and check again";
+pub const VERSION_MOVED: &str = "Someone else saved these settings first; reload and try again.";
 pub const NO_PARSER: &str = "the admin rights cannot be checked on this server";
 pub const NOT_A_NAME: &str = "is not a principal name";
 pub const MAX_TEXT_BYTES: usize = 16 * 1024;

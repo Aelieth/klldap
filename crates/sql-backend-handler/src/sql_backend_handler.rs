@@ -328,7 +328,7 @@ pub mod tests {
     async fn test_sql_injection() {
         let sql_pool = get_initialized_db().await;
         let handler = SqlBackendHandler::new(generate_random_private_key(), sql_pool);
-        let user_name = UserId::new(r#"bob"e"i'o;aü"#);
+        let user_name = UserId::new(r#"bob"e"i'o;a"#);
         insert_user_no_password(&handler, user_name.as_str()).await;
         {
             let users = handler

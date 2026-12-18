@@ -55,17 +55,18 @@ pub fn validate_kerberos_username(username: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Looser than `validate_kerberos_username`: refuses only `/`, `@` and reserved KDC names, so
-/// existing IDs with quotes or non-ASCII, and the SQL-injection fixture, still insert.
+/// Every user ID must be printable non-space ASCII (`0x21..=0x7E`), omitting `/` and `@`,
+/// 1..=128 bytes long, and not a reserved KDC principal name.
 pub fn validate_directory_username(username: &str) -> Result<(), String> {
     if username.is_empty() || username.len() > 128 {
         return Err("Username is empty or longer than 128 characters".to_owned());
     }
+    if !username.is_ascii() {
+        return Err("Username must use ASCII characters only".to_owned());
+    }
     if username.contains('/')
         || username.contains('@')
-        || username
-            .chars()
-            .any(|c| c.is_whitespace() || c.is_control())
+        || username.chars().any(|c| !c.is_ascii_graphic())
     {
         return Err(
             "Username must not contain '/', '@', whitespace or control characters".to_owned(),
@@ -1967,11 +1968,17 @@ mod tests {
             );
         }
         assert_eq!(
-            validate_directory_username(r#"bob"e"i'o;aü"#),
+            validate_directory_username(r#"bob"e"i'o;a"#),
             Ok(()),
             "SQL-injection fixture ids must still insert"
         );
-        for name in ["krbtgt", "bob/admin", "bob@realm", "bob principal"] {
+        for name in [
+            "krbtgt",
+            "bob/admin",
+            "bob@realm",
+            "bob principal",
+            "s-josé-ñúñez",
+        ] {
             assert!(
                 validate_directory_username(name).is_err(),
                 "expected {name:?} to be rejected"

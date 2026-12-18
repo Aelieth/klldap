@@ -347,17 +347,24 @@ impl EmbeddedKerberos {
                 .write()
                 .map_err(|_| anyhow!("the principal store was poisoned"))?;
             let tgs = (PrincipalName::krbtgt(&own.realm), false);
-            let users = users
-                .iter()
-                .filter(|u| alias_of(&store, &own.realm, u).is_none());
+            let users = users.iter().filter_map(|u| {
+                let Some(name) = user_principal(u) else {
+                    warn!(
+                        user = u.as_str(),
+                        "skipping user with non-ASCII ID during realm reconcile"
+                    );
+                    return None;
+                };
+                alias_of(&store, &own.realm, u)
+                    .is_none()
+                    .then_some((name, true))
+            });
             let devices = devices.iter().filter_map(|(row, _, _)| {
                 let (name, in_realm) = krb5_types::principal_from_unparsed(row, &own.realm).ok()?;
                 let device = in_realm == own.realm && device_parts(row, &own.realm).is_ok();
                 device.then_some((name, false))
             });
-            let names = std::iter::once(tgs)
-                .chain(users.map(|u| (user_principal(u), true)))
-                .chain(devices);
+            let names = std::iter::once(tgs).chain(users).chain(devices);
             let (mut stale, mut missing) = (Vec::new(), 0);
             for (name, user) in names {
                 let Some(principal) = store
@@ -674,7 +681,9 @@ impl KerberosSync for EmbeddedKerberos {
             let (store, fresh) = krb5_kdc::read_fresh(&store);
             fresh?;
             not_an_alias(&store, &realm, &id)?;
-            store.check_password_quality(&user_principal(&id), &password)
+            let name = user_principal(&id)
+                .ok_or_else(|| StoreError::InvalidArgument(invalid_principal(&id)))?;
+            store.check_password_quality(&name, &password)
         })
         .await
     }
@@ -721,7 +730,10 @@ impl KerberosSync for EmbeddedKerberos {
         if self.skipped_as_alias(user, "delete").await? {
             return Ok(());
         }
-        let (own, name) = (self.own(), user_principal(user));
+        let Some(name) = user_principal(user) else {
+            return Ok(());
+        };
+        let own = self.own();
         logged(
             &self.writes,
             LogKind::KerberosSync,
@@ -739,7 +751,10 @@ impl KerberosSync for EmbeddedKerberos {
         if self.skipped_as_alias(user, op).await? {
             return Ok(());
         }
-        let (own, name, id) = (self.own(), user_principal(user), user.clone());
+        let Some(name) = user_principal(user) else {
+            return Ok(());
+        };
+        let (own, id) = (self.own(), user.clone());
         logged(
             &self.writes,
             LogKind::KerberosSync,
@@ -1463,7 +1478,9 @@ fn follow_status(own: &Own, user: &UserId) -> Result<Option<bool>, String> {
         .host
         .user_disabled(user)
         .map_err(|e| format!("{STATE_UNREAD}: {e}"))?;
-    let name = user_principal(user);
+    let Some(name) = user_principal(user) else {
+        return Ok(None);
+    };
     in_change(own, |s| {
         not_an_alias(s, &own.realm, user)?;
         let now = s.fetch_name(&name)?;
@@ -1499,7 +1516,8 @@ fn set_password<C>(
 where
     C: FnOnce(HostChange, Vec<HostRow>) -> Result<(), KerberosStoreError>,
 {
-    let name = user_principal(user);
+    let name =
+        user_principal(user).ok_or_else(|| StoreError::InvalidArgument(invalid_principal(user)))?;
     let noted: RefCell<Option<logging::LogEvent>> = RefCell::new(None);
     let change = || {
         let (made, noted) = (commit(), &noted);
@@ -1553,7 +1571,8 @@ fn create_owned(
     locked: Option<bool>,
     commit: impl FnOnce(HostChange) -> Result<(), KerberosStoreError>,
 ) -> Result<(), StoreError> {
-    let name = user_principal(user);
+    let name =
+        user_principal(user).ok_or_else(|| StoreError::InvalidArgument(invalid_principal(user)))?;
     krb5_kdc::create_password_shared_committing_then(
         &own.store,
         &name,
@@ -1723,6 +1742,12 @@ fn user_change(own: &Own, change: UserChange) -> Result<Vec<logging::LogEvent>, 
         if !step.touches_principal() || !synced {
             return Ok(());
         }
+        let Some(ref name) = name else {
+            if step.turns_sync_on() {
+                return Err(StoreError::InvalidArgument(invalid_principal(&user)));
+            }
+            return Ok(());
+        };
         if let Some(target) = alias_of(s, &own.realm, &user) {
             if step.turns_sync_on() {
                 let why = alias_refusal(&user, &target, &own.realm);
@@ -1735,13 +1760,13 @@ fn user_change(own: &Own, change: UserChange) -> Result<Vec<logging::LogEvent>, 
             ));
             return Ok(());
         }
-        let Some(principal) = s.fetch_name(&name)? else {
+        let Some(principal) = s.fetch_name(name)? else {
             return Ok(());
         };
         match step {
-            UserStep::Delete | UserStep::SyncOff => s.remove_in(&name, &own.realm),
+            UserStep::Delete | UserStep::SyncOff => s.remove_in(name, &own.realm),
             UserStep::SyncOn | UserStep::Create => {
-                let cleared = adopt(s, &name, own, principal.pw_expire)?;
+                let cleared = adopt(s, name, own, principal.pw_expire)?;
                 note(ADOPTED.to_owned());
                 if let Some(policy) = cleared {
                     let full = name.unparse_with_realm_lossy(&own.realm);
@@ -1752,7 +1777,7 @@ fn user_change(own: &Own, change: UserChange) -> Result<Vec<logging::LogEvent>, 
             UserStep::Disable | UserStep::Enable => {
                 let locked = step == UserStep::Disable;
                 match principal.host_owned() && principal.locked() != locked {
-                    true => s.set_status(&name, locked, principal.pw_expire, &own.actor),
+                    true => s.set_status(name, locked, principal.pw_expire, &own.actor),
                     false => Ok(()),
                 }
             }
@@ -2051,8 +2076,15 @@ fn clear_chunk(own: &Own, part: &[PrincipalName]) -> Result<Vec<logging::LogEven
     Ok(logged.into_inner())
 }
 
-fn user_principal(user: &UserId) -> PrincipalName {
-    PrincipalName::new(PrincipalName::NT_PRINCIPAL, [user.as_str()])
+fn user_principal(user: &UserId) -> Option<PrincipalName> {
+    PrincipalName::try_new(PrincipalName::NT_PRINCIPAL, [user.as_str()]).ok()
+}
+
+fn invalid_principal(user: &UserId) -> String {
+    format!(
+        "user '{}' is not a valid Kerberos principal name (ASCII required)",
+        user.as_str()
+    )
 }
 
 /// Each alias record's row name and target, as the opened store holds them.
@@ -2103,7 +2135,14 @@ fn count_principals_without_key(
 
 /// The principal that `user`'s own name is an alias record of, read unresolved.
 pub(crate) fn alias_of(store: &PrincipalStore, realm: &str, user: &UserId) -> Option<String> {
-    let id = lookup_principal_id(&user_principal(user), realm)?;
+    let Some(name) = user_principal(user) else {
+        warn!(
+            user = user.as_str(),
+            "skipping alias lookup for user with non-ASCII ID"
+        );
+        return None;
+    };
+    let id = lookup_principal_id(&name, realm)?;
     store.get_raw(&id)?.alias_target()
 }
 
@@ -2568,6 +2607,10 @@ pub(crate) mod tests {
 
     fn uid(u: &str) -> UserId {
         UserId::new(u)
+    }
+
+    fn user_principal(user: &UserId) -> PrincipalName {
+        super::user_principal(user).expect("ASCII test id")
     }
 
     fn bob() -> UserId {
@@ -3476,13 +3519,22 @@ pub(crate) mod tests {
                 )]
             );
         }
-        assert_eq!(e.reconcile(users.clone()).await.unwrap(), (0, 0));
+        let bad = uid("s-josé-ñúñez");
+        assert!(super::user_principal(&bad).is_none());
+        assert_eq!(
+            e.reconcile([users.clone(), vec![bad.clone()]].concat())
+                .await
+                .unwrap(),
+            (0, 0)
+        );
         guard.recorder().take_events();
-        let synced_users = users.iter().map(|u| (u.clone(), true)).collect();
+        let mut synced_users: Vec<_> = users.iter().map(|u| (u.clone(), true)).collect();
+        synced_users.push((bad.clone(), false));
         assert_eq!(
             e.start_pass(synced_users).await.unwrap(),
             StartPass::default()
         );
+        assert!(e.delete_principal(&bad).await.is_ok());
         let exp: Vec<_> = aliases
             .iter()
             .zip(&sentences)

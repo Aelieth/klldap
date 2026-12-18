@@ -16,7 +16,7 @@ use lldap_domain::{
     requests::{CreateGroupRequest, CreateUserRequest},
     types::{Attribute, AttributeType, Email, GroupName, UserId},
 };
-use lldap_domain_handlers::kerberos::plain_password_refused;
+use lldap_domain_handlers::kerberos::{plain_password_refused, validate_directory_username};
 use lldap_domain_handlers::logging::LogKind;
 use lldap_domain_handlers::password::{
     PASSWORD_MIN_LENGTH, create_synced_user, finish_plain, min_length_in_ou, password_rules,
@@ -207,6 +207,7 @@ async fn create_user(
     password: Taken,
     internal_ou: String,
 ) -> LdapResult<Vec<LdapOp>> {
+    validate_directory_username(user_id.as_str()).map_err(constraint_violation)?;
     let password = one_password(password)?;
     let mut attributes = parse_attributes(attributes)?;
     // kerberossync defaults to 0, matching PublicSchema; the OU comes from the DN in full

@@ -3546,12 +3546,12 @@ pub(crate) mod tests {
             name: "kerberossync".into(),
             value: 1i64.into(),
         };
-        let rule = "Kerberos sync cannot be turned on for user jürgen: Kerberos username must \
+        let rule = "Kerberos sync cannot be turned on for user -bob: Kerberos username must \
                     be ASCII alphanumeric plus '.', '_' or '-'";
         let created = fixture
             .handler
             .create_user(CreateUserRequest {
-                user_id: UserId::new("jürgen"),
+                user_id: UserId::new("-bob"),
                 email: "j@example.com".into(),
                 attributes: vec![sync_on()],
                 ..Default::default()
@@ -3560,7 +3560,7 @@ pub(crate) mod tests {
             .unwrap_err();
         let absent = fixture
             .handler
-            .get_user_details(&UserId::new("jürgen"))
+            .get_user_details(&UserId::new("-bob"))
             .await
             .is_err();
         assert_eq!(
@@ -3569,11 +3569,11 @@ pub(crate) mod tests {
             "{created}"
         );
 
-        insert_user_no_password(&fixture.handler, "jürgen").await;
+        insert_user_no_password(&fixture.handler, "-bob").await;
         let updated = fixture
             .handler
             .update_user(UpdateUserRequest {
-                user_id: UserId::new("jürgen"),
+                user_id: UserId::new("-bob"),
                 insert_attributes: vec![sync_on()],
                 ..Default::default()
             })
@@ -3581,7 +3581,7 @@ pub(crate) mod tests {
             .unwrap_err();
         let user = fixture
             .handler
-            .get_user_details(&UserId::new("jürgen"))
+            .get_user_details(&UserId::new("-bob"))
             .await
             .unwrap();
         assert_eq!(
@@ -3596,7 +3596,7 @@ pub(crate) mod tests {
             .recorder()
             .take_events()
             .into_iter()
-            .filter(|e| e.target.as_deref() == Some("jürgen") && !e.success)
+            .filter(|e| e.target.as_deref() == Some("-bob") && !e.success)
             .map(|e| (e.kind, e.detail.as_deref() == Some(rule)))
             .collect();
         assert_eq!(

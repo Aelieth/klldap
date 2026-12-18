@@ -29,6 +29,7 @@ use crate::{
 use anyhow::{Result, anyhow, bail};
 use graphql_client::GraphQLQuery;
 use lldap_auth::{opaque, registration, zeroize::Zeroizing};
+use validator::ValidationError;
 use validator_derive::Validate;
 use yew::Context as YewContext;
 use yew::prelude::*;
@@ -90,7 +91,7 @@ pub struct CreateUserForm {
 
 #[derive(Model, Validate, PartialEq, Eq, Clone, Default)]
 pub struct CreateUserModel {
-    #[validate(length(min = 1, message = "Username is required"))]
+    #[validate(custom(function = "validate_username"))]
     username: String,
     #[validate(custom(function = "new_user_password_at_the_floor"))]
     password: String,
@@ -462,6 +463,33 @@ impl Component for CreateUserForm {
     }
 }
 
+const MAX_USERNAME_LEN: usize = 128;
+
+fn validate_username(username: &str) -> Result<(), ValidationError> {
+    let msg = if username.is_empty() {
+        "Username is required"
+    } else if !username.is_ascii() {
+        "Username must use ASCII characters only"
+    } else if username.len() > MAX_USERNAME_LEN {
+        "Username must be at most 128 characters"
+    } else if username.contains('/')
+        || username.contains('@')
+        || username.chars().any(|c| !c.is_ascii_graphic())
+    {
+        "Username must not contain '/', '@', spaces or control characters"
+    } else if matches!(
+        username.to_ascii_lowercase().as_str(),
+        "krbtgt" | "kadmin" | "kiprop" | "wellknown"
+    ) {
+        "This username is reserved by Kerberos"
+    } else {
+        return Ok(());
+    };
+    let mut error = ValidationError::new("username");
+    error.message = Some(msg.into());
+    Err(error)
+}
+
 fn created_without_password(user_id: &str, cause: &str) -> anyhow::Error {
     anyhow!("{cause}. User {user_id} was created without a password; set one from the user's page")
 }
@@ -540,6 +568,14 @@ fn get_custom_attribute_input(
 mod tests {
     use super::*;
     use crate::infra::opaque::finish_refusal;
+
+    #[test]
+    fn test_username_rule() {
+        assert!(validate_username("alice").is_ok());
+        for bad in ["", "müller", "a/b", "a b", "KRBTGT"] {
+            assert!(validate_username(bad).is_err());
+        }
+    }
 
     #[test]
     fn test_the_page_says_a_user_was_created_without_a_password_and_names_n_only_for_the_minimum() {

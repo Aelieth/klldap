@@ -10,6 +10,9 @@ is created on first start, and principals follow the users.
 The realm is the base DN's `dc` components, joined and uppercased: `dc=example,dc=com`
 gives realm `EXAMPLE.COM` and domain `example.com`. `kerberos_options.realm`
 (`LLDAP_KERBEROS_OPTIONS__REALM`) overrides the realm. Principals are `<user id>@REALM`.
+User IDs must be ASCII for all users (and ASCII letters, digits, `.`, `_` or `-` when
+`kerberosSync` is enabled); importing or upgrading from directories with non-ASCII
+usernames is not supported.
 
 ## Bootstrap
 

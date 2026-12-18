@@ -252,6 +252,8 @@ after a clean stop).
 Stock LLDAP 0.6.x databases (schema 11 or older) can move to KLLDAP with their
 data; users set a new password: [migration_guides/v0.7-from-lldap.md](migration_guides/v0.7-from-lldap.md).
 Moving between database backends is in [database_migration.md](database_migration.md).
+KLLDAP requires ASCII usernames for all users and does not support importing or
+upgrading from directories with non-ASCII usernames.
 
 ### Upgrading from KLLDAP 0.7.2
 
@@ -538,6 +540,8 @@ container tooling, or LDAP clients:
 
 - **The first start adds eleven database indexes,** so it takes longer on a large directory. Nothing
   else is needed.
+- **Usernames must be ASCII for all users.** New user creation refuses non-ASCII usernames, and
+  KLLDAP does not support importing or upgrading from directories with non-ASCII usernames.
 - **LDAP searches for `*` (or with no attribute list) now return ordinary attributes only.**
   Operational attributes are returned when asked for by name or with `+` (RFC 4511). The root DSE
   now returns only `objectClass` for `*` (ask for `+`, or for `namingContexts`, `supportedControl`

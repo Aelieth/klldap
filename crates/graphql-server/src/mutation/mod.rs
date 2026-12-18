@@ -40,6 +40,7 @@ use lldap_domain_handlers::change_set::{Op, Rights, judge};
 use lldap_domain_handlers::handler::{
     BackendHandler, LockoutBackendHandler, ReadSchemaBackendHandler, UserRequestFilter,
 };
+use lldap_domain_handlers::kerberos::validate_directory_username;
 use lldap_domain_handlers::mfa::{allowed_rename, is_protected_group};
 use lldap_domain_handlers::password::{PasswordSync, change_password_everywhere, min_length_of};
 use lldap_opaque_handler::OpaqueHandler;
@@ -80,6 +81,7 @@ impl<Handler: FullHandler + OpaqueHandler> Mutation<Handler> {
         let handler = context
             .get_admin_handler()
             .ok_or_else(field_error_callback(&span, "Unauthorized user creation"))?;
+        validate_directory_username(user_id.as_str()).map_err(FieldError::from)?;
         let schema = handler.get_schema().await?;
         let consolidated_attributes = consolidate_attributes(
             user.attributes.unwrap_or_default(),

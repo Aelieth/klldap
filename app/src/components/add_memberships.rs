@@ -48,7 +48,7 @@ impl<R: Member> CommonComponent<AddMemberships<R>> for AddMemberships<R> {
         let rows = ctx.props().rows.as_deref().unwrap_or_default();
         match msg {
             Msg::Open => {
-                self.list = RowList::default();
+                self.list = RowList::new(Place::Dialog);
                 self.modal.show();
             }
             Msg::Dismiss => self.modal.hide(),
@@ -91,7 +91,7 @@ impl<R: Member> Component for AddMemberships<R> {
         Self {
             common: CommonComponentParts::<Self>::create(),
             modal: ModalHandle::new(),
-            list: RowList::default(),
+            list: RowList::new(Place::Dialog),
             batch: MembershipBatch::default(),
         }
     }

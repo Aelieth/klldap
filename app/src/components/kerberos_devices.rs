@@ -4,8 +4,9 @@ use crate::components::{
     router::{AppRoute, Link},
     search::SearchControls,
     table_bulk_selection::TableBulkSelection,
+    table_columns::{ColAction, ColSpec, SELECT_COL_WIDTH, STATUS_COL_WIDTH, TableColumns},
     table_pager::{PageAction, Pager},
-    table_sort::{Sort, compare_text, sort_header},
+    table_sort::{Sort, compare_text, status_header},
 };
 use crate::infra::{
     common_component::{CommonComponent, CommonComponentParts},
@@ -48,6 +49,17 @@ const FIELDS: [&str; 7] = [
     "Keytab date",
     "Keytab key",
     "Changed",
+];
+
+const DEVICE_COLS: [ColSpec; 8] = [
+    ColSpec::fixed(SELECT_COL_WIDTH),
+    ColSpec::fixed(STATUS_COL_WIDTH),
+    ColSpec::flex("name", 204, 140),
+    ColSpec::resizable("type", 118, 80),
+    ColSpec::resizable("issuer", 168, 100),
+    ColSpec::resizable("date", 168, 115),
+    ColSpec::resizable("key", 144, 95),
+    ColSpec::resizable("changed", 248, 120),
 ];
 
 /// The columns the table sorts by.
@@ -189,6 +201,7 @@ pub struct KerberosDevices {
     sort: Sort<Column>,
     bulk_selection: TableBulkSelection<String>,
     pager: Pager,
+    columns: TableColumns,
 }
 
 pub enum Msg {
@@ -198,6 +211,7 @@ pub enum Msg {
     SearchTerm(String),
     Sort(Column),
     Page(PageAction),
+    Columns(ColAction),
     Toggle(String),
     ToggleAll,
     Deleted(String),
@@ -286,6 +300,7 @@ impl CommonComponent<KerberosDevices> for KerberosDevices {
                 let total = self.filtered().len();
                 self.pager.apply(action, total);
             }
+            Msg::Columns(action) => return Ok(self.columns.apply(action)),
             Msg::Toggle(name) => self.bulk_selection.toggle(name),
             Msg::ToggleAll => {
                 let filtered = self.filtered();
@@ -329,6 +344,7 @@ impl Component for KerberosDevices {
             sort: Sort::ascending(Column::Name),
             bulk_selection: TableBulkSelection::default(),
             pager: Pager::default(),
+            columns: TableColumns::load("kerberos-devices"),
         };
         table.fetch(ctx);
         table
@@ -422,8 +438,17 @@ impl KerberosDevices {
             (Some(_), _) => Some(("No principal matches.", None)),
         };
         let on_sort = ctx.link().callback(Msg::Sort);
-        let head =
-            |label, words, column| sort_header(label, words, column, self.sort, &on_sort, "", None);
+        let on_col = ctx.link().callback(Msg::Columns);
+        let head = |spec, label, words, column| {
+            self.columns.sort_header(
+                spec,
+                (label, words, column),
+                self.sort,
+                &on_sort,
+                &on_col,
+                "",
+            )
+        };
         let pager = match &self.principals {
             Some(_) => self.pager.view(total, &ctx.link().callback(Msg::Page)),
             None => html! {},
@@ -431,20 +456,28 @@ impl KerberosDevices {
         html! {
           <>
             <div class="table-responsive">
-              <table class="table table-hover">
+              <table
+                class="table table-hover tbl-cols"
+                style={self.columns.table_style(&DEVICE_COLS)}>
+                {self.columns.colgroup(&DEVICE_COLS)}
                 <thead>
                   <tr>
-                    <th>
+                    <th class="select-col">
                       <input type="checkbox" aria-label="Select all" checked={all}
                         onclick={ctx.link().callback(|_| Msg::ToggleAll)} />
                     </th>
-                    <th style="width: 1.75rem"><span class="visually-hidden">{"Status"}</span></th>
-                    {head("Name", None, Column::Name)}
-                    {head("Type", None, Column::Type)}
-                    {head("Keytab issuer", None, Column::Issuer)}
-                    {head("Keytab date", None, Column::Date)}
-                    {head("Keytab key", Some("keytab key version (kvno)"), Column::Key)}
-                    {head("Changed", None, Column::Changed)}
+                    {status_header()}
+                    {head(DEVICE_COLS[2], "Name", None, Column::Name)}
+                    {head(DEVICE_COLS[3], "Type", None, Column::Type)}
+                    {head(DEVICE_COLS[4], "Keytab issuer", None, Column::Issuer)}
+                    {head(DEVICE_COLS[5], "Keytab date", None, Column::Date)}
+                    {head(
+                        DEVICE_COLS[6],
+                        "Keytab key",
+                        Some("keytab key version (kvno)"),
+                        Column::Key,
+                    )}
+                    {head(DEVICE_COLS[7], "Changed", None, Column::Changed)}
                   </tr>
                 </thead>
                 <tbody>
@@ -472,12 +505,21 @@ impl KerberosDevices {
             },
             false => html! {},
         };
+        let extra_names = p
+            .names
+            .get(1..)
+            .filter(|others| !others.is_empty())
+            .map(|others| format!(" (also {})", others.join(", ")));
+        let full_name = match &extra_names {
+            Some(extra) => format!("{}{extra}", p.name),
+            None => p.name.clone(),
+        };
         let named = match (&p.class, &p.service, &p.host, &p.user_id) {
             (PrincipalClass::DEVICE, Some(service), Some(host), _) => html! {
               <>
                 <Link to={AppRoute::KerberosDevice { service: service.clone(), host: host.clone() }}>{&p.name}</Link>
-                { match p.names.get(1..).filter(|others| !others.is_empty()) {
-                    Some(others) => html! { <span class="text-muted">{format!(" (also {})", others.join(", "))}</span> },
+                { match &extra_names {
+                    Some(extra) => html! { <span class="text-muted">{extra}</span> },
                     None => html! {},
                 }}
               </>
@@ -488,21 +530,23 @@ impl KerberosDevices {
             _ => html! { {&p.name} },
         };
         let suspended = p.disabled == Some(true);
+        let type_label = kind(p);
         let [issuer, date, key] = principal_keytab(p);
+        let changed_at = changed(p);
         html! {
           <tr class={classes!(suspended.then_some("text-muted"))}>
-            <td>{check}</td>
-            <td>
+            <td class="select-col">{check}</td>
+            <td class="status-col">
               { if suspended { html! {
                 <i class="bi-x-lg text-secondary" role="img" aria-label="Suspended" title="Suspended"></i>
               }} else { html! {} } }
             </td>
-            <td>{named}</td>
-            <td>{kind(p)}</td>
-            <td>{issuer}</td>
-            <td class="text-nowrap">{date}</td>
-            <td>{key}</td>
-            <td>{changed(p)}</td>
+            <td title={full_name}>{named}</td>
+            <td title={type_label.clone()}>{type_label}</td>
+            <td title={issuer.clone()}>{issuer}</td>
+            <td title={date.clone()}>{date}</td>
+            <td title={key.clone()}>{key}</td>
+            <td title={changed_at.clone()}>{changed_at}</td>
           </tr>
         }
     }

@@ -54,6 +54,7 @@ pub mod sign_in_actions;
 pub mod status_modal;
 pub mod status_strip;
 pub mod table_bulk_selection;
+pub mod table_columns;
 pub mod table_pager;
 pub mod table_sort;
 pub mod toolbar;

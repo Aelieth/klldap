@@ -6,8 +6,9 @@ use crate::components::{
     router::{AppRoute, Link},
     search::SearchControls,
     table_bulk_selection::TableBulkSelection,
+    table_columns::{ColAction, ColSpec, SELECT_COL_WIDTH, STATUS_COL_WIDTH, TableColumns},
     table_pager::{PageAction, Pager},
-    table_sort::{Sort, sort_header, status_header},
+    table_sort::{Sort, status_header},
 };
 use std::{cmp::Ordering, fmt::Display};
 use yew::prelude::*;
@@ -17,6 +18,25 @@ pub const ALL_OUS: &str = "All";
 
 /// A column's label, what its name is in full when the label is too short to say, and its key.
 pub type Head<C> = (&'static str, Option<&'static str>, C);
+
+/// One rendered table cell with optional full-text hover title when truncated.
+pub struct Cell {
+    pub body: Html,
+    pub title: Option<String>,
+}
+
+impl Cell {
+    pub fn text(value: &str) -> Self {
+        Self {
+            body: html! { {value} },
+            title: (!value.is_empty()).then(|| value.to_owned()),
+        }
+    }
+
+    pub fn raw(body: Html) -> Self {
+        Self { body, title: None }
+    }
+}
 
 /// One row of a list, as the cells that the search, the sort and the table all read.
 pub trait Row: Clone + PartialEq + 'static {
@@ -44,7 +64,13 @@ pub trait Row: Clone + PartialEq + 'static {
     fn compare(&self, other: &Self, sort: Sort<Self::Column>) -> Ordering;
     /// The columns after the name, and the row's cells under them.
     fn heads(columns: Self::Columns) -> Vec<Head<Self::Column>>;
-    fn cells(&self, columns: Self::Columns) -> Vec<Html>;
+    fn cells(&self, columns: Self::Columns) -> Vec<Cell>;
+    /// Storage ID and per-column sizing for resizable fixed-layout tables.
+    fn table_id(place: Place) -> &'static str;
+    fn col_spec(column: Self::Column, place: Place, columns: Self::Columns) -> ColSpec;
+    fn head_class(_column: Self::Column) -> &'static str {
+        ""
+    }
     /// Where the name leads, if this reader can go there.
     fn route(&self, columns: Self::Columns) -> Option<AppRoute>;
     /// The row's mark when it is switched off.
@@ -74,6 +100,7 @@ pub enum Change<R: Row> {
     /// under another search.
     TickShown,
     Page(PageAction),
+    Columns(ColAction),
 }
 
 /// How a list is shown: kept by its page, which feeds it each `Change`.
@@ -84,10 +111,17 @@ pub struct RowList<R: Row> {
     sort: Sort<R::Column>,
     pub ticked: TableBulkSelection<R::Id>,
     pub pager: Pager,
+    columns: TableColumns,
 }
 
 impl<R: Row> Default for RowList<R> {
     fn default() -> Self {
+        Self::new(Place::Page)
+    }
+}
+
+impl<R: Row> RowList<R> {
+    pub fn new(place: Place) -> Self {
         Self {
             ou: ALL_OUS.to_owned(),
             field: R::FIELDS[0].to_owned(),
@@ -95,11 +129,9 @@ impl<R: Row> Default for RowList<R> {
             sort: Sort::ascending(R::NAME.2),
             ticked: TableBulkSelection { selected: vec![] },
             pager: Pager::default(),
+            columns: TableColumns::load(R::table_id(place)),
         }
     }
-}
-
-impl<R: Row> RowList<R> {
     /// The rows on show, in order: the OU picked, the search, then the sort. The table and the
     /// header's box both read this one list.
     pub fn shown<'a>(&self, rows: &'a [R]) -> Vec<&'a R> {
@@ -160,6 +192,9 @@ impl<R: Row> RowList<R> {
                 let total = self.shown(rows).len();
                 self.pager.apply(action, total);
             }
+            Change::Columns(action) => {
+                self.columns.apply(action);
+            }
         }
     }
 
@@ -219,9 +254,7 @@ impl<R: Row> RowList<R> {
         let visible = self.pager.slice(&shown);
         let ids: Vec<R::Id> = visible.iter().map(|r| r.id()).collect();
         let on_sort = on_change.reform(Change::Sort);
-        let head = |(label, words, column): Head<R::Column>| {
-            sort_header(label, words, column, self.sort, &on_sort, "", None)
-        };
+        let on_col = on_change.reform(Change::Columns);
         let empty = match (rows, shown.is_empty()) {
             (None, _) => Some("Loading..."),
             (Some([]), _) => Some(nothing),
@@ -229,17 +262,30 @@ impl<R: Row> RowList<R> {
             (Some(_), false) => None,
         };
         let heads = R::heads(columns);
-        let span = (heads.len() + 3).to_string();
+        let has_ticks = columns != R::NAMES;
+        let name_spec = R::col_spec(R::NAME.2, place, columns);
+        let head_specs: Vec<ColSpec> = heads
+            .iter()
+            .map(|&(_, _, column)| R::col_spec(column, place, columns))
+            .collect();
+        let mut specs = Vec::with_capacity(head_specs.len() + if has_ticks { 3 } else { 1 });
+        if has_ticks {
+            specs.push(ColSpec::fixed(SELECT_COL_WIDTH));
+            specs.push(ColSpec::fixed(STATUS_COL_WIDTH));
+        }
+        specs.push(name_spec);
+        specs.extend_from_slice(&head_specs);
+        let span = specs.len().to_string();
         let tick_all = on_change.reform(move |_: MouseEvent| match place {
             Place::Page => Change::TickAll,
             Place::Dialog => Change::TickShown,
         });
-        let ticks = if columns == R::NAMES {
+        let ticks = if !has_ticks {
             html! {}
         } else {
             html! {
               <>
-                <th>
+                <th class="select-col">
                   <input type="checkbox" aria-label="Select all"
                     checked={self.ticked.all_selected(&ids)} onclick={tick_all} />
                 </th>
@@ -254,12 +300,29 @@ impl<R: Row> RowList<R> {
         html! {
           <>
             <div class={if place == Place::Dialog { "pick-list" } else { "table-responsive" }}>
-              <table class="table table-hover">
+              <table class="table table-hover tbl-cols" style={self.columns.table_style(&specs)}>
+                {self.columns.colgroup(&specs)}
                 <thead>
                   <tr>
                     {ticks}
-                    {head(R::NAME)}
-                    {for heads.into_iter().map(head)}
+                    {self.columns.sort_header(
+                      name_spec,
+                      R::NAME,
+                      self.sort,
+                      &on_sort,
+                      &on_col,
+                      R::head_class(R::NAME.2),
+                    )}
+                    {for heads.into_iter().zip(head_specs).map(|(h, spec)| {
+                      self.columns.sort_header(
+                        spec,
+                        h,
+                        self.sort,
+                        &on_sort,
+                        &on_col,
+                        R::head_class(h.2),
+                      )
+                    })}
                   </tr>
                 </thead>
                 <tbody>
@@ -306,20 +369,22 @@ impl<R: Row> RowList<R> {
             });
             html! {
               <>
-                <td>
+                <td class="select-col">
                   <input type="checkbox" id={box_id} aria-label={format!("Select {}", row.name())}
                     checked={self.ticked.is_selected(&id)}
                     onclick={on_change.reform(move |_: MouseEvent| Change::Tick(id.clone()))} />
                 </td>
-                <td>{for mark}</td>
+                <td class="status-col">{for mark}</td>
               </>
             }
         };
         html! {
           <tr class={classes!(muted)}>
             {ticks}
-            <td>{name}</td>
-            {for row.cells(columns).into_iter().map(|cell| html! { <td>{cell}</td> })}
+            <td title={row.name().to_owned()}>{name}</td>
+            {for row.cells(columns).into_iter().map(|cell| html! {
+              <td title={cell.title}>{cell.body}</td>
+            })}
           </tr>
         }
     }

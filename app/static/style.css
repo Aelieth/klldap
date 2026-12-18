@@ -220,12 +220,125 @@ html.dark .wb-dashed-box {
 .tbl-sort .bi {
   font-size: 0.75em;
   opacity: 0.35;
+  flex: none;
+}
+
+.tbl-sort-label {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .tbl-sort:hover .bi,
 .tbl-sort:focus-visible .bi,
 .tbl-sort.tbl-sorted .bi {
   opacity: 1;
+}
+
+/* Resizable fixed-layout tables (shared across list pages and pick-list dialogs) */
+.tbl-cols {
+  table-layout: fixed;
+  width: auto;
+}
+
+/* Bootstrap 5 puts a 2px top border on :not(:first-child); <colgroup> precedes <thead>. */
+.table.tbl-cols > thead {
+  border-top-width: 0;
+}
+
+.tbl-cols thead th {
+  position: relative;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.tbl-cols thead th.tbl-col-resizable {
+  padding-right: 0.6rem;
+}
+
+.tbl-cols td {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.tbl-cols td > label.d-block {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.tbl-cols th.select-col,
+.tbl-cols td.select-col,
+.tbl-cols th.status-col,
+.tbl-cols td.status-col,
+.tbl-cols th.tbl-col-unclipped,
+.tbl-cols td.tbl-col-unclipped {
+  overflow: visible;
+  text-overflow: clip;
+}
+
+.tbl-cols td.tbl-col-multiline {
+  white-space: normal;
+}
+
+.tbl-cols td[colspan]:not(.tbl-col-clip) {
+  white-space: normal;
+  overflow: visible;
+  text-overflow: clip;
+}
+
+.tbl-cols .tbl-sort {
+  max-width: 100%;
+  overflow: hidden;
+  gap: 0.15rem;
+}
+
+.tbl-col-resizer {
+  position: absolute;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  width: 9px;
+  cursor: col-resize;
+  user-select: none;
+  touch-action: none;
+  z-index: 2;
+}
+
+.tbl-col-resizer::after {
+  content: "";
+  position: absolute;
+  top: 22%;
+  bottom: 22%;
+  right: 3px;
+  width: 2px;
+  border-radius: 1px;
+  background-color: rgba(128, 128, 128, 0.28);
+  transition: background-color 0.12s ease;
+}
+
+.tbl-col-resizer:hover::after,
+.tbl-col-resizer[data-dragging]::after {
+  top: 8%;
+  bottom: 8%;
+  background-color: #0d6efd;
+}
+
+html.dark .tbl-col-resizer::after {
+  background-color: rgba(200, 200, 200, 0.25);
+}
+
+html.dark .tbl-col-resizer:hover::after,
+html.dark .tbl-col-resizer[data-dragging]::after {
+  background-color: #6ea8fe;
+}
+
+html[data-col-resizing],
+html[data-col-resizing] * {
+  cursor: col-resize !important;
+  user-select: none !important;
 }
 
 /* The info icon that carries a field's help in a tooltip */
@@ -411,7 +524,7 @@ button.ou-twist:hover {
    search shortens it, so that nothing below it moves. */
 .pick-list {
   height: min(46vh, 380px);
-  overflow-y: auto;
+  overflow: auto;
 }
 
 /* The field's name in full: a column of a dialog is narrower than one of a toolbar. */
@@ -421,6 +534,8 @@ button.ou-twist:hover {
   }
 }
 
+/* Outranks .tbl-cols thead th so dialog headers stay sticky (and still anchor resizers). */
+.pick-list .tbl-cols thead th,
 .pick-list thead th {
   position: sticky;
   top: 0;
@@ -428,6 +543,7 @@ button.ou-twist:hover {
   background-color: #fff;
 }
 
+html.dark .pick-list .tbl-cols thead th,
 html.dark .pick-list thead th {
   background-color: #2f2f2f;
 }

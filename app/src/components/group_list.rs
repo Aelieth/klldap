@@ -3,13 +3,13 @@ use crate::{
     components::{
         memberships::Member,
         router::AppRoute,
-        row_list::{Head, Row},
+        row_list::{Cell, Head, Place, Row},
+        table_columns::ColSpec,
         table_sort::{Sort, compare_cells, compare_text},
     },
     infra::queries::get_group_list,
 };
 use std::cmp::Ordering;
-use yew::prelude::*;
 
 pub type Group = get_group_list::GetGroupListGroups;
 
@@ -56,9 +56,10 @@ impl Row for Cells {
     type Column = Column;
     type Columns = Columns;
 
+    #[rustfmt::skip]
     const FIELDS: &'static [&'static str] = &[
         "Group Name",
-        "Creation Date",
+        "Created",
         "Member Count <",
         "Member Count >",
     ];
@@ -84,7 +85,7 @@ impl Row for Cells {
         let count = term.parse::<u64>().ok();
         match field {
             "Group Name" => self.name.to_lowercase().contains(term),
-            "Creation Date" => self.created.contains(term),
+            "Created" => self.created.contains(term),
             "Member Count <" => count.is_some_and(|n| self.members < n),
             "Member Count >" => count.is_some_and(|n| self.members > n),
             _ => true,
@@ -108,21 +109,42 @@ impl Row for Cells {
         match columns {
             Columns::All => vec![
                 ("OU", None, Column::Ou),
-                ("Creation date", None, Column::Created),
+                ("Created", None, Column::Created),
                 ("Members", None, Column::Members),
             ],
             Columns::Names => vec![],
         }
     }
 
-    fn cells(&self, columns: Columns) -> Vec<Html> {
+    fn cells(&self, columns: Columns) -> Vec<Cell> {
         match columns {
             Columns::All => vec![
-                html! { {&self.ou} },
-                html! { {&self.created} },
-                html! { {self.members} },
+                Cell::text(&self.ou),
+                Cell::text(&self.created),
+                Cell::text(&self.members.to_string()),
             ],
             Columns::Names => vec![],
+        }
+    }
+
+    fn table_id(place: Place) -> &'static str {
+        match place {
+            Place::Page => "groups",
+            Place::Dialog => "pick-groups",
+        }
+    }
+
+    fn col_spec(column: Column, place: Place, columns: Columns) -> ColSpec {
+        match (place, columns, column) {
+            (Place::Dialog, _, Column::Name) => ColSpec::flex("name", 272, 100),
+            (Place::Dialog, _, Column::Ou) => ColSpec::resizable("ou", 170, 60),
+            (Place::Dialog, _, Column::Created) => ColSpec::resizable("created", 116, 85),
+            (Place::Dialog, _, Column::Members) => ColSpec::resizable("members", 118, 80),
+            (_, Columns::Names, Column::Name) => ColSpec::flex("name", 320, 100),
+            (_, _, Column::Name) => ColSpec::flex("name", 280, 100),
+            (_, _, Column::Ou) => ColSpec::resizable("ou", 170, 60),
+            (_, _, Column::Created) => ColSpec::resizable("created", 116, 85),
+            (_, _, Column::Members) => ColSpec::resizable("members", 118, 80),
         }
     }
 
@@ -225,6 +247,8 @@ mod tests {
         assert!(row.matches("Member Count >", "4"));
         assert!(!row.matches("Member Count >", "four"));
         assert!(row.matches("Group Name", "sta"));
+        assert!(row.matches("Created", "2026-12"));
+        assert!(!row.matches("Created", "2025-01"));
     }
 
     #[test]

@@ -3,7 +3,8 @@ use crate::{
     components::{
         memberships::Member,
         router::AppRoute,
-        row_list::{Head, Row},
+        row_list::{Cell, Head, Place, Row},
+        table_columns::ColSpec,
         table_sort::{Sort, compare_cells, compare_flags},
     },
     infra::queries::list_users_query,
@@ -87,17 +88,19 @@ impl Cells {
         }
     }
 
-    fn cell(&self, column: Column) -> Html {
+    fn cell(&self, column: Column) -> Cell {
         let dash = html! { <span class="text-muted">{"–"}</span> };
         match column {
-            Column::Kerberos if self.kerberos => {
-                html! { <i class="bi-key" role="img" aria-label="synced"></i> }
-            }
-            Column::Mfa if self.mfa => html! {
-              <span class="border rounded px-1"><i class="bi-qr-code" role="img" aria-label="enrolled"></i></span>
-            },
-            Column::Kerberos | Column::Mfa => dash,
-            column => html! { {self.text(column)} },
+            Column::Kerberos if self.kerberos => Cell::raw(html! {
+              <i class="bi-key" role="img" aria-label="synced" title="Kerberos synced"></i>
+            }),
+            Column::Mfa if self.mfa => Cell::raw(html! {
+              <span class="border rounded px-1" title="MFA enrolled">
+                <i class="bi-qr-code" role="img" aria-label="enrolled"></i>
+              </span>
+            }),
+            Column::Kerberos | Column::Mfa => Cell::raw(dash),
+            column => Cell::text(self.text(column)),
         }
     }
 }
@@ -113,7 +116,7 @@ impl Row for Cells {
         "Display Name",
         "First Name",
         "Last Name",
-        "Creation Date",
+        "Created",
     ];
     const NAME: Head<Column> = ("User ID", None, Column::UserId);
     const NO_MATCH: &'static str = "No user matches.";
@@ -139,7 +142,7 @@ impl Row for Cells {
             "Display Name" => Column::DisplayName,
             "First Name" => Column::FirstName,
             "Last Name" => Column::LastName,
-            "Creation Date" => Column::Created,
+            "Created" => Column::Created,
             _ => return true,
         };
         self.text(column).to_lowercase().contains(term)
@@ -162,7 +165,7 @@ impl Row for Cells {
             ("Display name", None, Column::DisplayName),
             ("First name", None, Column::FirstName),
             ("Last name", None, Column::LastName),
-            ("Creation date", None, Column::Created),
+            ("Created", None, Column::Created),
             ("KRB", Some("Kerberos"), Column::Kerberos),
             ("MFA", None, Column::Mfa),
         ];
@@ -175,9 +178,42 @@ impl Row for Cells {
         heads
     }
 
-    fn cells(&self, columns: Columns) -> Vec<Html> {
+    fn cells(&self, columns: Columns) -> Vec<Cell> {
         let heads = Self::heads(columns).into_iter();
         heads.map(|(_, _, column)| self.cell(column)).collect()
+    }
+
+    fn table_id(place: Place) -> &'static str {
+        match place {
+            Place::Page => "users",
+            Place::Dialog => "pick-users",
+        }
+    }
+
+    fn col_spec(column: Column, place: Place, columns: Columns) -> ColSpec {
+        match (place, columns, column) {
+            (Place::Dialog, _, Column::UserId) => ColSpec::resizable("user_id", 136, 80),
+            (Place::Dialog, _, Column::Ou) => ColSpec::resizable("ou", 92, 60),
+            (Place::Dialog, _, Column::Email) => ColSpec::flex("email", 230, 100),
+            (Place::Dialog, _, Column::DisplayName) => ColSpec::resizable("display_name", 214, 90),
+            (_, Columns::Names, Column::UserId) => ColSpec::resizable("user_id", 240, 80),
+            (_, Columns::Names, Column::DisplayName) => ColSpec::flex("display_name", 320, 90),
+            (_, _, Column::UserId) => ColSpec::resizable("user_id", 124, 80),
+            (_, _, Column::Ou) => ColSpec::resizable("ou", 78, 60),
+            (_, _, Column::Email) => ColSpec::flex("email", 190, 100),
+            (_, _, Column::DisplayName) => ColSpec::resizable("display_name", 156, 90),
+            (_, _, Column::FirstName) => ColSpec::resizable("first_name", 132, 70),
+            (_, _, Column::LastName) => ColSpec::resizable("last_name", 128, 70),
+            (_, _, Column::Created) => ColSpec::resizable("created", 112, 85),
+            (_, _, Column::Kerberos | Column::Mfa) => ColSpec::fixed(64),
+        }
+    }
+
+    fn head_class(column: Column) -> &'static str {
+        match column {
+            Column::Kerberos | Column::Mfa => "px-1",
+            _ => "",
+        }
     }
 
     fn route(&self, _: Columns) -> Option<AppRoute> {
@@ -290,7 +326,8 @@ mod tests {
         assert!(row.matches("Last Name", "more"));
         assert!(!row.matches("User ID", "more"));
         assert!(row.matches("Email", "alice@"));
-        assert!(row.matches("Creation Date", "2026-12"));
+        assert!(row.matches("Created", "2026-12"));
+        assert!(!row.matches("Created", "2025-01"));
     }
 
     #[test]

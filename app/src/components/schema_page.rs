@@ -6,8 +6,9 @@ use crate::{
         search::SearchControls,
         status_modal::StatusModal,
         table_bulk_selection::TableBulkSelection,
+        table_columns::{ColAction, ColSpec, SELECT_COL_WIDTH, STATUS_COL_WIDTH, TableColumns},
         table_pager::{PageAction, Pager},
-        table_sort::{Sort, compare_cells, compare_flags, sort_header, status_header},
+        table_sort::{Sort, compare_cells, compare_flags, status_header},
         toolbar::{page_title, tab_button, tab_row, toolbar},
     },
     infra::{
@@ -69,6 +70,35 @@ impl SchemaKind {
         match self {
             Self::User => AppRoute::CreateUserAttribute,
             Self::Group => AppRoute::CreateGroupAttribute,
+        }
+    }
+
+    fn table_id(self) -> &'static str {
+        match self {
+            Self::User => "user-schema",
+            Self::Group => "group-schema",
+        }
+    }
+
+    fn col_specs(self) -> &'static [ColSpec] {
+        const USER: [ColSpec; 6] = [
+            ColSpec::fixed(SELECT_COL_WIDTH),
+            ColSpec::fixed(STATUS_COL_WIDTH),
+            ColSpec::flex("name", 480, 180),
+            ColSpec::resizable("type", 180, 100),
+            ColSpec::resizable("editable", 128, 90),
+            ColSpec::resizable("visible", 128, 90),
+        ];
+        const GROUP: [ColSpec; 5] = [
+            ColSpec::fixed(SELECT_COL_WIDTH),
+            ColSpec::fixed(STATUS_COL_WIDTH),
+            ColSpec::flex("name", 608, 180),
+            ColSpec::resizable("type", 180, 100),
+            ColSpec::resizable("visible", 128, 90),
+        ];
+        match self {
+            Self::User => &USER,
+            Self::Group => &GROUP,
         }
     }
 
@@ -177,6 +207,7 @@ pub struct SchemaPage {
     sort: Sort<Column>,
     selection: TableBulkSelection<String>,
     pager: Pager,
+    columns: TableColumns,
     modal: ModalHandle,
     /// Deletes asked for and not yet answered, then what each answered.
     pending: usize,
@@ -193,6 +224,7 @@ pub enum Msg {
     SearchTerm(String),
     Sort(Column),
     Page(PageAction),
+    Columns(ColAction),
     Toggle(String),
     ToggleAll,
     AskDelete,
@@ -256,6 +288,7 @@ impl CommonComponent<SchemaPage> for SchemaPage {
                 let total = self.shown().len();
                 self.pager.apply(action, total);
             }
+            Msg::Columns(action) => return Ok(self.columns.apply(action)),
             Msg::Toggle(name) => self.selection.toggle(name),
             Msg::ToggleAll => {
                 let shown = self.shown();
@@ -333,6 +366,7 @@ impl Component for SchemaPage {
             sort: Sort::ascending(Column::Name),
             selection: TableBulkSelection::default(),
             pager: Pager::default(),
+            columns: TableColumns::load(ctx.props().kind.table_id()),
             modal: ModalHandle::new(),
             pending: 0,
             deleted: Vec::new(),
@@ -475,12 +509,14 @@ impl SchemaPage {
     fn view_table(&self, ctx: &Context<Self>) -> Html {
         let link = ctx.link();
         let columns = ctx.props().kind.columns();
+        let specs = ctx.props().kind.col_specs();
         let custom = self.tab == Tab::Custom;
         let shown = self.shown();
         let total = shown.len();
         let visible = self.pager.slice(&shown);
         let names: Vec<String> = visible.iter().map(|a| a.name.clone()).collect();
         let on_sort = link.callback(Msg::Sort);
+        let on_col = link.callback(Msg::Columns);
         let empty = match (&self.attributes, shown.is_empty()) {
             (None, _) => Some("Loading..."),
             (Some(_), false) => None,
@@ -497,20 +533,22 @@ impl SchemaPage {
             let description = resolve_attribute_description(&a.name, &a.aliases);
             html! {
               <tr>
-                <td>
+                <td class="select-col">
                   { if custom { html! {
                     <input type="checkbox" aria-label={format!("Select {}", a.name)}
                       checked={self.selection.is_selected(&a.name)}
                       onclick={link.callback(move |_| Msg::Toggle(name.clone()))} />
                   }} else { html! {} }}
                 </td>
-                <td>
+                <td class="status-col">
                   { if a.hardcoded { html! {
                     <i class="bi-lock-fill text-secondary" role="img" aria-label="Built in" title="Built in"></i>
                   }} else { html! {} }}
                 </td>
-                <td>{render_attribute_name(a.hardcoded, &description)}</td>
-                <td>{&a.kind}</td>
+                <td class="tbl-col-multiline">
+                  {render_attribute_name(a.hardcoded, &description)}
+                </td>
+                <td title={a.kind.clone()}>{&a.kind}</td>
                 { for columns.iter().filter_map(|(column, _)| match column {
                     Column::Editable => Some(html! { <td>{mark(a.editable)}</td> }),
                     Column::Visible => Some(html! { <td>{mark(a.visible)}</td> }),
@@ -522,7 +560,8 @@ impl SchemaPage {
         html! {
           <>
           <div class="table-responsive">
-            <table class="table table-hover">
+            <table class="table table-hover tbl-cols" style={self.columns.table_style(specs)}>
+              {self.columns.colgroup(specs)}
               <thead>
                 <tr>
                   <th class="select-col">
@@ -536,8 +575,15 @@ impl SchemaPage {
                     }}}
                   </th>
                   {status_header()}
-                  { for columns.iter().map(|(column, label)| {
-                      sort_header(label, None, *column, self.sort, &on_sort, "", None)
+                  { for columns.iter().enumerate().map(|(i, (column, label))| {
+                      self.columns.sort_header(
+                          specs[i + 2],
+                          (label, None, *column),
+                          self.sort,
+                          &on_sort,
+                          &on_col,
+                          "",
+                      )
                   }) }
                 </tr>
               </thead>

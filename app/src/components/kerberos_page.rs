@@ -2,8 +2,9 @@ use crate::components::{
     kerberos_settings_edit::{Done, KerberosSettingsEdit, Part, settings_notice},
     router::{AppRoute, Link},
     search::SearchControls,
+    table_columns::{ColAction, ColSpec, TableColumns},
     table_pager::{PageAction, Pager, pager_bar},
-    table_sort::{Sort, compare_text, sort_header},
+    table_sort::{Sort, compare_text},
     toolbar::{page_title, tab_row, toolbar},
 };
 use crate::infra::{
@@ -169,7 +170,13 @@ const CHANGES: [(LogKind, &str, &str); 6] = [
     ),
 ];
 const ALL_CHANGES: &str = "All changes";
-const LOG_FIELDS: [&str; 4] = ["Principal", "Change", "By", "When"];
+const LOG_FIELDS: [&str; 4] = ["Principal", "Change", "By", "Date"];
+const LOG_COLS: [ColSpec; 4] = [
+    ColSpec::resizable("date", 168, 120),
+    ColSpec::resizable("change", 266, 140),
+    ColSpec::flex("principal", 164, 140),
+    ColSpec::resizable("by", 140, 90),
+];
 /// Maximum changes shown per page in the overview log table.
 /// Server's `MAX_PAGE` per request when walking the whole change log for search.
 const SEARCH_BATCH: usize = 1000;
@@ -282,7 +289,7 @@ fn filter_and_sort_logs<'a>(
     let column = match field {
         "Change" => LogColumn::Change,
         "By" => LogColumn::By,
-        "When" => LogColumn::When,
+        "Date" => LogColumn::When,
         _ => LogColumn::Principal,
     };
     let mut rows: Vec<&LogRow> = logs
@@ -310,6 +317,9 @@ pub fn kerberos_overview() -> Html {
     let reload = use_state(|| 0_u32);
     let editing = use_state(|| None::<Part>);
     let search_logs = use_state(|| None::<SearchLogs>);
+    let columns = use_mut_ref(|| TableColumns::load("kerberos-log"));
+    let col_seq = use_mut_ref(|| 0_u32);
+    let col_tick = use_state(|| 0_u32);
     let server_page = cursors.len().saturating_sub(1);
     let searching = !term.trim().is_empty();
     let variables = kerberos_overview_query::Variables {
@@ -463,6 +473,16 @@ pub fn kerberos_overview() -> Html {
             pager.set(next);
         })
     };
+    let on_col = {
+        let (columns, col_seq, col_tick) = (columns.clone(), col_seq.clone(), col_tick.clone());
+        Callback::from(move |action: ColAction| {
+            if columns.borrow_mut().apply(action) {
+                let mut seq = col_seq.borrow_mut();
+                *seq = seq.wrapping_add(1);
+                col_tick.set(*seq);
+            }
+        })
+    };
     let on_edit = {
         let editing = editing.clone();
         Callback::from(move |part: Part| editing.set(Some(part)))
@@ -508,14 +528,15 @@ pub fn kerberos_overview() -> Html {
                   on_search_term_changed={on_term} />
               </>
             };
+            let cols = columns.borrow();
             let log = view_log(
                 data,
                 (*search_logs).as_ref(),
                 (&field, &term),
                 *sort,
                 (server_page, *pager),
-                &on_sort,
-                &on_page,
+                &cols,
+                (&on_sort, &on_page, &on_col),
             );
             (
                 controls,
@@ -546,13 +567,18 @@ fn view_log(
     (field, term): (&str, &str),
     sort: Sort<LogColumn>,
     (server_page, pager): (usize, Pager),
-    on_sort: &Callback<LogColumn>,
-    on_page: &Callback<LogPage>,
+    columns: &TableColumns,
+    (on_sort, on_page, on_col): (
+        &Callback<LogColumn>,
+        &Callback<LogPage>,
+        &Callback<ColAction>,
+    ),
 ) -> Html {
     let needle = term.trim().to_lowercase();
     let searching = !needle.is_empty();
     let size = pager.size.max(1);
-    let head = |label, key| sort_header(label, None, key, sort, on_sort, "", None);
+    let head =
+        |spec, label, key| columns.sort_header(spec, (label, None, key), sort, on_sort, on_col, "");
 
     let (visible, empty, footer) = if searching {
         match search_logs {
@@ -638,29 +664,33 @@ fn view_log(
     html! {
       <>
         <div class="table-responsive">
-          <table class="table table-hover">
+          <table class="table table-hover tbl-cols" style={columns.table_style(&LOG_COLS)}>
+            {columns.colgroup(&LOG_COLS)}
             <thead>
               <tr>
-                {head("When", LogColumn::When)}
-                {head("Change", LogColumn::Change)}
-                {head("Principal", LogColumn::Principal)}
-                {head("By", LogColumn::By)}
+                {head(LOG_COLS[0], "Date", LogColumn::When)}
+                {head(LOG_COLS[1], "Change", LogColumn::Change)}
+                {head(LOG_COLS[2], "Principal", LogColumn::Principal)}
+                {head(LOG_COLS[3], "By", LogColumn::By)}
               </tr>
             </thead>
             <tbody>
               { match empty {
                   Some(text) => html! { <tr><td colspan="4" class="text-muted">{text}</td></tr> },
                   None => html! { for visible.iter().map(|row| {
+                      let when = log_when(row);
                       let (words, icon) = change_words(&row.kind, row.success);
+                      let principal = log_text(row, LogColumn::Principal);
+                      let by = log_text(row, LogColumn::By);
                       html! {
                         <tr>
-                          <td class="text-nowrap">{log_when(row)}</td>
-                          <td class="text-nowrap">
+                          <td class="text-nowrap" title={when.clone()}>{when}</td>
+                          <td class="text-nowrap" title={words.clone()}>
                             <i class={classes!(icon, "me-2")} aria-hidden="true"></i>
                             {words}
                           </td>
-                          <td>{log_text(row, LogColumn::Principal)}</td>
-                          <td>{log_text(row, LogColumn::By)}</td>
+                          <td title={principal.clone()}>{principal}</td>
+                          <td title={by.clone()}>{by}</td>
                         </tr>
                       }
                   })},
@@ -931,6 +961,13 @@ mod tests {
         pager.next(matched.len());
         assert_eq!(pager.slice(&matched).len(), 5);
         assert_eq!(pager.slice(&matched)[4].id, "2");
+        let by_date = filter_and_sort_logs(
+            &logs,
+            "Date",
+            "2026-12-17",
+            Sort::descending(LogColumn::When),
+        );
+        assert_eq!(by_date.len(), 60);
     }
 
     #[test]

@@ -70,35 +70,30 @@ pub fn status_header() -> Html {
     html! { <th class="status-col"><span class="visually-hidden">{"Status"}</span></th> }
 }
 
-/// A header cell that sorts by `key` when clicked. The rows of a table that sorts must carry no
-/// `key`: Yew 0.19 misplaces keyed rows when their order changes. `words` names the column in the button's
-/// title when the label is too short to; `class` and `style` go on the cell.
-pub fn sort_header<K: Copy + PartialEq + 'static>(
+/// The sortable button inside a header cell, paired with its `aria-sort` value.
+pub fn sort_button<K: Copy + PartialEq + 'static>(
     label: &'static str,
     words: Option<&'static str>,
     key: K,
     sort: Sort<K>,
     on_sort: &Callback<K>,
-    class: &'static str,
-    style: Option<&'static str>,
-) -> Html {
+) -> (Html, &'static str) {
     let sorted = sort.key == key;
     let (aria, icon) = match (sorted, sort.descending) {
         (false, _) => ("none", "bi bi-chevron-expand"),
         (true, false) => ("ascending", "bi bi-caret-up-fill"),
         (true, true) => ("descending", "bi bi-caret-down-fill"),
     };
-    html! {
-      <th class={classes!("fw-bold", "fs-8", class)} style={style} aria-sort={aria}>
-        <button type="button"
-          class={classes!("tbl-sort", sorted.then_some("tbl-sorted"))}
-          title={format!("Sort by {}", words.unwrap_or(label))}
-          onclick={on_sort.reform(move |_| key)}>
-          {label}
-          <i class={icon} aria-hidden="true"></i>
-        </button>
-      </th>
-    }
+    let button = html! {
+      <button type="button"
+        class={classes!("tbl-sort", sorted.then_some("tbl-sorted"))}
+        title={format!("Sort by {}", words.unwrap_or(label))}
+        onclick={on_sort.reform(move |_| key)}>
+        <span class="tbl-sort-label">{label}</span>
+        <i class={icon} aria-hidden="true"></i>
+      </button>
+    };
+    (button, aria)
 }
 
 #[cfg(test)]

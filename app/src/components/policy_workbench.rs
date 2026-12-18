@@ -1505,9 +1505,14 @@ impl PolicyWorkbench {
                         true => html! { <span class="text-muted small ms-1">{"this OU"}</span> },
                         false => {
                             let words = ou_display_name(&ou, domain);
+                            let tip = format!("Go to {words}");
                             html! {
-                              <button type="button" title="Go to this OU"
-                                class="btn btn-link btn-sm text-reset p-0 ms-1 align-baseline"
+                              <button type="button" title={tip}
+                                class={classes!(
+                                    "btn", "btn-link", "btn-sm", "text-reset", "p-0", "ms-1",
+                                    "align-bottom", "d-inline-block", "text-truncate",
+                                )}
+                                style="max-width: 180px"
                                 onclick={link.callback(move |_| Msg::JumpToOu(ou.clone()))}>
                                 {words}
                               </button>

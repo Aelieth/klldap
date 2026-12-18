@@ -1,6 +1,7 @@
 use crate::components::{
+    table_columns::{ColAction, ColSpec, TableColumns},
     table_pager::{PageAction, Pager},
-    table_sort::{Sort, compare_cells, compare_text, sort_header},
+    table_sort::{Sort, compare_cells, compare_text},
 };
 use crate::infra::common_component::{CommonComponent, CommonComponentParts};
 use anyhow::Result;
@@ -26,6 +27,13 @@ const EMPTY_HOVER: &str = "A host appears here when it checks in.";
 const GET_HOST: &str = "Get NFS-KLLDAP-host";
 const HOST_RELEASES: &str = "https://github.com/Aelieth/nfs-klldap-host/releases/latest";
 const RELEASE_HOVER: &str = "Opens the latest release on GitHub.";
+const HOST_COLS: [ColSpec; 5] = [
+    ColSpec::flex("host", 270, 120),
+    ColSpec::resizable("account", 220, 100),
+    ColSpec::resizable("address", 220, 110),
+    ColSpec::resizable("seen", 176, 120),
+    ColSpec::resizable("revision", 150, 100),
+];
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Column {
@@ -41,12 +49,14 @@ pub struct NfsHosts {
     hosts: Option<Vec<Host>>,
     sort: Sort<Column>,
     pager: Pager,
+    columns: TableColumns,
 }
 
 pub enum Msg {
     Hosts(Result<ResponseData>),
     Sort(Column),
     Page(PageAction),
+    Columns(ColAction),
 }
 
 impl CommonComponent<NfsHosts> for NfsHosts {
@@ -66,6 +76,7 @@ impl CommonComponent<NfsHosts> for NfsHosts {
                 self.pager.apply(action, total);
                 Ok(true)
             }
+            Msg::Columns(action) => Ok(self.columns.apply(action)),
         }
     }
 
@@ -84,6 +95,7 @@ impl Component for NfsHosts {
             hosts: None,
             sort: Sort::ascending(Column::Host),
             pager: Pager::default(),
+            columns: TableColumns::load("nfs-hosts"),
         };
         table.common.call_graphql::<GetNfsHosts, _>(
             ctx,
@@ -127,7 +139,17 @@ impl NfsHosts {
 
     fn table(&self, ctx: &Context<Self>) -> Html {
         let on_sort = ctx.link().callback(Msg::Sort);
-        let head = |label, column| sort_header(label, None, column, self.sort, &on_sort, "", None);
+        let on_col = ctx.link().callback(Msg::Columns);
+        let head = |spec, label, column| {
+            self.columns.sort_header(
+                spec,
+                (label, None, column),
+                self.sort,
+                &on_sort,
+                &on_col,
+                "",
+            )
+        };
         let empty = match &self.hosts {
             None => Some("Loading..."),
             Some(hosts) if hosts.is_empty() => Some(EMPTY),
@@ -143,14 +165,17 @@ impl NfsHosts {
         html! {
             <>
                 <div class="table-responsive">
-                    <table class="table table-hover">
+                    <table
+                        class="table table-hover tbl-cols"
+                        style={self.columns.table_style(&HOST_COLS)}>
+                        {self.columns.colgroup(&HOST_COLS)}
                         <thead>
                             <tr>
-                                {head("Host", Column::Host)}
-                                {head("Account", Column::Account)}
-                                {head("Address", Column::Address)}
-                                {head("Last seen", Column::Seen)}
-                                {head("Revision", Column::Revision)}
+                                {head(HOST_COLS[0], "Host", Column::Host)}
+                                {head(HOST_COLS[1], "Account", Column::Account)}
+                                {head(HOST_COLS[2], "Address", Column::Address)}
+                                {head(HOST_COLS[3], "Last seen", Column::Seen)}
+                                {head(HOST_COLS[4], "Revision", Column::Revision)}
                             </tr>
                         </thead>
                         <tbody>
@@ -188,19 +213,22 @@ impl NfsHosts {
 
 fn host_rows(host: &Host) -> Html {
     let address = host.address.clone().unwrap_or_default();
+    let seen_at = seen(&host.last_seen);
     html! {
         <>
             <tr>
-                <td>{&host.name}</td>
-                <td>{&host.account}</td>
-                <td>{address}</td>
-                <td>{seen(&host.last_seen)}</td>
-                <td>{&host.revision}</td>
+                <td title={host.name.clone()}>{&host.name}</td>
+                <td title={host.account.clone()}>{&host.account}</td>
+                <td title={address.clone()}>{address}</td>
+                <td title={seen_at.clone()}>{seen_at}</td>
+                <td title={host.revision.clone()}>{&host.revision}</td>
             </tr>
             {for host.shares.iter().map(|share| html! {
                 <tr class="text-muted">
-                    <td class="ps-4">{&share.name}</td>
-                    <td colspan="3"><code>{&share.pseudo}</code></td>
+                    <td class="ps-4" title={share.name.clone()}>{&share.name}</td>
+                    <td colspan="3" class="tbl-col-clip" title={share.pseudo.clone()}>
+                        <code>{&share.pseudo}</code>
+                    </td>
                     <td>{acl_word(share.acl)}</td>
                 </tr>
             })}

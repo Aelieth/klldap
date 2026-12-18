@@ -3,8 +3,9 @@ use crate::components::{
     kerberos_page::{DISABLED, KerberosHeading, KerberosTab},
     modal_dialog::ModalDialog,
     search::SearchControls,
+    table_columns::{ColAction, ColSpec, TableColumns},
     table_pager::{PageAction, Pager},
-    table_sort::{Sort, compare_text, sort_header},
+    table_sort::{Sort, compare_text},
 };
 use crate::infra::{
     common_component::{CommonComponent, CommonComponentParts},
@@ -264,7 +265,22 @@ const FOR_FIXED: [(&str, &str); 4] = [
     ("any NFS service (nfs/*)", "nfs/*"),
     ("any web service (HTTP/*)", "HTTP/*"),
 ];
-const SEARCH_FIELDS: [&str; 3] = ["Who", "Rights", "For"];
+const SEARCH_FIELDS: [&str; 3] = ["Name", "Rights", "For"];
+const ACCESS_COLS: [ColSpec; 13] = [
+    ColSpec::fixed(140),
+    ColSpec::resizable("name", 132, 120),
+    ColSpec::fixed(54),
+    ColSpec::fixed(72),
+    ColSpec::fixed(74),
+    ColSpec::fixed(100),
+    ColSpec::fixed(80),
+    ColSpec::fixed(92),
+    ColSpec::fixed(84),
+    ColSpec::fixed(54),
+    ColSpec::fixed(108),
+    ColSpec::flex("for", 154, 120),
+    ColSpec::fixed(150),
+];
 const FIRST_DECIDES: &str =
     "The first line that matches decides. The built-in line comes first and cannot change.";
 const UPPER_CASE: &str = "Taking a right away (upper case) is written in the Text view.";
@@ -444,6 +460,7 @@ pub struct AdminRights {
     search_term: String,
     sort: Sort<RuleColumn>,
     pager: Pager,
+    columns: TableColumns,
     try_actor: String,
     try_op: usize,
     try_target: String,
@@ -474,6 +491,7 @@ pub enum Msg {
     SearchTerm(String),
     Sort(RuleColumn),
     Page(PageAction),
+    Columns(ColAction),
     Review,
     Tick(usize, bool),
     Save,
@@ -860,6 +878,7 @@ impl CommonComponent<AdminRights> for AdminRights {
                 let total = self.explained_rows(&lines).len();
                 self.pager.apply(action, total);
             }
+            Msg::Columns(action) => return Ok(self.columns.apply(action)),
             Msg::Review => {
                 if !self.reviewable() || !self.worth_saving() || self.editing.is_some() {
                     return Ok(false);
@@ -956,6 +975,7 @@ impl Component for AdminRights {
             search_term: String::new(),
             sort: Sort::ascending(RuleColumn::Line),
             pager: Pager::default(),
+            columns: TableColumns::load("kerberos-access"),
             try_actor: String::new(),
             try_op: 0,
             try_target: String::new(),
@@ -1258,12 +1278,17 @@ impl AdminRights {
 
     fn view_explained(&self, ctx: &Context<Self>, rights: &Rights) -> Html {
         let on_sort = ctx.link().callback(Msg::Sort);
+        let on_col = ctx.link().callback(Msg::Columns);
         let lines = shown_lines(&self.draft);
         let rows = self.explained_rows(&lines);
         let total = rows.len();
         let page = self.pager.clamped_page(total);
         let visible = self.pager.slice(&rows);
         let sort = self.sort;
+        let head = |spec, label, words, column, class| {
+            self.columns
+                .sort_header(spec, (label, words, column), sort, &on_sort, &on_col, class)
+        };
         // With an error in the text the server's reading of the lines is not to be trusted:
         // each rule shows as it is written.
         let as_written = self.checked.as_ref().is_none_or(|c| !c.errors.is_empty());
@@ -1272,16 +1297,21 @@ impl AdminRights {
         html! {
           <>
             <div class="table-responsive">
-              <table class="table table-hover align-middle" style="min-width: 1000px">
+              <table
+                class="table table-hover align-middle tbl-cols"
+                style={self.columns.table_style(&ACCESS_COLS)}>
+                {self.columns.colgroup(&ACCESS_COLS)}
                 <thead>
                   <tr>
-                    {sort_header("#", Some("line number"), RuleColumn::Line, sort, &on_sort, "text-nowrap", Some("width: 72px"))}
-                    {sort_header("Who", None, RuleColumn::Who, sort, &on_sort, "", Some("width: 210px"))}
+                    {head(ACCESS_COLS[0], "#", Some("line number"), RuleColumn::Line, "")}
+                    {head(ACCESS_COLS[1], "Name", None, RuleColumn::Who, "")}
                     { for COLUMNS.iter().map(|(l, short)| html! {
-                      <th class="fw-bold fs-8 text-center text-nowrap px-1" style="width: 62px" title={words_of(*l)}>{*short}</th>
+                      <th class="fw-bold fs-8 text-center px-1" title={words_of(*l)}>{*short}</th>
                     })}
-                    {sort_header("For", None, RuleColumn::For, sort, &on_sort, "", Some("width: 220px; padding-left: 1.5rem"))}
-                    <th><span class="visually-hidden">{"Actions"}</span></th>
+                    {head(ACCESS_COLS[11], "For", None, RuleColumn::For, "ps-4")}
+                    <th class="tbl-col-unclipped">
+                      <span class="visually-hidden">{"Actions"}</span>
+                    </th>
                   </tr>
                 </thead>
                 <tbody>
@@ -1310,8 +1340,11 @@ impl AdminRights {
             return html! {
               <tr class="text-muted">
                 <td><i class="bi-lock-fill" role="img" aria-label="Built in"></i></td>
-                <td colspan="11"><code>{&rights.built_in_line}</code>{" "}<span class="small">{"(built in)"}</span></td>
-                <td></td>
+                <td colspan="11" class="tbl-col-clip" title={rights.built_in_line.clone()}>
+                  <code>{&rights.built_in_line}</code>{" "}
+                  <span class="small">{"(built in)"}</span>
+                </td>
+                <td class="tbl-col-unclipped"></td>
               </tr>
             };
         };
@@ -1329,18 +1362,13 @@ impl AdminRights {
               {" "}{self.decides(0)}
             </td>
             // Its realm is this server's: the name alone keeps the column narrow.
-            <td class="text-nowrap" title={built_in.client.clone()}>
+            <td title={built_in.client.clone()}>
               {built_in.client.split('@').next().unwrap_or_default().to_owned()}
               {" "}<span class="small">{"(built in)"}</span>
             </td>
             {view_ticks(&granted)}
-            <td class="text-nowrap" style="padding-left: 1.5rem">
-              {for_words(built_in.target.as_deref())}
-              { if built_in.restrictions.is_empty() { html! {} } else { html! {
-                <div class="text-muted small">{"Limits: "}{&built_in.restrictions}</div>
-              }}}
-            </td>
-            <td></td>
+            { view_for_cell(&for_words(built_in.target.as_deref()), &built_in.restrictions) }
+            <td class="tbl-col-unclipped"></td>
           </tr>
         }
     }
@@ -1366,39 +1394,45 @@ impl AdminRights {
           </button>
         };
         match (row.kind(), row.view) {
-            ("rule", Some(view)) if !as_written && view.grants.is_some() => html! {
-              <tr>
-                {number}
-                <td class="text-nowrap">{row.who()}</td>
-                {view_ticks(&row.granted())}
-                <td class="text-nowrap" style="padding-left: 1.5rem">
-                  {row.whom()}
-                  { if view.restrictions.is_empty() { html! {} } else { html! {
-                    <div class="text-muted small">{"Limits: "}{&view.restrictions}</div>
-                  }}}
-                </td>
-                <td class="text-nowrap text-end">{edit}{remove}</td>
-              </tr>
-            },
+            ("rule", Some(view)) if !as_written && view.grants.is_some() => {
+                let who = row.who();
+                let whom = row.whom();
+                html! {
+                  <tr>
+                    {number}
+                    <td title={who.clone()}>{who}</td>
+                    {view_ticks(&row.granted())}
+                    {view_for_cell(&whom, &view.restrictions)}
+                    <td class="text-nowrap text-end tbl-col-unclipped">{edit}{remove}</td>
+                  </tr>
+                }
+            }
             ("rule", _) => html! {
               <tr>
                 {number}
-                <td colspan="11"><code>{row.raw}</code></td>
-                <td class="text-nowrap text-end">{edit}{remove}</td>
+                <td colspan="11" class="tbl-col-clip" title={row.raw.to_owned()}>
+                  <code>{row.raw}</code>
+                </td>
+                <td class="text-nowrap text-end tbl-col-unclipped">{edit}{remove}</td>
               </tr>
             },
-            ("comment", _) => html! {
-              <tr class="text-muted">
-                {number}
-                <td colspan="11" class="fst-italic">{"# "}{comment_text(row.raw)}</td>
-                <td class="text-nowrap text-end">{edit}{remove}</td>
-              </tr>
-            },
+            ("comment", _) => {
+                let text = format!("# {}", comment_text(row.raw));
+                html! {
+                  <tr class="text-muted">
+                    {number}
+                    <td colspan="11" class="fst-italic tbl-col-clip" title={text.clone()}>
+                      {text}
+                    </td>
+                    <td class="text-nowrap text-end tbl-col-unclipped">{edit}{remove}</td>
+                  </tr>
+                }
+            }
             _ => html! {
               <tr class="text-muted">
                 {number}
                 <td colspan="11"></td>
-                <td class="text-nowrap text-end">{remove}</td>
+                <td class="text-nowrap text-end tbl-col-unclipped">{remove}</td>
               </tr>
             },
         }
@@ -1416,7 +1450,7 @@ impl AdminRights {
             false => link.callback(|_| Msg::EditCancel),
         };
         let actions = html! {
-          <td class="text-nowrap text-end">
+          <td class="text-nowrap text-end tbl-col-unclipped">
             <button type="button" class="btn btn-link btn-sm px-1" title="Move up" aria-label="Move up" disabled={no_move}
               onclick={link.callback(move |_| Msg::Move(at, true))}><i class="bi-arrow-up" aria-hidden="true"></i></button>
             <button type="button" class="btn btn-link btn-sm px-1" title="Move down" aria-label="Move down" disabled={no_move}
@@ -1479,7 +1513,7 @@ impl AdminRights {
         html! {
           <tr class="table-active">
             {number}
-            <td>
+            <td class="tbl-col-unclipped">
               {picker("client", "Who", Some("Choose who…"), self.who_options(), &editing.client, editing.client_other)}
             </td>
             { for COLUMNS.iter().map(|(l, _)| {
@@ -1490,7 +1524,7 @@ impl AdminRights {
                     (false, _) => "btn-outline-secondary",
                 };
                 html! {
-                  <td class="text-center">
+                  <td class="text-center tbl-col-unclipped">
                     <button type="button" class={classes!("btn", "btn-sm", "p-0", "right-toggle", colour)}
                       title={words_of(l)} aria-label={words_of(l)} aria-pressed={on.to_string()}
                       onclick={link.callback(move |_| Msg::EditLetter(l, !on))}>
@@ -1499,7 +1533,7 @@ impl AdminRights {
                   </td>
                 }
             })}
-            <td style="padding-left: 1.5rem">
+            <td class="ps-4 tbl-col-unclipped">
               {picker("target", "For", None, self.for_options(), &editing.target, editing.target_other)}
             </td>
             {actions}
@@ -1703,6 +1737,21 @@ impl AdminRights {
                   })}
                   <p class="text-muted small mt-2">{applies}</p>
           </ModalDialog>
+        }
+    }
+}
+
+/// The target cell of a read-only rule row, with an optional truncated limits sub-line.
+fn view_for_cell(whom: &str, restrictions: &str) -> Html {
+    if restrictions.is_empty() {
+        html! { <td class="ps-4" title={whom.to_owned()}>{whom}</td> }
+    } else {
+        let limits = format!("Limits: {restrictions}");
+        html! {
+          <td class="ps-4 tbl-col-multiline">
+            <div class="text-truncate" title={whom.to_owned()}>{whom}</div>
+            <div class="text-truncate text-muted small" title={limits.clone()}>{limits}</div>
+          </td>
         }
     }
 }

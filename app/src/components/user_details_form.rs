@@ -20,6 +20,7 @@ use crate::{
 };
 use anyhow::Result;
 use graphql_client::GraphQLQuery;
+use std::collections::HashMap;
 use yew::Callback;
 use yew::prelude::*;
 use yew::virtual_dom::AttrValue;
@@ -42,6 +43,10 @@ pub struct UserDetailsForm {
     just_updated: bool,
     user: User,
     form_ref: NodeRef,
+    /// What this page's saves have set, by lower-case name: a save compares with these first.
+    saved: HashMap<String, Vec<String>>,
+    /// What the save in flight sends.
+    sending: Vec<(String, Vec<String>)>,
 }
 
 pub enum Msg {
@@ -70,6 +75,7 @@ impl CommonComponent<UserDetailsForm> for UserDetailsForm {
             Msg::SubmitClicked => Ok(self.submit_user_update_form(ctx)),
             Msg::UserUpdated(response) => {
                 response?;
+                self.saved.extend(std::mem::take(&mut self.sending));
                 self.just_updated = true;
                 if let Some(cb) = &ctx.props().on_updated {
                     cb.emit(());
@@ -94,6 +100,8 @@ impl Component for UserDetailsForm {
             just_updated: false,
             user: ctx.props().user.clone(),
             form_ref: NodeRef::default(),
+            saved: HashMap::new(),
+            sending: Vec::new(),
         }
     }
 
@@ -172,6 +180,7 @@ impl UserDetailsForm {
 
         let mut to_insert: Vec<AttributeValue> = vec![];
         let mut to_remove: Vec<String> = vec![];
+        let mut sending = vec![];
 
         for attr in form_values {
             let name_lower = attr.name.to_lowercase();
@@ -184,13 +193,17 @@ impl UserDetailsForm {
             let old_val = base_attributes
                 .iter()
                 .find(|b| b.schema.name.to_lowercase() == name_lower);
-            let old_values = old_val.map_or(&empty, |v| &v.value);
+            let old_values = self
+                .saved
+                .get(&name_lower)
+                .unwrap_or_else(|| old_val.map_or(&empty, |v| &v.value));
 
             let has_changed = old_values != &attr.values;
 
             if !has_changed {
                 continue;
             }
+            sending.push((name_lower.clone(), attr.values.clone()));
 
             if name_lower == "avatar"
                 && (attr.values.is_empty()
@@ -207,6 +220,7 @@ impl UserDetailsForm {
             }
         }
 
+        self.sending = sending;
         let remove_attributes = if to_remove.is_empty() {
             None
         } else {

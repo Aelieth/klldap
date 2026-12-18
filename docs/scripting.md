@@ -113,15 +113,15 @@ Beyond LLDAP's users, groups, attributes and object classes, the schema exposes:
   holds any. There is no third value. A call that gives neither, while the OU is not
   empty, is refused. The error names both choices:
 
-      Internal error: `OU '{ou}' is not empty (users: {}, groups: {}): send members: MOVE to move them to people and groups, or move them out first; members: REFUSE, or no members, refuses`
+      OU '{ou}' is not empty (users: {}, groups: {}): send members: MOVE to move them to people and groups, or move them out first; members: REFUSE, or no members, refuses
 
   A built-in OU is refused:
 
-      Internal error: `Cannot delete built-in OU 'people', 'groups', or 'All'`
+      Cannot delete built-in OU 'people', 'groups', or 'All'
 
   A primary OU that still has secondary OUs is refused:
 
-      Internal error: `Cannot delete primary OU '{ou}' because it still contains secondary OUs. Delete the secondary OUs first.`
+      Cannot delete primary OU '{ou}' because it still contains secondary OUs. Delete the secondary OUs first.
 
   The moves, the drop of the OU's policy and the delete happen together or not at all.
   `deleteUser`, `deleteGroup` and `deleteOu` answer with `ok`, `warnings`, `moved`,

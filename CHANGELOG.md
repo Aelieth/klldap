@@ -33,6 +33,7 @@
 - **One OU picker everywhere an OU is chosen:** Users, Groups, Policies, Create user, Create group, Create OU and Change OU.
 - **The user and group pages put their sections under tabs.**
 - **Login hours are set by choosing the days from a list,** not by typing day codes.
+- **Error messages are short and plain.** A refusal from the server shows as its own sentence, without "Errors:" or technical detail, so it can be quoted when asking for help.
 ### Fixed
 
 - **Delete OU says where an OU's members go:** its users to 'people' and its groups to 'groups'.
@@ -46,6 +47,12 @@
 - **The filter `(krbPrincipalName=*)` matches only users who have a principal.** Before, it matched every user.
 - **The subschema defines every matching rule it names,** and lists each attribute name once.
 - **Custom attributes are in the subschema.** One marked not visible is listed only for accounts that may read it.
+- **Create user no longer leaves a user without a password when the OU's minimum length refuses it.** The page checks the chosen OU's minimum before it creates the user; if setting the password still fails, it removes the user again and says why.
+- **A user or group is created in, or moved to, only an OU that exists.**
+- **Change OU for several users or groups moves all of them or none.**
+- **Changing a field back on a user's or group's page and saving again saves it.**
+- **A user whose current password is shorter than 8 characters can change it on the page.**
+- **Adding a user over LDAP with `userPassword` given twice is refused,** and LDAP error messages are short and plain.
 
 ### Dependencies
 

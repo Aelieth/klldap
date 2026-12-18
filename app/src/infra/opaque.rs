@@ -99,9 +99,16 @@ pub fn new_password_at_the_floor(password: &str) -> Result<(), ValidationError> 
 }
 
 pub fn new_user_password_at_the_floor(password: &str) -> Result<(), ValidationError> {
-    below_the_floor(password, |min| {
-        format!("Password must be at least {min} {PASSWORD_LENGTH_UNIT}")
-    })
+    below_the_floor(password, new_user_too_short)
+}
+
+/// The create-user page's refusal of a password under the OU's minimum, if any.
+pub fn new_user_password_refusal(password: &str, min: usize) -> Option<String> {
+    refusal(password, min, new_user_too_short)
+}
+
+fn new_user_too_short(min: usize) -> String {
+    format!("Password must be at least {min} {PASSWORD_LENGTH_UNIT}")
 }
 
 /// Completes registration from the stashed state and the server's start

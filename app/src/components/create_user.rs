@@ -1,7 +1,7 @@
 use crate::components::fragments::attribute_order::attribute_priority;
 use crate::infra::opaque::{
-    begin_registration, finish_registration, new_user_password_at_the_floor, registration_started,
-    signed_in_key,
+    begin_registration, finish_registration, new_user_password_at_the_floor,
+    new_user_password_refusal, registration_started, signed_in_key,
 };
 use crate::infra::queries::{
     GetPosixConfig, GetUserAttributesSchema, ListOusQuery, get_posix_config,
@@ -17,6 +17,7 @@ use crate::{
         kerberos_switch::{KerberosSwitch, sync_locked},
         ou_dropdown::OuPicker,
         ou_tree::disabled_ous_for_users,
+        policy_workbench::{GetEffectivePolicyItems, get_effective_policy_items},
         router::AppRoute,
     },
     infra::{
@@ -28,7 +29,7 @@ use crate::{
 };
 use anyhow::{Result, anyhow, bail};
 use graphql_client::GraphQLQuery;
-use lldap_auth::{opaque, registration, zeroize::Zeroizing};
+use lldap_auth::{PASSWORD_MIN_LENGTH, opaque, registration, zeroize::Zeroizing};
 use validator::ValidationError;
 use validator_derive::Validate;
 use yew::Context as YewContext;
@@ -57,6 +58,7 @@ pub struct GetKerberosInfo;
 use create_user::AttributeValueInput as GraphQLAttributeValue;
 
 pub type Attribute = get_user_attributes_schema::GetUserAttributesSchemaSchemaUserSchemaAttributes;
+type EffectiveItem = get_effective_policy_items::GetEffectivePolicyItemsEffectivePolicyItems;
 
 impl From<&Attribute> for GraphQlAttributeSchema {
     fn from(attr: &Attribute) -> Self {
@@ -80,6 +82,7 @@ pub struct CreateUserForm {
     kerberos_enabled: Option<bool>,
     sync_locked: bool,
     selected_ou: String,
+    ou_minimum: OuMinimum,
     ous: Vec<String>,
     // POSIX auto-assign flags
     posix_config_loaded: bool,
@@ -87,6 +90,14 @@ pub struct CreateUserForm {
     user_gidnumber_assign: bool,
     user_loginshell_assign: bool,
     user_homedirectory_assign: bool,
+}
+
+/// The chosen OU's password minimum, as the page last read it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OuMinimum {
+    Reading,
+    Known(usize),
+    Unreadable,
 }
 
 #[derive(Model, Validate, PartialEq, Eq, Clone, Default)]
@@ -112,6 +123,7 @@ pub enum Msg {
     RegistrationFinishResponse(Result<()>),
     ToggleKerberosSync(bool),
     OuChanged(String),
+    EffectivePolicyResponse(String, Result<get_effective_policy_items::ResponseData>),
 }
 
 impl CommonComponent<CreateUserForm> for CreateUserForm {
@@ -164,14 +176,32 @@ impl CommonComponent<CreateUserForm> for CreateUserForm {
             }
             Msg::OuChanged(ou) => {
                 self.selected_ou = ou;
+                self.read_ou_minimum(ctx);
+                Ok(true)
+            }
+            Msg::EffectivePolicyResponse(ou, response) => {
+                // An answer for an OU no longer chosen is dropped.
+                if ou == self.selected_ou {
+                    let items = response.ok().map(|data| data.effective_policy_items);
+                    self.ou_minimum = match items.as_deref().and_then(ou_password_minimum) {
+                        Some(min) => OuMinimum::Known(min),
+                        None => OuMinimum::Unreadable,
+                    };
+                }
                 Ok(true)
             }
             Msg::SubmitForm => {
                 if !self.form.validate() {
                     bail!("Check the form for errors");
                 }
+                let OuMinimum::Known(min) = self.ou_minimum else {
+                    bail!(OU_RULES_UNREADABLE);
+                };
 
                 let model = self.form.model();
+                if let Some(refused) = new_user_password_refusal(&model.password, min) {
+                    bail!("{refused}");
+                }
                 let sync = sent_sync(
                     self.kerberos_enabled,
                     self.sync_locked,
@@ -331,6 +361,7 @@ impl Component for CreateUserForm {
             kerberos_enabled: None,
             sync_locked: false,
             selected_ou: "people".to_string(),
+            ou_minimum: OuMinimum::Reading,
             ous: vec!["people".to_string()],
             posix_config_loaded: false,
             user_uidnumber_assign: false,
@@ -358,6 +389,7 @@ impl Component for CreateUserForm {
 
         let mut visible_attrs: Vec<&Attribute> = attrs.iter().filter(|a| should_show(a)).collect();
         visible_attrs.sort_by_key(|a| attribute_priority(&a.name));
+        let waiting = !matches!(self.ou_minimum, OuMinimum::Known(_));
 
         html! {
             <div class="row justify-content-center">
@@ -426,12 +458,14 @@ impl Component for CreateUserForm {
                 oninput={link.callback(|_| Msg::Update)} />
 
                 <Submit
-                disabled={self.common.is_task_running()}
+                disabled={self.common.is_task_running() || waiting}
                 onclick={link.callback(|e: MouseEvent| {e.prevent_default(); Msg::SubmitForm})} />
                 </form>
 
                 { if let Some(e) = &self.common.error {
                     html! { <div class="alert alert-danger mt-3">{e.to_string()}</div> }
+                } else if self.ou_minimum == OuMinimum::Unreadable {
+                    html! { <div class="alert alert-danger mt-3">{OU_RULES_UNREADABLE}</div> }
                 } else { html! {} }}
                 </div>
         }
@@ -459,11 +493,48 @@ impl Component for CreateUserForm {
                 Msg::KerberosInfoResponse,
                 "Error trying to fetch the Kerberos configuration",
             );
+            self.read_ou_minimum(ctx);
         }
     }
 }
 
+impl CreateUserForm {
+    fn read_ou_minimum(&mut self, ctx: &YewContext<Self>) {
+        self.ou_minimum = OuMinimum::Reading;
+        let ou = self.selected_ou.clone();
+        self.common.call_graphql::<GetEffectivePolicyItems, _>(
+            ctx,
+            get_effective_policy_items::Variables { ou: ou.clone() },
+            move |response| Msg::EffectivePolicyResponse(ou.clone(), response),
+            "Could not read this OU's password rules",
+        );
+    }
+}
+
 const MAX_USERNAME_LEN: usize = 128;
+const OU_RULES_UNREADABLE: &str = "Could not read this OU's password rules.";
+
+/// The OU's `password-min-length`, or None when the answer carries no number.
+fn ou_password_minimum(items: &[EffectiveItem]) -> Option<usize> {
+    let item = items
+        .iter()
+        .find(|item| item.key == "password-min-length")?;
+    parse_min_length(&item.value)
+}
+
+/// A copy of the server's `PasswordMinLength::parse`: trimmed, held to 8..=128, None if not
+/// a whole number.
+fn parse_min_length(value: &str) -> Option<usize> {
+    let (floor, cap) = (PASSWORD_MIN_LENGTH as i64, 128);
+    let value = value.trim();
+    let (beyond, digits) = match value.strip_prefix('-') {
+        Some(digits) => (floor, digits),
+        None => (cap, value.strip_prefix('+').unwrap_or(value)),
+    };
+    let whole = !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit());
+    let min = value.parse::<i64>().ok().or(whole.then_some(beyond))?;
+    Some(min.clamp(floor, cap) as usize)
+}
 
 fn validate_username(username: &str) -> Result<(), ValidationError> {
     let msg = if username.is_empty() {
@@ -481,7 +552,7 @@ fn validate_username(username: &str) -> Result<(), ValidationError> {
         username.to_ascii_lowercase().as_str(),
         "krbtgt" | "kadmin" | "kiprop" | "wellknown"
     ) {
-        "This username is reserved by Kerberos"
+        "This username is reserved; choose another."
     } else {
         return Ok(());
     };
@@ -664,5 +735,32 @@ mod tests {
                 "Kerberos {kerberos:?}, locked {locked}, switch {switch}"
             );
         }
+    }
+
+    #[test]
+    fn test_the_ou_minimum_is_read_as_the_server_reads_it() {
+        // The rows of the server's test_the_minimum_is_read_trimmed_and_held_between_8_and_128.
+        let rows: [(&str, Option<usize>); 15] = [
+            ("12", Some(12)),
+            ("7", Some(8)),
+            ("129", Some(128)),
+            ("x", None),
+            (" 20 ", Some(20)),
+            ("8", Some(8)),
+            ("128", Some(128)),
+            ("", None),
+            ("-1", Some(8)),
+            ("12.5", None),
+            ("12x", None),
+            ("99999999999999999999", Some(128)),
+            ("-99999999999999999999", Some(8)),
+            ("99999999999999999999x", None),
+            ("-", None),
+        ];
+        assert_eq!(
+            rows.map(|(value, _)| (value, parse_min_length(value))),
+            rows
+        );
+        assert_eq!(ou_password_minimum(&[]), None, "no item: the page refuses");
     }
 }

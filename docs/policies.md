@@ -376,8 +376,9 @@ For a user without `kerberosSync`, the web pages and `lldap_set_password` never 
 server the password (OPAQUE), so the server does not enforce the minimum there. Instead the
 register start's answer carries the user's minimum (`password_min_length`, see
 [scripting.md](scripting.md)), and the pages and the tool refuse a shorter password before the
-finish. The pages say *Invalid password. Min length: N*, and the tool says *New password is
-too short, expected at least N characters*. They check the same number for a synced user, so
+finish. The pages say *Invalid password. Min length: N* (the create-user page, below, says it
+its own way), and the tool says *New password is too short, expected at least N characters*.
+They check the same number for a synced user, so
 the server's 400 is seen only by a client that skips the check. A client older than the field
 keeps checking 8. The pages and the tool apply the server's rule, so a password with a NUL
 character is refused there too, with "the password must not contain a NUL character
@@ -407,8 +408,12 @@ characters of 3 bytes are 384 bytes. The pages and the tool refuse such a passwo
 password with Kerberos sync can be at most 318 bytes long*. `setUserPassword` and LDAP have no
 such bound.
 
-The create-user page makes the user first and sets the password after. When the password stops
-before the finish is sent (the register start refused, or the OU's minimum not met), the user
+The create-user page reads the chosen OU's minimum when it opens and again whenever the OU
+changes, and holds the password to it before it makes the user: *Password must be at least 12
+characters*. The page waits for that read; when the read fails, or the stored value is not a
+whole number, it says *Could not read this OU's password rules.* and makes no user. The page
+then makes the user first and sets the password after. When the password still stops before
+the finish is sent (the register start refused, or a minimum raised after the read), the user
 stays created without a password, and the page says so after the cause. Only the minimum's
 cause names N: *Invalid password. Min length: 12. User bob was created without a password; set
 one from the user's page*. A refused start reads, for example, *the password policy could not

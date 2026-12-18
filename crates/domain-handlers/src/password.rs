@@ -221,6 +221,7 @@ impl std::fmt::Display for PasswordChangeError {
             Self::TooShort(min) => write!(f, "{}", PasswordShapeError::TooShort(*min)),
             Self::HasNul => f.write_str(PASSWORD_HAS_NUL),
             Self::PolicyUnreadable => f.write_str(PASSWORD_POLICY_UNREADABLE),
+            Self::Refused(reason) if reason.starts_with("Kerberos ") => f.write_str(reason),
             Self::Refused(reason) => write!(f, "refused by Kerberos: {reason}"),
             Self::InProgress => f.write_str(PASSWORD_CHANGE_IN_PROGRESS),
             Self::Busy(cause) => f.write_str(cause),

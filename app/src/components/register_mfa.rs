@@ -213,7 +213,7 @@ impl CommonComponent<RegisterMfa> for RegisterMfa {
                         base64::engine::general_purpose::STANDARD.encode(&qr_svg)
                     );
                     let seed = lldap_mfa::seed_from_base32(&start.secret_base32)
-                        .map_err(|_| anyhow!("Invalid secret received from the server"))?;
+                        .map_err(|_| anyhow!("The server sent a bad key. Try again."))?;
                     self.phase = Phase::InProgress(EnrollmentData {
                         secret_base32: start.secret_base32,
                         state: start.state,
@@ -303,9 +303,9 @@ impl CommonComponent<RegisterMfa> for RegisterMfa {
             }
             Msg::AuthenticationStartResponse(res) => {
                 let held = self.opaque_data.take();
-                let res = res.map_err(|e| anyhow!("Could not initiate login: {}", e))?;
+                let res = res.map_err(|_| anyhow!("Could not check your password. Try again."))?;
                 let Some((state, password, code)) = held else {
-                    bail!("Invalid state");
+                    bail!("Something went wrong. Reload the page and try again.");
                 };
                 let finish_for = match self.ask_proof {
                     true => FinishFor::EnrollmentProof,

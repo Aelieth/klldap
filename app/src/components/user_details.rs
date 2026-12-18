@@ -169,10 +169,10 @@ impl CommonComponent<UserDetails> for UserDetails {
                     self.memberships.keep_ticked(&names(&user));
                     self.user_and_schema = Some((user, data.schema.user_schema.attributes));
                 }
-                Err(e) => {
+                Err(_) => {
                     self.user_and_schema = None;
                     self.lldap_disabled_group_id = None;
-                    bail!("Error getting user details: {}", e);
+                    bail!("Could not read the user.");
                 }
             },
             Msg::OnError(e) => return Err(e),
@@ -225,7 +225,7 @@ impl CommonComponent<UserDetails> for UserDetails {
                             group: group_id,
                         },
                         Msg::AddToLldapDisabledResponse,
-                        "Error trying to add user to lldap_disabled group",
+                        "Could not disable the user",
                     );
                 } else {
                     // ID missing (user not yet in group) — fetch group list first, then retry
@@ -255,7 +255,7 @@ impl CommonComponent<UserDetails> for UserDetails {
                             group: group_id,
                         },
                         Msg::RemoveFromLldapDisabledResponse,
-                        "Error trying to remove user from lldap_disabled group",
+                        "Could not enable the user",
                     );
                 }
                 return Ok(false);
@@ -293,11 +293,10 @@ impl CommonComponent<UserDetails> for UserDetails {
                             group: group.id,
                         },
                         Msg::AddToLldapDisabledResponse,
-                        "Error trying to add user to lldap_disabled group",
+                        "Could not disable the user",
                     );
                 } else {
-                    self.common.error =
-                        Some(anyhow!("lldap_disabled group does not exist in the system"));
+                    self.common.error = Some(anyhow!("The group lldap_disabled is missing."));
                 }
                 return Ok(false);
             }

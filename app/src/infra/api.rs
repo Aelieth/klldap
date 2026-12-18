@@ -61,6 +61,8 @@ enum RequestType<Body: Serialize> {
 }
 
 const GET_REQUEST: RequestType<()> = RequestType::Get;
+const UNREADABLE: &str = "The server's answer could not be read. Try again.";
+const SIGN_IN_FAILED: &str = "Sign-in failed. Try again.";
 
 fn base_url() -> String {
     yew_router::utils::base_url().unwrap_or_default()
@@ -104,7 +106,7 @@ where
     CallbackResult: DeserializeOwned + 'static,
 {
     let data = call_server(url, request, error_message).await?;
-    serde_json::from_str(&data).context("Could not parse response")
+    serde_json::from_str(&data).context(UNREADABLE)
 }
 
 async fn call_server_empty_response_with_error_message<Body: Serialize>(
@@ -116,13 +118,13 @@ async fn call_server_empty_response_with_error_message<Body: Serialize>(
 }
 
 fn set_cookies_from_jwt(response: login::ServerLoginResponse) -> Result<(String, bool, bool)> {
-    let jwt_claims = get_claims_from_jwt(response.token.as_str()).context("Could not parse JWT")?;
+    let jwt_claims = get_claims_from_jwt(response.token.as_str()).context(SIGN_IN_FAILED)?;
     let is_admin = jwt_claims.groups.contains("lldap_admin");
     let mfa_exempt = jwt_claims.groups.contains("lldap_mfa_disabled");
     set_cookie("user_id", &jwt_claims.user, &jwt_claims.exp)
         .and_then(|_| set_cookie("is_admin", &is_admin.to_string(), &jwt_claims.exp))
         .and_then(|_| set_cookie("mfa_exempt", &mfa_exempt.to_string(), &jwt_claims.exp))
-        .context("Error setting cookie")?;
+        .context(SIGN_IN_FAILED)?;
     Ok((
         jwt_claims.user,
         is_admin,
@@ -140,15 +142,17 @@ impl HostService {
     {
         let unwrap_graphql_response = |graphql_client::Response { data, errors, .. }| {
             data.ok_or_else(|| {
-                anyhow!(
-                    "Errors: [{}]",
-                    errors
-                        .unwrap_or_default()
-                        .iter()
-                        .map(ToString::to_string)
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                )
+                // The server's own sentences, without the query path and position.
+                let said: Vec<_> = errors
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|error| error.message)
+                    .collect();
+                if said.is_empty() {
+                    anyhow!(UNREADABLE)
+                } else {
+                    anyhow!(said.join(" "))
+                }
             })
         };
         let request_body = QueryType::build_query(variables);

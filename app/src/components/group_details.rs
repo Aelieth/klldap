@@ -184,9 +184,9 @@ impl CommonComponent<GroupDetails> for GroupDetails {
                     self.group_and_schema =
                         Some((group.group, group.schema.group_schema.attributes))
                 }
-                Err(e) => {
+                Err(_) => {
                     self.group_and_schema = None;
-                    bail!("Error getting group details: {}", e);
+                    bail!("Could not read the group.");
                 }
             },
             Msg::ListUsersResponse(response) => {

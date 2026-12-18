@@ -83,7 +83,7 @@ impl CommonComponent<ResetPasswordStep2Form> for ResetPasswordStep2Form {
                 let res = registration_started(res)?;
                 let registration = match self.opaque_data.take() {
                     Some(r) => r,
-                    None => bail!("Invalid state"),
+                    None => bail!("Something went wrong. Reload the page and try again."),
                 };
                 let Some(username) = self.username.as_deref() else {
                     bail!("Username not available");

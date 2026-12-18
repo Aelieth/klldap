@@ -95,9 +95,9 @@ impl CommonComponent<ResetOwnMfaForm> for ResetOwnMfaForm {
             }
             Msg::AuthenticationStartResponse(res) => {
                 let held = self.opaque_data.take();
-                let res = res.map_err(|e| anyhow!("Could not initiate login: {}", e))?;
+                let res = res.map_err(|_| anyhow!("Could not check your password. Try again."))?;
                 let Some((state, password, code)) = held else {
-                    bail!("Invalid state");
+                    bail!("Something went wrong. Reload the page and try again.");
                 };
                 let (request, _) = finish_login(*state, &password, *res, FinishFor::ResetProof)
                     .map_err(|e| {
@@ -120,7 +120,7 @@ impl CommonComponent<ResetOwnMfaForm> for ResetOwnMfaForm {
                     bail!("The server did not return a password proof");
                 };
                 let Some(code) = pending_code else {
-                    bail!("Invalid state");
+                    bail!("Something went wrong. Reload the page and try again.");
                 };
                 self.common.call_graphql::<ResetOwnMfa, _>(
                     ctx,

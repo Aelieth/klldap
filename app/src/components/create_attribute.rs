@@ -77,7 +77,7 @@ pub struct CreateAttributeForm {
 
 #[derive(Model, Validate, PartialEq, Eq, Clone, Default, Debug)]
 pub struct CreateAttributeModel {
-    #[validate(length(min = 1, message = "attribute_name is required"))]
+    #[validate(length(min = 1, message = "Enter a name."))]
     attribute_name: String,
     #[validate(custom = "validate_attribute_type")]
     attribute_type: String,
@@ -117,10 +117,7 @@ impl CommonComponent<CreateAttributeForm> for CreateAttributeForm {
                 let model = self.form.model();
                 validate_attribute_name(&model.attribute_name).or_else(|invalid_chars| {
                     let invalid = String::from_iter(invalid_chars);
-                    bail!(
-                        "Attribute name contains one or more invalid characters: {}",
-                        invalid
-                    );
+                    bail!("Remove these characters from the name: {}", invalid);
                 })?;
                 let is_editable =
                     match editable_sent(ctx.props().kind, model.is_editable, model.is_visible) {

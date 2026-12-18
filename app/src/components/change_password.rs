@@ -114,13 +114,13 @@ impl CommonComponent<ChangePasswordForm> for ChangePasswordForm {
             }
             Msg::LoginStartResponse(res) => {
                 let held = self.opaque_data.take();
-                let res = res.context("Old password verification failed")?;
+                let res = res.context("The current password could not be checked. Try again.")?;
                 let OpaqueData::Login(state, password) = held else {
-                    bail!("Invalid state");
+                    bail!("Something went wrong. Reload the page and try again.");
                 };
                 let (request, checked_key) =
                     finish_login(*state, &password, *res, FinishFor::PasswordCheck)
-                        .context("Old password verification failed")?;
+                        .context("The current password could not be checked. Try again.")?;
                 self.checked_key = checked_key;
                 self.common.call_backend(
                     ctx,
@@ -131,7 +131,7 @@ impl CommonComponent<ChangePasswordForm> for ChangePasswordForm {
             }
             Msg::LoginFinishResponse(res) => {
                 // Verified, or verified with a code asked for: no session is made either way.
-                let _ = res.context("Old password incorrect")?;
+                let _ = res.context("The current password is wrong.")?;
                 self.handle_msg(ctx, Msg::SubmitNewPassword)
             }
             Msg::SubmitNewPassword => {
@@ -150,7 +150,7 @@ impl CommonComponent<ChangePasswordForm> for ChangePasswordForm {
                 let res = registration_started(res)?;
                 let registration = match held {
                     OpaqueData::Registration(r) => *r,
-                    _ => bail!("Invalid state"),
+                    _ => bail!("Something went wrong. Reload the page and try again."),
                 };
                 // An admin's page has no check of its own: the key its sign-in bound, if any.
                 let bound = match ctx.props().is_admin {

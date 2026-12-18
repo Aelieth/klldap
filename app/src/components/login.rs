@@ -153,7 +153,7 @@ impl CommonComponent<LoginForm> for LoginForm {
                     bail!("Check the form for errors");
                 }
                 let Step::Code { username, password } = &self.step else {
-                    bail!("Invalid state");
+                    bail!("Something went wrong. Reload the page and try again.");
                 };
                 let credentials = Credentials {
                     username: username.clone(),
@@ -178,7 +178,7 @@ impl CommonComponent<LoginForm> for LoginForm {
                     }
                 };
                 let Some(mut credentials) = self.in_flight.take() else {
-                    bail!("Invalid state");
+                    bail!("Something went wrong. Reload the page and try again.");
                 };
                 let finish_for = FinishFor::SignIn(credentials.code.clone());
                 let request = match finish_login(*state, &credentials.password, *res, finish_for) {
@@ -210,7 +210,7 @@ impl CommonComponent<LoginForm> for LoginForm {
             }
             Msg::AuthenticationFinishResponse(res) => {
                 let Some(credentials) = self.in_flight.take() else {
-                    bail!("Invalid state");
+                    bail!("Something went wrong. Reload the page and try again.");
                 };
                 let code_step = credentials.code.is_some();
                 match res {

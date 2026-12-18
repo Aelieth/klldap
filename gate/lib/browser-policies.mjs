@@ -633,8 +633,8 @@ async function saveWarning() {
   const warned = "allowed-networks: the list that now applies to you does not contain the address " +
     `the server sees you as (${seen ?? "unknown"}). The way back, on the host: lldap policy-unlink ` +
     `--config-file <config> '${warnOu}'`;
-  const refused = "The server refused the next request: this session is outside the list now. " +
-    "The way back is on the host: lldap policy-unlink, as the warning above names it.";
+  const refused = "This session is now outside the allowed list. " +
+    "To undo it, run lldap policy-unlink on the host.";
   const lines = `(() => [...document.querySelectorAll(".alert-success.mt-3, .wb-save-warning")]
     .map((n) => n.textContent.replace(/\\s+/g, " ").trim()))()`;
   const said = `(() => [...document.querySelectorAll("div.alert.alert-warning.mt-3.wb-save-refused")]

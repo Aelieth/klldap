@@ -481,7 +481,8 @@ pub fn after_save(message: String, warnings: Vec<String>) -> Vec<(&'static str, 
 }
 
 pub const REFUSED_CLASS: &str = "alert alert-warning mt-3 wb-save-refused";
-pub const REFUSED_AFTER_WARNING: &str = "The server refused the next request: this session is outside the list now. The way back is on the host: lldap policy-unlink, as the warning above names it.";
+pub const REFUSED_AFTER_WARNING: &str = "This session is now outside the allowed list. \
+     To undo it, run lldap policy-unlink on the host.";
 
 /// A 401 right after a warned save is the warning come true: said in words, not as an error.
 pub fn note_refusal(saved: &mut Vec<(&'static str, String)>, error: &str) -> bool {
@@ -809,7 +810,7 @@ mod tests {
             "Error trying to fetch effective policy items[401 Unauthorized]: Access refused";
         let failed =
             "Error trying to fetch effective policy items[500 Internal Server Error]: down";
-        let said = "The server refused the next request: this session is outside the list now. The way back is on the host: lldap policy-unlink, as the warning above names it.";
+        let said = REFUSED_AFTER_WARNING;
         let saved = || after_save("Policy saved".to_owned(), vec![warned.to_owned()]);
         let mut lines = saved();
         let first = note_refusal(&mut lines, refused);

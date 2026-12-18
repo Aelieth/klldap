@@ -136,7 +136,7 @@ pub fn finish_registration(
         response.registration_response,
         &mut rng,
     )
-    .context("Error during registration")?;
+    .context(START_FAILED)?;
     let request = registration::ClientRegistrationFinishRequest {
         server_data: response.server_data,
         registration_upload: finish.message,
@@ -158,7 +158,7 @@ pub fn begin_login(
 ) -> Result<(LoginState, login::ClientLoginStart)> {
     let mut rng = rand::rngs::OsRng;
     let start = opaque::client::login::start_login(password, &mut rng)
-        .context("Could not initialize login")?;
+        .context("Could not check the password. Try again.")?;
     let request = login::ClientLoginStartRequest {
         username: username.into(),
         login_start_request: start.message,
@@ -430,7 +430,10 @@ mod tests {
                 ),
                 GENERIC,
             ),
-            ("Could not parse response".to_owned(), GENERIC),
+            (
+                "The server's answer could not be read. Try again.".to_owned(),
+                GENERIC,
+            ),
         ];
         for (failure, expected) in rows {
             assert_eq!(start_failure_message(&failure), expected, "{failure}");

@@ -149,6 +149,7 @@ type CatalogRow = get_policy_item_catalog::GetPolicyItemCatalogPolicyItemCatalog
 type EffectiveItem = get_effective_policy_items::GetEffectivePolicyItemsEffectivePolicyItems;
 
 const DEFAULT_CHIP_COLOR: &str = "#adb5bd";
+const NOT_SET_CLASS: &str = "alert alert-danger mt-3";
 
 /// The two views of the page: the directory with the policy on each OU, and the policies themselves.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -381,6 +382,8 @@ pub enum Msg {
         String,
         i64,
         String,
+        /// The policy was created just before: a refused set leaves it on no OU.
+        bool,
         Result<set_ou_policy_query::ResponseData>,
     ),
     ConfirmDetach,
@@ -606,7 +609,7 @@ impl CommonComponent<PolicyWorkbench> for PolicyWorkbench {
                         ctx,
                         set_ou_policy_query::Variables { ou, policy_id: id },
                         move |response| {
-                            Msg::SetResponse(callback_ou.clone(), id, name.clone(), response)
+                            Msg::SetResponse(callback_ou.clone(), id, name.clone(), true, response)
                         },
                         "Error trying to set OU policy",
                     );
@@ -651,16 +654,25 @@ impl CommonComponent<PolicyWorkbench> for PolicyWorkbench {
                 self.check_and_run(ctx, PendingAction::SetOu(ou, id, name));
                 Ok(true)
             }
-            Msg::SetResponse(ou, id, name, response) => {
+            Msg::SetResponse(ou, id, name, created, response) => {
                 let mut warnings = std::mem::take(&mut self.created_warnings);
+                let display = ou_display_name(&ou, ctx.props().domain.as_deref());
                 if response.is_err() {
                     // The policy may exist without the link (create→attach chain):
                     // resync instead of guessing.
                     self.refetch_states_and_policies(ctx);
+                    if created {
+                        // A line, not the error: the resync's answers would clear an error.
+                        let text = format!(
+                            "Policy {name} was created but not set on {display}. \
+                             Set it again from the Policy Tree."
+                        );
+                        self.saved = vec![(NOT_SET_CLASS, text)];
+                        return Ok(true);
+                    }
                 }
                 warnings.extend(response?.set_ou_policy.warnings);
                 self.direct.insert(ou.clone(), (id, name.clone()));
-                let display = ou_display_name(&ou, ctx.props().domain.as_deref());
                 self.finish_mutation(ctx, format!("Policy {name} set on {display}"), warnings);
                 Ok(true)
             }
@@ -1259,7 +1271,7 @@ impl PolicyWorkbench {
                 self.common.call_graphql::<SetOuPolicyQuery, _>(
                     ctx,
                     set_ou_policy_query::Variables { ou, policy_id },
-                    move |r| Msg::SetResponse(cb_ou.clone(), policy_id, name.clone(), r),
+                    move |r| Msg::SetResponse(cb_ou.clone(), policy_id, name.clone(), false, r),
                     "Error trying to set OU policy",
                 );
             }

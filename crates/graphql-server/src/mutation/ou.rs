@@ -2,11 +2,8 @@ use crate::api::{Context, FullHandler, field_error_callback};
 use crate::mutation::{DeleteOutcome, OuMembers, Success};
 use anyhow::anyhow;
 use juniper::FieldResult;
-use lldap_access_control::{AdminBackendHandler, UserWriteableBackendHandler};
-use lldap_domain::{
-    requests::{UpdateGroupRequest, UpdateUserRequest},
-    types::{Attribute, GroupId, UserId},
-};
+use lldap_access_control::AdminBackendHandler;
+use lldap_domain::types::{GroupId, UserId};
 use lldap_domain_handlers::handler::{PolicyBackendHandler, SystemConfigBackendHandler};
 use lldap_opaque_handler::OpaqueHandler;
 use tracing::{debug, debug_span, info, warn};
@@ -21,13 +18,6 @@ fn is_valid_ou_component(name: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
         && !name.starts_with(['-', '_'])
         && !name.ends_with(['-', '_'])
-}
-
-fn ou_attribute(ou: &str) -> Attribute {
-    Attribute {
-        name: "ou".into(),
-        value: ou.to_owned().into(),
-    }
 }
 
 async fn set_allowed_ous(
@@ -119,18 +109,12 @@ pub(super) async fn change_user_ou<Handler: FullHandler + OpaqueHandler>(
     if new_ou.trim().eq_ignore_ascii_case("all") {
         return Err("Cannot move users to built-in OU 'All'".into());
     }
-    for user_id in user_ids {
-        let request = UpdateUserRequest {
-            user_id: UserId::new(&user_id),
-            insert_attributes: vec![ou_attribute(&new_ou)],
-            ..Default::default()
-        };
-        handler
-            .update_user(request)
-            .await
-            .map_err(|e| anyhow!("Failed to change OU for user {user_id}: {e}"))?;
-        info!("Changed OU for user {user_id} to '{new_ou}'");
-    }
+    let ids: Vec<UserId> = user_ids.iter().map(|id| UserId::new(id)).collect();
+    handler
+        .change_users_ou(&ids, &new_ou)
+        .await
+        .map_err(|e| anyhow!("Could not move users: {e}"))?;
+    info!("Changed OU for {} user(s) to '{new_ou}'", ids.len());
     Ok(Success::new())
 }
 
@@ -148,18 +132,11 @@ pub(super) async fn change_group_ou<Handler: FullHandler + OpaqueHandler>(
         return Err("Cannot move groups to built-in OU 'All'".into());
     }
     super::helpers::refuse_user_ou_for_group(&new_ou)?;
-    for group_id in group_ids {
-        let request = UpdateGroupRequest {
-            group_id: GroupId(group_id),
-            display_name: None,
-            delete_attributes: vec![],
-            insert_attributes: vec![ou_attribute(&new_ou)],
-        };
-        handler
-            .update_group(request)
-            .await
-            .map_err(|e| anyhow!("Failed to change OU for group {group_id}: {e}"))?;
-        info!("Changed OU for group {group_id} to '{new_ou}'");
-    }
+    let ids: Vec<GroupId> = group_ids.into_iter().map(GroupId).collect();
+    handler
+        .change_groups_ou(&ids, &new_ou)
+        .await
+        .map_err(|e| anyhow!("Could not move groups: {e}"))?;
+    info!("Changed OU for {} group(s) to '{new_ou}'", ids.len());
     Ok(Success::new())
 }

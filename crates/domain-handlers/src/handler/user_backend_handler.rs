@@ -13,6 +13,22 @@ pub trait UserBackendHandler: ReadSchemaBackendHandler {
     async fn get_user_details(&self, user_id: &UserId) -> Result<User>;
     async fn create_user(&self, request: CreateUserRequest) -> Result<()>;
     async fn update_user(&self, request: UpdateUserRequest) -> Result<()>;
+    /// Moves every listed user to `new_ou`; the SQL handler runs the batch in one transaction.
+    async fn change_users_ou(&self, user_ids: &[UserId], new_ou: &str) -> Result<()> {
+        for user_id in user_ids {
+            let ou = lldap_domain::types::Attribute {
+                name: "ou".into(),
+                value: new_ou.to_owned().into(),
+            };
+            self.update_user(UpdateUserRequest {
+                user_id: user_id.clone(),
+                insert_attributes: vec![ou],
+                ..Default::default()
+            })
+            .await?;
+        }
+        Ok(())
+    }
     /// `update_user` and the user's new password record without sync, in one transaction.
     async fn update_user_with_password(
         &self,

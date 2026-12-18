@@ -2,6 +2,9 @@ use crate::sql_backend_handler::{
     SqlBackendHandler, attribute_value_to_db_bytes, bool_to_expr, describe_changes,
     get_repeated_filter, is_backend_writable_readonly_attribute, like, lower_value_text,
 };
+use crate::sql_user_backend_handler::{
+    allowed_ous_in, require_allowed_ou, validate_ou_attributes_in, validate_ou_attrs,
+};
 use async_trait::async_trait;
 use lldap_domain::{
     requests::{CreateGroupRequest, UpdateGroupRequest},
@@ -13,7 +16,7 @@ use lldap_domain::{
 use lldap_domain_handlers::enforcement::{self, mfa_can_be_on};
 use lldap_domain_handlers::handler::{
     DeleteOutcome, GroupBackendHandler, GroupListerBackendHandler, GroupRequestFilter,
-    ReadSchemaBackendHandler, SubStringFilter, SystemConfigBackendHandler,
+    ReadSchemaBackendHandler, SubStringFilter,
 };
 use lldap_domain_handlers::kerberos::require_kdc_ready;
 use lldap_domain_handlers::logging::{self, LogKind};
@@ -361,6 +364,55 @@ impl GroupBackendHandler for SqlBackendHandler {
         Ok(())
     }
 
+    #[instrument(skip(self), level = "debug", err)]
+    async fn change_groups_ou(&self, group_ids: &[GroupId], new_ou: &str) -> Result<()> {
+        require_kdc_ready()?;
+        let ids = group_ids.to_vec();
+        let ou = new_ou.to_owned();
+        let moves = self
+            .sql_pool
+            .transaction::<_, Vec<(String, String)>, DomainError>(|transaction| {
+                Box::pin(async move {
+                    let allowed = allowed_ous_in(transaction).await?;
+                    require_allowed_ou(&allowed, &ou)?;
+                    let mut done = Vec::with_capacity(ids.len());
+                    for group_id in ids {
+                        let name = model::Group::find_by_id(group_id)
+                            .select_only()
+                            .column(GroupColumn::DisplayName)
+                            .into_tuple::<(String,)>()
+                            .one(transaction)
+                            .await?
+                            .map(|(n,)| n)
+                            .ok_or_else(|| {
+                                DomainError::Refused(format!(
+                                    "Group {} does not exist.",
+                                    group_id.0
+                                ))
+                            })?;
+                        let request = UpdateGroupRequest {
+                            group_id,
+                            display_name: None,
+                            delete_attributes: vec![],
+                            insert_attributes: vec![Attribute {
+                                name: "ou".into(),
+                                value: ou.clone().into(),
+                            }],
+                        };
+                        let changes = describe_changes(&request.insert_attributes, &[], &[]);
+                        Self::update_group_with_transaction(request, transaction).await?;
+                        done.push((name, changes));
+                    }
+                    Ok(done)
+                })
+            })
+            .await?;
+        for (name, changes) in moves {
+            logging::record(LogKind::GroupUpdate, Some(&name), Some(&changes));
+        }
+        Ok(())
+    }
+
     #[instrument(skip(self), level = "debug", ret, err)]
     async fn create_group(&self, request: CreateGroupRequest) -> Result<GroupId> {
         require_kdc_ready()?;
@@ -379,17 +431,12 @@ impl GroupBackendHandler for SqlBackendHandler {
             ..Default::default()
         };
 
-        let allowed_ous = self.get_allowed_ous().await?;
-        let default_ou = allowed_ous
-            .into_iter()
-            .next()
-            .unwrap_or_else(|| "groups".to_string());
-
         let group_id = self
             .sql_pool
             .transaction::<_, GroupId, DomainError>(|transaction| {
                 Box::pin(async move {
                     let schema = Self::get_schema_with_transaction(transaction).await?;
+                    let allowed = allowed_ous_in(transaction).await?;
 
                     let settings = Self::get_posix_settings_with_transaction(transaction).await?;
                     let posix_numbers: Vec<(String, i64)> = request
@@ -407,8 +454,18 @@ impl GroupBackendHandler for SqlBackendHandler {
                     Self::validate_group_posix_numbers(transaction, &posix_numbers, None).await?;
 
                     let mut final_attributes = request.attributes;
-
-                    if !final_attributes.iter().any(|a| a.name.as_str() == "ou") {
+                    let is_ou = |name: &str| {
+                        schema
+                            .group_attributes()
+                            .get_by_name_or_alias(name)
+                            .map_or(name, |s| s.name.as_str())
+                            == "ou"
+                    };
+                    if !validate_ou_attrs(&allowed, &final_attributes, is_ou)? {
+                        let default_ou = allowed
+                            .into_iter()
+                            .next()
+                            .unwrap_or_else(|| "groups".to_string());
                         final_attributes.push(Attribute {
                             name: "ou".into(),
                             value: AttributeValue::String(Cardinality::Singleton(default_ou)),
@@ -559,6 +616,15 @@ impl SqlBackendHandler {
         update_group.update(transaction).await?;
 
         let schema = Self::get_schema_with_transaction(transaction).await?;
+        validate_ou_attributes_in(transaction, &request.insert_attributes, |name| {
+            schema
+                .group_attributes()
+                .get_by_name_or_alias(name)
+                .map(|s| s.name.as_str())
+                .unwrap_or(name)
+                == "ou"
+        })
+        .await?;
 
         let posix_numbers: Vec<(String, i64)> = request
             .insert_attributes
@@ -760,6 +826,7 @@ mod tests {
         let fixture = TestFixture::new().await;
         let handler = &fixture.handler;
         let group = insert_group(handler, "Big Group").await;
+        handler.ensure_ou("people\\labs").await;
         let labs = Attribute {
             name: "ou".into(),
             value: "people\\labs".to_owned().into(),

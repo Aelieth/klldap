@@ -137,7 +137,8 @@ pub(crate) fn error_to_http_response(error: TcpError) -> HttpResponse {
             }
             DomainError::Base64DecodeError(_)
             | DomainError::BinarySerializationError(_)
-            | DomainError::EntityNotFound(_) => HttpResponse::BadRequest(),
+            | DomainError::EntityNotFound(_)
+            | DomainError::Refused(_) => HttpResponse::BadRequest(),
             DomainError::KdcUnavailable(_) | DomainError::Busy(_) => {
                 HttpResponse::ServiceUnavailable()
             }

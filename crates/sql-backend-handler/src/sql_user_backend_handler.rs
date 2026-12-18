@@ -31,6 +31,7 @@ use lldap_domain_handlers::kerberos::{
 use lldap_domain_handlers::logging::{self, LogKind};
 use lldap_domain_handlers::mfa::MFA_DISABLED_GROUP;
 use lldap_domain_handlers::password::WritePasswordWithoutSync;
+use lldap_domain_handlers::policies::canonical_ou_key;
 use lldap_domain_model::{
     error::{DomainError, Result},
     model::{self, GroupColumn, UserColumn, codec, system_config},
@@ -569,6 +570,10 @@ impl SqlBackendHandler {
         request: UpdateUserRequest,
     ) -> Result<()> {
         let schema = Self::get_schema_with_transaction(transaction).await?;
+        validate_ou_attributes_in(transaction, &request.insert_attributes, |name| {
+            schema.resolve_user_canonical_name(name) == Some("ou")
+        })
+        .await?;
         let (update_user_attributes, remove_user_attributes, kerb_sync_enabled) =
             Self::compute_user_attribute_changes(
                 &request.user_id,
@@ -652,19 +657,20 @@ impl SqlBackendHandler {
         let now = chrono::Utc::now().naive_utc();
         let uuid = Uuid::from_name_and_date(request.user_id.as_str(), &now);
         let lower_email = request.email.as_str().to_lowercase();
-        let default_ou = allowed_ous_in(transaction)
-            .await?
-            .into_iter()
-            .next()
-            .unwrap_or_else(|| "people".to_string());
-        if !request.attributes.iter().any(|a| a.name.as_str() == "ou") {
+        let schema = Self::get_schema_with_transaction(transaction).await?;
+        let allowed = allowed_ous_in(transaction).await?;
+        if !validate_ou_attrs(&allowed, &request.attributes, |name| {
+            schema.resolve_user_canonical_name(name) == Some("ou")
+        })? {
+            let default_ou = allowed
+                .into_iter()
+                .next()
+                .unwrap_or_else(|| "people".to_string());
             request.attributes.push(Attribute {
                 name: "ou".into(),
                 value: AttributeValue::String(Cardinality::Singleton(default_ou)),
             });
         }
-
-        let schema = Self::get_schema_with_transaction(transaction).await?;
 
         let settings = Self::get_posix_settings_with_transaction(transaction).await?;
         let posix_numbers: Vec<(String, i64)> = request
@@ -823,6 +829,61 @@ fn user_change_error(
             format!("the result of the {op} of user {user} is unknown: {why}")
         }
     })
+}
+
+pub(crate) fn require_allowed_ou(allowed: &[String], ou: &str) -> Result<()> {
+    let key = canonical_ou_key(ou);
+    if !key.is_empty() && allowed.iter().any(|a| canonical_ou_key(a) == key) {
+        return Ok(());
+    }
+    let why = if key.is_empty() {
+        "Choose an organizational unit.".to_owned()
+    } else {
+        format!("Organizational unit '{ou}' does not exist.")
+    };
+    Err(DomainError::Refused(why))
+}
+
+pub(crate) fn validate_ou_attrs(
+    allowed: &[String],
+    attributes: &[Attribute],
+    is_ou: impl Fn(&str) -> bool,
+) -> Result<bool> {
+    let mut found = false;
+    for attr in attributes.iter().filter(|a| is_ou(a.name.as_str())) {
+        found = true;
+        let ou = match &attr.value {
+            AttributeValue::String(Cardinality::Singleton(v)) => v.as_str(),
+            _ => "",
+        };
+        require_allowed_ou(allowed, ou)?;
+    }
+    Ok(found)
+}
+
+pub(crate) async fn validate_ou_attributes_in(
+    transaction: &DatabaseTransaction,
+    attributes: &[Attribute],
+    is_ou: impl Fn(&str) -> bool,
+) -> Result<()> {
+    if attributes.iter().any(|a| is_ou(a.name.as_str())) {
+        let allowed = allowed_ous_in(transaction).await?;
+        validate_ou_attrs(&allowed, attributes, is_ou)?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+impl SqlBackendHandler {
+    pub(crate) async fn ensure_ou(&self, ou: &str) {
+        let key = canonical_ou_key(ou);
+        let mut ous = allowed_ous_in(&self.sql_pool).await.unwrap();
+        if !key.is_empty() && !ous.iter().any(|a| canonical_ou_key(a) == key) {
+            ous.push(ou.to_owned());
+            let json = serde_json::to_string(&ous).unwrap();
+            self.set_system_config("allowedous", json).await.unwrap();
+        }
+    }
 }
 
 pub(crate) async fn allowed_ous_in(db: &impl ConnectionTrait) -> Result<Vec<String>> {
@@ -1408,6 +1469,51 @@ impl UserBackendHandler for SqlBackendHandler {
         Ok(())
     }
 
+    #[instrument(skip(self), level = "debug", err)]
+    async fn change_users_ou(&self, user_ids: &[UserId], new_ou: &str) -> Result<()> {
+        let ids = user_ids.to_vec();
+        let ou = new_ou.to_owned();
+        let moves = self
+            .sql_pool
+            .transaction::<_, Vec<(UserId, String)>, DomainError>(|transaction| {
+                Box::pin(async move {
+                    let allowed = allowed_ous_in(transaction).await?;
+                    require_allowed_ou(&allowed, &ou)?;
+                    let mut done = Vec::with_capacity(ids.len());
+                    for user_id in ids {
+                        let request = UpdateUserRequest {
+                            user_id: user_id.clone(),
+                            insert_attributes: vec![Attribute {
+                                name: "ou".into(),
+                                value: ou.clone().into(),
+                            }],
+                            ..Default::default()
+                        };
+                        let changes = request.described();
+                        Self::update_user_with_transaction(transaction, request)
+                            .await
+                            .map_err(|e| match e {
+                                DomainError::DatabaseError(sea_orm::DbErr::RecordNotUpdated) => {
+                                    DomainError::Refused(format!(
+                                        "User '{}' does not exist.",
+                                        user_id.as_str()
+                                    ))
+                                }
+                                e => e,
+                            })?;
+                        done.push((user_id, changes));
+                    }
+                    Ok(done)
+                })
+            })
+            .await?;
+        for (user_id, changes) in moves {
+            self.user_written(&user_id).await;
+            logging::record(LogKind::UserUpdate, Some(user_id.as_str()), Some(&changes));
+        }
+        Ok(())
+    }
+
     #[instrument(skip_all, level = "debug", err, fields(user_id = ?request.user_id.as_str()))]
     async fn update_user_with_password(
         &self,
@@ -1652,6 +1758,7 @@ pub(crate) mod tests {
         let handler = &fixture.handler;
         let exempt = insert_group(handler, MFA_DISABLED_GROUP).await;
         insert_membership(handler, exempt, "john").await;
+        handler.ensure_ou("people\\labs").await;
         let labs = Attribute {
             name: "ou".into(),
             value: "people\\labs".to_owned().into(),
@@ -1969,6 +2076,7 @@ pub(crate) mod tests {
             };
             handler.create_group(request).await.unwrap()
         };
+        handler.ensure_ou("staff\\it").await;
         let (best, worst) = (
             group("Best Group", None).await,
             group("Worst Group", Some("staff\\it")).await,
@@ -3801,6 +3909,7 @@ pub(crate) mod tests {
             .await
             .unwrap();
         assert_eq!(swapped(), 1, "create");
+        handler.ensure_ou("people\\labs").await;
         let rows = [
             (
                 "display name",
@@ -3835,6 +3944,16 @@ pub(crate) mod tests {
         assert_eq!(swapped(), 1, "delete");
         handler.delete_user(&UserId::new("dave")).await.unwrap_err();
         assert_eq!(swapped(), 0, "no such user");
+        let (b, g) = (
+            [bob.clone(), UserId::new("x")],
+            [fixture.groups[0], GroupId(99)],
+        );
+        assert!(handler.change_users_ou(&b[..1], "ghost").await.is_err());
+        assert!(handler.change_users_ou(&b, "people\\labs").await.is_err());
+        assert!(handler.change_groups_ou(&g, "groups").await.is_err());
+        assert!(handler.change_groups_ou(&g[..1], "ghost").await.is_err());
+        let u = handler.get_user_details(&bob).await.unwrap();
+        assert!(!u.attributes.iter().any(|x| x.name.as_str() == "ou"));
     }
 
     /// A Modify's profile change and its password: a change that fails inside the transaction

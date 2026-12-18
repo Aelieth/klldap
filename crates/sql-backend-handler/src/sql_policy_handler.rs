@@ -728,6 +728,7 @@ mod tests {
     }
 
     async fn user_in(handler: &SqlBackendHandler, name: &str, at: &str) {
+        handler.ensure_ou(at).await;
         handler
             .create_user(CreateUserRequest {
                 user_id: UserId::new(name),
@@ -740,6 +741,7 @@ mod tests {
     }
 
     async fn move_to(handler: &SqlBackendHandler, name: &str, at: &str) {
+        handler.ensure_ou(at).await;
         handler
             .update_user(UpdateUserRequest {
                 user_id: UserId::new(name),

@@ -90,7 +90,9 @@ pub trait AdminBackendHandler:
     ) -> Result<DeleteOutcome>;
     async fn add_user_to_group(&self, user_id: &UserId, group_id: GroupId) -> Result<()>;
     async fn remove_user_from_group(&self, user_id: &UserId, group_id: GroupId) -> Result<()>;
+    async fn change_users_ou(&self, user_ids: &[UserId], new_ou: &str) -> Result<()>;
     async fn update_group(&self, request: UpdateGroupRequest) -> Result<()>;
+    async fn change_groups_ou(&self, group_ids: &[GroupId], new_ou: &str) -> Result<()>;
     async fn create_group(&self, request: CreateGroupRequest) -> Result<GroupId>;
     async fn delete_group(&self, group_id: GroupId) -> Result<()>;
     async fn delete_group_outcome(&self, group_id: GroupId, act: bool) -> Result<DeleteOutcome>;
@@ -195,8 +197,14 @@ impl<Handler: BackendHandler + OpaqueHandler> AdminBackendHandler for Handler {
     async fn remove_user_from_group(&self, user_id: &UserId, group_id: GroupId) -> Result<()> {
         <Handler as UserBackendHandler>::remove_user_from_group(self, user_id, group_id).await
     }
+    async fn change_users_ou(&self, user_ids: &[UserId], new_ou: &str) -> Result<()> {
+        <Handler as UserBackendHandler>::change_users_ou(self, user_ids, new_ou).await
+    }
     async fn update_group(&self, request: UpdateGroupRequest) -> Result<()> {
         <Handler as GroupBackendHandler>::update_group(self, request).await
+    }
+    async fn change_groups_ou(&self, group_ids: &[GroupId], new_ou: &str) -> Result<()> {
+        <Handler as GroupBackendHandler>::change_groups_ou(self, group_ids, new_ou).await
     }
     async fn create_group(&self, request: CreateGroupRequest) -> Result<GroupId> {
         <Handler as GroupBackendHandler>::create_group(self, request).await

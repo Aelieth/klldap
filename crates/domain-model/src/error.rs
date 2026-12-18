@@ -29,6 +29,9 @@ pub enum DomainError {
     /// Given up at its bound, by the server's timer or the database's own.
     #[error("{}", NOT_ANSWERED)]
     NotAnswered,
+    /// A plain refusal whose message is shown directly to the caller.
+    #[error("{0}")]
+    Refused(String),
     #[error("Internal error: `{0}`")]
     InternalError(String),
 }

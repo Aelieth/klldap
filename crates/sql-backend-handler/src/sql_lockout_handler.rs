@@ -804,6 +804,7 @@ pub(crate) mod tests {
     }
 
     pub(crate) async fn user_in(handler: &SqlBackendHandler, user: &str, ou: &str) {
+        handler.ensure_ou(ou).await;
         let request = CreateUserRequest {
             user_id: UserId::new(user),
             email: format!("{user}@example.com").into(),
@@ -820,6 +821,7 @@ pub(crate) mod tests {
     }
 
     async fn threshold(handler: &SqlBackendHandler, ou: &str, value: &str) -> PolicyId {
+        handler.ensure_ou(ou).await;
         let request = CreatePolicyRequest {
             name: format!("lock {ou}"),
             description: String::new(),
@@ -839,6 +841,7 @@ pub(crate) mod tests {
         ou: &str,
         items: &[(&str, &str)],
     ) -> PolicyId {
+        handler.ensure_ou(ou).await;
         let pairs = items
             .iter()
             .map(|(key, value)| ((*key).to_owned(), (*value).to_owned()));

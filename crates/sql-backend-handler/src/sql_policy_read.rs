@@ -372,6 +372,7 @@ pub(crate) mod tests {
     }
 
     async fn user_in(handler: &SqlBackendHandler, name: &str) {
+        handler.ensure_ou(OU).await;
         let ou = Attribute {
             name: "ou".into(),
             value: OU.to_owned().into(),

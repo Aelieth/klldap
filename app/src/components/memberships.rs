@@ -86,9 +86,9 @@ impl<R: Member> Memberships<R> {
         }
     }
 
-    pub fn change(&mut self, change: Change<R>, of: &Holder<R>) {
+    pub fn change(&mut self, change: Change<R>, of: &Holder<R>) -> bool {
         let rows = self.rows(of).unwrap_or_default();
-        self.list.change(change, &rows);
+        self.list.change(change, &rows)
     }
 
     /// One that has left, here or elsewhere, is no longer ticked.

@@ -200,9 +200,10 @@ impl CommonComponent<GroupDetails> for GroupDetails {
                 self.memberships.error = None;
             }
             Msg::List(change) => {
-                if let Some((g, _)) = &self.group_and_schema {
-                    self.memberships.change(change, &holder(ctx, g));
-                }
+                return Ok(self
+                    .group_and_schema
+                    .as_ref()
+                    .is_some_and(|(g, _)| self.memberships.change(change, &holder(ctx, g))));
             }
             Msg::MembershipsChanged(outcome) => {
                 self.memberships.error = outcome.err();

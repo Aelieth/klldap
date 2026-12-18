@@ -52,7 +52,7 @@ impl<R: Member> CommonComponent<AddMemberships<R>> for AddMemberships<R> {
                 self.modal.show();
             }
             Msg::Dismiss => self.modal.hide(),
-            Msg::List(change) => self.list.change(change, rows),
+            Msg::List(change) => return Ok(self.list.change(change, rows)),
             Msg::Confirm => {
                 let picked = self.list.picked(rows);
                 self.batch.start(picked.len());

@@ -77,8 +77,9 @@ pub enum ColAction {
         id: &'static str,
         width: u32,
         min: u32,
+        drag_id: u64,
     },
-    EndDrag,
+    EndDrag(u64),
     Reset(&'static str),
 }
 
@@ -86,6 +87,7 @@ pub enum ColAction {
 pub struct TableColumns {
     table_id: &'static str,
     overrides: BTreeMap<String, u32>,
+    drag_id: u64,
     #[cfg(target_arch = "wasm32")]
     drag: Option<ActiveDrag>,
 }
@@ -100,6 +102,7 @@ impl TableColumns {
         Self {
             table_id,
             overrides,
+            drag_id: 0,
             #[cfg(target_arch = "wasm32")]
             drag: None,
         }
@@ -142,9 +145,11 @@ impl TableColumns {
         html! {
           <colgroup>
             { for specs.iter().map(|&spec| {
-              let style = (!self.is_flex(spec)).then(|| format!("width: {}px;", self.width(spec)));
+              let is_flex = self.is_flex(spec);
+              let style = (!is_flex).then(|| format!("width: {}px;", self.width(spec)));
               let col_id = spec.resizable.then_some(spec.id);
-              html! { <col data-col={col_id} style={style} /> }
+              let flex = is_flex.then_some("1");
+              html! { <col data-col={col_id} data-flex={flex} style={style} /> }
             })}
           </colgroup>
         }
@@ -162,6 +167,8 @@ impl TableColumns {
                 handle,
                 on_action,
             } => {
+                self.drag_id = self.drag_id.wrapping_add(1);
+                let drag_id = self.drag_id;
                 let spec_width = self
                     .overrides
                     .get(id)
@@ -171,16 +178,24 @@ impl TableColumns {
                 #[cfg(target_arch = "wasm32")]
                 {
                     self.drag = handle.and_then(|el| {
-                        ActiveDrag::start(el, id, start_x, spec_width, min, on_action)
+                        ActiveDrag::start(el, id, start_x, spec_width, min, drag_id, on_action)
                     });
                 }
                 #[cfg(not(target_arch = "wasm32"))]
                 {
-                    let _ = (id, start_x, spec_width, on_action);
+                    let _ = (id, start_x, spec_width, drag_id, on_action);
                 }
                 false
             }
-            ColAction::Commit { id, width, min } => {
+            ColAction::Commit {
+                id,
+                width,
+                min,
+                drag_id,
+            } => {
+                if drag_id != self.drag_id {
+                    return false;
+                }
                 #[cfg(target_arch = "wasm32")]
                 {
                     self.drag = None;
@@ -190,14 +205,17 @@ impl TableColumns {
                 self.save();
                 true
             }
-            ColAction::EndDrag => {
-                #[cfg(target_arch = "wasm32")]
-                {
-                    self.drag = None;
+            ColAction::EndDrag(drag_id) => {
+                if drag_id == self.drag_id {
+                    #[cfg(target_arch = "wasm32")]
+                    {
+                        self.drag = None;
+                    }
                 }
                 false
             }
             ColAction::Reset(id) => {
+                self.drag_id = self.drag_id.wrapping_add(1);
                 #[cfg(target_arch = "wasm32")]
                 {
                     self.drag = None;
@@ -250,7 +268,7 @@ impl TableColumns {
         let onmousedown = {
             let on_action = on_action.clone();
             Callback::from(move |e: MouseEvent| {
-                if e.button() != 0 {
+                if e.button() != 0 || e.detail() > 1 {
                     return;
                 }
                 e.prevent_default();
@@ -258,8 +276,9 @@ impl TableColumns {
                 #[cfg(target_arch = "wasm32")]
                 let handle = {
                     use wasm_bindgen::JsCast;
-                    e.current_target()
+                    e.target()
                         .and_then(|target| target.dyn_into::<web_sys::Element>().ok())
+                        .and_then(|el| el.closest(".tbl-col-resizer").ok().flatten())
                 };
                 on_action.emit(ColAction::StartDrag {
                     id,
@@ -312,12 +331,19 @@ fn clamp_drag(start_width: u32, delta: i32, min: u32) -> u32 {
 
 #[cfg(any(target_arch = "wasm32", test))]
 fn parse_table_px(style: &str) -> Option<u32> {
-    let rest = style
-        .split("min-width:")
-        .nth(1)
-        .or_else(|| style.split("width:").nth(1))?;
-    let token = rest.split(';').next()?.trim();
-    token.strip_suffix("px")?.trim().parse().ok()
+    let mut width = None;
+    for decl in style.split(';') {
+        let Some((name, val)) = decl.split_once(':') else {
+            continue;
+        };
+        let px = || val.trim().strip_suffix("px")?.trim().parse().ok();
+        match name.trim() {
+            "min-width" => return px(),
+            "width" => width = px(),
+            _ => {}
+        }
+    }
+    width
 }
 
 fn parse_widths(raw: &str) -> BTreeMap<String, u32> {
@@ -367,20 +393,21 @@ impl ActiveDrag {
         start_x: i32,
         spec_width: u32,
         min: u32,
+        drag_id: u64,
         on_action: Callback<ColAction>,
     ) -> Option<Self> {
         use std::{cell::Cell, rc::Rc};
         use wasm_bindgen::{JsCast, closure::Closure};
 
         let window = web_sys::window()?;
-        let th = handle.parent_element()?;
+        let th = handle.closest("th").ok()??;
         let table = th.closest("table").ok()??;
         let col = table
             .query_selector(&format!("colgroup > col[data-col=\"{id}\"]"))
             .ok()??;
         let other_flex = table
             .query_selector(&format!(
-                "colgroup > col[data-col]:not([style]):not([data-col=\"{id}\"])"
+                "colgroup > col[data-flex]:not([data-col=\"{id}\"])"
             ))
             .ok()
             .flatten()
@@ -440,9 +467,10 @@ impl ActiveDrag {
                             id,
                             width: last_width.get(),
                             min,
+                            drag_id,
                         }
                     } else {
-                        ColAction::EndDrag
+                        ColAction::EndDrag(drag_id)
                     };
                     let cb = cb.clone();
                     wasm_bindgen_futures::spawn_local(async move {
@@ -570,16 +598,20 @@ mod tests {
         assert_eq!(cols.width(SPECS[2]), 240);
         assert_eq!(cols.table_style(&SPECS), "width: 100%; min-width: 352px;");
         assert_eq!(parse_table_px(&cols.table_style(&SPECS)), Some(352));
+        assert_eq!(parse_table_px("max-width: 500px; width: 472px;"), Some(472));
         assert_eq!(clamp_drag(200, -500, 80), 80);
         assert_eq!(clamp_drag(200, 5000, 80), MAX_COL_WIDTH);
-        assert!(cols.apply(ColAction::Commit {
+        let commit = ColAction::Commit {
             id: "email",
             width: 360,
             min: 100,
-        }));
+            drag_id: 0,
+        };
+        assert!(cols.apply(commit.clone()));
         assert_eq!(cols.table_style(&SPECS), "width: 472px;");
         assert_eq!(parse_table_px(&cols.table_style(&SPECS)), Some(472));
         assert!(cols.apply(ColAction::Reset("email")));
+        assert!(!cols.apply(commit) && !cols.apply(ColAction::EndDrag(0)));
         assert_eq!(cols.table_style(&SPECS), "width: 100%; min-width: 352px;");
         assert!(serialize_widths(&BTreeMap::new()).is_none());
     }

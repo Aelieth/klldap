@@ -185,9 +185,10 @@ impl CommonComponent<UserDetails> for UserDetails {
                 self.memberships.error = None;
             }
             Msg::List(change) => {
-                if let Some((u, _)) = &self.user_and_schema {
-                    self.memberships.change(change, &holder(ctx, u));
-                }
+                return Ok(self
+                    .user_and_schema
+                    .as_ref()
+                    .is_some_and(|(u, _)| self.memberships.change(change, &holder(ctx, u))));
             }
             Msg::ListOusResponse(ous) => self.memberships.ous = ous?.list_ous,
             Msg::MembershipsChanged(outcome) => {

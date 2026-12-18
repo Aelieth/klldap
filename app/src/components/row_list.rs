@@ -153,7 +153,7 @@ impl<R: Row> RowList<R> {
             .collect()
     }
 
-    pub fn change(&mut self, change: Change<R>, rows: &[R]) {
+    pub fn change(&mut self, change: Change<R>, rows: &[R]) -> bool {
         let page_ids = |list: &Self| {
             let shown = list.shown(rows);
             list.pager
@@ -192,10 +192,9 @@ impl<R: Row> RowList<R> {
                 let total = self.shown(rows).len();
                 self.pager.apply(action, total);
             }
-            Change::Columns(action) => {
-                self.columns.apply(action);
-            }
+            Change::Columns(action) => return self.columns.apply(action),
         }
+        true
     }
 
     /// The search of the list: its field and its box. Only a toolbar leaves the gap of a lead.

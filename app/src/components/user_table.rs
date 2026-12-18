@@ -64,8 +64,7 @@ impl CommonComponent<UserTable> for UserTable {
             }
             Msg::List(change) => {
                 let rows = self.users.as_deref().unwrap_or_default();
-                self.list.change(change, rows);
-                Ok(true)
+                Ok(self.list.change(change, rows))
             }
             Msg::OuCreated(new_ou) => {
                 if !new_ou.trim().is_empty() && !self.ous.contains(&new_ou) {

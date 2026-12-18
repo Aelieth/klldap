@@ -16,12 +16,14 @@ use lldap_domain::{
     requests::{CreateGroupRequest, CreateUserRequest},
     types::{Attribute, AttributeType, Email, GroupName, UserId},
 };
+use lldap_domain_handlers::handler::GroupRequestFilter;
 use lldap_domain_handlers::kerberos::{plain_password_refused, validate_directory_username};
 use lldap_domain_handlers::logging::LogKind;
 use lldap_domain_handlers::password::{
     PASSWORD_MIN_LENGTH, create_synced_user, finish_plain, min_length_in_ou, password_rules,
     prepare_plain, realm_not_ready, record_failed,
 };
+use lldap_domain_model::error::DomainError;
 use lldap_schema::{AttributeList, KERBEROS_SYNC, PublicSchema};
 use std::collections::HashMap;
 use tracing::{instrument, warn};
@@ -57,6 +59,13 @@ pub(crate) async fn create_user_or_group(
             format!(r#""uid=id,ou=people,{base_dn_str}" or "cn=id,ou=groups,{base_dn_str}""#),
         )),
     }
+}
+
+fn is_db_error(e: &DomainError) -> bool {
+    matches!(
+        e,
+        DomainError::DatabaseError(_) | DomainError::DatabaseTransactionError(_)
+    )
 }
 
 fn constraint_violation(message: String) -> LdapError {
@@ -337,12 +346,21 @@ async fn create_user(
         ),
         None => None,
     };
-    backend_handler.create_user(request).await.map_err(|e| {
-        unavailable_in_directory_only(&e).unwrap_or_else(|| LdapError {
+    if let Err(e) = backend_handler.create_user(request).await {
+        if let Some(err) = unavailable_in_directory_only(&e) {
+            return Err(err);
+        }
+        let message = if is_db_error(&e) && backend_handler.get_user_details(&user_id).await.is_ok()
+        {
+            format!("Could not create user: {user_id} already exists")
+        } else {
+            format!("Could not create user: {e}")
+        };
+        return Err(LdapError {
             code: LdapResultCode::OperationsError,
-            message: format!("Could not create user: {e}"),
-        })
-    })?;
+            message,
+        });
+    }
 
     if let Some(registration) = prepared {
         finish_plain(backend_handler, &user_id, registration)
@@ -387,16 +405,29 @@ async fn create_group(
         )
         .await?,
     );
-    backend_handler
+    if let Err(e) = backend_handler
         .create_group(CreateGroupRequest {
-            display_name: group_name,
+            display_name: group_name.clone(),
             attributes: group_attributes,
         })
         .await
-        .map_err(|e| LdapError {
+    {
+        let filter = Some(GroupRequestFilter::DisplayName(group_name.clone()));
+        let exists = is_db_error(&e)
+            && backend_handler
+                .list_groups(filter)
+                .await
+                .is_ok_and(|groups| !groups.is_empty());
+        let message = if exists {
+            format!("Could not create group: {group_name} already exists")
+        } else {
+            format!("Could not create group: {e}")
+        };
+        return Err(LdapError {
             code: LdapResultCode::OperationsError,
-            message: format!("Could not create group: {e}"),
-        })?;
+            message,
+        });
+    }
     Ok(vec![make_add_response(
         LdapResultCode::Success,
         String::new(),
@@ -414,7 +445,6 @@ mod tests {
     use ldap3_proto::proto::LdapPartialAttribute;
     use lldap_domain::{deserialize, types::*};
     use lldap_domain_handlers::logging::capture::Lines;
-    use lldap_domain_model::error::DomainError;
     use lldap_test_utils::MockTestBackendHandler;
     use lldap_test_utils::recording_kerberos::{KerberosOp, RecordingGuard};
     use lldap_test_utils::recording_log::LogGuard;

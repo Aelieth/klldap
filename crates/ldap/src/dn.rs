@@ -155,7 +155,7 @@ impl UserOrGroupName {
         LdapError {
             code: LdapResultCode::InvalidDNSyntax,
             message: match self {
-                UserOrGroupName::BadSubStree => "Not a subtree of the base tree".to_string(),
+                UserOrGroupName::BadSubStree => "DN is outside the base DN".to_string(),
                 UserOrGroupName::InvalidSyntax(err) => return err,
                 UserOrGroupName::UnexpectedFormat
                 | UserOrGroupName::User(_)

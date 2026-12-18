@@ -169,7 +169,7 @@ pub(crate) async fn change_password<Handler: BackendHandler + OpaqueHandler>(
         .await
         .map_err(|e| LdapError {
             code: LdapResultCode::Other,
-            message: format!("Failed to fetch user for Kerberos sync check: {e}"),
+            message: format!("Could not read user: {e}"),
         })?;
     change_password_for_user(backend_handler, opaque_handler, &user, password).await
 }
@@ -274,7 +274,7 @@ pub(crate) async fn check_password_modify_ou<Handler: BackendHandler + OpaqueHan
         },
         e => LdapError {
             code: LdapResultCode::Other,
-            message: format!("Failed to fetch user for Kerberos sync check: {e}"),
+            message: format!("Could not read user: {e}"),
         },
     })?;
     if !provided_ou.eq_ignore_ascii_case(&crate::attributes::get_user_ou(&user)) {
@@ -330,7 +330,7 @@ pub(crate) async fn do_password_modification<Handler: BackendHandler + OpaqueHan
         )
         .map_err(|e| LdapError {
             code: LdapResultCode::InvalidDNSyntax,
-            message: format!("Invalid username: {e}"),
+            message: e.message,
         })?,
         None => credentials.user.clone(),
     };
@@ -365,7 +365,8 @@ pub(crate) async fn do_password_modification<Handler: BackendHandler + OpaqueHan
         if credentials.user != uid {
             return Err(LdapError {
                 code: LdapResultCode::UnwillingToPerform,
-                message: "A current password is taken only for one's own password".to_string(),
+                message: "Provide the current password only when changing your own password."
+                    .to_string(),
             });
         }
         let request = BindRequest {
@@ -542,10 +543,7 @@ pub mod tests {
         };
         assert_eq!(
             ldap_handler.do_bind(&request).await,
-            make_bind_result(
-                LdapResultCode::NamingViolation,
-                "Not a subtree of the base tree"
-            ),
+            make_bind_result(LdapResultCode::NamingViolation, "DN is outside the base DN"),
         );
         let request = LdapBindRequest {
             dn: "cn=bob,ou=people,dc=other,dc=com".to_string(),
@@ -553,10 +551,7 @@ pub mod tests {
         };
         assert_eq!(
             ldap_handler.do_bind(&request).await,
-            make_bind_result(
-                LdapResultCode::NamingViolation,
-                "Not a subtree of the base tree"
-            ),
+            make_bind_result(LdapResultCode::NamingViolation, "DN is outside the base DN"),
         );
         let request = LdapBindRequest {
             dn: "uid=bob,ou=people,dc=example,dc=com".to_string(),
@@ -763,7 +758,7 @@ pub mod tests {
                 request("bob", Some("oldpassword")),
                 answer(
                     LdapResultCode::UnwillingToPerform,
-                    "A current password is taken only for one's own password",
+                    "Provide the current password only when changing your own password.",
                 ),
             ),
             (
@@ -778,7 +773,7 @@ pub mod tests {
                 cut,
                 answer(
                     LdapResultCode::ProtocolError,
-                    "Error while parsing password modify request: Invalid BER in password modify request",
+                    "Invalid password change request.",
                 ),
             ),
             (

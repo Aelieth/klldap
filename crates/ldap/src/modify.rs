@@ -77,18 +77,14 @@ enum Change<'a> {
 
 fn password_value(change: &LdapModify) -> LdapResult<Zeroizing<String>> {
     if change.operation != LdapModifyType::Replace {
-        return Err(unwilling(format!(
-            r#"Unsupported operation: `{:?}` for `{}`"#,
-            change.operation, change.modification.atype
-        )));
+        return Err(unwilling(
+            "Only replacing userPassword is supported.".to_owned(),
+        ));
     }
     let [value] = change.modification.vals.as_slice() else {
         return Err(LdapError {
             code: LdapResultCode::InvalidAttributeSyntax,
-            message: format!(
-                r#"Wrong number of values for password attribute: {}"#,
-                change.modification.vals.len()
-            ),
+            message: "Provide exactly one value for userPassword.".to_owned(),
         });
     };
     let plain_pass = std::str::from_utf8(value).map_err(|_| LdapError {
@@ -377,7 +373,7 @@ pub(crate) async fn handle_modify_request<Handler: BackendHandler + OpaqueHandle
         get_user_id_and_ou(&request.dn, &ldap_info.base_dn, &ldap_info.base_dn_str).map_err(
             |e| LdapError {
                 code: LdapResultCode::InvalidDNSyntax,
-                message: format!("Invalid username: {e}"),
+                message: e.message,
             },
         )?;
     modify_user(
@@ -564,7 +560,7 @@ mod tests {
             ldap_handler.do_modify_request(&request).await,
             make_modify_failure_response(
                 LdapResultCode::InvalidAttributeSyntax,
-                "Wrong number of values for password attribute: 2"
+                "Provide exactly one value for userPassword."
             )
         );
     }
@@ -583,7 +579,7 @@ mod tests {
         );
         let r2 = f(
             C::InvalidAttributeSyntax,
-            "Wrong number of values for password attribute: 2",
+            "Provide exactly one value for userPassword.",
         );
         let ru = f(C::ConstraintViolation, "userPassword must be valid UTF-8");
         let rr = f(
@@ -592,7 +588,7 @@ mod tests {
         );
         let rp = f(
             C::InsufficentAccessRights,
-            "Permission denied: Attribute cn of another user",
+            "Permission denied: you cannot modify another user's cn.",
         );
         let rb = f(C::InsufficentAccessRights, "No user currently bound");
         let ro = f(C::NoSuchObject, "Could not find user");
@@ -804,16 +800,18 @@ mod tests {
         const FR: &str = "uid=bob,ou=people,dc=example,dc=fr";
         const SUP: &str =
             "(supported: givenName, sn, cn, mail, avatar, sshPublicKey, userPassword)";
-        let m_fr = "Invalid username: Not a subtree of the base tree";
-        let m_pm = "Permission denied: Attribute mail of another user";
+        let m_fr = "DN is outside the base DN";
+        let m_pm = "Permission denied: you cannot modify another user's mail.";
         let m_ou = "Direct modification of 'ou' via LDAP Modify is not supported.";
         let m_nv = "No values provided for givenName";
         let m_ad = "Add not supported for title";
         let m_dl = "Deletion not supported for title";
+        let m_pw = "Only replacing userPassword is supported.";
         let m_t = format!("Unsupported attribute for LDAP Modify: title {SUP}");
         let m_k = format!("Unsupported attribute for LDAP Modify: kerberossync {SUP}");
         let cases = [
             (ADM, FR, R, "userPassword", &["newpassword"][..], Idn, m_fr),
+            (ADM, BOB, A, "userPassword", &["newpassword"][..], Uwp, m_pw),
             (PWM, BOB, R, "mail", &["bob@example.com"], Iar, m_pm),
             (ADM, BOB, R, "title", &["Manager"], Uwp, &m_t),
             (ADM, BOB, R, "kerberossync", &["1"], Uwp, &m_k),

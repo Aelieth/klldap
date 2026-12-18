@@ -447,9 +447,9 @@ impl<Backend: BackendHandler + LoginHandler + OpaqueHandler> LdapHandler<Backend
                     .await
                     .unwrap_or_else(|e: LdapError| vec![make_extended_response(e.code, e.message)])
                 }
-                Err(e) => vec![make_extended_response(
+                Err(_) => vec![make_extended_response(
                     LdapResultCode::ProtocolError,
-                    format!("Error while parsing password modify request: {e}"),
+                    "Invalid password change request.".to_owned(),
                 )],
             },
             Some(Extension::WhoAmI) => {
@@ -1568,7 +1568,7 @@ pub mod tests {
                 (
                     LogKind::Bind,
                     Some("cn=bob,ou=people,dc=other,dc=com"),
-                    Some("Not a subtree of the base tree")
+                    Some("DN is outside the base DN")
                 ),
             ]
         );

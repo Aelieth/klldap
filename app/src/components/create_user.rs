@@ -9,6 +9,7 @@ use crate::infra::queries::{
 };
 use crate::{
     components::{
+        delete_user::{DeleteUserQuery, delete_user_query},
         form::{
             attribute_input::{ListAttributeInput, SingleAttributeInput},
             field::Field,
@@ -121,6 +122,8 @@ pub enum Msg {
     SuccessfulCreation,
     RegistrationStartResponse(Result<Box<registration::ServerRegistrationStart>>),
     RegistrationFinishResponse(Result<()>),
+    /// The new user's id, why its password stopped, and the delete's answer.
+    CreateUndone(String, String, Result<delete_user_query::ResponseData>),
     ToggleKerberosSync(bool),
     OuChanged(String),
     EffectivePolicyResponse(String, Result<get_effective_policy_items::ResponseData>),
@@ -197,6 +200,8 @@ impl CommonComponent<CreateUserForm> for CreateUserForm {
                 let OuMinimum::Known(min) = self.ou_minimum else {
                     bail!(OU_RULES_UNREADABLE);
                 };
+                self.user_id = None;
+                self.opaque_data = None;
 
                 let model = self.form.model();
                 if let Some(refused) = new_user_password_refusal(&model.password, min) {
@@ -286,8 +291,10 @@ impl CommonComponent<CreateUserForm> for CreateUserForm {
                 let user_id = res?.create_user.id;
                 self.user_id = Some(user_id.clone());
                 let password = Zeroizing::new(self.form.model().password);
-                let (state, req) = begin_registration(&user_id, &password)
-                    .map_err(|e| created_without_password(&user_id, &e.to_string()))?;
+                let (state, req) = match begin_registration(&user_id, &password) {
+                    Ok(started) => started,
+                    Err(e) => return Ok(self.undo_create(ctx, user_id, e.to_string())),
+                };
                 self.opaque_data = Some(state);
                 self.common.call_backend(
                     ctx,
@@ -297,21 +304,27 @@ impl CommonComponent<CreateUserForm> for CreateUserForm {
                 Ok(false)
             }
             Msg::RegistrationStartResponse(res) => {
-                let user_id = self
-                    .user_id
-                    .as_deref()
-                    .context("Missing registration data")?;
-                let res = registration_started(res)
-                    .map_err(|e| created_without_password(user_id, &e.to_string()))?;
+                let user_id = self.user_id.clone().context("Missing registration data")?;
+                let res = match registration_started(res) {
+                    Ok(res) => res,
+                    Err(e) => return Ok(self.undo_create(ctx, user_id, e.to_string())),
+                };
                 let state = self
                     .opaque_data
                     .take()
                     .context("Missing registration data")?;
                 let (password, bound) =
                     (Zeroizing::new(self.form.model().password), signed_in_key());
+                // A minimum raised since the page read it, said as the page says it.
+                let min = res.password_min_length.map_or(0, |min| min as usize);
+                if let Some(cause) = new_user_password_refusal(&password, min) {
+                    return Ok(self.undo_create(ctx, user_id, cause));
+                }
                 let seal_to = SealTo::Bound(bound.as_deref());
-                let req = finish_registration(state, user_id, &password, *res, seal_to)
-                    .map_err(|e| created_without_password(user_id, &format!("{e:#}")))?;
+                let req = match finish_registration(state, &user_id, &password, *res, seal_to) {
+                    Ok(req) => req,
+                    Err(e) => return Ok(self.undo_create(ctx, user_id, format!("{e:#}"))),
+                };
                 self.common.call_backend(
                     ctx,
                     HostService::register_finish(req),
@@ -324,9 +337,13 @@ impl CommonComponent<CreateUserForm> for CreateUserForm {
                     .user_id
                     .as_deref()
                     .context("Missing registration data")?;
-                response.map_err(|e| password_may_be_unset(user_id, &format!("{e:#}")))?;
+                response.map_err(|_| password_may_be_unset(user_id))?;
                 self.handle_msg(ctx, Msg::SuccessfulCreation)
             }
+            Msg::CreateUndone(user_id, cause, response) => Err(match response {
+                Ok(_) => not_created(&user_id, &cause),
+                Err(_) => created_without_password(&user_id),
+            }),
             Msg::SuccessfulCreation => {
                 ctx.link().history().unwrap().push(AppRoute::ListUsers);
                 Ok(true)
@@ -509,6 +526,22 @@ impl CreateUserForm {
             "Could not read this OU's password rules",
         );
     }
+
+    /// The password stopped before its finish was sent: the user just made is deleted again.
+    fn undo_create(&mut self, ctx: &YewContext<Self>, user_id: String, cause: String) -> bool {
+        self.user_id = None;
+        let variables = delete_user_query::Variables {
+            user: user_id.clone(),
+            confirm: None,
+        };
+        self.common.call_graphql::<DeleteUserQuery, _>(
+            ctx,
+            variables,
+            move |response| Msg::CreateUndone(user_id.clone(), cause.clone(), response),
+            "Could not delete the new user",
+        );
+        true
+    }
 }
 
 const MAX_USERNAME_LEN: usize = 128;
@@ -561,14 +594,17 @@ fn validate_username(username: &str) -> Result<(), ValidationError> {
     Err(error)
 }
 
-fn created_without_password(user_id: &str, cause: &str) -> anyhow::Error {
-    anyhow!("{cause}. User {user_id} was created without a password; set one from the user's page")
+fn not_created(user_id: &str, cause: &str) -> anyhow::Error {
+    anyhow!("User {user_id} was not created: {cause}")
 }
 
-fn password_may_be_unset(user_id: &str, cause: &str) -> anyhow::Error {
+fn created_without_password(user_id: &str) -> anyhow::Error {
+    anyhow!("User {user_id} was created without a password. Set one on the user's page.")
+}
+
+fn password_may_be_unset(user_id: &str) -> anyhow::Error {
     anyhow!(
-        "Failed to set new password: {cause}. User {user_id} was created, and its password may \
-         not have been set; set one from the user's page"
+        "User {user_id} was created, but its password may not be set. Set one on the user's page."
     )
 }
 
@@ -649,9 +685,7 @@ mod tests {
     }
 
     #[test]
-    fn test_the_page_says_a_user_was_created_without_a_password_and_names_n_only_for_the_minimum() {
-        const WITHOUT: &str =
-            "User bob was created without a password; set one from the user's page";
+    fn test_the_page_says_why_a_user_was_not_created() {
         let refused_start = |failure: &str| {
             let refused = registration_started::<()>(Err(anyhow!("{failure}")));
             refused.unwrap_err().to_string()
@@ -666,11 +700,7 @@ mod tests {
             ),
             (
                 refused_start("Could not start registration: [500 Internal Server Error]: down"),
-                "Could not initiate registration",
-            ),
-            (
-                finish_refusal("Eleven-11ch", Some(12)).unwrap(),
-                "Invalid password. Min length: 12",
+                "The password could not be set. Try again.",
             ),
             (
                 finish_refusal("Eleven-11ch\0", Some(12)).unwrap(),
@@ -679,21 +709,22 @@ mod tests {
         ];
         for (cause, shown) in rows {
             assert_eq!(
-                created_without_password("bob", &cause).to_string(),
-                format!("{shown}. {WITHOUT}"),
+                not_created("bob", &cause).to_string(),
+                format!("User bob was not created: {shown}"),
                 "{cause}"
             );
         }
+        assert_eq!(
+            created_without_password("bob").to_string(),
+            "User bob was created without a password. Set one on the user's page."
+        );
     }
 
     #[test]
     fn test_a_refused_finish_says_the_user_was_created_and_its_password_may_not_be_set() {
-        let cause = "Could not finish registration: [400 Bad Request]: Bad request: `refused`";
         assert_eq!(
-            password_may_be_unset("bob", cause).to_string(),
-            "Failed to set new password: Could not finish registration: [400 Bad Request]: Bad \
-             request: `refused`. User bob was created, and its password may not have been set; \
-             set one from the user's page"
+            password_may_be_unset("bob").to_string(),
+            "User bob was created, but its password may not be set. Set one on the user's page."
         );
     }
 

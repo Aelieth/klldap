@@ -422,6 +422,8 @@ there, and until then from the file `kadmin_acl` names, if any. See
   if it fails it stays disabled and one `kerberos_sync` failure row says so.
   Adoption does not revoke tickets already issued to the principal: they run
   out with their lifetime.
+  When the web page cannot set a new user's first password, it deletes the user
+  it has just created, and a principal that create adopted is deleted with it.
   An LDAP ADD with the switch on and a password sets both forms and marks the
   principal, whoever made it. When an LDAP ADD that carries a password takes
   over such a principal, that one password must also satisfy the principal's

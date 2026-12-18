@@ -28,7 +28,7 @@ pub fn signed_in_key() -> Option<String> {
 pub type RegistrationState = opaque::client::registration::ClientRegistration;
 pub type LoginState = opaque::client::login::ClientLogin;
 
-const START_FAILED: &str = "Could not initiate registration";
+const START_FAILED: &str = "The password could not be set. Try again.";
 const POLICY_UNREADABLE: &str = "the password policy could not be read; try again";
 
 pub fn start_failure_message(failure: &str) -> &'static str {
@@ -391,7 +391,7 @@ mod tests {
     #[test]
     fn test_only_the_unreadable_policy_refusal_shows_the_servers_sentence() {
         const UNREADABLE: &str = "the password policy could not be read; try again";
-        const GENERIC: &str = "Could not initiate registration";
+        const GENERIC: &str = "The password could not be set. Try again.";
         let refused =
             |status: &str, body: &str| format!("Could not start registration: [{status}]: {body}");
         let rows = [

@@ -413,14 +413,12 @@ changes, and holds the password to it before it makes the user: *Password must b
 characters*. The page waits for that read; when the read fails, or the stored value is not a
 whole number, it says *Could not read this OU's password rules.* and makes no user. The page
 then makes the user first and sets the password after. When the password still stops before
-the finish is sent (the register start refused, or a minimum raised after the read), the user
-stays created without a password, and the page says so after the cause. Only the minimum's
-cause names N: *Invalid password. Min length: 12. User bob was created without a password; set
-one from the user's page*. A refused start reads, for example, *the password policy could not
-be read; try again. User bob was created without a password; set one from the user's page*.
-When the server refuses the finish itself, the user was created and its password may not have
-been set, and the page says that after the cause: *Failed to set new password: … User bob was
-created, and its password may not have been set; set one from the user's page*.
+the finish is sent (the register start refused, or a minimum raised after the read), the page
+deletes the user it has just made and says why: *User bob was not created: Password must be
+at least 12 characters*. Only when that delete fails too does the user stay, created without a
+password: *User bob was created without a password. Set one on the user's page.* When the
+server refuses the finish itself, the user was created and its password may not be set: *User
+bob was created, but its password may not be set. Set one on the user's page.*
 
 ## Login hours
 

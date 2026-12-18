@@ -27,6 +27,12 @@
 - **The release binaries are stripped.** A crash trace shows addresses in place of function names; the panic message keeps its file and line.
 - **A search for `*`, or with no attribute list, returns ordinary attributes only.** Operational attributes come when asked for by name or with `+`, as the LDAP standard has it. Three entries answer differently. The root DSE returns only `objectClass`: ask for `+`, or for `namingContexts`, `supportedControl` and the others by name. `cn=Subschema` returns only `objectClass` and `cn`: ask for `attributeTypes`, `objectClasses`, `matchingRules` and `ldapSyntaxes` by name. The domain entry no longer returns `hasSubordinates`, `structuralObjectClass` and `subschemaSubentry`. User and group entries answer `*` as before.
 
+- **User IDs must be ASCII.** Creating a user whose ID has any other character is refused, on the page and through the API. Importing or upgrading a directory with such IDs is not supported. A user that already has one gets no Kerberos principal: the realm logs a warning and still opens.
+- **Every table shows 25, 50 or 100 rows a page,** and its search covers the whole list, not only the page shown.
+- **Table columns can be resized by dragging their edge.** The browser remembers the widths, and text too long for a column ends in "…".
+- **One OU picker everywhere an OU is chosen:** Users, Groups, Policies, Create user, Create group, Create OU and Change OU.
+- **The user and group pages put their sections under tabs.**
+- **Login hours are set by choosing the days from a list,** not by typing day codes.
 ### Fixed
 
 - **Delete OU says where an OU's members go:** its users to 'people' and its groups to 'groups'.

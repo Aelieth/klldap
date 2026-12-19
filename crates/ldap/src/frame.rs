@@ -1,5 +1,7 @@
+use crate::registry::OID_PAGED_RESULTS;
 use ldap3_proto::LdapCodec;
-use ldap3_proto::proto::{LdapMsg, OID_PASSWORD_MODIFY};
+use ldap3_proto::control::LdapControl;
+use ldap3_proto::proto::{LdapMsg, LdapOp, OID_PASSWORD_MODIFY};
 use tokio_util::bytes::{Buf, BytesMut};
 use tokio_util::codec::Decoder;
 use zeroize::Zeroize;
@@ -8,6 +10,7 @@ use zeroize::Zeroize;
 /// filters, and the sequence inside a substring filter.
 const NESTING_BOUND: usize = 130;
 const BIND_REQUEST: u8 = 0x60;
+const SEARCH_REQUEST: u8 = 0x63;
 const EXTENDED_REQUEST: u8 = 0x77;
 /// The controls whose value ldap3_proto 0.7.1 parses again as BER.
 const PARSED_CONTROL_VALUES: [&str; 9] = [
@@ -84,13 +87,30 @@ impl Decoder for FrameReader {
                     version,
                     critical,
                 },
-                Ok(Facts { critical, .. }) => {
+                Ok(Facts {
+                    critical,
+                    negative_size_limit,
+                    negative_page_size,
+                    ..
+                }) => {
                     let mut frame = BytesMut::from(&buf[..size]);
                     let decoded = LdapCodec::default().decode(&mut frame);
                     frame.as_mut().zeroize();
                     frame.spare_capacity_mut().zeroize();
                     match decoded {
-                        Ok(Some(msg)) => Frame::Message(msg, critical),
+                        Ok(Some(mut msg)) => {
+                            if negative_size_limit && let LdapOp::SearchRequest(req) = &mut msg.op {
+                                req.sizelimit = -1;
+                            }
+                            if negative_page_size {
+                                for ctrl in &mut msg.ctrl {
+                                    if let LdapControl::SimplePagedResults { size, .. } = ctrl {
+                                        *size = -1;
+                                    }
+                                }
+                            }
+                            Frame::Message(msg, critical)
+                        }
                         _ => Frame::Refused(UNDECODABLE),
                     }
                 }
@@ -175,6 +195,8 @@ struct Facts {
     op: u8,
     critical: Vec<String>,
     bind: Option<(i64, String)>,
+    negative_size_limit: bool,
+    negative_page_size: bool,
 }
 
 /// An element's tag, its content, and what follows it.
@@ -187,6 +209,26 @@ fn element(bytes: &[u8]) -> Option<(u8, &[u8], &[u8])> {
 fn integer(bytes: &[u8]) -> Option<i64> {
     let sign = if *bytes.first()? >= 0x80 { -1 } else { 0 };
     (bytes.len() <= 8).then(|| bytes.iter().fold(sign, |n, b| (n << 8) | i64::from(*b)))
+}
+
+fn search_size_limit(body: &[u8]) -> Option<i64> {
+    let (_, _, rest) = element(body)?;
+    let (_, _, rest) = element(rest)?;
+    let (_, _, rest) = element(rest)?;
+    let (0x02, bytes, _) = element(rest)? else {
+        return None;
+    };
+    integer(bytes)
+}
+
+fn paged_size(value: &[u8]) -> Option<i64> {
+    let (0x30, seq, _) = element(value)? else {
+        return None;
+    };
+    let (0x02, bytes, _) = element(seq)? else {
+        return None;
+    };
+    integer(bytes)
 }
 
 fn facts(frame: &[u8]) -> Result<Facts, &'static str> {
@@ -212,6 +254,9 @@ fn facts(frame: &[u8]) -> Result<Facts, &'static str> {
     {
         walk_value(value, name == OID_PASSWORD_MODIFY.as_bytes())?;
     }
+    let negative_size_limit =
+        op == SEARCH_REQUEST && search_size_limit(body).is_some_and(|n| n < 0);
+    let mut negative_page_size = false;
     let mut critical = Vec::new();
     let mut controls = match element(rest) {
         Some((0xa0, controls, _)) => controls,
@@ -233,6 +278,9 @@ fn facts(frame: &[u8]) -> Result<Facts, &'static str> {
         if let Some((0x04, value, _)) = element(rest) {
             let parsed = PARSED_CONTROL_VALUES.iter().any(|p| p.as_bytes() == oid);
             walk_value(value, parsed)?;
+            if oid == OID_PAGED_RESULTS.as_bytes() && paged_size(value).is_some_and(|n| n < 0) {
+                negative_page_size = true;
+            }
         }
         controls = next;
     }
@@ -241,5 +289,7 @@ fn facts(frame: &[u8]) -> Result<Facts, &'static str> {
         op,
         critical,
         bind,
+        negative_size_limit,
+        negative_page_size,
     })
 }

@@ -143,7 +143,8 @@ mod tests {
                 le("pwdChangedTime", "2026-12-02T20:38:54+01:00"),
                 Ok(U::LessOrEqual(C::PasswordModifiedDate, d)),
             ),
-            (ge("modifyTimestamp", "yesterday"), Ok(U::False)),
+            (ge("modifyTimestamp", "yesterday"), u53.clone()),
+            (eq("pwdChangedTime", "20261399"), u53.clone()),
             (eq("sshPublicKey", "k"), u53.clone()),
             (sub("sshPublicKey", "ssh-"), u53.clone()),
             (
@@ -238,7 +239,7 @@ mod tests {
         for (f, want) in [
             (
                 F::LessOrEqual("createTimestamp".into(), "yesterday".into()),
-                Ok(G::False),
+                u53.clone(),
             ),
             (ge("pwdChangedTime", "20261202193854Z"), Ok(G::False)),
             (F::Present("memberOf".into()), Ok(G::False)),

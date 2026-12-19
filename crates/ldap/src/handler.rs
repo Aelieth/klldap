@@ -671,7 +671,7 @@ impl<Backend: BackendHandler + LoginHandler + OpaqueHandler> LdapHandler<Backend
             return (
                 vec![make_search_error(
                     LdapResultCode::ProtocolError,
-                    "Negative size limit".to_owned(),
+                    "Size limit must be zero or greater.".to_owned(),
                 )],
                 vec![],
             );
@@ -703,7 +703,7 @@ impl<Backend: BackendHandler + LoginHandler + OpaqueHandler> LdapHandler<Backend
             return (
                 vec![make_search_error(
                     LdapResultCode::ProtocolError,
-                    "Negative page size".to_owned(),
+                    "Page size must be zero or greater.".to_owned(),
                 )],
                 vec![],
             );

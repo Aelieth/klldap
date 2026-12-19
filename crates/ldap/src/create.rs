@@ -61,10 +61,13 @@ pub(crate) async fn create_user_or_group(
     }
 }
 
-fn is_db_error(e: &DomainError) -> bool {
+fn may_be_conflict(e: &DomainError) -> bool {
     matches!(
         e,
-        DomainError::DatabaseError(_) | DomainError::DatabaseTransactionError(_)
+        DomainError::DatabaseError(_)
+            | DomainError::DatabaseTransactionError(_)
+            | DomainError::InternalError(_)
+            | DomainError::Refused(_)
     )
 }
 
@@ -385,7 +388,7 @@ async fn create_user(
         if let Some(err) = unavailable_in_directory_only(&e) {
             return Err(err);
         }
-        if is_db_error(&e) {
+        if may_be_conflict(&e) {
             return Err(create_user_db_error(backend_handler, &user_id, &email, e).await);
         }
         return Err(LdapError {
@@ -444,7 +447,7 @@ async fn create_group(
         })
         .await
     {
-        if is_db_error(&e)
+        if may_be_conflict(&e)
             && backend_handler
                 .list_groups(Some(GroupRequestFilter::DisplayName(group_name.clone())))
                 .await
@@ -1063,6 +1066,7 @@ mod tests {
         });
         let g = create_user_db_error(&m, &"b".into(), &"a".into(), DomainError::NotAnswered).await;
         assert_eq!(g.code, C::ConstraintViolation);
+        assert!(may_be_conflict(&DomainError::Refused("".into())));
         m.expect_create_user().times(0);
         m.expect_registration_start().times(0);
         let h = setup_bound_admin_handler(m).await;

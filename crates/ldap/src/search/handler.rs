@@ -227,10 +227,7 @@ where
     Backend: UserAndGroupListerBackendHandler + ReadSchemaBackendHandler,
 {
     let base_dn = &ldap_info.base_dn;
-    let dn_parts = match parse_distinguished_name(&request.base) {
-        Ok(p) => p,
-        Err(_) => return Ok(vec![make_search_success()]),
-    };
+    let dn_parts = parse_distinguished_name(&request.base)?;
 
     let scope = get_search_scope(base_dn, &dn_parts, &request.scope, allowed_ous);
     let include_op = include_operational(&request.attrs);
@@ -504,9 +501,11 @@ where
             results.push(make_search_success());
             Ok(results)
         }
-        crate::search::scope::SearchScope::Invalid | crate::search::scope::SearchScope::Unknown => {
-            Ok(vec![make_search_success()])
-        }
+        crate::search::scope::SearchScope::Invalid => Err(LdapError {
+            code: LdapResultCode::NoSuchObject,
+            message: "DN is outside the base DN.".to_owned(),
+        }),
+        crate::search::scope::SearchScope::Unknown => Ok(vec![make_search_success()]),
     }
 }
 
@@ -669,13 +668,14 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn test_base_scope_lookup_matrix() {
-        use LdapResultCode::{NoSuchObject as NSO, Other};
+        use LdapResultCode::{InvalidDNSyntax as IDN, NoSuchObject as NSO, Other};
         use LdapSearchScope::{Base as B, Subtree as S};
         const BOB: &str = "uid=bob,ou=people,dc=example,dc=com";
         const NOBODY: &str = "uid=nobody,ou=people,dc=example,dc=com";
         const ADM: &str = "cn=admins,ou=groups,dc=example,dc=com";
         const IT: &str = "cn=admins,ou=it,ou=staff,dc=example,dc=com";
         const NOGRP: &str = "cn=nobody,ou=groups,dc=example,dc=com";
+        const OUT: &str = "uid=b,dc=other,dc=org";
         enum Setup {
             Bob,
             NoUser,
@@ -694,6 +694,8 @@ pub(crate) mod tests {
             (ADM, B, present_filter(), Adm, Ok(&[ADM][..])),
             (IT, B, present_filter(), ItAdm, Ok(&[IT][..])),
             (NOGRP, B, present_filter(), NoGrp, Err(NSO)),
+            (OUT, B, present_filter(), NoUser, Err(NSO)),
+            ("bad-dn", B, present_filter(), NoUser, Err(IDN)),
             (
                 "ou=users,dc=example,dc=com",
                 S,

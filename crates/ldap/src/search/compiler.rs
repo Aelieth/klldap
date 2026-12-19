@@ -332,6 +332,13 @@ fn parse_date(field: &AttributeName, value: &str) -> Option<(NaiveDateTime, Dura
     }
 }
 
+fn require_date(field: &AttributeName, value: &str) -> LdapResult<(NaiveDateTime, Duration)> {
+    parse_date(field, value).ok_or_else(|| LdapError {
+        code: LdapResultCode::UnwillingToPerform,
+        message: format!("Invalid date for {field}; use Generalized Time or RFC 3339."),
+    })
+}
+
 fn at_least_a_microsecond((lo, span): (NaiveDateTime, Duration)) -> (NaiveDateTime, Duration) {
     let lo = chrono::SubsecRound::trunc_subsecs(lo, 6);
     (lo, span.max(Duration::microseconds(1)))
@@ -662,25 +669,18 @@ fn compile_user_with(
                             code: LdapResultCode::Other,
                             message: format!("Invalid UUID in filter: {e:#}"),
                         }),
-                    Backing::CreationDate => Ok(match parse_date(&attr, value) {
-                        Some(span) => {
-                            user_date_range(UserColumn::CreationDate, at_least_a_microsecond(span))
-                        }
-                        None => UserRequestFilter::False,
-                    }),
-                    Backing::ModifiedDate => Ok(match parse_date(&attr, value) {
-                        Some(span) => {
-                            user_date_range(UserColumn::ModifiedDate, at_least_a_microsecond(span))
-                        }
-                        None => UserRequestFilter::False,
-                    }),
-                    Backing::PasswordModifiedDate => Ok(match parse_date(&attr, value) {
-                        Some(span) => user_date_range(
-                            UserColumn::PasswordModifiedDate,
-                            at_least_a_microsecond(span),
-                        ),
-                        None => UserRequestFilter::False,
-                    }),
+                    Backing::CreationDate => {
+                        let span = at_least_a_microsecond(require_date(&attr, value)?);
+                        Ok(user_date_range(UserColumn::CreationDate, span))
+                    }
+                    Backing::ModifiedDate => {
+                        let span = at_least_a_microsecond(require_date(&attr, value)?);
+                        Ok(user_date_range(UserColumn::ModifiedDate, span))
+                    }
+                    Backing::PasswordModifiedDate => {
+                        let span = at_least_a_microsecond(require_date(&attr, value)?);
+                        Ok(user_date_range(UserColumn::PasswordModifiedDate, span))
+                    }
                     Backing::MemberOf => Ok(get_group_id_from_distinguished_name_or_plain_name(
                         &value_lc,
                         &ldap_info.base_dn,
@@ -739,10 +739,10 @@ fn compile_user_with(
                 _ => None,
             };
             match col {
-                Some(column) => Ok(match parse_date(&attr, value) {
-                    Some((at, _)) => UserRequestFilter::GreaterOrEqual(column, at),
-                    None => UserRequestFilter::False,
-                }),
+                Some(column) => Ok(UserRequestFilter::GreaterOrEqual(
+                    column,
+                    require_date(&attr, value)?.0,
+                )),
                 None => Err(LdapError {
                     code: LdapResultCode::UnwillingToPerform,
                     message: format!("GreaterOrEqual not supported on this attribute: {attr}"),
@@ -762,10 +762,10 @@ fn compile_user_with(
                 _ => None,
             };
             match col {
-                Some(column) => Ok(match parse_date(&attr, value) {
-                    Some((at, _)) => UserRequestFilter::LessOrEqual(column, at),
-                    None => UserRequestFilter::False,
-                }),
+                Some(column) => Ok(UserRequestFilter::LessOrEqual(
+                    column,
+                    require_date(&attr, value)?.0,
+                )),
                 None => Err(LdapError {
                     code: LdapResultCode::UnwillingToPerform,
                     message: format!("LessOrEqual not supported on this attribute: {attr}"),
@@ -947,20 +947,14 @@ fn compile_group_with(
                         }
                         GroupRequestFilter::False
                     })),
-                    Backing::CreationDate => Ok(match parse_date(&attr, value) {
-                        Some(span) => group_date_range(
-                            "creationdate".to_owned(),
-                            at_least_a_microsecond(span),
-                        ),
-                        None => GroupRequestFilter::False,
-                    }),
-                    Backing::ModifiedDate => Ok(match parse_date(&attr, value) {
-                        Some(span) => group_date_range(
-                            "modifieddate".to_owned(),
-                            at_least_a_microsecond(span),
-                        ),
-                        None => GroupRequestFilter::False,
-                    }),
+                    Backing::CreationDate => {
+                        let span = at_least_a_microsecond(require_date(&attr, value)?);
+                        Ok(group_date_range("creationdate".to_owned(), span))
+                    }
+                    Backing::ModifiedDate => {
+                        let span = at_least_a_microsecond(require_date(&attr, value)?);
+                        Ok(group_date_range("modifieddate".to_owned(), span))
+                    }
                     _ => Ok(GroupRequestFilter::False),
                 },
                 AttrLookup::Custom {
@@ -999,10 +993,10 @@ fn compile_group_with(
                 _ => None,
             };
             match col {
-                Some(column) => Ok(match parse_date(&attr, value) {
-                    Some((at, _)) => GroupRequestFilter::GreaterOrEqual(column.to_owned(), at),
-                    None => GroupRequestFilter::False,
-                }),
+                Some(column) => Ok(GroupRequestFilter::GreaterOrEqual(
+                    column.to_owned(),
+                    require_date(&attr, value)?.0,
+                )),
                 None => Err(LdapError {
                     code: LdapResultCode::UnwillingToPerform,
                     message: format!(
@@ -1023,10 +1017,10 @@ fn compile_group_with(
                 _ => None,
             };
             match col {
-                Some(column) => Ok(match parse_date(&attr, value) {
-                    Some((at, _)) => GroupRequestFilter::LessOrEqual(column.to_owned(), at),
-                    None => GroupRequestFilter::False,
-                }),
+                Some(column) => Ok(GroupRequestFilter::LessOrEqual(
+                    column.to_owned(),
+                    require_date(&attr, value)?.0,
+                )),
                 None => Err(LdapError {
                     code: LdapResultCode::UnwillingToPerform,
                     message: format!(

@@ -281,6 +281,7 @@ impl GroupDetailsForm {
             Msg::GroupUpdated,
             "Error trying to update group",
         );
-        Ok(false)
+        // Render now: Save stays disabled until the answer moves the baseline.
+        Ok(true)
     }
 }

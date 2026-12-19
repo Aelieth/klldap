@@ -143,8 +143,8 @@ mod tests {
                 le("pwdChangedTime", "2026-12-02T20:38:54+01:00"),
                 Ok(U::LessOrEqual(C::PasswordModifiedDate, d)),
             ),
-            (ge("modifyTimestamp", "yesterday"), u53.clone()),
-            (eq("pwdChangedTime", "20261399"), u53.clone()),
+            (ge("modifyTimestamp", "yesterday"), Ok(U::False)),
+            (eq("pwdChangedTime", "20261399"), Ok(U::False)),
             (eq("sshPublicKey", "k"), u53.clone()),
             (sub("sshPublicKey", "ssh-"), u53.clone()),
             (
@@ -186,9 +186,17 @@ mod tests {
                 Ok(U::CustomAttributePresent(A::from("uidnumber"))),
             ),
         ];
+        let (lines, _guard) = lldap_domain_handlers::logging::capture::Lines::capture();
         for (f, want) in extra {
             assert_eq!(run(f.clone()), want, "{f:?}");
         }
+        let msg = "Invalid date in LDAP filter for modifytimestamp; matched no entries.";
+        assert!(
+            lines
+                .take()
+                .into_iter()
+                .any(|l| l.level == tracing::Level::WARN && l.text == msg)
+        );
         let p = U::ColumnPresent(C::KrbPrincipalName);
         assert_eq!(run(pres("krbPrincipalName")), Ok(p));
     }
@@ -239,7 +247,7 @@ mod tests {
         for (f, want) in [
             (
                 F::LessOrEqual("createTimestamp".into(), "yesterday".into()),
-                u53.clone(),
+                Ok(G::False),
             ),
             (ge("pwdChangedTime", "20261202193854Z"), Ok(G::False)),
             (F::Present("memberOf".into()), Ok(G::False)),

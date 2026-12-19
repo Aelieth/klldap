@@ -19,9 +19,13 @@ pub const REALM_FIELDS: &[&str] = &[
 pub const PROVIDER_FIELDS: &[&str] = &[
     "/config/connectionUrl",
     "/config/bindDn",
+    "/config/usersDn",
+    "/config/userObjectClasses",
     "/config/editMode",
     "/config/customUserSearchFilter",
+    "/config/updateProfileFirstLoginMode",
     "/config/useKerberosForPasswordAuthentication",
+    "/config/kerberosRealm",
     "/config/serverPrincipal",
 ];
 pub const ACCOUNT_MAPPER: &str = "account enabled";
@@ -43,6 +47,8 @@ pub const CLIENT_FIELDS: &[&str] = &[
 
 pub struct PushSettings<'a> {
     pub base_dn: &'a str,
+    /// KDC realm for SPNEGO, distinct from the Keycloak realm name.
+    pub kerberos_realm: &'a str,
     pub ldap_url: &'a str,
     pub sync_username: &'a str,
     pub sync_password: &'a str,
@@ -54,9 +60,9 @@ pub struct PushSettings<'a> {
 }
 
 /// Several hosts: `*`, which the JDK's Krb5LoginModule acceptor takes as any keytab principal.
-fn server_principal(hosts: &[String], realm: &str) -> String {
+fn server_principal(hosts: &[String], kerberos_realm: &str) -> String {
     match hosts {
-        [host] => format!("HTTP/{host}@{}", realm.to_uppercase()),
+        [host] => format!("HTTP/{host}@{}", kerberos_realm.to_uppercase()),
         _ => "*".to_owned(),
     }
 }
@@ -102,9 +108,9 @@ impl Description {
     pub fn new(realm: &str, settings: &PushSettings) -> Self {
         Self {
             realm: realm_document(realm, settings),
-            provider: provider_document(realm, settings),
+            provider: provider_document(settings),
             client: settings.web_client.map(client_document),
-            mappers: mappers(),
+            mappers: mappers(settings.base_dn),
         }
     }
 
@@ -208,19 +214,24 @@ fn realm_document(realm: &str, settings: &PushSettings) -> Value {
 struct LldapProviderDns {
     bind_dn: String,
     users_dn: String,
-    groups_dn: String,
 }
 
 fn lldap_provider_dns(base_dn: &str, sync_username: &str) -> LldapProviderDns {
+    let sync_user = sync_username.trim();
+    let bind_dn = if sync_user.contains('=') {
+        sync_user.to_owned()
+    } else {
+        format!("uid={sync_user},ou=people,{base_dn}")
+    };
     LldapProviderDns {
-        bind_dn: format!("uid={sync_username},ou=people,{base_dn}"),
-        users_dn: format!("ou=people,{base_dn}"),
-        groups_dn: format!("ou=groups,{base_dn}"),
+        bind_dn,
+        users_dn: base_dn.to_owned(),
     }
 }
 
-fn provider_document(realm: &str, settings: &PushSettings) -> Value {
+fn provider_document(settings: &PushSettings) -> Value {
     let dns = lldap_provider_dns(settings.base_dn, settings.sync_username);
+    let kerberos_realm = settings.kerberos_realm.to_uppercase();
     json!({
         "name": PROVIDER_NAME,
         "providerId": "ldap",
@@ -231,8 +242,7 @@ fn provider_document(realm: &str, settings: &PushSettings) -> Value {
             "bindDn": [dns.bind_dn],
             "bindCredential": [settings.sync_password],
             "usersDn": [dns.users_dn],
-            "groupsDn": [dns.groups_dn],
-            "userObjectClasses": ["top, person, inetOrgPerson, posixAccount, ldapPublicKey"],
+            "userObjectClasses": ["top, person, inetOrgPerson, ldapPublicKey"],
             "rdnLDAPAttribute": ["uid"],
             "uuidLDAPAttribute": ["entryUUID"],
             "usernameLDAPAttribute": ["uid"],
@@ -240,17 +250,18 @@ fn provider_document(realm: &str, settings: &PushSettings) -> Value {
             "searchScope": ["2"],
             "validatePasswordPolicy": ["false"],
             "trustEmail": ["true"],
-            "syncRegistrations": ["true"],
+            "syncRegistrations": ["false"],
             "fullSyncPeriod": ["86400"],
             "changedSyncPeriod": ["300"],
             "editMode": ["READ_ONLY"],
             "importEnabled": ["true"],
             "pagination": ["true"],
             "allowKerberosAuthentication": ["true"],
-            "kerberosRealm": [realm.to_uppercase()],
-            "serverPrincipal": [server_principal(settings.hosts, realm)],
+            "kerberosRealm": [&kerberos_realm],
+            "serverPrincipal": [server_principal(settings.hosts, &kerberos_realm)],
             "keyTab": ["/keytab/keycloak-http.keytab"],
             "krbPrincipalAttribute": ["krbPrincipalName"],
+            "updateProfileFirstLoginMode": ["off"],
             "useKerberosForPasswordAuthentication": ["false"],
             "useTruststoreSpi": ["always"],
             "connectionPooling": ["true"],
@@ -277,7 +288,7 @@ fn client_document(public_url: &Url) -> Value {
     })
 }
 
-fn mappers() -> Vec<Value> {
+fn mappers(base_dn: &str) -> Vec<Value> {
     vec![
         json!({
             "name": "first name",
@@ -448,6 +459,48 @@ fn mappers() -> Vec<Value> {
                 "is.mandatory.in.ldap": ["false"]
             }
         }),
+        json!({
+            "name": "creation date",
+            "providerId": "user-attribute-ldap-mapper",
+            "providerType": "org.keycloak.storage.ldap.mappers.LDAPStorageMapper",
+            "config": {
+                "ldap.attribute": ["createTimestamp"],
+                "user.model.attribute": ["createTimestamp"],
+                "read.only": ["true"],
+                "always.read.value.from.ldap": ["true"],
+                "is.mandatory.in.ldap": ["false"]
+            }
+        }),
+        json!({
+            "name": "modify date",
+            "providerId": "user-attribute-ldap-mapper",
+            "providerType": "org.keycloak.storage.ldap.mappers.LDAPStorageMapper",
+            "config": {
+                "ldap.attribute": ["modifyTimestamp"],
+                "user.model.attribute": ["modifyTimestamp"],
+                "read.only": ["true"],
+                "always.read.value.from.ldap": ["true"],
+                "is.mandatory.in.ldap": ["false"]
+            }
+        }),
+        json!({
+            "name": "groups",
+            "providerId": "group-ldap-mapper",
+            "providerType": "org.keycloak.storage.ldap.mappers.LDAPStorageMapper",
+            "config": {
+                "groups.dn": [base_dn],
+                "group.name.ldap.attribute": ["cn"],
+                "group.object.classes": ["groupOfUniqueNames"],
+                "preserve.group.inheritance": ["false"],
+                "ignore.missing.groups": ["false"],
+                "membership.ldap.attribute": ["uniqueMember"],
+                "membership.attribute.type": ["DN"],
+                "membership.user.ldap.attribute": ["uid"],
+                "mode": ["READ_ONLY"],
+                "user.roles.retrieve.strategy": ["LOAD_GROUPS_BY_MEMBER_ATTRIBUTE"],
+                "drop.non.existing.groups.during.sync": ["true"]
+            }
+        }),
     ]
 }
 
@@ -460,8 +513,9 @@ mod tests {
     fn test_provider_dns_uses_the_lldap_base_dn() {
         let dns = lldap_provider_dns("dc=gate,dc=test", "syncuser");
         assert_eq!(dns.bind_dn, "uid=syncuser,ou=people,dc=gate,dc=test");
-        assert_eq!(dns.users_dn, "ou=people,dc=gate,dc=test");
-        assert_eq!(dns.groups_dn, "ou=groups,dc=gate,dc=test");
+        assert_eq!(dns.users_dn, "dc=gate,dc=test");
+        let full = "uid=svc,ou=ops,dc=gate,dc=test";
+        assert_eq!(lldap_provider_dns("dc=gate,dc=test", full).bind_dn, full);
     }
 
     #[test]
@@ -478,6 +532,7 @@ mod tests {
         assert_eq!(setup_note(&public_url), None);
         let settings = PushSettings {
             base_dn: "dc=example,dc=com",
+            kerberos_realm: "EXAMPLE.COM",
             ldap_url: "ldap://klldap.example.com:3890",
             sync_username: "keycloak",
             sync_password: "sync",
@@ -489,9 +544,16 @@ mod tests {
         let d = Description::new("example", &settings);
         let off = PushSettings {
             web_client: None,
+            hosts: &["a".into(), "b".into()],
             ..settings
         };
-        assert!(Description::new("example", &off).client.is_none());
+        let m = Description::new("home", &off);
+        let cfg = &m.provider["config"];
+        assert!(m.client.is_none() && m.realm["realm"] == "home");
+        assert_eq!(
+            (&cfg["kerberosRealm"], &cfg["serverPrincipal"]),
+            (&json!(["EXAMPLE.COM"]), &json!(["*"])),
+        );
         let web = d.client.as_ref().unwrap();
         let realm = json!({"sslRequired": "external", "registrationAllowed": false,
             "resetPasswordAllowed": false, "editUsernameAllowed": false,
@@ -499,9 +561,12 @@ mod tests {
             {"strictTransportSecurity": "max-age=31536000; includeSubDomains"}});
         let provider = json!({"config": {"connectionUrl": ["ldap://klldap.example.com:3890"],
             "bindDn": ["uid=keycloak,ou=people,dc=example,dc=com"], "editMode": ["READ_ONLY"],
+            "usersDn": ["dc=example,dc=com"],
+            "userObjectClasses": ["top, person, inetOrgPerson, ldapPublicKey"],
             "customUserSearchFilter": ["(&(!(objectClass=organizationalUnit))(kerberossync=1))"],
+            "updateProfileFirstLoginMode": ["off"],
             "useKerberosForPasswordAuthentication": ["false"],
-            "serverPrincipal": ["HTTP/sso.example.com@EXAMPLE"]}});
+            "kerberosRealm": ["EXAMPLE.COM"], "serverPrincipal": ["HTTP/sso.example.com@EXAMPLE.COM"]}});
         let client = json!({"publicClient": true, "standardFlowEnabled": true,
             "implicitFlowEnabled": false, "directAccessGrantsEnabled": false,
             "redirectUris": ["https://klldap.example.com/"],
@@ -514,6 +579,12 @@ mod tests {
         );
         assert_eq!(corrected(&json!({}), web, CLIENT_FIELDS), client);
         let mappers = d.mappers("p");
+        let find = |n| mappers.iter().find(|m| m["name"] == n).unwrap();
+        let _ = (find("creation date"), find("modify date"));
+        assert_eq!(
+            find("groups")["config"]["groups.dn"],
+            json!(["dc=example,dc=com"])
+        );
         let account = mappers
             .iter()
             .find(|m| m["name"] == ACCOUNT_MAPPER)

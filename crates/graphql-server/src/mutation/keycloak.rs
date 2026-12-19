@@ -2,7 +2,10 @@ use crate::api::{Context, FullHandler, field_error_callback};
 use crate::query::kerberos::saved_target;
 use crate::query::kerberos_settings::{SETTINGS_MOVED, version};
 use juniper::FieldResult;
+use lldap_access_control::UserReadableBackendHandler;
+use lldap_domain::types::{UserId, user_ou};
 use lldap_domain_handlers::handler::{KerberosBackendHandler, KeycloakConfigValues};
+use lldap_domain_handlers::kerberos::kerberos_backend;
 use lldap_domain_handlers::logging::{self, LogKind};
 use lldap_keycloak::{KeycloakClient, PushSettings, checked_hosts, web_client_address};
 use lldap_opaque_handler::OpaqueHandler;
@@ -174,10 +177,34 @@ pub(super) async fn push_realm_to_keycloak<Handler: FullHandler + OpaqueHandler>
         let wanted = input.web_client.unwrap_or(false);
         let web_client = web_client_address(&context.keycloak.public_url, wanted)?;
         let (target, _) = saved_target(context, handler).await?;
+        let sync_user = match input.sync_username.trim() {
+            raw if raw.contains('=') => raw.to_owned(),
+            raw => match handler.get_user_details(&UserId::new(raw)).await {
+                Ok(user) => {
+                    let ou = user_ou(&user.attributes);
+                    let ous: Vec<String> = ou
+                        .split('\\')
+                        .rev()
+                        .map(str::trim)
+                        .filter(|part| !part.is_empty())
+                        .map(|part| format!("ou={part}"))
+                        .collect();
+                    match ous.is_empty() {
+                        true => format!("uid={raw},{}", context.keycloak.base_dn),
+                        false => {
+                            format!("uid={raw},{},{}", ous.join(","), context.keycloak.base_dn)
+                        }
+                    }
+                }
+                Err(_) => raw.to_owned(),
+            },
+        };
+        let kerberos = kerberos_backend();
         let settings = PushSettings {
             base_dn: &context.keycloak.base_dn,
+            kerberos_realm: kerberos.realm(),
             ldap_url: &input.lldap_url,
-            sync_username: &input.sync_username,
+            sync_username: &sync_user,
             sync_password: &input.sync_password,
             enable_hsts: input.enable_hsts,
             enable_brute_force: input.enable_brute_force,

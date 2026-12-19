@@ -10,6 +10,10 @@ use crate::description::{
     PushSettings, REALM_FIELDS, WEB_CLIENT_ID, corrected, differences, setup_note,
 };
 
+fn normalize_keycloak_url(raw: &str) -> String {
+    raw.trim().trim_end_matches('/').to_owned()
+}
+
 /// The server fetches this URL; only http(s) are accepted so a crafted
 /// `file://` or `gopher://` target cannot be used as an SSRF trampoline.
 pub fn validate_keycloak_url(raw: &str) -> Result<()> {
@@ -54,6 +58,31 @@ const LEFT_AS_IS: &str = "The web client lldap-web, made by an earlier push, is 
 KLLDAP does not use it, so delete it in Keycloak unless an application of yours does.";
 
 const MAPPER_TYPE: &str = "org.keycloak.storage.ldap.mappers.LDAPStorageMapper";
+const BIND_CREDENTIAL: &str = "/config/bindCredential";
+
+fn mapper_label(mapper: &Value) -> String {
+    let name = mapper
+        .get("name")
+        .and_then(Value::as_str)
+        .unwrap_or("unnamed");
+    format!("Mapper '{name}' creation")
+}
+
+fn check_post_status(status: reqwest::StatusCode, what: &str, text: &str) -> Result<()> {
+    if status.is_success() || status.as_u16() == 409 {
+        return Ok(());
+    }
+    bail!("{what} failed: {status} - {text}")
+}
+
+fn has_bind_credential(provider: &Value) -> bool {
+    provider
+        .pointer(BIND_CREDENTIAL)
+        .and_then(Value::as_array)
+        .and_then(|vals| vals.first())
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.is_empty())
+}
 
 type Found<'a> = (
     &'static str,
@@ -78,6 +107,7 @@ impl KeycloakClient {
         settings: &KeycloakSettings,
     ) -> Result<Self> {
         validate_keycloak_url(&url)?;
+        let url = normalize_keycloak_url(&url);
         let pass = if admin_pass.trim().is_empty() {
             admin_password(settings.admin_pass_str())?
         } else {
@@ -180,7 +210,7 @@ impl KeycloakClient {
             ),
             (
                 "provider",
-                provider.map(|id| format!("/components/{id}")),
+                provider.as_deref().map(|id| format!("/components/{id}")),
                 &description.provider,
                 PROVIDER_FIELDS,
             ),
@@ -209,7 +239,8 @@ impl KeycloakClient {
             let name = m["name"].as_str().unwrap_or_default();
             format!("mapper {name}: missing, a push creates it")
         }));
-        let message = if report.is_empty() {
+        let sync_bind_password = provider.is_some() && has_bind_credential(&description.provider);
+        let message = if report.is_empty() && (!sync_bind_password || dry_run) {
             format!("✅ Realm '{realm}' already matches what KLLDAP sets")
         } else if dry_run {
             format!(
@@ -220,10 +251,15 @@ impl KeycloakClient {
             self.apply(token, description, found).await?;
             for mapper in missing {
                 let url = self.realm_url("/components");
-                self.post(token, &url, mapper, "Mapper creation").await?;
+                self.post(token, &url, mapper, &mapper_label(mapper))
+                    .await?;
             }
             info!("   → Realm '{}' updated", realm);
-            format!("✅ Realm '{realm}' updated: {}", report.join("; "))
+            if report.is_empty() {
+                format!("✅ Realm '{realm}' bind password updated")
+            } else {
+                format!("✅ Realm '{realm}' updated: {}", report.join("; "))
+            }
         };
         Ok(match left_as_is {
             true => format!("{message}. {LEFT_AS_IS}"),
@@ -240,12 +276,16 @@ impl KeycloakClient {
         for (object, current, wanted, fields) in found {
             match current {
                 Some((path, current)) => {
-                    if differences(object, &current, wanted, fields).is_empty() {
+                    let push_bind = object == "provider" && has_bind_credential(wanted);
+                    if differences(object, &current, wanted, fields).is_empty() && !push_bind {
                         continue;
                     }
+                    let mut body = corrected(&current, wanted, fields);
+                    if push_bind {
+                        body = corrected(&body, wanted, &[BIND_CREDENTIAL]);
+                    }
                     let url = self.realm_url(&path);
-                    self.put(token, &url, &corrected(&current, wanted, fields), object)
-                        .await?;
+                    self.put(token, &url, &body, object).await?;
                     let left = differences(object, &self.get(token, &url).await?, wanted, fields);
                     if !left.is_empty() {
                         let left: Vec<String> = left.iter().map(ToString::to_string).collect();
@@ -326,11 +366,12 @@ impl KeycloakClient {
             .send()
             .await?;
         let status = resp.status();
-        if status.is_success() || status.as_u16() == 409 {
-            return Ok(());
-        }
-        let text = resp.text().await.unwrap_or_default();
-        bail!("{what} failed: {status} - {text}")
+        let text = if status.is_success() || status.as_u16() == 409 {
+            String::new()
+        } else {
+            resp.text().await.unwrap_or_default()
+        };
+        check_post_status(status, what, &text)
     }
 
     async fn put(&self, token: &str, url: &str, body: &Value, what: &str) -> Result<()> {
@@ -469,28 +510,11 @@ impl KeycloakClient {
 
     async fn create_custom_mappers(&self, token: &str, mappers: &[Value]) -> Result<()> {
         info!("   → Creating custom schema-aligned mappers...");
+        let url = self.realm_url("/components");
         for mapper in mappers {
-            let name = mapper
-                .get("name")
-                .and_then(|v| v.as_str())
-                .unwrap_or("unnamed");
-            let resp = self
-                .http_client
-                .post(self.realm_url("/components"))
-                .bearer_auth(token)
-                .json(mapper)
-                .send()
-                .await?;
-            let status = resp.status();
-            if status.is_success() || status.as_u16() == 409 {
-                info!("     ✓ Created custom mapper: {}", name);
-            } else {
-                let body = resp.text().await.unwrap_or_default();
-                info!(
-                    "     ! Mapper '{}' creation returned {} (non-fatal, continuing): {}",
-                    name, status, body
-                );
-            }
+            let label = mapper_label(mapper);
+            self.post(token, &url, mapper, &label).await?;
+            info!("     ✓ {}", label);
         }
         info!(
             "   → All custom mappers created. Attribute resolution for KLLDAP schema implemented."
@@ -524,7 +548,8 @@ impl KeycloakClient {
 }
 #[cfg(test)]
 mod tests {
-    use super::validate_keycloak_url;
+    use super::*;
+    use serde_json::json;
 
     #[test]
     fn test_validate_keycloak_url() {
@@ -546,5 +571,13 @@ mod tests {
                 "expected {url:?} to be rejected"
             );
         }
+        use reqwest::StatusCode as S;
+        assert_eq!(normalize_keycloak_url("https://a.test/"), "https://a.test");
+        let has = |v| has_bind_credential(&json!({"config": {"bindCredential": [v]}}));
+        assert!(has("pw") && !has(""));
+        let m = mapper_label(&json!({"name": "groups"}));
+        assert!(check_post_status(S::CONFLICT, &m, "").is_ok());
+        let e = check_post_status(S::BAD_REQUEST, &m, "x").unwrap_err();
+        assert!(e.to_string().starts_with(&format!("{m} failed: 400")));
     }
 }

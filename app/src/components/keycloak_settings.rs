@@ -126,13 +126,21 @@ pub fn dry_run_lines(message: &str) -> (String, Vec<String>) {
     }
 }
 
+fn parse_hosts(raw: &str) -> Vec<String> {
+    raw.split(|c: char| c.is_whitespace() || c == ',')
+        .filter(|host| !host.is_empty())
+        .map(|host| host.to_ascii_lowercase())
+        .collect()
+}
+
 /// Why the push is refused, said after what it does.
-pub fn push_tip(realm: &str, tested: bool, has_sync_password: bool) -> String {
+pub fn push_tip(realm: &str, tested: bool, has_sync_password: bool, hosts_unsaved: bool) -> String {
     let does = format!("Creates the realm {realm} in Keycloak and sets it up against KLLDAP.");
-    match (tested, has_sync_password) {
-        (false, _) => format!("{does} Test the connection first."),
-        (true, false) => format!("{does} Needs the sync password."),
-        (true, true) => does,
+    match (tested, hosts_unsaved, has_sync_password) {
+        (false, _, _) => format!("{does} Test the connection first."),
+        (true, true, _) => format!("{does} Save Host Names first."),
+        (true, false, false) => format!("{does} Needs the sync password."),
+        (true, false, true) => does,
     }
 }
 
@@ -144,6 +152,8 @@ pub struct KeycloakSettings {
     admin_username: String,
     admin_password: String,
     hosts: String,
+    saved_hosts: Vec<String>,
+    saving_hosts: Option<Vec<String>>,
     version: i64,
     loaded_from_toml: bool,
     connection: Connection,
@@ -196,8 +206,12 @@ impl KeycloakSettings {
         self.connection == Connection::Connected
     }
 
+    fn hosts_unsaved(&self) -> bool {
+        self.loaded_from_toml && parse_hosts(&self.hosts) != self.saved_hosts
+    }
+
     fn push_enabled(&self) -> bool {
-        self.tested() && !self.sync_password.is_empty()
+        self.tested() && !self.sync_password.is_empty() && !self.hosts_unsaved()
     }
 
     /// A check answers for the fields as they stood: any change takes its answer away.
@@ -258,17 +272,14 @@ impl CommonComponent<KeycloakSettings> for KeycloakSettings {
                 self.connection_message.clear();
             }
             Msg::SaveSettings => {
+                let hosts = parse_hosts(&self.hosts);
+                self.saving_hosts = Some(hosts.clone());
                 let variables = save_keycloak_config::Variables {
                     input: save_keycloak_config::SaveKeycloakConfigInput {
                         url: self.keycloak_url.clone(),
                         realm: self.realm.clone(),
                         admin_user: self.admin_username.clone(),
-                        hosts: self
-                            .hosts
-                            .split(|c: char| c.is_whitespace() || c == ',')
-                            .filter(|host| !host.is_empty())
-                            .map(str::to_owned)
-                            .collect(),
+                        hosts,
                         expected_version: self.version,
                     },
                 };
@@ -333,7 +344,7 @@ impl CommonComponent<KeycloakSettings> for KeycloakSettings {
                 self.field_changed();
             }
             Msg::ExportKeytab => {
-                if !self.tested() {
+                if !self.tested() || self.hosts_unsaved() {
                     return Ok(false);
                 }
                 let variables = export_keytab_for_keycloak::Variables {};
@@ -389,6 +400,11 @@ impl CommonComponent<KeycloakSettings> for KeycloakSettings {
             Msg::ConfigResponse(Ok(data)) => {
                 let cfg = data.keycloak_config;
                 self.version = cfg.version;
+                self.saved_hosts = cfg
+                    .hosts
+                    .iter()
+                    .map(|host| host.to_ascii_lowercase())
+                    .collect();
                 if !self.loaded_from_toml {
                     self.keycloak_url = cfg.url;
                     self.realm = cfg.realm;
@@ -426,10 +442,18 @@ impl CommonComponent<KeycloakSettings> for KeycloakSettings {
                 let answer = data.save_keycloak_config;
                 if answer.ok {
                     self.version = answer.version;
+                    if let Some(hosts) = self.saving_hosts.take() {
+                        self.saved_hosts = hosts;
+                    }
+                } else {
+                    self.saving_hosts = None;
                 }
                 self.save_note = Note::said(answer.message);
             }
-            Msg::SaveResponse(Err(e)) => self.save_note = Note::failed(e),
+            Msg::SaveResponse(Err(e)) => {
+                self.saving_hosts = None;
+                self.save_note = Note::failed(e);
+            }
             Msg::PushResponse(Ok(data), dry_run) => {
                 let answer = data.push_realm_to_keycloak;
                 match (answer.ok, dry_run) {
@@ -476,6 +500,8 @@ impl Component for KeycloakSettings {
             admin_username: "admin".to_string(),
             admin_password: "".to_string(),
             hosts: "".to_string(),
+            saved_hosts: Vec::new(),
+            saving_hosts: None,
             version: 0,
             loaded_from_toml: false,
             connection: Connection::NotTested,
@@ -694,13 +720,18 @@ impl KeycloakSettings {
                         "For your own applications.",
                         self.web_client, link.callback(|_| Msg::ToggleWebClient)) }
                   </div>
+                  { if !locked && self.hosts_unsaved() { html! {
+                    <div class="alert alert-warning py-2 small mb-2">
+                      { "Host Names has unsaved edits. Save Changes before exporting the keytab or pushing the realm." }
+                    </div>
+                  }} else { html! {} }}
                   { self.keytab_note.view(if self.keytab_note.error { "small mb-2" } else { "small text-muted mb-2" }) }
                   { self.push_note.view("small mb-2") }
                   { dry_run }
                 </div>
                 <div class="card-footer d-flex flex-wrap align-items-center gap-2">
                   <span class="d-flex align-items-center gap-1">
-                    <button type="button" onclick={link.callback(|_| Msg::ExportKeytab)} class="btn btn-primary" disabled={locked}>{ "Export keytab" }</button>
+                    <button type="button" onclick={link.callback(|_| Msg::ExportKeytab)} class="btn btn-primary" disabled={locked || self.hosts_unsaved()}>{ "Export keytab" }</button>
                     <InfoTip text="Writes HTTP/<host> for each saved host name into one keytab on this server. Mount its directory read-only into Keycloak." />
                   </span>
                   <span class="d-flex align-items-center gap-1">
@@ -708,7 +739,7 @@ impl KeycloakSettings {
                     <InfoTip text="Checks what a push would change. Nothing is changed in Keycloak." />
                   </span>
                   <span class="d-flex align-items-center gap-1 ms-auto ps-3 push-divider">
-                    <InfoTip text={push_tip(&self.new_realm_name, self.tested(), !self.sync_password.is_empty())} />
+                    <InfoTip text={push_tip(&self.new_realm_name, self.tested(), !self.sync_password.is_empty(), self.hosts_unsaved())} />
                     <button type="button" onclick={link.callback(|_| Msg::AskPush)} class="btn btn-danger ms-1" disabled={push_off}>{ "Push To Keycloak" }</button>
                   </span>
                 </div>
@@ -807,14 +838,14 @@ mod tests {
     fn test_the_push_says_why_it_waits() {
         assert_eq!(
             [
-                push_tip("home", false, false),
-                push_tip("home", false, true),
-                push_tip("home", true, false),
-                push_tip("home", true, true)
+                push_tip("home", false, false, false),
+                push_tip("home", true, true, true),
+                push_tip("home", true, false, false),
+                push_tip("home", true, true, false),
             ],
             [
                 "Creates the realm home in Keycloak and sets it up against KLLDAP. Test the connection first.",
-                "Creates the realm home in Keycloak and sets it up against KLLDAP. Test the connection first.",
+                "Creates the realm home in Keycloak and sets it up against KLLDAP. Save Host Names first.",
                 "Creates the realm home in Keycloak and sets it up against KLLDAP. Needs the sync password.",
                 "Creates the realm home in Keycloak and sets it up against KLLDAP.",
             ]

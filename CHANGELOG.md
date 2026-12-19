@@ -53,6 +53,8 @@
 - **Changing a field back on a user's or group's page and saving again saves it.**
 - **A user whose current password is shorter than 8 characters can change it on the page.**
 - **Adding a user over LDAP with `userPassword` given twice is refused,** and LDAP error messages are short and plain.
+- **`uidNumber` and `gidNumber` 0 are refused,** by hand and on create: 0 is root on every Linux host that reads the directory.
+- **A long user ID or name no longer runs off the page.** It wraps in headings, dialogs and messages, and is cut with "…" in the menu bar and in tables, with the whole name on hover.
 
 ### Dependencies
 

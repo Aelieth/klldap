@@ -450,9 +450,7 @@ impl GroupBackendHandler for SqlBackendHandler {
                         .attributes
                         .iter()
                         .filter_map(|attr| match &attr.value {
-                            AttributeValue::Integer(Cardinality::Singleton(value))
-                                if *value != 0 =>
-                            {
+                            AttributeValue::Integer(Cardinality::Singleton(value)) => {
                                 Some((attr.name.as_str().to_owned(), *value))
                             }
                             _ => None,

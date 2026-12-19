@@ -43,6 +43,7 @@ use lldap_domain_handlers::handler::{
 use lldap_domain_handlers::kerberos::validate_directory_username;
 use lldap_domain_handlers::mfa::{allowed_rename, is_protected_group};
 use lldap_domain_handlers::password::{PasswordSync, change_password_everywhere, min_length_of};
+use lldap_domain_model::error::DomainError;
 use lldap_opaque_handler::OpaqueHandler;
 use lldap_schema::schema::AttributeList;
 use lldap_validation::attributes::{ALLOWED_CHARACTERS_DESCRIPTION, validate_attribute_name};
@@ -157,7 +158,7 @@ impl<Handler: FullHandler + OpaqueHandler> Mutation<Handler> {
         let user = handler
             .get_user_details(&target_user_id)
             .await
-            .map_err(|e| anyhow!("Could not read user: {e}"))?;
+            .map_err(|e| anyhow!("{}", missing_user(e, target_user_id.as_str())))?;
         let sync_enabled = kerberos_sync_enabled(&user.attributes);
         let sync = PasswordSync::of(sync_enabled);
         let changed = match min_length_of(handler, &target_user_id).await {
@@ -344,7 +345,8 @@ impl<Handler: FullHandler + OpaqueHandler> Mutation<Handler> {
         handler
             .add_user_to_group(&UserId::new(&user_id), GroupId(group_id))
             .instrument(span)
-            .await?;
+            .await
+            .map_err(|e| missing_member(e, &user_id, group_id))?;
         Ok(Success::new())
     }
 
@@ -412,7 +414,10 @@ impl<Handler: FullHandler + OpaqueHandler> Mutation<Handler> {
             return Err(CONFIRMS_ANOTHER_USER.into());
         }
         let deleted = handler.delete_user_outcome(&user_id_typed, confirmed.is_some(), true);
-        let outcome = deleted.instrument(span).await?;
+        let outcome = deleted
+            .instrument(span)
+            .await
+            .map_err(|e| missing_user(e, user_id.as_str()))?;
         info!("Deleted user {user_id}");
         Ok(outcome.into())
     }
@@ -432,7 +437,11 @@ impl<Handler: FullHandler + OpaqueHandler> Mutation<Handler> {
             return Err(format!("Cannot delete built-in group '{}'", details.display_name).into());
         }
         let deleted = handler.delete_group_outcome(GroupId(group_id), true);
-        Ok(deleted.instrument(span).await?.into())
+        Ok(deleted
+            .instrument(span)
+            .await
+            .map_err(|e| missing_group(e, group_id))?
+            .into())
     }
 
     async fn create_ou(context: &Context<Handler>, name: String) -> FieldResult<Success> {
@@ -909,6 +918,32 @@ impl<Handler: FullHandler + OpaqueHandler> Mutation<Handler> {
         check_in_nfs_host(context, input)
     }
 }
+fn missing_user(err: DomainError, user: &str) -> DomainError {
+    match err {
+        DomainError::EntityNotFound(_) => DomainError::Refused(format!("{user} does not exist.")),
+        other => other,
+    }
+}
+
+fn missing_group(err: DomainError, group_id: i32) -> DomainError {
+    match err {
+        DomainError::EntityNotFound(_) => {
+            DomainError::Refused(format!("Group {group_id} does not exist."))
+        }
+        other => other,
+    }
+}
+
+fn missing_member(err: DomainError, user: &str, group_id: i32) -> DomainError {
+    match err {
+        DomainError::EntityNotFound(msg) if msg == group_id.to_string() => {
+            DomainError::Refused(format!("Group {group_id} does not exist."))
+        }
+        DomainError::EntityNotFound(_) => DomainError::Refused(format!("{user} does not exist.")),
+        other => other,
+    }
+}
+
 fn validate_new_attribute_name(
     name: &str,
     other_schema: &AttributeList,

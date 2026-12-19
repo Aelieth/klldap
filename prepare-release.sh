@@ -13,7 +13,9 @@ ARCH=$(uname -m)
 # p384 cfg (RUSTFLAGS would replace it), and gcc, for the C code crates bundle (SQLite,
 # ring), through CFLAGS_x86_64_unknown_linux_gnu, which the cc crate reads. On aarch64
 # neither variable applies: no CPU flag.
-CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS="-C target-cpu=x86-64-v2" \
+# profile.release strips symbols (04beaa78); the check needs them, and the shipped file is stripped after the check.
+CARGO_PROFILE_RELEASE_STRIP=false \
+    CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS="-C target-cpu=x86-64-v2" \
     CFLAGS_x86_64_unknown_linux_gnu="-march=x86-64-v2" cargo build --release -p lldap
 
 # Prove the x86_64 build: C functions without run-time CPU dispatch must hold no
@@ -46,6 +48,7 @@ VERSION=$(git describe --tags)
 # Package the release for this architecture.
 mkdir -p /tmp/release/$ARCH
 cp target/release/lldap /tmp/release/$ARCH
+strip --strip-all /tmp/release/$ARCH/lldap
 cp -R app/index.html app/static app/pkg lldap_config.docker_template.toml README.md LICENSE /tmp/release/$ARCH
 tar -czvf lldap-$ARCH-glibc-${VERSION}.tar.gz -C /tmp/release $ARCH
 

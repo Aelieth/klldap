@@ -339,7 +339,7 @@ kadmin_q "delpol -force $POL_NAME" >"$D/delpol.txt" 2>&1 || p_bad "delpol $POL_N
 BAD_USER="gate~env"
 BAD_PASS="GateBadIdPass2026!"
 BAD_DN="uid=$BAD_USER,ou=people,$BASE_DN"
-BAD_RULE="Kerberos sync cannot be turned on for user $BAD_USER: Kerberos username must be ASCII alphanumeric plus '.', '_' or '-'"
+BAD_RULE="Kerberos sync cannot be turned on for user $BAD_USER: Kerberos usernames must start with an ASCII letter or digit and use only letters, digits, '.', '_' or '-'."
 bad_mark="$(log_mark)"
 if graphql 'mutation($u: CreateUserInput!) { createUser(user: $u) { id } }' \
     '{"u": {"id": "'"$BAD_USER"'", "email": "gate-env@gate.test",

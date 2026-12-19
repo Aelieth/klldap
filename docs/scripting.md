@@ -158,7 +158,7 @@ Beyond LLDAP's users, groups, attributes and object classes, the schema exposes:
   Widening the range later over a retired number that sat outside the old range can
   give that number again. A create when the range is full is refused:
 
-      Internal error: `No available {uidNumber|gidNumber} in range {start}-{max}: numbers once given are not given again`
+      No {uidNumber|gidNumber} is free in the range. Raise the maximum in the POSIX settings.
 
   Removing a uidNumber never frees it for the allocator: the next automatic number
   stays above the mark. A number set by hand is checked only against the numbers users

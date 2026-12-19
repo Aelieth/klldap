@@ -414,14 +414,20 @@ impl SqlBackendHandler {
         except_group: Option<GroupId>,
     ) -> Result<()> {
         for (name, value) in numbers.iter().filter(|(name, _)| name == "gidnumber") {
+            if *value == 0 {
+                return Err(DomainError::Refused(
+                    "0 is reserved for root; choose another number.".to_owned(),
+                ));
+            }
             if !(3000..=60000).contains(value) {
-                return Err(DomainError::InternalError(format!(
-                    "{name} must be between 3000 and 60000"
+                return Err(DomainError::Refused(format!(
+                    "{} must be between 3000 and 60000.",
+                    shown_number_name(name)
                 )));
             }
             if Self::is_gidnumber_taken(transaction, *value, except_group).await? {
-                return Err(DomainError::InternalError(format!(
-                    "Number {value} is already assigned to another user/group"
+                return Err(DomainError::Refused(format!(
+                    "Number {value} is already assigned to another user or group."
                 )));
             }
             let s = Self::get_posix_settings_with_transaction(transaction).await?;
@@ -442,15 +448,21 @@ impl SqlBackendHandler {
             if name != "uidnumber" && name != "gidnumber" {
                 continue;
             }
+            if *value == 0 {
+                return Err(DomainError::Refused(
+                    "0 is reserved for root; choose another number.".to_owned(),
+                ));
+            }
             if !(3000..=60000).contains(value) {
-                return Err(DomainError::InternalError(format!(
-                    "{name} must be between 3000 and 60000"
+                return Err(DomainError::Refused(format!(
+                    "{} must be between 3000 and 60000.",
+                    shown_number_name(name)
                 )));
             }
             if name == "uidnumber" {
                 if Self::is_uidnumber_taken(transaction, *value, except_user).await? {
-                    return Err(DomainError::InternalError(format!(
-                        "Number {value} is already assigned to another user/group"
+                    return Err(DomainError::Refused(format!(
+                        "Number {value} is already assigned to another user or group."
                     )));
                 }
                 let s = Self::get_posix_settings_with_transaction(transaction).await?;
@@ -561,6 +573,14 @@ async fn read_mark(db: &impl ConnectionTrait, kind: &str) -> Result<Option<i64>>
 }
 
 /// Moves the mark first and reads it after, so two servers never take one number.
+fn shown_number_name(name: &str) -> &str {
+    match name {
+        "uidnumber" => "uidNumber",
+        "gidnumber" => "gidNumber",
+        other => other,
+    }
+}
+
 fn label(kind: &str) -> &'static str {
     match kind {
         UID_MARK => "uidNumber",
@@ -597,8 +617,8 @@ pub(crate) async fn take_above_mark(
         )));
     };
     if n > max {
-        return Err(DomainError::InternalError(format!(
-            "No available {label} in range {start}-{max}: numbers once given are not given again"
+        return Err(DomainError::Refused(format!(
+            "No {label} is free in the range. Raise the maximum in the POSIX settings."
         )));
     }
     Ok(n)
@@ -755,6 +775,12 @@ mod tests {
             .await
             .unwrap_err();
         assert!(err.to_string().contains("between 3000 and 60000"), "{err}");
+        let err = fixture
+            .handler
+            .update_user(set_attribute("patrick", integer("uidnumber", 0)))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("reserved for root"), "{err}");
     }
 
     #[tokio::test]

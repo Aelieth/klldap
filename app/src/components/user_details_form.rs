@@ -75,7 +75,9 @@ impl CommonComponent<UserDetailsForm> for UserDetailsForm {
             Msg::SubmitClicked => Ok(self.submit_user_update_form(ctx)),
             Msg::UserUpdated(response) => {
                 response?;
-                self.saved.extend(std::mem::take(&mut self.sending));
+                let sent = std::mem::take(&mut self.sending);
+                self.keep(&sent);
+                self.saved.extend(sent);
                 self.just_updated = true;
                 if let Some(cb) = &ctx.props().on_updated {
                     cb.emit(());
@@ -107,6 +109,17 @@ impl Component for UserDetailsForm {
 
     fn update(&mut self, ctx: &Context<Self>, msg: Self::Message) -> bool {
         CommonComponentParts::<Self>::update(self, ctx, msg)
+    }
+
+    fn changed(&mut self, ctx: &Context<Self>) -> bool {
+        self.user = ctx.props().user.clone();
+        let sent: Vec<_> = self
+            .saved
+            .iter()
+            .map(|(name, values)| (name.clone(), values.clone()))
+            .collect();
+        self.keep(&sent);
+        true
     }
 
     fn view(&self, ctx: &Context<Self>) -> Html {
@@ -220,6 +233,9 @@ impl UserDetailsForm {
             }
         }
 
+        if to_insert.is_empty() && to_remove.is_empty() {
+            return false;
+        }
         self.sending = sending;
         let remove_attributes = if to_remove.is_empty() {
             None
@@ -281,6 +297,24 @@ impl UserDetailsForm {
             "Error trying to update user",
         );
         false
+    }
+
+    fn keep(&mut self, sent: &[(String, Vec<String>)]) {
+        for (name, values) in sent {
+            if name.eq_ignore_ascii_case("displayname")
+                && let Some(value) = values.first()
+            {
+                self.user.display_name = value.clone();
+            }
+            if let Some(attr) = self
+                .user
+                .attributes
+                .iter_mut()
+                .find(|attr| attr.schema.name.eq_ignore_ascii_case(name))
+            {
+                attr.value.clone_from(values);
+            }
+        }
     }
 }
 

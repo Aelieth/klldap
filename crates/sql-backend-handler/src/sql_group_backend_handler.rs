@@ -322,7 +322,7 @@ impl GroupBackendHandler for SqlBackendHandler {
             .await?
             .map(|(name,)| name)
             .ok_or_else(|| {
-                DomainError::EntityNotFound(format!("No such group: '{:?}'", request.group_id))
+                DomainError::Refused(format!("Group {} does not exist.", request.group_id.0))
             })?;
         let mfa = mfa_can_be_on(self.mfa_policy, self.policy_cache);
         let new_name = request.display_name.as_ref().map(|name| name.as_str());
@@ -352,7 +352,14 @@ impl GroupBackendHandler for SqlBackendHandler {
                     Ok(members.count(transaction).await?)
                 })
             })
-            .await?;
+            .await
+            .map_err(DomainError::from)
+            .map_err(|e| match e {
+                DomainError::DatabaseError(sea_orm::DbErr::RecordNotUpdated) => {
+                    DomainError::Refused(format!("Group {} does not exist.", group_id.0))
+                }
+                other => other,
+            })?;
         let changes = match exempting {
             true => format!("{changes}; members exempt from MFA: {members}"),
             false => changes,
@@ -630,7 +637,7 @@ impl SqlBackendHandler {
             .insert_attributes
             .iter()
             .filter_map(|attr| match &attr.value {
-                AttributeValue::Integer(Cardinality::Singleton(value)) if *value != 0 => {
+                AttributeValue::Integer(Cardinality::Singleton(value)) => {
                     Some((attr.name.as_str().to_owned(), *value))
                 }
                 _ => None,

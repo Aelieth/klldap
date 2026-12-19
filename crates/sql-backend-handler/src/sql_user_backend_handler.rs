@@ -652,7 +652,7 @@ impl SqlBackendHandler {
             .map_err(DomainError::InternalError)?;
         if kerberos_sync_enabled(&request.attributes) {
             validate_kerberos_username(request.user_id.as_str())
-                .map_err(|why| DomainError::InternalError(sync_refused(&request.user_id, &why)))?;
+                .map_err(|why| DomainError::Refused(sync_refused(&request.user_id, &why)))?;
         }
         let now = chrono::Utc::now().naive_utc();
         let uuid = Uuid::from_name_and_date(request.user_id.as_str(), &now);
@@ -765,6 +765,12 @@ fn refused(kind: LogKind, user: &UserId, why: String) -> DomainError {
     DomainError::InternalError(why)
 }
 
+/// The same row, with the sentence shown on its own.
+fn refused_plain(kind: LogKind, user: &UserId, why: String) -> DomainError {
+    logging::record_failure(kind, Some(user.as_str()), &why);
+    DomainError::Refused(why)
+}
+
 fn disabled_now() -> Result<bool> {
     require_kdc_ready()?;
     Ok(kerberos_state() == KerberosState::Disabled)
@@ -819,7 +825,9 @@ fn user_change_error(
             )));
         }
         CommitError::Refused(why) if why == SYNC_CHANGED => why,
-        CommitError::Refused(why) if step == UserStep::SyncOn => sync_refused(user, &why),
+        CommitError::Refused(why) if step == UserStep::SyncOn => {
+            return Err(DomainError::Refused(sync_refused(user, &why)));
+        }
         CommitError::Busy => "a Kerberos change is in progress, try again".to_owned(),
         CommitError::Unsettled(cause) => return Err(unsettled_answer(&cause)),
         CommitError::Refused(why) | CommitError::Failed(why) => {
@@ -1389,7 +1397,7 @@ impl UserBackendHandler for SqlBackendHandler {
             };
             if let Err(why) = refusal {
                 let why = sync_refused(&user_id, &why);
-                return Err(refused(LogKind::UserCreate, &user_id, why));
+                return Err(refused_plain(LogKind::UserCreate, &user_id, why));
             }
             let log = logging::event(LogKind::UserCreate, Some(user_id.as_str()), true, None);
             let rows = vec![HostRow::CreateUser(request.clone())];
@@ -1419,13 +1427,19 @@ impl UserBackendHandler for SqlBackendHandler {
         let moves_ou = moves_ou(&request);
         let changes = request.described();
         if let Some(on) = requested_sync(&request) {
-            let was = kerberos_sync_enabled(&self.get_user_details(&user_id).await?.attributes);
+            let was = match self.get_user_details(&user_id).await {
+                Ok(user) => kerberos_sync_enabled(&user.attributes),
+                Err(DomainError::EntityNotFound(_)) => {
+                    return Err(DomainError::Refused(format!("{user_id} does not exist.")));
+                }
+                Err(err) => return Err(err),
+            };
             if on != was {
                 require_settled(LogKind::UserUpdate, &user_id)?;
             }
             if on && !was {
                 validate_kerberos_username(user_id.as_str()).map_err(|why| {
-                    refused(LogKind::UserUpdate, &user_id, sync_refused(&user_id, &why))
+                    refused_plain(LogKind::UserUpdate, &user_id, sync_refused(&user_id, &why))
                 })?;
             }
             if on && !was && disabled {
@@ -1458,7 +1472,14 @@ impl UserBackendHandler for SqlBackendHandler {
                     async move { Self::update_user_with_transaction(transaction, request).await },
                 )
             })
-            .await?;
+            .await
+            .map_err(DomainError::from)
+            .map_err(|e| match e {
+                DomainError::DatabaseError(sea_orm::DbErr::RecordNotUpdated) => {
+                    DomainError::Refused(format!("{user_id} does not exist."))
+                }
+                other => other,
+            })?;
         if moves_ou {
             self.user_written(&user_id).await;
         }

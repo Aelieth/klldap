@@ -992,16 +992,22 @@ impl ConfigOverrider for LogOpts {
 }
 
 // Keys whose value is itself a path; the file provider leaves them alone.
-const FILE_PROVIDER_EXEMPT: [&str; 4] =
-    ["key_file", "cert_file", "config_file", "tls_root_cert_file"];
+const FILE_PROVIDER_EXEMPT: [&str; 5] = [
+    "key_file",
+    "cert_file",
+    "config_file",
+    "tls_root_cert_file",
+    "ca_file",
+];
 
-const PATH_KEYS: [(&str, &str); 7] = [
+const PATH_KEYS: [(&str, &str); 8] = [
     ("kerberos_options", "data_dir"),
     ("kerberos_options", "admin_keytab"),
     ("kerberos_options", "client_config"),
     ("kerberos_options", "kadmin_acl"),
     ("keycloak_options", "keytab"),
     ("keycloak_options", "config_file"),
+    ("keycloak_options", "ca_file"),
     ("smtp_options", "tls_root_cert_file"),
 ];
 
@@ -1869,6 +1875,18 @@ mod tests {
                     .iter()
                     .all(|n| !n.starts_with("LLDAP_KEYCLOAK_OPTIONS__")),
                 "{names:?}"
+            );
+            Ok(())
+        });
+    }
+
+    #[test]
+    fn test_keycloak_ca_file_is_a_path() {
+        in_jail(|jail| {
+            jail.set_env("LLDAP_KEYCLOAK_OPTIONS__CA_FILE", "/data/lab-ca.crt");
+            assert_eq!(
+                init(default_run_opts()).unwrap().keycloak_options.ca_file,
+                Some(PathBuf::from("/data/lab-ca.crt"))
             );
             Ok(())
         });

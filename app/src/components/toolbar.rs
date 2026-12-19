@@ -5,7 +5,7 @@ pub fn page_title(title: &str, aside: Html) -> Html {
     html! {
       <div class="d-flex justify-content-between align-items-baseline mb-2">
         <h3 class="wrap-anywhere">{title}</h3>
-        {aside}
+        <div class="flex-shrink-0 ms-2 wrap-anywhere" style="max-width: 50%;">{aside}</div>
       </div>
     }
 }

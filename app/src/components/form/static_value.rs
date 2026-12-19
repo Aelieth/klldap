@@ -16,7 +16,7 @@ pub fn static_value(props: &Props) -> Html {
           {&props.label}
           {":"}
         </label>
-        <div class="col-8">
+        <div class="col-8 wrap-anywhere">
           <span id={props.id.clone()} class="form-control-static">
             {for props.children.iter()}
           </span>

@@ -144,7 +144,8 @@ impl<Handler: FullHandler + OpaqueHandler> Mutation<Handler> {
             .get_readable_handler(target_user_id.clone())
             .ok_or_else(field_error_callback(&span, "Unauthorized password set"))?
             .get_user_groups(&target_user_id)
-            .await?;
+            .await
+            .map_err(|e| missing_user(e, target_user_id.as_str()))?;
         let user_is_admin = groups
             .iter()
             .any(|g| g.display_name == "lldap_admin".into());
@@ -158,7 +159,12 @@ impl<Handler: FullHandler + OpaqueHandler> Mutation<Handler> {
         let user = handler
             .get_user_details(&target_user_id)
             .await
-            .map_err(|e| anyhow!("{}", missing_user(e, target_user_id.as_str())))?;
+            .map_err(|e| -> FieldError {
+                match missing_user(e, target_user_id.as_str()) {
+                    DomainError::Refused(msg) => anyhow!(msg).into(),
+                    other => anyhow!("Could not read user: {other}").into(),
+                }
+            })?;
         let sync_enabled = kerberos_sync_enabled(&user.attributes);
         let sync = PasswordSync::of(sync_enabled);
         let changed = match min_length_of(handler, &target_user_id).await {

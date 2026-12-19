@@ -1895,7 +1895,7 @@ mod tests {
                         .rsplit(|c: char| c.is_whitespace() || "!&|,{[=".contains(c))
                         .next()
                         .unwrap_or_default();
-                    page || rec.to_ascii_lowercase().contains("pass")
+                    (page && rec != "username") || rec.to_ascii_lowercase().contains("pass")
                 })
         }
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
@@ -1958,7 +1958,6 @@ mod tests {
             vec_of(&[
                 "crates/auth/src/lib.rs: password.chars().count()",
                 "crates/auth/src/lib.rs: password.len() <= KERBEROS_ENVELOPE_MAX_BYTES",
-                "app/src/components/change_password.rs: if value.is_empty() || value.len() >= 8 {",
             ])
         );
     }

@@ -1926,7 +1926,6 @@ fn the_server_refuses_what_kerberos_could_never_take() {
     const SHORT: &str = "Short-7";
     const SET: &str = "mutation($id: String!, $password: String!) { setUserPassword(userId: $id, password: $password) { ok } }";
     const CREATE: &str = "mutation($u: CreateUserInput!) { createUser(user: $u) { id } }";
-    const UPDATE: &str = "mutation($user: UpdateUserInput!) { updateUser(user: $user) { ok } }";
     const FLOOR: &str = "the password must be at least 8 characters";
     const NUL: &str = "a\0aaaaaaa";
     const NUL_REFUSAL: &str = "the password must not contain a NUL character (U+0000)";
@@ -2031,8 +2030,7 @@ fn the_server_refuses_what_kerberos_could_never_take() {
     std::thread::sleep(Duration::from_millis(500));
     assert_eq!(refusals(), 8, "one failure row for each refused change");
 
-    let rule = "Kerberos sync cannot be turned on for user jürgen: Kerberos usernames must start \
-                with an ASCII letter or digit and use only letters, digits, '.', '_' or '-'.";
+    let rule = "Username must use ASCII characters only";
     let (status, body) = gql_status(
         &http,
         &base,
@@ -2045,24 +2043,24 @@ fn the_server_refuses_what_kerberos_could_never_take() {
         (StatusCode::OK, true),
         "{body}"
     );
-    let created = gql(
+    let (status, body) = gql_status(
         &http,
         &base,
         &token,
         CREATE,
         json!({"u": {"id": "jürgen", "email": "j@example.com"}}),
     );
-    assert_eq!(created["data"]["createUser"]["id"], "jürgen", "{created}");
-    let (status, body) = gql_status(
-        &http,
-        &base,
-        &token,
-        UPDATE,
-        json!({"user": {"id": "jürgen", "insertAttributes": [{"name": "kerberossync", "value": ["1"]}]}}),
-    );
     assert_eq!(
         (status, body.contains(rule)),
         (StatusCode::OK, true),
         "{body}"
     );
+    let (_, found) = gql_status(
+        &http,
+        &base,
+        &token,
+        "{ user(userId: \"jürgen\") { id } }",
+        json!({}),
+    );
+    assert!(!found.contains("\"id\":\"jürgen\""), "{found}");
 }

@@ -24,6 +24,18 @@ async fn policy_on(handler: &SqlBackendHandler, name: &str, ou: &str, items: &[(
     handler.set_ou_policy(ou, id).await.unwrap();
 }
 
+async fn ou_named(handler: &SqlBackendHandler, name: &str) {
+    use lldap_domain_handlers::handler::SystemConfigBackendHandler;
+    let mut ous = handler.get_allowed_ous().await.unwrap();
+    if !ous.iter().any(|ou| ou == name) {
+        ous.push(name.to_owned());
+        handler
+            .set_system_config("allowedous", serde_json::to_string(&ous).unwrap())
+            .await
+            .unwrap();
+    }
+}
+
 async fn user_in(handler: &SqlBackendHandler, user: &str, ou: &str) {
     let req = CreateUserRequest {
         user_id: UserId::new(user),
@@ -199,9 +211,11 @@ async fn test_an_ous_always_holds_the_refresh_and_a_tokens_use_to_enrolment_as_s
     let server_wide = sql_handler_with(&[])
         .await
         .with_mfa_policy(MfaPolicy::Always);
+    ou_named(&server_wide, "e2ou").await;
     user_in(&server_wide, "e2wide", "e2ou").await;
     let wide = held_at_the_doors(&server_wide, &log, "e2wide").await;
     let handler = sql_handler_with(&[]).await.with_mfa_setting(None);
+    ou_named(&handler, "e2ou").await;
     user_in(&handler, "e2door", "e2ou").await;
     let unset = held_at_the_doors(&handler, &log, "e2door").await;
     policy_on(&handler, "e2 always", "e2ou", &[(ENABLE_MFA, "always")]).await;

@@ -119,23 +119,26 @@ impl SchemaManager {
     }
 
     pub fn map_user_field(&self, field: &AttributeName, schema: &PublicSchema) -> UserFieldType {
-        if let Some((logical, _)) = self.resolve_attribute(field.as_str()) {
+        if let Some((logical, canon)) = self.resolve_attribute(field.as_str()) {
             return match logical {
                 LogicalAttr::ObjectClass => UserFieldType::ObjectClass,
                 LogicalAttr::MemberOf => UserFieldType::MemberOf,
                 LogicalAttr::Dn => UserFieldType::Dn,
                 LogicalAttr::EntryDn => UserFieldType::EntryDn,
-                LogicalAttr::Operational
-                    if field.as_str().eq_ignore_ascii_case("entryuuid")
-                        || field.as_str().eq_ignore_ascii_case("uuid") =>
-                {
-                    UserFieldType::EntryUuid
-                }
+                LogicalAttr::Operational => match canon.as_str() {
+                    "entryUUID" => UserFieldType::EntryUuid,
+                    "createTimestamp" => UserFieldType::PrimaryField(
+                        lldap_domain_model::model::UserColumn::CreationDate,
+                    ),
+                    "modifyTimestamp" => UserFieldType::PrimaryField(
+                        lldap_domain_model::model::UserColumn::ModifiedDate,
+                    ),
+                    _ => UserFieldType::NoMatch,
+                },
                 LogicalAttr::Primary(col) => UserFieldType::PrimaryField(col),
                 LogicalAttr::Custom(internal, t, is_list) => {
                     UserFieldType::Attribute(AttributeName::from(internal), t, is_list)
                 }
-                LogicalAttr::Operational => UserFieldType::NoMatch,
             };
         }
 
@@ -157,18 +160,18 @@ impl SchemaManager {
         if schema.resolve_group_canonical_name(field.as_str()) == Some("groupid") {
             return GroupFieldType::GroupId;
         }
-        if let Some((logical, _)) = self.resolve_attribute(field.as_str()) {
+        if let Some((logical, canon)) = self.resolve_attribute(field.as_str()) {
             return match logical {
                 LogicalAttr::ObjectClass => GroupFieldType::ObjectClass,
                 LogicalAttr::MemberOf => GroupFieldType::MemberOf,
                 LogicalAttr::Dn => GroupFieldType::Dn,
                 LogicalAttr::EntryDn => GroupFieldType::EntryDn,
-                LogicalAttr::Operational
-                    if field.as_str().eq_ignore_ascii_case("entryuuid")
-                        || field.as_str().eq_ignore_ascii_case("uuid") =>
-                {
-                    GroupFieldType::EntryUuid
-                }
+                LogicalAttr::Operational => match canon.as_str() {
+                    "entryUUID" => GroupFieldType::EntryUuid,
+                    "createTimestamp" => GroupFieldType::CreationDate,
+                    "modifyTimestamp" => GroupFieldType::ModifiedDate,
+                    _ => GroupFieldType::NoMatch,
+                },
                 LogicalAttr::Primary(col) => match col {
                     lldap_domain_model::model::UserColumn::CreationDate => {
                         GroupFieldType::CreationDate
@@ -185,7 +188,6 @@ impl SchemaManager {
                 LogicalAttr::Custom(internal, t, is_list) => {
                     GroupFieldType::Attribute(AttributeName::from(internal), t, is_list)
                 }
-                LogicalAttr::Operational => GroupFieldType::NoMatch,
             };
         }
 
@@ -229,15 +231,17 @@ impl SchemaManager {
                     .iter()
                     .any(|n| n.eq_ignore_ascii_case(s))
         }) {
-            if s.eq_ignore_ascii_case(DISPLAY_NAME_WIRE) {
-                attributes_out.insert(
-                    AttributeName::from(DISPLAY_NAME_WIRE),
-                    DISPLAY_NAME_WIRE.to_string(),
-                );
+            let wire = if s.eq_ignore_ascii_case(DISPLAY_NAME_WIRE) {
+                DISPLAY_NAME_WIRE.to_string()
             } else {
                 let canonical = self.get_canonical_name(s);
-                attributes_out.insert(AttributeName::from(&canonical), canonical);
-            }
+                if s.eq_ignore_ascii_case(&canonical) {
+                    canonical
+                } else {
+                    s.clone()
+                }
+            };
+            attributes_out.insert(AttributeName::from(&wire), wire);
         }
 
         let include_custom_attributes = has_star;
@@ -376,6 +380,7 @@ mod tests {
             (&["creatorsName"], None, t, "creatorsname", ""),
             (&["loginDisabled"], None, f, "logindisabled", ""),
             (&["sudoHost"], None, f, "sudohost", ""),
+            (&["user_id", "uuid"], f, t, "user_id uuid", "uid entryuuid"),
         ];
         for (attrs, custom, op, present, absent) in cases {
             let exp = expand(attrs);
@@ -400,6 +405,7 @@ mod tests {
         assert!(expand(&["1.1"]).attribute_keys.is_empty());
         let wire = |a: &[&str]| -> Vec<String> { expand(a).attribute_keys.into_values().collect() };
         assert!(wire(&["displayName"]).iter().any(|s| s == "displayName"));
+        assert_eq!(wire(&["user_id"]), ["user_id"]);
         let star = wire(&["*"]);
         assert!(star.iter().any(|s| s == "cn") && star.iter().any(|s| s == "displayName"));
     }
@@ -463,6 +469,10 @@ mod tests {
         assert_eq!(
             sm.map_user_field(&AttributeName::from("gecos"), PublicSchema::shared()),
             UserFieldType::PrimaryField(C::DisplayName)
+        );
+        assert_eq!(
+            sm.map_user_field(&"creationTimestamp".into(), PublicSchema::shared()),
+            UserFieldType::PrimaryField(C::CreationDate)
         );
     }
 }

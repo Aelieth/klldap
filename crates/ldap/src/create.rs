@@ -16,14 +16,14 @@ use lldap_domain::{
     requests::{CreateGroupRequest, CreateUserRequest},
     types::{Attribute, AttributeType, Email, GroupName, UserId},
 };
-use lldap_domain_handlers::handler::GroupRequestFilter;
+use lldap_domain_handlers::handler::{GroupRequestFilter, UserRequestFilter};
 use lldap_domain_handlers::kerberos::{plain_password_refused, validate_directory_username};
 use lldap_domain_handlers::logging::LogKind;
 use lldap_domain_handlers::password::{
     PASSWORD_MIN_LENGTH, create_synced_user, finish_plain, min_length_in_ou, password_rules,
     prepare_plain, realm_not_ready, record_failed,
 };
-use lldap_domain_model::error::DomainError;
+use lldap_domain_model::{error::DomainError, model::UserColumn};
 use lldap_schema::{AttributeList, KERBEROS_SYNC, PublicSchema};
 use std::collections::HashMap;
 use tracing::{instrument, warn};
@@ -75,6 +75,40 @@ fn constraint_violation(message: String) -> LdapError {
     }
 }
 
+async fn create_user_db_error(
+    backend_handler: &impl AdminBackendHandler,
+    user_id: &UserId,
+    email: &Email,
+    error: DomainError,
+) -> LdapError {
+    if backend_handler.get_user_details(user_id).await.is_ok() {
+        return LdapError {
+            code: LdapResultCode::EntryAlreadyExists,
+            message: format!("User {user_id} already exists."),
+        };
+    }
+    let filter = Some(UserRequestFilter::Equality(
+        UserColumn::LowercaseEmail,
+        email.as_str().to_lowercase(),
+    ));
+    if backend_handler
+        .list_users(filter, false)
+        .await
+        .is_ok_and(|users| !users.is_empty())
+    {
+        let message = if email.as_str().is_empty() {
+            "An email address is required.".to_owned()
+        } else {
+            format!("Email {email} is already in use.")
+        };
+        return constraint_violation(message);
+    }
+    LdapError {
+        code: LdapResultCode::OperationsError,
+        message: format!("Could not create user: {error}"),
+    }
+}
+
 type Taken = Vec<(String, Zeroizing<Vec<Vec<u8>>>)>;
 
 /// Every `userPassword` attribute, out of the request before anything reads it; wiped on drop.
@@ -123,7 +157,7 @@ fn parse_attributes(attributes: Vec<LdapAttribute>) -> LdapResult<Values> {
         if attribute.atype == "objectclass" {
             continue;
         }
-        if attribute.vals.is_empty() {
+        if attribute.vals.is_empty() || attribute.vals.iter().any(Vec::is_empty) {
             let missing = format!("Missing value for attribute {}", attribute.atype);
             return Err(constraint_violation(missing));
         }
@@ -312,8 +346,8 @@ async fn create_user(
     {
         if backend_handler.get_user_details(&user_id).await.is_ok() {
             return Err(LdapError {
-                code: LdapResultCode::OperationsError,
-                message: format!("Could not create user: {user_id} already exists"),
+                code: LdapResultCode::EntryAlreadyExists,
+                message: format!("User {user_id} already exists."),
             });
         }
         create_synced_user(backend_handler, request, plain, min)
@@ -346,19 +380,17 @@ async fn create_user(
         ),
         None => None,
     };
+    let email = request.email.clone();
     if let Err(e) = backend_handler.create_user(request).await {
         if let Some(err) = unavailable_in_directory_only(&e) {
             return Err(err);
         }
-        let message = if is_db_error(&e) && backend_handler.get_user_details(&user_id).await.is_ok()
-        {
-            format!("Could not create user: {user_id} already exists")
-        } else {
-            format!("Could not create user: {e}")
-        };
+        if is_db_error(&e) {
+            return Err(create_user_db_error(backend_handler, &user_id, &email, e).await);
+        }
         return Err(LdapError {
             code: LdapResultCode::OperationsError,
-            message,
+            message: format!("Could not create user: {e}"),
         });
     }
 
@@ -412,20 +444,20 @@ async fn create_group(
         })
         .await
     {
-        let filter = Some(GroupRequestFilter::DisplayName(group_name.clone()));
-        let exists = is_db_error(&e)
+        if is_db_error(&e)
             && backend_handler
-                .list_groups(filter)
+                .list_groups(Some(GroupRequestFilter::DisplayName(group_name.clone())))
                 .await
-                .is_ok_and(|groups| !groups.is_empty());
-        let message = if exists {
-            format!("Could not create group: {group_name} already exists")
-        } else {
-            format!("Could not create group: {e}")
-        };
+                .is_ok_and(|groups| !groups.is_empty())
+        {
+            return Err(LdapError {
+                code: LdapResultCode::EntryAlreadyExists,
+                message: format!("Group {group_name} already exists."),
+            });
+        }
         return Err(LdapError {
             code: LdapResultCode::OperationsError,
-            message,
+            message: format!("Could not create group: {e}"),
         });
     }
     Ok(vec![make_add_response(
@@ -501,6 +533,7 @@ mod tests {
                 parsed.contains_key("objectclass"),
                 code(vec![a("mail", &["a"]), a("MAIL", &["b"])]),
                 code(vec![a("mail", &[])]),
+                code(vec![a("mail", &[""])]),
                 schema_values("keys", true, &two).unwrap(),
                 schema_values("keys", false, &two).err().map(|e| e.code),
                 schema_values("keys", false, &[vec![0xff]]).unwrap(),
@@ -510,6 +543,7 @@ mod tests {
                 Some(2),
                 false,
                 Some(LdapResultCode::ProtocolError),
+                Some(LdapResultCode::ConstraintViolation),
                 Some(LdapResultCode::ConstraintViolation),
                 Some(vec!["a".to_owned(), "b".to_owned()]),
                 Some(LdapResultCode::ConstraintViolation),
@@ -1003,7 +1037,7 @@ mod tests {
             .create_user_or_group(&mut add_user_request(DN, true, Some("s3cret-pw")))
             .await;
         assert!(
-            matches!(&got, Err(e) if e.code == C::OperationsError)
+            matches!(&got, Err(e) if e.code == C::EntryAlreadyExists)
                 && guard.recorder().take_ops().is_empty()
         );
         drop(guard);
@@ -1021,6 +1055,14 @@ mod tests {
         assert_eq!(busy.map_err(|e| e.code), Err(C::Busy));
 
         let mut m = missing_user_mock(true);
+        m.expect_list_users().returning(|_, _| {
+            Ok(vec![UserAndGroups {
+                user: Default::default(),
+                groups: None,
+            }])
+        });
+        let g = create_user_db_error(&m, &"b".into(), &"a".into(), DomainError::NotAnswered).await;
+        assert_eq!(g.code, C::ConstraintViolation);
         m.expect_create_user().times(0);
         m.expect_registration_start().times(0);
         let h = setup_bound_admin_handler(m).await;

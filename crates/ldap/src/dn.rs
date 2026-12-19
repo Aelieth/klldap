@@ -131,10 +131,17 @@ where
 pub fn parse_distinguished_name(dn: &str) -> LdapResult<Vec<(String, String)>> {
     let lower_dn = dn.to_ascii_lowercase();
     debug!(?dn, "Parsing client DN");
-    let result: LdapResult<Vec<_>> = lower_dn
-        .split(',')
-        .map(|s| make_dn_pair(s.split('=').map(str::trim).map(String::from)))
-        .collect();
+    let result: LdapResult<Vec<_>> = if lower_dn.contains('\\') {
+        Err(LdapError {
+            code: LdapResultCode::InvalidDNSyntax,
+            message: "Escaped characters in DNs are not supported.".to_owned(),
+        })
+    } else {
+        lower_dn
+            .split(',')
+            .map(|s| make_dn_pair(s.split('=').map(str::trim).map(String::from)))
+            .collect()
+    };
 
     if let Err(e) = &result {
         debug!(?dn, error = ?e, "Invalid DN syntax received from client");
@@ -317,5 +324,6 @@ mod tests {
         let parsed = parse_distinguished_name("uid=bob,people");
         let levels: Vec<_> = lines.take().into_iter().map(|line| line.level).collect();
         assert_eq!((parsed.is_err(), levels), (true, vec![Level::DEBUG; 2]));
+        assert!(parse_distinguished_name(r"uid=a\20b").is_err());
     }
 }

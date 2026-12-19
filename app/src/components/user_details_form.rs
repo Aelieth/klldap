@@ -296,7 +296,8 @@ impl UserDetailsForm {
             Msg::UserUpdated,
             "Error trying to update user",
         );
-        false
+        // Render now: Save stays disabled until the answer moves the baseline.
+        true
     }
 
     fn keep(&mut self, sent: &[(String, Vec<String>)]) {

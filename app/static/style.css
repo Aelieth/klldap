@@ -103,6 +103,17 @@ html.dark .btn-outline-secondary:hover {
   overflow-wrap: anywhere;
 }
 
+/* A long ID or name wraps where it is the subject, and never widens the page */
+.wrap-anywhere {
+  overflow-wrap: anywhere;
+  min-width: 0;
+}
+
+.modal-body,
+.alert {
+  overflow-wrap: anywhere;
+}
+
 .pt-dialog {
   background-color: rgba(0, 0, 0, 0.5);
 }

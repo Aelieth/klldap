@@ -115,7 +115,7 @@ fn user_menu(props: &UserMenuProps) -> Html {
                 width={32}
                 height={32}
               />
-              <span class="ms-1 text-truncate" style="max-width: 10rem;">
+              <span class="ms-1 text-truncate" style="max-width: 10rem;" title={username.clone()}>
                 {username}
               </span>
             </a>

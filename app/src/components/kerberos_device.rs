@@ -369,7 +369,7 @@ impl KerberosDeviceDetails {
         };
         html! {
           <>
-            <h5 class="fw-bold">{&device.name}</h5>
+            <h5 class="fw-bold wrap-anywhere">{&device.name}</h5>
             <div class="d-flex flex-row-reverse mb-2">
               <button class={toggle_class} disabled={busy || showing_keytab}
                 onclick={link.callback(|_| Msg::ToggleClicked)}>{toggle_text}</button>

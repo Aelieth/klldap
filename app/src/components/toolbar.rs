@@ -4,7 +4,7 @@ use yew::prelude::*;
 pub fn page_title(title: &str, aside: Html) -> Html {
     html! {
       <div class="d-flex justify-content-between align-items-baseline mb-2">
-        <h3>{title}</h3>
+        <h3 class="wrap-anywhere">{title}</h3>
         {aside}
       </div>
     }

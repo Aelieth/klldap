@@ -23,7 +23,6 @@ pub const PROVIDER_FIELDS: &[&str] = &[
     "/config/userObjectClasses",
     "/config/editMode",
     "/config/customUserSearchFilter",
-    "/config/updateProfileFirstLoginMode",
     "/config/useKerberosForPasswordAuthentication",
     "/config/kerberosRealm",
     "/config/serverPrincipal",
@@ -261,7 +260,6 @@ fn provider_document(settings: &PushSettings) -> Value {
             "serverPrincipal": [server_principal(settings.hosts, &kerberos_realm)],
             "keyTab": ["/keytab/keycloak-http.keytab"],
             "krbPrincipalAttribute": ["krbPrincipalName"],
-            "updateProfileFirstLoginMode": ["off"],
             "useKerberosForPasswordAuthentication": ["false"],
             "useTruststoreSpi": ["always"],
             "connectionPooling": ["true"],
@@ -564,7 +562,6 @@ mod tests {
             "usersDn": ["dc=example,dc=com"],
             "userObjectClasses": ["top, person, inetOrgPerson, ldapPublicKey"],
             "customUserSearchFilter": ["(&(!(objectClass=organizationalUnit))(kerberossync=1))"],
-            "updateProfileFirstLoginMode": ["off"],
             "useKerberosForPasswordAuthentication": ["false"],
             "kerberosRealm": ["EXAMPLE.COM"], "serverPrincipal": ["HTTP/sso.example.com@EXAMPLE.COM"]}});
         let client = json!({"publicClient": true, "standardFlowEnabled": true,

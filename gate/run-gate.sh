@@ -14,6 +14,8 @@
 #   GATE_TIMEOUT      per-remote-op timeout, seconds (default 30)
 #   GATE_FIXTURE_DATA / GATE_FIXTURE_KDC / GATE_FIXTURE_BASE_DN / GATE_FIXTURE_ADMIN_PASS
 #                     enable the migration_boot phase (dirs mounted over /data and the KDC)
+#   GATE_FIXTURE_072_DATA / GATE_FIXTURE_072_KDC / GATE_FIXTURE_072_BASE_DN
+#                     a real 0.7.2 install's schema v12 copy: migration_boot's B0, B0W and BN rows
 #   GATE_LLDAP_CLI    path to the Zepmann/lldap-cli script or its checkout: enables the lldap-cli phase
 #   GATE_KILL_IMAGE   image with the test hooks (`make test-kill-points`): the server of the
 #                     kdc-verdict phase, which fails without it, and of the password-kill

@@ -2,10 +2,13 @@
 # Phase: a 0.7.2 realm on first boot, on copies. A: the committed fixture's dump (LIVEBOB.TEST)
 # migrates for livebob with kerberosSync on. A2: the same dump for livebob WITHOUT sync: the first
 # start disables the principal, keeps it, and logs one row; a kadmin policy bound to it then goes
-# when its sync turns on, and 8 characters are taken. B: a local 0.7.2 install without its
-# dump is refused: degraded, nothing moved. B runs
-# when GATE_FIXTURE_DATA, GATE_FIXTURE_KDC and GATE_FIXTURE_BASE_DN are set;
-# GATE_FIXTURE_ADMIN_PASS adds the admin's bind while degraded.
+# when its sync turns on, and 8 characters are taken. B: a local 0.7.2 install without its dump is
+# refused: degraded, nothing moved. B runs when GATE_FIXTURE_DATA, GATE_FIXTURE_KDC,
+# GATE_FIXTURE_BASE_DN and GATE_FIXTURE_ADMIN_PASS are set: its prep start sets the admin's
+# password with Kerberos off, and the admin binds while degraded. B0, B0W, BN: on a real 0.7.2
+# install's schema v12 data (GATE_FIXTURE_072_DATA, GATE_FIXTURE_072_KDC,
+# GATE_FIXTURE_072_BASE_DN) the start stops at once (exit 78) and writes nothing: the MIT files
+# without a dump (text K, also in WAL mode), an empty KDC folder (text N).
 
 D="$(phase_dir)"
 KDC=/var/kerberos/krb5kdc
@@ -220,6 +223,112 @@ else
 fi
 mig_stop "$MIG_A2"
 
+# B0, B0W, BN, each on its own copy. The entrypoint runs before the server: it may add the empty
+# /data/keytab and /data/cert, and the config when there was none, and it gives the files to the
+# run uid. Owners and modes are recorded in *.owners, not compared.
+MIG_LEAD='^KLLDAP [^ ]+ stopped\. It changed nothing in the database or the Kerberos files\.$'
+MIG_K="This data is from KLLDAP 0.7.2 or older. Its Kerberos realm must be moved by hand first."
+MIG_N="This database is from KLLDAP 0.7.2 or older, but $KDC holds no 0.7.2 realm."
+# mig_tree <dir> <out>: every path of the copy with its type, then each file's sha256, read as root
+# through read-only mounts.
+mig_tree() {
+    local m=(--rm --pull=never --network none --entrypoint sh
+        -v "$1/data:/m/data:ro" -v "$1/krb5kdc:/m/krb5kdc:ro" "$GATE_IMAGE" -c)
+    docker run "${m[@]}" 'cd /m && find . -mindepth 1 -printf "%y %p\n" | LC_ALL=C sort &&
+        find . -type f -print0 | LC_ALL=C sort -z | xargs -0 -r sha256sum' >"$2" 2>&1 &&
+        docker run "${m[@]}" 'cd /m && find . -mindepth 1 -printf "%m %u:%g %p\n" | LC_ALL=C sort' \
+            >"$2.owners" 2>&1
+}
+# mig_db <dir>: the schema version, then header bytes 18 and 19 (1 1 rollback journal, 2 2 WAL),
+# read with no lock and no journal.
+mig_db() {
+    MIG_DB="$1/data/users.db" python3 - <<'PY'
+import os, sqlite3, urllib.parse
+p = os.environ["MIG_DB"]
+with open(p, "rb") as f:
+    head = f.read(20)
+con = sqlite3.connect("file:" + urllib.parse.quote(p) + "?immutable=1", uri=True)
+print(con.execute("SELECT version FROM metadata").fetchone()[0], head[18], head[19])
+con.close()
+PY
+}
+# mig_guard <tag> <container> <dir> <the text's second line> [<part of a later line>]
+mig_guard() {
+    local tag="$1" name="$2" dir="$3" line="$4" part="${5:-}" db code
+    if ! db="$(mig_db "$dir" 2>"$D/$tag-db.err")" || [ "${db%% *}" != 12 ]; then
+        p_bad "$tag: the copy is not a schema v12 SQLite database (see $tag-db.err)"
+        return
+    fi
+    echo "$db" >"$D/$tag-db.txt"
+    mig_tree "$dir" "$D/$tag-before.txt" || { p_bad "$tag: could not list the copy (see $tag-before.txt)"; return; }
+    docker run -d --pull=never --name "$name" --network "$NET" \
+        -v "$dir/data:/data" -v "$dir/krb5kdc:$KDC" \
+        -e LLDAP_JWT_SECRET="$JWT_SECRET" -e LLDAP_LDAP_BASE_DN="$GATE_FIXTURE_072_BASE_DN" \
+        "$GATE_IMAGE" >/dev/null || p_bad "could not start $name"
+    code="$(timeout 120 docker wait "$name" 2>/dev/null)" || code="still running after 120 s"
+    docker logs "$name" >"$D/$tag-docker.log" 2>&1
+    docker rm -f "$name" >/dev/null 2>&1
+    mig_tree "$dir" "$D/$tag-after.txt" || p_bad "$tag: could not list the copy after the start (see $tag-after.txt)"
+    docker run --rm --pull=never --network none --entrypoint chown \
+        -v "$dir/data:/m/data" -v "$dir/krb5kdc:/m/krb5kdc" "$GATE_IMAGE" \
+        -R "$(id -u):$(id -g)" /m/data /m/krb5kdc >/dev/null 2>&1
+    if [ "$code" = 78 ] && grep -qxE "$MIG_LEAD" "$D/$tag-docker.log" && grep -qxF "$line" "$D/$tag-docker.log" &&
+        { [ -z "$part" ] || grep -qF -- "$part" "$D/$tag-docker.log"; }; then
+        p_ok "$tag: the start stops with exit 78 and its text ($line)"
+    else
+        p_bad "$tag: exit $code; want 78, the first line, '$line'${part:+ and '$part'} (see $tag-docker.log)"
+    fi
+    if MIG_BEFORE="$D/$tag-before.txt" MIG_AFTER="$D/$tag-after.txt" python3 - >"$D/$tag-tree.diff" <<'PY'
+import os, sys
+b = set(open(os.environ["MIG_BEFORE"]).read().splitlines())
+a = set(open(os.environ["MIG_AFTER"]).read().splitlines())
+allowed = {"d ./data/keytab", "d ./data/cert"}
+if "f ./data/lldap_config.toml" not in b:
+    allowed |= {x for x in a if x.endswith(" ./data/lldap_config.toml")}
+gone, new = sorted(b - a), sorted(a - b - allowed)
+print("\n".join(["- " + x for x in gone] + ["+ " + x for x in new]
+                + ["allowed + " + x for x in sorted((a - b) & allowed)]))
+sys.exit(1 if gone or new else 0)
+PY
+    then
+        p_ok "$tag: no file was written, added or removed (new paths the entrypoint makes: $tag-tree.diff)"
+    else
+        p_bad "$tag: the copy changed (see $tag-tree.diff)"
+    fi
+}
+if [ -z "${GATE_FIXTURE_072_DATA:-}" ] || [ -z "${GATE_FIXTURE_072_KDC:-}" ] || [ -z "${GATE_FIXTURE_072_BASE_DN:-}" ]; then
+    p_skip "branches B0, B0W, BN: GATE_FIXTURE_072_DATA/GATE_FIXTURE_072_KDC/GATE_FIXTURE_072_BASE_DN not set"
+else
+    MIG_B0="klldap-gate-mig-b0-$RUNID" MIG_B0W="klldap-gate-mig-b0w-$RUNID" MIG_BN="klldap-gate-mig-bn-$RUNID"
+    EXTRA_CONTAINERS+=("$MIG_B0" "$MIG_B0W" "$MIG_BN")
+    for mig_case in b0 b0w bn; do
+        mkdir -p "$D/branch-$mig_case"
+        cp -a "$GATE_FIXTURE_072_DATA" "$D/branch-$mig_case/data"
+    done
+    for mig_case in b0 b0w; do
+        cp -a "$GATE_FIXTURE_072_KDC" "$D/branch-$mig_case/krb5kdc"
+        rm -f "$D/branch-$mig_case/krb5kdc/principal.dump" "$D/branch-$mig_case/krb5kdc/principal.dump.dump_ok"
+    done
+    mkdir -p "$D/branch-bn/krb5kdc"
+    # Text K names the realm of the folder's one stash.
+    mig_realm="$(find "$D/branch-b0/krb5kdc" -maxdepth 1 -type f -name '.k5.?*' -printf '%f\n' |
+        sed 's/^\.k5\.//' | grep -v '\.bootstrap$')"
+    [ "$(printf '%s' "$mig_realm" | grep -c '')" = 1 ] || mig_realm='<REALM>'
+    mig_guard branch-b0 "$MIG_B0" "$D/branch-b0" "$MIG_K" "-r $mig_realm dump $KDC/principal.dump"
+    if MIG_DB="$D/branch-b0w/data/users.db" python3 -c '
+import os, sqlite3
+con = sqlite3.connect(os.environ["MIG_DB"])
+mode = con.execute("PRAGMA journal_mode=WAL").fetchone()[0]
+con.close()
+raise SystemExit(mode != "wal")' 2>"$D/branch-b0w-wal.err"; then
+        mig_guard branch-b0w "$MIG_B0W" "$D/branch-b0w" "$MIG_K" "-r $mig_realm dump $KDC/principal.dump"
+    else
+        p_bad "branch-b0w: could not switch the copy to WAL (see branch-b0w-wal.err)"
+    fi
+    mig_guard branch-bn "$MIG_BN" "$D/branch-bn" "$MIG_N"
+fi
+
+# B runs on the copy in GATE_FIXTURE_DATA and GATE_FIXTURE_KDC.
 if [ -z "${GATE_FIXTURE_DATA:-}" ] || [ -z "${GATE_FIXTURE_KDC:-}" ] || [ -z "${GATE_FIXTURE_BASE_DN:-}" ]; then
     p_skip "branch B: GATE_FIXTURE_DATA/GATE_FIXTURE_KDC/GATE_FIXTURE_BASE_DN not set"
     return 0
@@ -244,6 +353,9 @@ if [ -n "${GATE_FIXTURE_ADMIN_PASS:-}" ]; then
         "$GATE_IMAGE" >"$D/branch-b-pass-reset.log" 2>&1
     grep -q "Restart the server without" "$D/branch-b-pass-reset.log" \
         || p_bad "branch B's admin password reset did not apply (see branch-b-pass-reset.log)"
+else
+    p_skip "branch B: GATE_FIXTURE_ADMIN_PASS not set: B4 binds with the password its prep start sets"
+    return 0
 fi
 
 docker run -d --name "$MIG_B" --network "$NET" \
@@ -282,15 +394,11 @@ if docker exec "$MIG_B" sh -c "[ ! -e $KDC/mit-db2.bak ] && [ -f $KDC/principal 
 else
     p_bad "branch B moved files in the KDC volume"
 fi
-if [ -n "${GATE_FIXTURE_ADMIN_PASS:-}" ]; then
-    if gexec_in "$MIG_B" ldapwhoami -x -H ldap://127.0.0.1:3890 \
-        -D "uid=admin,ou=people,$GATE_FIXTURE_BASE_DN" -w "$GATE_FIXTURE_ADMIN_PASS" \
-        >"$D/branch-b-whoami.log" 2>&1; then
-        p_ok "admin binds while degraded"
-    else
-        p_bad "the admin's bind failed while degraded (see branch-b-whoami.log)"
-    fi
+if gexec_in "$MIG_B" ldapwhoami -x -H ldap://127.0.0.1:3890 \
+    -D "uid=admin,ou=people,$GATE_FIXTURE_BASE_DN" -w "$GATE_FIXTURE_ADMIN_PASS" \
+    >"$D/branch-b-whoami.log" 2>&1; then
+    p_ok "admin binds while degraded"
 else
-    p_skip "GATE_FIXTURE_ADMIN_PASS not set: the admin's bind is skipped"
+    p_bad "the admin's bind failed while degraded (see branch-b-whoami.log)"
 fi
 mig_stop "$MIG_B"

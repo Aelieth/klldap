@@ -13,6 +13,8 @@
 #   FINAL_LOCK          the heavy.lock file (required)
 #   FINAL_OWNER         the lock line's owner (default T)
 #   FINAL_FIXTURE_DATA, FINAL_FIXTURE_KDC, FINAL_FIXTURE_BASE_DN   phase 80's 0.7.2 copy (required)
+#   FINAL_FIXTURE_072_DATA, FINAL_FIXTURE_072_KDC, FINAL_FIXTURE_072_BASE_DN   phase 80's B0, B0W
+#                       and BN rows: a real 0.7.2 install's schema v12 copy (required)
 #   FINAL_LLDAP_CLI     the directory holding the real lldap-cli (required)
 #   FINAL_JQ_DIR        a directory put first on PATH for jq (optional)
 #   FINAL_TABLE         a revised step table file in this file's table format (optional)
@@ -149,6 +151,9 @@ prep() {
     [ -d "${FINAL_FIXTURE_DATA:-/nonexistent}" ] || refuse "FINAL_FIXTURE_DATA is not a directory"
     [ -d "${FINAL_FIXTURE_KDC:-/nonexistent}" ] || refuse "FINAL_FIXTURE_KDC is not a directory"
     [ -n "${FINAL_FIXTURE_BASE_DN:-}" ] || refuse "FINAL_FIXTURE_BASE_DN is unset"
+    [ -d "${FINAL_FIXTURE_072_DATA:-/nonexistent}" ] || refuse "FINAL_FIXTURE_072_DATA is not a directory"
+    [ -d "${FINAL_FIXTURE_072_KDC:-/nonexistent}" ] || refuse "FINAL_FIXTURE_072_KDC is not a directory"
+    [ -n "${FINAL_FIXTURE_072_BASE_DN:-}" ] || refuse "FINAL_FIXTURE_072_BASE_DN is unset"
     [ -f "${FINAL_LLDAP_CLI:-/nonexistent}/lldap-cli" ] || refuse "FINAL_LLDAP_CLI holds no lldap-cli"
     local entry
     for entry in "$FINAL_RESULTS"/* "$FINAL_RESULTS"/.[!.]*; do
@@ -330,7 +335,9 @@ step_gate() {
             pass="$FINAL_RESULTS/fixture-admin-pass"
             python3 -c 'import secrets; print(secrets.token_urlsafe(18))' >"$pass" && chmod 600 "$pass"
             vars+=("GATE_FIXTURE_DATA=$FINAL_FIXTURE_DATA" "GATE_FIXTURE_KDC=$FINAL_FIXTURE_KDC"
-                "GATE_FIXTURE_BASE_DN=$FINAL_FIXTURE_BASE_DN" "GATE_FIXTURE_ADMIN_PASS=$(cat "$pass")") ;;
+                "GATE_FIXTURE_BASE_DN=$FINAL_FIXTURE_BASE_DN" "GATE_FIXTURE_ADMIN_PASS=$(cat "$pass")"
+                "GATE_FIXTURE_072_DATA=$FINAL_FIXTURE_072_DATA" "GATE_FIXTURE_072_KDC=$FINAL_FIXTURE_072_KDC"
+                "GATE_FIXTURE_072_BASE_DN=$FINAL_FIXTURE_072_BASE_DN") ;;
         lldap-cli)
             # A copy, made executable, as the 0.8.2 run did: the checkout is never changed.
             mkdir -p "$FINAL_RESULTS/lldap-cli" && cp -a "$FINAL_LLDAP_CLI/." "$FINAL_RESULTS/lldap-cli/" \

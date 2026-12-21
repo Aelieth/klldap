@@ -76,6 +76,7 @@ includedir /etc/krb5.conf.d/
     forwardable = true
     proxiable = false
     rdns = false
+    dns_canonicalize_hostname = fallback
     default_ccache_name = KEYRING:persistent:%{uid}
     permitted_enctypes = aes256-cts-hmac-sha1-96 aes128-cts-hmac-sha1-96
     default_tkt_enctypes = aes256-cts-hmac-sha1-96 aes128-cts-hmac-sha1-96
@@ -549,33 +550,45 @@ the admin account.
 
 ### 7.3 Web UI Flow (Federation Page)
 
-1. **Go to the Federation page** in the web UI.
-2. **Test Connection** (left side):
-   - Fill in your Keycloak URL, Realm (usually `master`), and Admin credentials.
+1. **Go to Federation → Keycloak** in the web UI.
+2. **Keycloak connection** (left card):
+   - Fill in the **Keycloak URL**, the **Realm** to sign in to (usually `master`), the
+     **Admin Username** and the **Admin Password**.
    - The admin password can come from `keycloak_options.admin_pass`
-     (`LLDAP_KEYCLOAK_OPTIONS__ADMIN_PASS`).
+     (`LLDAP_KEYCLOAK_OPTIONS__ADMIN_PASS`). It is never saved.
+   - **Host Names**: the names browsers reach Keycloak at, separated by spaces or
+     commas. With none saved, `keycloak.<domain>`.
    - If Keycloak's certificate comes from a private CA, set
      `keycloak_options.ca_file` (`LLDAP_KEYCLOAK_OPTIONS__CA_FILE`) to a PEM file
      holding that CA. KLLDAP trusts its bundled Mozilla roots and the system's
      certificate store as well. When the test fails, the message gives the whole cause.
-   - Click **Test Settings**. This tests against the master realm.
-3. Once the test succeeds, the right side ("New Realm Settings") becomes active.
+   - Click **Test Settings**, then **Save Changes**. The URL, the realm, the admin user
+     and the host names are saved.
+3. Once the test succeeds, the right card (**New realm**) becomes active.
 4. Fill in:
-   - **Realm Name** (auto-suggested)
-   - **Host Names**: the names browsers reach Keycloak at, separated by spaces or
-     commas. With none saved, `keycloak.<domain>`.
-   - **LLDAP URL** (e.g. `ldap://klldap:3890` or external address)
+   - **Realm Name** (suggested)
+   - **KLLDAP URL** (e.g. `ldap://klldap:3890` or an external address)
    - **Sync Username** → the dedicated user you created in the `lldap_strict_readonly`
      group
    - **Sync Password**
-   - Optional: Enable HSTS and Brute Force Protection
+   - Optional: **Enable HSTS** and **Enable Brute Force Protection**
+
+   The KLLDAP URL, Sync Username and Sync Password are not saved. Fill them in again
+   before each push.
+
+   After you change the sync user's password, push each realm that uses it again.
+   Until then, that realm's binds to KLLDAP fail.
 5. Click the buttons:
    - **Export keytab** — writes `HTTP/<host>@REALM` for each saved host name into one
      keytab in the shared volume (`/data/keytab/keycloak-http.keytab`). Save the
      settings first: the export uses the saved names. If the file cannot be written,
      the export changes nothing: the keys and the file already there stay as they were.
-   - **Push To Keycloak** — creates a new realm in Keycloak pre-configured with your
-     KLLDAP as an LDAP + Kerberos User Federation provider, along with sensible mappers.
+   - **Dry run** — lists what a push would change.
+   - **Push To Keycloak** — after a confirm, creates the realm in Keycloak, pre-configured
+     with your KLLDAP as an LDAP + Kerberos User Federation provider, along with sensible
+     mappers. A later push brings that realm up to date.
+
+   After you change Host Names, these three buttons stay off until **Save Changes** succeeds.
 
 > **Note**: After pushing, you will likely want to review and adjust settings inside
 > the Keycloak admin console.
@@ -631,6 +644,7 @@ curl -v --negotiate -u : http://keycloak.example.com:8080/realms/your-realm/acco
 | `Permission denied` on LDAP connect         | SELinux blocking non-standard port        | Run `semanage port -a -t ldap_port_t -p tcp 3890` |
 | Encryption type error (`AES256`)            | Keytab missing strong encryption types    | Regenerate keytab with `aes256-cts-hmac-sha1-96` |
 | SPNEGO not working in browser               | Wrong hostname or Browser not configured  | Use matching hostname + configure Firefox `trusted-uris` |
+| `Server HTTP/<name> not found in Kerberos database` | The client swapped the Keycloak host name for another name of the same address | Set `dns_canonicalize_hostname = fallback` in `krb5.conf`, as in 2.1 |
 | `krb5_validate = true` breaks login         | No host keytab or incorrect permissions   | Create the host keytab ([4.1](#41-the-host-keytab)); after a key rotation, install the new keytab; or set `krb5_validate = false` |
 | User lookup works but authentication fails  | Kerberos misconfiguration, or the user has no principal (`kerberosSync` off, or no password set since) | Verify `krb5.conf` and `krb5_server`; `docker exec klldap kadmin -k -t /data/kadm5.keytab -p admin/admin -q listprincs` |
 | Keytab changes not picked up by Keycloak    | Keycloak cached old path / permissions    | Restart Keycloak after updating keytab |

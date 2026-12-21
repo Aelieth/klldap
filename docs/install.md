@@ -1,11 +1,17 @@
 # Installing KLLDAP
 
-The Kerberos KDC runs inside the `lldap` process. You run the server from an image you build,
-or from the release tarball on a host.
+The Kerberos KDC runs inside the `lldap` process. You run the server from the published image
+or one you build, or from the release tarball on a host.
 
-0.8.6 is a code release, with no published pre-release, and its images are not published to a
-registry. To run it in a container, build the image yourself, at the root of a checkout of the
-`v0.8.6` tag:
+The images are `aelieth/klldap:0.8.6` and `aelieth/klldap:0.8.6-rootless`, also tagged `latest`
+and `latest-rootless`, for amd64 (x86-64-v2 or newer) and arm64. The arm64 image is built under
+emulation and is not tested by us.
+
+```sh
+docker pull aelieth/klldap:0.8.6
+```
+
+To build the image yourself instead, at the root of a checkout of the `v0.8.6` tag:
 
 ```sh
 docker build --build-arg VERSION=0.8.6 --tag aelieth/klldap:0.8.6 .
@@ -141,7 +147,7 @@ comes up without its realm, as it does under rootless Podman and unlike Docker.
 
 ### Kubernetes, TrueNAS SCALE and package repositories
 
-Nothing here installs KLLDAP. The image you build, or the release tarball, is how you run it.
+Nothing here installs KLLDAP. The image, or the release tarball, is how you run it.
 Upstream's install page
 covers LLDAP's chart, TrueNAS app, packages and FreeBSD port.
 
@@ -151,8 +157,9 @@ A release has two tarballs, `lldap-x86_64-glibc-v<version>.tar.gz` and
 `lldap-aarch64-glibc-v<version>.tar.gz`. There is no 32-bit or ARMv7 tarball.
 The aarch64 tarball is built under emulation and is not tested by us.
 
-The x86_64 tarball needs an x86-64-v2 processor or newer, glibc 2.34 or newer,
-and libgcc_s, libm and libc. It runs on AlmaLinux 10 and Debian 12.
+The x86_64 tarball needs an x86-64-v2 processor or newer, glibc 2.38 or newer,
+and libgcc_s, libm and libc. It runs on AlmaLinux 10 and Debian 13.
+The aarch64 tarball needs glibc 2.38 or newer too.
 
 The tarball contains one directory, named `x86_64` or `aarch64`, with `lldap`,
 `index.html`, `static/`, `pkg/`, `lldap_config.docker_template.toml`, `README.md`
@@ -251,6 +258,8 @@ after a clean stop).
 
 Stock LLDAP 0.6.x databases (schema 11 or older) can move to KLLDAP with their
 data; users set a new password: [migration_guides/v0.7-from-lldap.md](migration_guides/v0.7-from-lldap.md).
+Without both `LLDAP_FORCE_UPDATE_PRIVATE_KEY=true` and `LLDAP_FORCE_LDAP_USER_PASS_RESET=true`,
+which the guide sets, the first start stops with exit code 78 and changes nothing in the database.
 Moving between database backends is in [database_migration.md](database_migration.md).
 Usernames must be 1 to 128 printable ASCII characters with no space, `/` or `@`,
 and cannot be `krbtgt`, `kadmin`, `kiprop` or `wellknown`; KLLDAP does not support
@@ -260,6 +269,9 @@ importing or upgrading from directories with non-ASCII usernames.
 
 Write a dump of the Kerberos realm with the 0.7.2 image before the first 0.8.6 start; 0.8.6
 loads it and keeps the MIT files: [kerberos.md](kerberos.md#upgrading-from-072).
+Without the dump, 0.8.6 stops at its first start with exit code 78 and changes nothing in the
+database or the Kerberos files.
+`aelieth/klldap:latest` is 0.8.6, so an install that names `latest` meets this.
 
 At each start, a principal of a directory user without `kerberosSync`, a migrated one
 included, is disabled, not deleted, and a `kerberos_sync` log row names it. To use it again,
@@ -535,7 +547,8 @@ may touch a client, a script, a supervisor or a container's memory limit.
 
 ### Upgrading from KLLDAP 0.8.5
 
-Existing databases from 0.7.2 or later upgrade in place; nothing has to be run by hand. Stop every
+Databases from 0.8.0 or later upgrade in place; nothing has to be run by hand. A 0.7.2 database
+first needs its realm dump ([Upgrading from KLLDAP 0.7.2](#upgrading-from-klldap-072)). Stop every
 KLLDAP server sharing a database before the first start of 0.8.6. A few changes may touch scripts,
 container tooling, or LDAP clients:
 

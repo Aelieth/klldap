@@ -2,21 +2,33 @@
 
 ## [0.8.6] unreleased
 
-0.8.6 lets an admin edit the Kerberos settings and the Keycloak settings from their pages, and keeps both in the database. It lays the first pieces for nfs-klldap-host: a host can check in, and can ask whether the directory changed. Every dialog now has the same frame and buttons. Several controls that a page showed but the server refused are corrected.
+0.8.6 is the first official public release of the 0.8.x line. It includes everything added in 0.8.0 to 0.8.5, which had no official release builds; each of those versions keeps its own entry below. Release binaries (the tarballs `lldap-x86_64-glibc-v0.8.6.tar.gz` and `lldap-aarch64-glibc-v0.8.6.tar.gz`) and Docker images (`aelieth/klldap:0.8.6` and `aelieth/klldap:0.8.6-rootless`) are published for 0.8.6. `aelieth/klldap:latest` moves from 0.7.2 to 0.8.6, and the new `aelieth/klldap:latest-rootless` is 0.8.6 too.
+
+0.8.6 lets an admin edit the Kerberos settings and the Keycloak settings from their pages, and keeps both in the database. It lays the first pieces for nfs-klldap-host: a host can check in, and can ask whether the directory changed. Every admin page now has the same layout, and every dialog the same frame and buttons. The directory answers directory clients more closely to the LDAP standard, so the whole directory can be browsed with clients as strict as Apache Directory Studio, not only read and written by scripts. Several controls that a page showed but the server refused are corrected.
+
+It was tested harder than any release before it. The gate runs about 1,250 end-to-end checks across LDAP, the GraphQL API, the web pages and the Kerberos realm, on SQLite, PostgreSQL, MySQL and MariaDB. A full-stack stress test fed the pages, the API and LDAP odd and hostile input on purpose: stacked OU policies, double submits, names 10,000 characters long, injection characters and two tabs racing each other. A 22-hour soak on the candidate frozen on 12-17 ran with no errors and no login failures, and a 5.6-hour mini-soak on the final code made 101,084 binds with none failed or busy (memory 37 to 44 MiB). LDAPS was checked with the post-quantum hybrid group and the classic group, and a ten-minute fuzz smoke of the LDAP and Kerberos parsers found nothing. The release was also measured side by side with upstream LLDAP v0.6.4 (below).
 
 ### Added
 
 - **The Kerberos settings are edited on the Kerberos page,** under Overview: the ticket lifetime and the renewable lifetime (a number and a unit), forwardable tickets, the key types, and the KDC, admin server and kpasswd addresses. A save is checked first: a port outside 1-65535, or one that clashes with another listener, is refused. The settings are kept in the database and apply at the realm's next start. The page says so: "Restart required: Saved settings replace the config file and environment's at the realm's next startup." Until the first save, the config file and the environment are followed as before. A saved address that the server cannot listen on stops the realm at its next start, as a wrong value in the config file does.
 - **Taking a key type away warns first.** The page counts the principals that would be left without a key of a listed type and asks for a confirm. A server that cannot count them says so.
 - **The Keycloak settings on the Federation page are kept in the database:** the URL, the realm, the admin user and the host names. The config file gives their first values and is not read after the first save. The admin password is still never saved.
+- **A save that would lock admins out warns first.** Saving, attaching, changing, detaching or deleting a policy, or turning "Block rules from above" on or off, checks whether the change would lock an admin out. If it would, a dialog lists the reasons and the command to recover on the host, and the save waits for a confirm. The kadmin rights check on the Kerberos page warns in the same way when the draft would take kadmin access from your own admin principal or leave no other admin principal with it.
 - **A host can ask whether anything changed.** A bound reader reads `directoryRevision` on the base entry and reloads when the number differs from the one it holds. It moves after every change to a user, a group, a membership, a POSIX number, the schema or the OU list. `docs/posix-clients.md` says how.
 - **A host can check in, and Federation > NFS-host lists the hosts that did:** name, account, address, last seen, the revision it holds, and its shares. Admins and members of `lldap_strict_readonly` may check in (GraphQL `checkInNfsHost`). The list is kept in memory: a restart empties it, and a host leaves it 24 hours after its last check-in. With no host, the tab links to the latest nfs-klldap-host release.
 - **`docs/posix-clients.md`** tells a host how to ask for POSIX identities in few searches.
 
 ### Changed
 
+- **A start on data from KLLDAP 0.7.2 or older stops before it changes the database or the Kerberos files** while the manual upgrade is not done: a 0.7.2 realm without its dump, a 0.7.2 database with no realm in the KDC directory, or a stock LLDAP database without the migration guide's two settings. It exits with code 78 and prints what to do. Before, such a start changed the database first.
+- **Every admin page has one layout.** Each opens with its title and one toolbar row, led by the page's tabs or the OU drop-down, with the search at the right. Tables sort from their headers and keep their delete button under the table. Users and Groups pick the OU they show from a tree with a count on each OU. Policies has two tabs, Policy Tree and Policy Editor. Kerberos has Principals, Access and Overview. User schema and Group schema each have Hardcoded and User-defined tabs, and Federation holds the POSIX and Keycloak settings as tabs.
 - **Every dialog has the same frame and footer.** Cancel and the confirm button carry the same icons everywhere, and the Policies dialogs' buttons sit in the footer like the rest.
-- **LDAPS offers post-quantum key exchange.** A client that supports the hybrid X25519MLKEM768 group gets it; older clients connect as before. No setting changes.
+- **Every table shows 25, 50 or 100 rows a page,** and its search covers the whole list, not only the page shown.
+- **Table columns can be resized by dragging their edge.** The browser remembers the widths, and text too long for a column ends in "…".
+- **One OU picker everywhere an OU is chosen:** Users, Groups, Policies, Create user, Create group, Create OU and Change OU.
+- **The user and group pages put their sections under tabs.**
+- **Login hours are set by choosing the days from a list,** not by typing day codes.
+- **Error messages are short and plain.** A refusal from the server shows as its own sentence, without "Errors:", "Internal error:" or technical detail, so it can be quoted when asking for help.
 - **Device principals follow the realm's ticket lifetimes at each start,** as user principals already did.
 - **The `uidNumber` and `gidNumber` fields say on hover** that files and ACLs on other machines follow the number, and that a number used before brings them with it.
 - **Listing users is far faster.** A full listing of 10,000 users took almost two minutes and now takes about a fifth of a second; of 1,000 users, about a second and now about 20 ms. A search that stops at its size limit is as much faster. The large listing also needs about 100 MiB less memory at its peak.
@@ -25,40 +37,83 @@
 - **The image is about 39 MiB smaller than 0.8.5's,** at 238 MiB, and the server binary about 10 MiB smaller, at 38 MiB.
 - **The image no longer contains `wget`, `gnupg` or `shadow-utils`.** Anything of yours that calls one of them inside the container must bring its own.
 - **The release binaries are stripped.** A crash trace shows addresses in place of function names; the panic message keeps its file and line.
-- **A search for `*`, or with no attribute list, returns ordinary attributes only.** Operational attributes come when asked for by name or with `+`, as the LDAP standard has it. Three entries answer differently. The root DSE returns only `objectClass`: ask for `+`, or for `namingContexts`, `supportedControl` and the others by name. `cn=Subschema` returns only `objectClass` and `cn`: ask for `attributeTypes`, `objectClasses`, `matchingRules` and `ldapSyntaxes` by name. The domain entry no longer returns `hasSubordinates`, `structuralObjectClass` and `subschemaSubentry`. User and group entries answer `*` as before.
+- **The release tarballs need glibc 2.38 or newer (AlmaLinux 10, Debian 13).**
+- **LDAP answers follow the standard more closely, for directory clients such as Apache Directory Studio.** A search for `*`, or with no attribute list, returns ordinary attributes only. Operational attributes come when asked for by name or with `+`, as the LDAP standard has it. Three entries answer differently. The root DSE returns only `objectClass`: ask for `+`, or for `namingContexts`, `supportedControl` and the others by name. `cn=Subschema` returns only `objectClass` and `cn`: ask for `attributeTypes`, `objectClasses`, `matchingRules` and `ldapSyntaxes` by name. The domain entry no longer returns `hasSubordinates`, `structuralObjectClass` and `subschemaSubentry`. User and group entries answer `*` as before.
 
-- **User IDs must be ASCII.** Creating a user whose ID has any other character is refused, on the page and through the API. Importing or upgrading a directory with such IDs is not supported. A user that already has one gets no Kerberos principal: the realm logs a warning and still opens.
-- **Every table shows 25, 50 or 100 rows a page,** and its search covers the whole list, not only the page shown.
-- **Table columns can be resized by dragging their edge.** The browser remembers the widths, and text too long for a column ends in "…".
-- **One OU picker everywhere an OU is chosen:** Users, Groups, Policies, Create user, Create group, Create OU and Change OU.
-- **The user and group pages put their sections under tabs.**
-- **Login hours are set by choosing the days from a list,** not by typing day codes.
-- **Error messages are short and plain.** A refusal from the server shows as its own sentence, without "Errors:" or technical detail, so it can be quoted when asking for help.
 ### Fixed
 
+- **The directory can be browsed with strict directory clients such as Apache Directory Studio.** A walk of the directory from the root DSE down to the leaves, made for clients as strict as Studio, found answers that broke the standard. These are corrected:
+  - **A search for `+` returns only operational attributes,** and one that names an operational attribute returns that one alone. Before, other attributes came with them. A client that wants both sets asks for `*` and `+`.
+  - **The filter `(krbPrincipalName=*)` matches only users who have a principal.** Before, it matched every user.
+  - **The subschema defines every matching rule it names,** and lists each attribute name once.
+  - **Custom attributes are in the subschema.** One marked not visible is listed only for accounts that may read it.
+- **An LDAP add that failed no longer leaves its entry behind.** An add with an escaped character in the DN (`\20`) answered an error, yet the entry was created. It is now refused with 34, "Escaped characters in DNs are not supported.", and nothing is created.
+- **An LDAP add of an entry that exists answers 68** (`entryAlreadyExists`) with "User … already exists." or "Group … already exists.", not a database error (1). An add with two values in one attribute, or with contradictory attributes, answers 19.
+- **A negative size limit or page size is refused** with 2, "Size limit must be zero or greater." or "Page size must be zero or greater.". Before, it was taken as no limit and every entry was returned.
+- **A base search of a DN outside the base DN answers 32** (`noSuchObject`), "DN is outside the base DN.". Before, it answered success with no entry.
+- **A missing user or group is named:** "… does not exist." or "Group … does not exist.", instead of "Entity not found" or a raw database error, including when a password is set for a user who is gone.
+- **POSIX refusals no longer start with "Internal error:".** A full range says "No uidNumber is free in the range. Raise the maximum in the POSIX settings.", and a number already taken says so.
 - **Delete OU says where an OU's members go:** its users to 'people' and its groups to 'groups'.
 - **Change OU for groups** no longer offers the realm, 'people' or an OU under it, which the server refuses for a group.
-- **Create OU** opens with an empty name for a new primary OU, not a reserved one.
+- **Create OU** opens with an empty name for a new primary OU, not a reserved one, and with no name says "Enter a name." under the field.
+- **If a new policy is created but cannot be set on its OU,** the message says so.
+- **Save on the user and group pages** stays off from the moment a save starts until its answer arrives.
 - **The code-at-kinit switch** is hidden on a user's own page while two-factor is off for that user.
 - **A user who is not an admin and opens another user's change-password page** is sent to their own page.
 - **The POSIX tab shows "Saving..." and "Reassigning..."** while it works, and its reassign dialog closes when confirmed.
 - **Listing groups no longer fails on a large directory.** Once the groups' members outgrew one database statement (32,766 on SQLite, 65,535 on PostgreSQL, MySQL and MariaDB), a listing was refused with a database error. The members are now looked up in parts.
-- **A search for `+` returns only operational attributes,** and one that names an operational attribute returns that one alone. Before, other attributes came with them. A client that wants both sets asks for `*` and `+`.
-- **The filter `(krbPrincipalName=*)` matches only users who have a principal.** Before, it matched every user.
-- **The subschema defines every matching rule it names,** and lists each attribute name once.
-- **Custom attributes are in the subschema.** One marked not visible is listed only for accounts that may read it.
 - **Create user no longer leaves a user without a password when the OU's minimum length refuses it.** The page checks the chosen OU's minimum before it creates the user; if setting the password still fails, it removes the user again and says why.
 - **A user or group is created in, or moved to, only an OU that exists.**
 - **Change OU for several users or groups moves all of them or none.**
 - **Changing a field back on a user's or group's page and saving again saves it.**
 - **A user whose current password is shorter than 8 characters can change it on the page.**
 - **Adding a user over LDAP with `userPassword` given twice is refused,** and LDAP error messages are short and plain.
-- **`uidNumber` and `gidNumber` 0 are refused,** by hand and on create: 0 is root on every Linux host that reads the directory.
 - **A long user ID or name no longer runs off the page.** It wraps in headings, dialogs and messages, and is cut with "…" in the menu bar and in tables, with the whole name on hover.
+- **`keycloak_options.ca_file` (`LLDAP_KEYCLOAK_OPTIONS__CA_FILE`) is read as a path.** Since 0.8.5 its file's contents were read in its place and ignored, so a Keycloak with a private CA could not be reached.
+- **A search that asks for an attribute by its LLDAP name gets it back under that name.** Since 0.8.0, `user_id`, `uuid`, `email`, `first_name` and the other LLDAP names came back as `uid`, `entryUUID`, `mail`, `givenName` and so on, so a Nextcloud set up from `example_configs/nextcloud.md` listed no users, and Pocket-ID found no `uuid`. Compare on those names matches too. A search for `*` or `+` still answers with the standard names.
+- **Push To Keycloak sets up SPNEGO with KLLDAP's Kerberos realm,** not the Keycloak realm's name, so it works when the two differ.
+- **Push To Keycloak syncs groups.** A read-only `groups` mapper replaces a group DN field that did nothing. A second push adds missing mappers and leaves the others as they are.
+- **Keycloak syncs every user:** users without POSIX attributes, users in any primary OU, and a sync account outside `ou=people`, given by name or by full DN.
+- **Keycloak keeps the creation and change dates** (`createTimestamp`, `modifyTimestamp`) after a push.
+- **A second push with a new sync password changes it in Keycloak,** even when nothing else changed.
+- **A failed push names the mapper that failed.** The Keycloak URL's spaces and trailing slash are trimmed, and Keycloak no longer tries to write new users back to the directory.
+- **Changed host names must be saved first.** The Federation page warns, and Export keytab, Dry run and Push To Keycloak stay off until Save Changes succeeds.
+
+### Security
+
+- **LDAPS offers post-quantum key exchange.** A client that supports the hybrid X25519MLKEM768 group gets it; older clients connect as before. No setting changes.
+- **User IDs must be ASCII.** Creating a user whose ID has any other character is refused, on the page and through the API. Importing or upgrading a directory with such IDs is not supported. A user that already has one gets no Kerberos principal: the realm logs a warning and still opens.
+- **`uidNumber` and `gidNumber` 0 are refused,** by hand and on create: 0 is root on every Linux host that reads the directory.
+- **The LDAP and Kerberos request parsers have fuzz targets** (`fuzz/`), and a ten-minute fuzz smoke of each found nothing.
+- **Dependencies** close the published advisories RUSTSEC-2026-0459, RUSTSEC-2026-0594 and RUSTSEC-2023-0071 (see Dependencies).
+
+### Compared with LLDAP v0.6.4
+
+Measured on 2026-12-17 on one machine, one server at a time, with 10,000 users, on SQLite and PostgreSQL.
+
+| | KLLDAP 0.8.6 | LLDAP v0.6.4 | Difference |
+|---|---|---|---|
+| Find a user by `uid` over LDAP | 0.3 ms | 42 ms | about 140× faster |
+| Lookups in 30 s, 8 connections (SQLite) | 213,607 | 5,689 | about 37× as many |
+| Binds per second, 8 connections | 124 to 134 | 20.5 | about 6× as many |
+| One bind (the password check) | 34 ms | 50 ms | about a third faster |
+| List all groups (SQLite) | 0.13 s | 0.42 s | about 3× faster |
+| The web page's user list (SQLite) | 0.48 s | 0.69 s | about 1.4× faster |
+| Create, change and delete a user on the web (PostgreSQL) | 24 ms | 24 ms | the same |
+| The same on SQLite | 103 ms | 82 ms | about a quarter slower |
+| Image | 238 MiB | 92 MiB | about 2.6× larger |
+| Server binary | 37.6 MiB | 27.9 MiB | about a third larger |
+| Memory at rest | 27 to 30 MiB | 17 to 19 MiB | larger |
+| Memory after heavy load | 110 to 262 MiB | 19 to 26 MiB | larger |
+
+- **KLLDAP is larger,** because it carries kerber-rust, its Kerberos KDC, and the features LLDAP does not have: POSIX accounts, organizational units with a policy each, two-factor sign-in, Keycloak federation, the event log, and LDAP writes that include Modify.
+- **Most of the memory after heavy load** comes from checking passwords in parallel: each check uses Argon2 with 50 MiB of memory, and that is also why binds are about six times faster under load.
+- **Writes on SQLite are slower,** because KLLDAP asks SQLite to make every write durable at once.
+- **In a 5.6-hour soak** with Kerberos on and steady sign-ins, the server's memory stayed between 37 and 44 MiB.
 
 ### Dependencies
 
-- `sea-orm` 2.0.4 (was 1.1.20) and `sqlx` 0.9.1 (was 0.8.6). The bundled SQLite is now 3.54.1 (was 3.46.0), which closes RUSTSEC-2026-0459, and the `rsa` 0.9 copy named by RUSTSEC-2023-0071 is gone. A database from 0.7.2 or later upgrades in place.
+- `sea-orm` 2.0.4 (was 1.1.20) and `sqlx` 0.9.1 (was 0.8.6). The bundled SQLite is now 3.54.1 (was 3.46.0), which closes RUSTSEC-2026-0459, and the `rsa` 0.9 copy named by RUSTSEC-2023-0071 is gone. Databases upgrade in place as before.
 - `actix-web` 4.23.1 (was 4.19.0) with `cookie` 0.18.4 (was 0.16.2), the release that closes RUSTSEC-2026-0594.
 - `argon2` 0.5.3 replaces `rust-argon2` 2.1.0. Stored passwords are unchanged: a sign-in made by 0.8.5 is accepted.
 - Unused direct dependencies are removed (`actix`, `actix-tls` and others).

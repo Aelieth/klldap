@@ -8,10 +8,13 @@ Create an ldap user for Jellyfin to run search queries (and optionally reset pas
 ```
 uid=jellyfin_bind_user,ou=people,dc=example,dc=com
 ```
+Add it to the `lldap_strict_readonly` group, so that it can search for users. If you allow
+password changes, add it to `lldap_password_manager` instead ([Password change](#password-change)).
 
 ### LDAP Base DN for searches
+Users of a custom OU sit beside `ou=people`, not below it, so search from the top:
 ```
-ou=people,dc=example,dc=com
+dc=example,dc=com
 ```
 
 ## LDAP User Settings
@@ -40,7 +43,7 @@ uid
 ### LDAP Admin Base DN
 The DN to search for your admins.
 ```
-ou=people,dc=example,dc=com
+dc=example,dc=com
 ```
 
 ### Admin Filter
@@ -62,3 +65,11 @@ To allow changing Passwords via Jellyfin the following things are required
 - The bind user needs to have the group lldap_password_manager (changing passwords of members of the group lldap_admin does not work to prevent privilege escalation)
 - Check `Allow Password Change`
 - `LDAP Password Attribute` Needs to be set to `userPassword`
+
+## Notes
+- If KLLDAP refuses binds without TLS (`require_tls_for_bind`), use LDAPS or StartTLS in the
+  plugin's settings.
+- A user with two-factor on signs in to Jellyfin with the code after the password:
+  `password:123456`.
+- Allowed networks see the Jellyfin server's address, not the user's. A user's
+  `allowed-networks` must include the Jellyfin server.

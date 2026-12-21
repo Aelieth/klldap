@@ -1354,6 +1354,14 @@ of the new version.
 0.7.2 kept the realm in MIT's db2 format, which 0.8.6 cannot read. 0.8.6 keeps
 the realm in the directory database.
 
+0.8.6 checks this before it writes anything. On a 0.7.2 database whose KDC
+directory has the MIT files but no dump, it stops with exit code 78 and the log
+lists these steps in short. It changes nothing in the database or the Kerberos
+files, so `aelieth/klldap:0.7.2` still runs on the same volumes. A 0.7.2
+database with no realm in the KDC directory stops the same way: mount the 0.7.2
+KDC volume there, or set `kerberos_options.enabled = false` to go on without
+Kerberos.
+
 Docker only, any tag: the script decides from the image itself.
 `scripts/upgrade-0.7.2-to-0.8.0.sh <container>` prints the plan
 and changes nothing. `scripts/upgrade-0.7.2-to-0.8.0.sh --yes <container>`
@@ -1363,10 +1371,19 @@ and it does not start 0.8.6. The script prints the edits for a compose file
 and for a `docker run` command. Start 0.8.6, then
 `scripts/upgrade-0.7.2-to-0.8.0.sh --verify <container> <backup-dir>`.
 Podman follows the steps below. Those steps are what the script does.
+The script takes the image from the container, so run it while the container
+still runs 0.7.2. If the container already runs 0.8.6, follow the steps by hand.
 
 1. Stop 0.7.2. Copy both volumes, the data directory and the KDC directory,
    before the first 0.8.6 start. On MySQL or MariaDB, back up the database as
    well: schema changes are not transactional.
+
+   With Docker, this copies both into `./klldap-backup` (`docker volume ls`
+   shows the volume names):
+
+   ```
+   docker run --rm --entrypoint cp -v <volume at /data>:/b/data:ro -v <volume at /var/kerberos/krb5kdc>:/b/krb5kdc:ro -v "$PWD/klldap-backup":/out aelieth/klldap:latest -a /b/. /out/
+   ```
 
 2. Write a dump of the 0.7.2 realm into the KDC directory with the 0.7.2 image
    the install runs, in a one-off container on the stopped install's volume:
@@ -1389,10 +1406,10 @@ Podman follows the steps below. Those steps are what the script does.
    that realm, including when 0.7.2's `realm_name` in `kerberos_config.toml`
    was not the name the base DN gives. `LLDAP_KEYCLOAK_ADMIN_PASS` is ignored;
    set `LLDAP_KEYCLOAK_OPTIONS__ADMIN_PASS`. Name the image `aelieth/klldap:0.8.6`
-   to get 0.8.6. 0.8.6's images are not published to a registry: build that image
-   first ([install.md](install.md)). `aelieth/klldap:latest` is still 0.7.2.
+   to get 0.8.6: pull it, or build it ([install.md](install.md)).
+   `aelieth/klldap:latest` is 0.8.6 too.
    A configuration that does not set `kerberos_options.enabled` now starts a
-   realm; set `enabled = false` to stay without one. Start the image you built.
+   realm; set `enabled = false` to stay without one. Start the 0.8.6 image.
 
 4. The start logs `Loaded N Kerberos principals from …` and `Migrated the MIT
    realm; its files are kept in …`. Then list the principals and take a ticket

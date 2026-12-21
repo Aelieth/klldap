@@ -334,7 +334,7 @@ pub(crate) struct JustSchemaVersion {
 }
 
 #[instrument(skip_all, level = "debug", ret)]
-pub(crate) async fn get_schema_version(pool: &DbConnection) -> Option<SchemaVersion> {
+pub async fn get_schema_version(pool: &DbConnection) -> Option<SchemaVersion> {
     JustSchemaVersion::find_by_statement(
         pool.get_database_backend().build(
             Query::select()

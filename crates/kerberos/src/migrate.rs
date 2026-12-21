@@ -90,27 +90,85 @@ fn realm_held(host: &dyn KerberosStore) -> Result<bool> {
     Ok(loaded.realm.is_some() || !loaded.principals.is_empty())
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum KdcDirState {
+    Empty,
+    MitOnly(Option<String>),
+    DumpReady,
+    DumpProblem(String),
+}
+
+pub fn inspect_dir(dir: &Path, configured_realm: &str) -> Result<KdcDirState> {
+    match detect(dir)? {
+        Found::Empty => Ok(KdcDirState::Empty),
+        Found::MitOnly => Ok(KdcDirState::MitOnly(single_stash_realm(dir))),
+        Found::Dump => {
+            let text = fs::read_to_string(dir.join(DUMP))
+                .with_context(|| format!("while reading {}", dir.join(DUMP).display()))?;
+            let stash = dir.join(format!(".k5.{configured_realm}"));
+            match validate_dump(&text, dir, configured_realm, &stash) {
+                Ok(_) => Ok(KdcDirState::DumpReady),
+                Err(reason) => Ok(KdcDirState::DumpProblem(reason)),
+            }
+        }
+    }
+}
+
+fn single_stash_realm(dir: &Path) -> Option<String> {
+    let entries = fs::read_dir(dir).ok()?;
+    let mut found = None;
+    for entry in entries.flatten() {
+        if !entry.path().is_file() {
+            continue;
+        }
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        let Some(realm) = name.strip_prefix(".k5.") else {
+            continue;
+        };
+        if realm.is_empty() || realm.ends_with(".bootstrap") {
+            continue;
+        }
+        if found.replace(realm.to_owned()).is_some() {
+            return None;
+        }
+    }
+    found
+}
+
+fn validate_dump(
+    text: &str,
+    dir: &Path,
+    configured_realm: &str,
+    stash: &Path,
+) -> std::result::Result<usize, String> {
+    let dump = parse_dump(text).map_err(|e| format!("{DUMP} does not parse: {e}"))?;
+    let realm = dump
+        .realm()
+        .map_err(|e| format!("{DUMP} names no realm: {e}"))?;
+    if realm != configured_realm {
+        return Err(format!(
+            "{DUMP} is for realm {realm}, but this server serves {configured_realm}"
+        ));
+    }
+    if !stash.exists() {
+        return Err(format!(
+            "{} has a dump but no stash at {}",
+            dir.display(),
+            stash.display()
+        ));
+    }
+    Ok(dump.princs.len())
+}
+
 fn import(settings: &RealmSettings, paths: &HostPaths, host: &dyn KerberosStore) -> Result<()> {
     let dir = &settings.data_dir;
     let text = fs::read_to_string(dir.join(DUMP))
         .with_context(|| format!("while reading {}", dir.join(DUMP).display()))?;
-    let dump = parse_dump(&text).map_err(|e| anyhow!("{DUMP} does not parse: {e}"))?;
-    let realm = dump
-        .realm()
-        .map_err(|e| anyhow!("{DUMP} names no realm: {e}"))?;
-    if realm != settings.realm {
-        bail!(
-            "{DUMP} is for realm {realm}, but this server serves {}",
-            settings.realm
-        );
-    }
-    if !paths.stash.exists() {
-        bail!(
-            "{} has a dump but no stash at {}",
-            dir.display(),
-            paths.stash.display()
-        );
-    }
+    let princ_count =
+        validate_dump(&text, dir, &settings.realm, &paths.stash).map_err(anyhow::Error::msg)?;
     let store = load_dump_with_stash_path(&text, &paths.stash)
         .map_err(|e| anyhow!("the dump does not load: {e}"))?;
     create_lockout_file(&paths.lockout)
@@ -127,7 +185,7 @@ fn import(settings: &RealmSettings, paths: &HostPaths, host: &dyn KerberosStore)
     })?;
     info!(
         "Loaded {} Kerberos principals from {}",
-        dump.princs.len(),
+        princ_count,
         dir.join(DUMP).display()
     );
     Ok(())
@@ -261,6 +319,20 @@ mod tests {
                 fs::write(path, body).unwrap();
             }
             assert_eq!(detect(dir).unwrap(), expected, "{files:?}");
+        }
+        let t = TempRealm::new();
+        let d = &t.settings.data_dir;
+        fs::create_dir_all(d).unwrap();
+        for (f, w) in [
+            ("", None),
+            (".k5.A", Some("A")),
+            (".k5.A.bootstrap", Some("A")),
+            (".k5.B", None),
+        ] {
+            if !f.is_empty() {
+                fs::write(d.join(f), "").unwrap();
+            }
+            assert_eq!(single_stash_realm(d).as_deref(), w);
         }
     }
 

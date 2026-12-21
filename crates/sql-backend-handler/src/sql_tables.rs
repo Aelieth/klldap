@@ -1,6 +1,5 @@
-use crate::sql_migrations::{
-    Metadata, ensure_v13_additions, get_schema_version, migrate_from_version, upgrade_to_v1,
-};
+pub use crate::sql_migrations::get_schema_version;
+use crate::sql_migrations::{Metadata, ensure_v13_additions, migrate_from_version, upgrade_to_v1};
 use sea_orm::{
     ConnectionTrait, DeriveValueType, Iden, QueryResult, TryGetable, Value, sea_query::Query,
 };

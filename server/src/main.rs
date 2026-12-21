@@ -17,6 +17,7 @@ mod sql_tcp_backend_handler;
 mod tcp_backend_handler;
 mod tcp_server;
 mod tls;
+mod upgrade_guard;
 
 use crate::{
     cli::{
@@ -40,6 +41,8 @@ use lldap_sql_backend_handler::{
 use sea_orm::{Database, DatabaseConnection};
 use std::{
     net::{IpAddr, Ipv6Addr},
+    process::ExitCode,
+    str::FromStr,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -526,9 +529,58 @@ fn main_pool_options(database_url: &DatabaseUrl, num_connections: u32) -> sea_or
     sql_opt
 }
 
+fn sqlite_probe_options(connect_string: String, immutable: bool) -> sea_orm::ConnectOptions {
+    let mut sql_opt = sea_orm::ConnectOptions::new(connect_string);
+    sql_opt
+        .max_connections(1)
+        .acquire_timeout(MAIN_POOL_ACQUIRE)
+        .test_before_acquire(false)
+        .sqlx_logging(sqlx_query_logging_enabled())
+        .sqlx_logging_level(log::LevelFilter::Debug)
+        .map_sqlx_sqlite_opts(move |o| {
+            sqlite_read_options(o)
+                .create_if_missing(false)
+                .immutable(immutable)
+        });
+    sql_opt
+}
+
+async fn probe_sqlite_schema(
+    database_url: &DatabaseUrl,
+) -> Result<Option<sql_tables::SchemaVersion>> {
+    let connect_string = database_url.to_connect_string();
+    let path = sea_orm::sqlx::sqlite::SqliteConnectOptions::from_str(&connect_string)
+        .context("while parsing the SQLite database URL")?
+        .get_filename()
+        .to_path_buf();
+    if !path.exists() {
+        return Ok(None);
+    }
+    let mut wal = path.as_os_str().to_owned();
+    wal.push("-wal");
+    let immutable = !std::path::Path::new(&wal).exists();
+    let pool = Database::connect(sqlite_probe_options(connect_string, immutable)).await?;
+    let schema = sql_tables::get_schema_version(&pool).await;
+    close_database_pool(pool).await;
+    Ok(schema)
+}
+
 async fn setup_sql_tables(config: &Configuration) -> Result<DatabaseConnection> {
+    let is_file_sqlite = config.database_url.db_type() == "sqlite"
+        && !config.database_url.to_connect_string().contains(":memory:");
+    if is_file_sqlite {
+        let schema = probe_sqlite_schema(&config.database_url).await?;
+        upgrade_guard::check(schema, config)?;
+    }
     let options = main_pool_options(&config.database_url, config.database_connections()?);
     let sql_pool = Database::connect(options).await?;
+    if !is_file_sqlite {
+        let schema = sql_tables::get_schema_version(&sql_pool).await;
+        if let Err(err) = upgrade_guard::check(schema, config) {
+            close_database_pool(sql_pool).await;
+            return Err(err);
+        }
+    }
     sql_tables::init_table(&sql_pool)
         .await
         .context("while creating base tables")?;
@@ -1354,7 +1406,7 @@ async fn policy_unlink_command(opts: PolicyUnlinkOpts) -> Result<()> {
     Ok(())
 }
 
-fn main() -> Result<()> {
+fn run_main() -> Result<()> {
     let cli_opts = cli::init();
     if let Command::ExportGraphQLSchema(opts) = cli_opts.command {
         return lldap_graphql_server::api::export_schema(opts.output_file);
@@ -1383,6 +1435,22 @@ fn main() -> Result<()> {
     });
     runtime.shutdown_timeout(tail);
     result
+}
+
+fn main() -> ExitCode {
+    match run_main() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => match e.downcast_ref::<upgrade_guard::UpgradeHalt>() {
+            Some(halt) => {
+                eprintln!("{halt}");
+                ExitCode::from(upgrade_guard::UPGRADE_GUARD_EXIT_CODE)
+            }
+            None => {
+                eprintln!("Error: {e:?}");
+                ExitCode::FAILURE
+            }
+        },
+    }
 }
 
 #[cfg(test)]

@@ -208,13 +208,30 @@ With either one on, `ldaps_options.require_tls_for_bind = true` makes the server
 or a password change, that arrives without TLS. Turn it on once every client uses TLS: a client
 that still binds in clear text is refused, and the log names it (`tls required`).
 
-For either one the client checks the server's certificate, so two things must be right:
+For either one the client checks the server's certificate, so three things must be right:
 
 - **The certificate names what the client connects to.** It needs a subject alternative name
   for the host name, or the IP address, written in `ldap_uri`.
 - **The client trusts the authority that signed it.** Point `ldap_tls_cacert` at that CA's
   certificate unless it is already in the system's trust store, and keep
   `ldap_tls_reqcert = demand`.
+- **The server sends its whole chain.** Put the server's certificate first in `cert_file`, then
+  any intermediate CA. Without the intermediate, a client that trusts only the root refuses
+  the server.
+
+A self-signed certificate works too, if it is not marked as a CA. A plain `openssl req -x509`
+marks it, and some clients then refuse it. This command does not. Put your server's name in both
+places:
+
+```bash
+openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 3650 \
+  -keyout key.pem -out cert.pem -subj "/CN=ldap.example.com" \
+  -addext "subjectAltName=DNS:ldap.example.com" \
+  -addext "basicConstraints=critical,CA:FALSE"
+```
+
+`openssl x509 -in cert.pem -noout -text` must then show `Basic Constraints` once, with
+`CA:FALSE`. Give each client a copy of `cert.pem` as its `ldap_tls_cacert`, never `key.pem`.
 
 ### Minimal Secure Production Template
 

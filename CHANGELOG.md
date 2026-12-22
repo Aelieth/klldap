@@ -1,6 +1,6 @@
 # Changelog
 
-## [0.8.6] unreleased
+## [0.8.6] - 2026-12-22
 
 0.8.6 is the first official public release of the 0.8.x line. It includes everything added in 0.8.0 to 0.8.5, which had no official release builds; each of those versions keeps its own entry below. Release binaries (the tarballs `lldap-x86_64-glibc-v0.8.6.tar.gz` and `lldap-aarch64-glibc-v0.8.6.tar.gz`) and Docker images (`aelieth/klldap:0.8.6` and `aelieth/klldap:0.8.6-rootless`) are published for 0.8.6. `aelieth/klldap:latest` moves from 0.7.2 to 0.8.6, and the new `aelieth/klldap:latest-rootless` is 0.8.6 too.
 

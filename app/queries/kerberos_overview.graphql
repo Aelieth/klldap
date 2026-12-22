@@ -1,0 +1,59 @@
+query KerberosOverviewQuery($recent: LogFilter!, $limit: Int!, $beforeId: ID) {
+  kerberosOverview {
+    enabled
+    realm
+    state
+    cause
+    holdsRealm
+    kdcListen
+    kadminListen
+    enctypes
+    ticketLifetimeSeconds
+    renewLifetimeSeconds
+    adminRightsFile
+    adminRightsVersion
+    adminRightsSavedBy
+    adminRightsSavedAt
+    settings {
+      ...KerberosSettingsFields
+    }
+    settingsVersion
+    settingsInEffectVersion
+    settingsProblem
+    inEffect {
+      ...KerberosSettingsFields
+    }
+    keyTypeChoices
+    users
+    devices
+    adminNames
+    realmPrincipals
+    others
+  }
+  logs(filter: $recent, limit: $limit, beforeId: $beforeId) {
+    id
+    timestamp
+    kind
+    success
+    actor
+    target
+    detail
+  }
+  logSummary(filter: $recent) {
+    count
+  }
+}
+
+fragment KerberosSettingsFields on KerberosSettingsValues {
+  ticketLifetimeSeconds
+  renewLifetimeSeconds
+  forwardable
+  keyTypes
+  kdcHost
+  kdcPort
+  kadminHost
+  kadminPort
+  kpasswdEnabled
+  kpasswdHost
+  kpasswdPort
+}

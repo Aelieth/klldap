@@ -1,15 +1,3 @@
-// crates/domain/src/images.rs
-//
-// Centralized avatar / image handling for KLLDAP 7.0+
-//
-// DESIGN PRINCIPLES:
-// - Single source of truth for all avatar creation and validation.
-// - Avatar struct ALWAYS contains valid JPEG bytes (≤512×512, ≤512 KiB).
-// - process_avatar_input is the ONLY way to create a new Avatar from untrusted input.
-// - validate_stored_avatar_bytes is defensive (accepts legacy data + current JPEGs).
-// - All errors are clear and actionable.
-// - PNG/BMP/JPEG input → always converted to optimized JPEG on write.
-
 use base64::Engine;
 use base64::engine::general_purpose;
 use image::{ImageFormat, ImageReader, codecs::jpeg::JpegEncoder};
@@ -59,12 +47,8 @@ impl std::fmt::Display for AvatarError {
 
 impl std::error::Error for AvatarError {}
 
-/// THE single entry point for creating Avatars from user input (GraphQL, LDAP, etc.).
-///
-/// Guarantees:
-/// - Output is always valid JPEG (even if input was PNG/BMP).
-/// - Output respects size and dimension limits.
-/// - Never stores raw PNG/BMP in the database.
+/// The one path from user input (GraphQL, LDAP) to stored avatar bytes: the output is always
+/// a size-limited JPEG, so raw PNG/BMP never reaches the database.
 pub fn process_avatar_input(input: &[u8]) -> Result<Vec<u8>, AvatarError> {
     if input.is_empty() {
         return Ok(vec![]);
@@ -134,7 +118,6 @@ pub fn process_avatar_input(input: &[u8]) -> Result<Vec<u8>, AvatarError> {
     Ok(jpeg_bytes)
 }
 
-/// Converts stored avatar bytes (always JPEG) to GraphQL base64.
 pub fn avatar_to_graphql_base64(jpeg_bytes: &[u8]) -> String {
     if jpeg_bytes.is_empty() {
         return String::new();
@@ -142,11 +125,7 @@ pub fn avatar_to_graphql_base64(jpeg_bytes: &[u8]) -> String {
     general_purpose::STANDARD.encode(jpeg_bytes)
 }
 
-/// Defense-in-depth validation for data coming FROM the database.
-/// Accepts:
-/// - Valid JPEG (current format)
-/// - Valid input formats (for legacy data that may still be PNG/BMP)
-/// - Never fails on legacy data — lets the read path re-process if needed.
+/// Accepts JPEG and, for legacy rows, PNG/BMP, so the read path can re-process them.
 pub fn validate_stored_avatar_bytes(bytes: &[u8]) -> Result<(), AvatarError> {
     if bytes.is_empty() {
         return Ok(());
@@ -155,12 +134,10 @@ pub fn validate_stored_avatar_bytes(bytes: &[u8]) -> Result<(), AvatarError> {
         return Err(AvatarError::TooLarge { size: bytes.len() });
     }
 
-    // Accept current JPEGs
     if bytes.len() >= 2 && bytes[0] == 0xFF && bytes[1] == 0xD8 {
         return Ok(());
     }
 
-    // Accept legacy PNG/BMP (will be re-processed on read if needed)
     if bytes.len() >= 4 {
         let is_png = bytes.starts_with(&[0x89, 0x50, 0x4E, 0x47]);
         let is_bmp = bytes.starts_with(&[0x42, 0x4D]);
@@ -174,108 +151,7 @@ pub fn validate_stored_avatar_bytes(bytes: &[u8]) -> Result<(), AvatarError> {
     ))
 }
 
-pub fn is_valid_avatar_dimensions(width: u32, height: u32) -> bool {
-    width <= TARGET_AVATAR_SIZE && height <= TARGET_AVATAR_SIZE
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use image::{ImageBuffer, Rgb, RgbImage};
-
-    fn make_test_jpeg(size: u32) -> Vec<u8> {
-        let img: RgbImage = ImageBuffer::from_fn(size, size, |x, y| {
-            if (x + y) % 2 == 0 {
-                Rgb([0, 0, 0])
-            } else {
-                Rgb([255, 255, 255])
-            }
-        });
-        let mut buf = Vec::new();
-        img.write_to(&mut Cursor::new(&mut buf), ImageFormat::Jpeg)
-            .unwrap();
-        buf
-    }
-
-    fn make_test_png(size: u32) -> Vec<u8> {
-        let img: RgbImage = ImageBuffer::from_fn(size, size, |x, y| {
-            Rgb([(x % 256) as u8, (y % 256) as u8, 128])
-        });
-        let mut buf = Vec::new();
-        img.write_to(&mut Cursor::new(&mut buf), ImageFormat::Png)
-            .unwrap();
-        buf
-    }
-
-    #[test]
-    fn test_valid_512_jpeg_passes() {
-        let jpeg = make_test_jpeg(512);
-        let result = process_avatar_input(&jpeg);
-        assert!(result.is_ok());
-        let out = result.unwrap();
-        assert!(!out.is_empty());
-        assert!(out.len() < MAX_AVATAR_JPEG_SIZE);
-        assert_eq!(&out[0..2], &[0xFF, 0xD8]);
-    }
-
-    #[test]
-    fn test_png_converts_to_jpeg() {
-        let png = make_test_png(512);
-        let result = process_avatar_input(&png);
-        assert!(result.is_ok());
-        let out = result.unwrap();
-        assert_eq!(&out[0..2], &[0xFF, 0xD8]);
-    }
-
-    #[test]
-    fn test_oversized_image_rejected() {
-        let jpeg = make_test_jpeg(600); // > 512 limit
-        let err = process_avatar_input(&jpeg).unwrap_err();
-        match err {
-            AvatarError::WrongDimensions { width, height } => {
-                assert_eq!(width, 600);
-                assert_eq!(height, 600);
-            }
-            _ => panic!("Expected WrongDimensions, got {:?}", err),
-        }
-    }
-
-    #[test]
-    fn test_unsupported_format_rejected() {
-        let gif = vec![
-            0x47, 0x49, 0x46, 0x38, 0x39, 0x61, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x21,
-            0xF9, 0x04, 0x01, 0x00, 0x00, 0x00, 0x00, 0x2C, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00,
-            0x01, 0x00, 0x00, 0x02, 0x02, 0x4C, 0x01, 0x00, 0x3B,
-        ];
-        let err = process_avatar_input(&gif).unwrap_err();
-        assert!(matches!(err, AvatarError::UnsupportedFormat));
-    }
-
-    #[test]
-    fn test_empty_input_returns_empty() {
-        let result = process_avatar_input(&[]).unwrap();
-        assert!(result.is_empty());
-    }
-
-    #[test]
-    fn test_validate_stored_accepts_jpeg_and_png() {
-        let jpeg = make_test_jpeg(512);
-        assert!(validate_stored_avatar_bytes(&jpeg).is_ok());
-
-        let png = make_test_png(512);
-        assert!(validate_stored_avatar_bytes(&png).is_ok());
-    }
-
-    #[test]
-    fn test_processed_output_is_always_valid_for_validate() {
-        let png = make_test_png(400);
-        let processed = process_avatar_input(&png).unwrap();
-        assert!(validate_stored_avatar_bytes(&processed).is_ok());
-    }
-}
-
-/// Single source of truth for test avatar data.
-/// Use this everywhere instead of duplicating JPEG bytes.
+#[cfg(feature = "test")]
 pub fn make_test_jpeg_bytes() -> Vec<u8> {
     vec![
         0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, 0x4A, 0x46, 0x49, 0x46, 0x00, 0x01, 0x01, 0x00, 0x00,
@@ -305,9 +181,89 @@ pub fn make_test_jpeg_bytes() -> Vec<u8> {
     ]
 }
 
-/// Ready-to-use avatar attribute value for tests.
-/// Uses `crate::` because we're inside lldap_domain.
+#[cfg(feature = "test")]
 pub fn make_test_avatar_value() -> crate::types::AttributeValue {
     use crate::types::{AttributeValue, Avatar, Cardinality};
     AttributeValue::Avatar(Cardinality::Singleton(Avatar(make_test_jpeg_bytes())))
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::deserialize::deserialize_attribute_value;
+    use crate::types::{AttributeType, Avatar};
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    use image::{ImageBuffer, Rgb, RgbImage};
+    use pretty_assertions::assert_eq;
+
+    fn make_test_jpeg(size: u32) -> Vec<u8> {
+        let img: RgbImage = ImageBuffer::from_fn(size, size, |x, y| {
+            if (x + y) % 2 == 0 {
+                Rgb([0, 0, 0])
+            } else {
+                Rgb([255, 255, 255])
+            }
+        });
+        let mut buf = Vec::new();
+        img.write_to(&mut Cursor::new(&mut buf), ImageFormat::Jpeg)
+            .unwrap();
+        buf
+    }
+
+    fn make_test_png(size: u32) -> Vec<u8> {
+        let img: RgbImage = ImageBuffer::from_fn(size, size, |x, y| {
+            Rgb([(x % 256) as u8, (y % 256) as u8, 128])
+        });
+        let mut buf = Vec::new();
+        img.write_to(&mut Cursor::new(&mut buf), ImageFormat::Png)
+            .unwrap();
+        buf
+    }
+
+    #[test]
+    fn test_process_avatar_input() {
+        let jpeg = make_test_jpeg(512);
+        let out = process_avatar_input(&jpeg).unwrap();
+        assert!(
+            !out.is_empty() && out.len() < MAX_AVATAR_JPEG_SIZE,
+            "jpeg under the size cap"
+        );
+        assert_eq!(&out[0..2], &[0xFF, 0xD8], "jpeg stays jpeg");
+        assert_ne!(out, process_avatar_input(&out).unwrap());
+        assert_eq!(Avatar::try_from(jpeg.as_slice()).unwrap().as_bytes(), out);
+        let b64 = STANDARD.encode(&jpeg);
+        let got = deserialize_attribute_value(&[b64], AttributeType::Avatar, false).unwrap();
+        assert_eq!(got, Avatar::from_processed(out).into());
+        let out = process_avatar_input(&make_test_png(512)).unwrap();
+        assert_eq!(&out[0..2], &[0xFF, 0xD8], "png converts to jpeg");
+        assert!(
+            process_avatar_input(&[]).unwrap().is_empty(),
+            "empty input stays empty"
+        );
+        match process_avatar_input(&make_test_jpeg(600)).unwrap_err() {
+            AvatarError::WrongDimensions { width, height } => {
+                assert_eq!((width, height), (600, 600))
+            }
+            err => panic!("expected WrongDimensions, got {err:?}"),
+        }
+        let gif = vec![
+            0x47, 0x49, 0x46, 0x38, 0x39, 0x61, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x21,
+            0xF9, 0x04, 0x01, 0x00, 0x00, 0x00, 0x00, 0x2C, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00,
+            0x01, 0x00, 0x00, 0x02, 0x02, 0x4C, 0x01, 0x00, 0x3B,
+        ];
+        assert!(matches!(
+            process_avatar_input(&gif).unwrap_err(),
+            AvatarError::UnsupportedFormat
+        ));
+    }
+
+    #[test]
+    fn test_validate_stored_avatar_bytes() {
+        assert!(validate_stored_avatar_bytes(&make_test_jpeg(512)).is_ok());
+        assert!(validate_stored_avatar_bytes(&make_test_png(512)).is_ok());
+        let processed = process_avatar_input(&make_test_png(400)).unwrap();
+        assert!(
+            validate_stored_avatar_bytes(&processed).is_ok(),
+            "processed output always validates"
+        );
+    }
 }

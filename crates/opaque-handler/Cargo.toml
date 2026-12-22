@@ -9,11 +9,11 @@ license.workspace = true
 repository.workspace = true
 rust-version.workspace = true
 
-[features]
-test = []
-
 [dependencies]
 async-trait = { workspace = true }
+rand = { workspace = true }
+tokio = { workspace = true }
+zeroize = { workspace = true }
 
 [dependencies.lldap_auth]
 path = "../auth"
@@ -24,6 +24,3 @@ path = "../domain"
 
 [dependencies.lldap_domain_model]
 path = "../domain-model"
-
-[dev-dependencies]
-mockall = { workspace = true }

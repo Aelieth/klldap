@@ -1,0 +1,24 @@
+mutation SaveKerberosSettings(
+  $input: KerberosSettingsInput!
+  $expectedVersion: Int!
+  $checkOnly: Boolean!
+) {
+  saveKerberosSettings(
+    input: $input
+    expectedVersion: $expectedVersion
+    checkOnly: $checkOnly
+  ) {
+    saved
+    errors {
+      ...SettingLineFields
+    }
+    warnings {
+      ...SettingLineFields
+    }
+  }
+}
+
+fragment SettingLineFields on SettingLine {
+  key
+  message
+}

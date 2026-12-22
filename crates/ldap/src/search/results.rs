@@ -1,10 +1,8 @@
-//! Result conversion for users and groups.
-
 use crate::attributes::{make_ldap_search_group_result_entry, make_ldap_search_user_result_entry};
 use crate::core::utils::LdapInfo;
 use ldap3_proto::proto::LdapOp;
-use lldap_domain::public_schema::PublicSchema;
 use lldap_domain::types::{Group, UserAndGroups, UserId};
+use lldap_schema::PublicSchema;
 
 pub fn convert_users_to_ldap_op<'a>(
     users: Vec<UserAndGroups>,
@@ -21,7 +19,7 @@ pub fn convert_users_to_ldap_op<'a>(
         LdapOp::SearchResultEntry(make_ldap_search_user_result_entry(
             u.user,
             &ldap_info.base_dn_str,
-            expanded_attributes.clone().unwrap(),
+            expanded_attributes.as_ref().unwrap(),
             u.groups.as_deref(),
             &ldap_info.ignored_user_attributes,
             schema,
@@ -45,7 +43,7 @@ pub fn convert_groups_to_ldap_op<'a>(
         LdapOp::SearchResultEntry(make_ldap_search_group_result_entry(
             g,
             &ldap_info.base_dn_str,
-            expanded_attributes.clone().unwrap(),
+            expanded_attributes.as_ref().unwrap(),
             user_filter,
             &ldap_info.ignored_group_attributes,
             schema,

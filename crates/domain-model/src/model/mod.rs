@@ -1,11 +1,19 @@
 pub mod prelude;
 
-pub mod deserialize;
+pub mod codec;
 pub mod groups;
 pub mod jwt_refresh_storage;
 pub mod jwt_storage;
+pub mod kerberos_policies;
+pub mod kerberos_principals;
+pub mod kerberos_realm;
+pub mod login_lockouts;
+pub mod logs;
 pub mod memberships;
+pub mod ou_policies;
 pub mod password_reset_tokens;
+pub mod policies;
+pub mod totp_steps;
 pub mod users;
 
 pub mod user_attribute_schema;

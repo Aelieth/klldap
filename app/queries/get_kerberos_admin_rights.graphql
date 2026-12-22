@@ -1,0 +1,22 @@
+query GetKerberosAdminRights {
+  kerberosAdminRights {
+    source
+    builtInLine
+    text
+    version
+    inEffectVersion
+    holdsRealm
+    appliesLive
+    startProblem
+    history {
+      version
+      savedBy
+      savedAt
+    }
+  }
+  kerberosInfo {
+    enabled
+    realm
+    state
+  }
+}

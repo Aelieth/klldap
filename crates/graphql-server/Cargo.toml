@@ -11,16 +11,16 @@ rust-version.workspace = true
 
 [dependencies]
 anyhow = { workspace = true }
-async-trait = { workspace = true }
 base64 = { workspace = true }
 chrono = { workspace = true }
 juniper = { workspace = true }
+strum = { workspace = true }
 rand = { workspace = true }
-reqwest = { workspace = true, features = ["json"] }
+rsa = "0.10.0"
 serde_json = { workspace = true }
 tracing = { workspace = true }
 urlencoding = { workspace = true }
-uuid = { workspace = true }
+zeroize = { workspace = true }
 
 [dependencies.lldap_access_control]
 path = "../access-control"
@@ -53,31 +53,19 @@ path = "../sql-backend-handler"
 [dependencies.lldap_validation]
 path = "../validation"
 
-[dependencies.lldap-kerberos]
-path = "../kerberos"
+[dependencies.lldap_keycloak]
+path = "../keycloak"
 
 [dependencies.serde]
 workspace = true
+features = ["rc"]
 
 [dev-dependencies]
+getrandom = { version = "0.4", features = ["sys_rng"] }
 mockall = { workspace = true }
 pretty_assertions = { workspace = true }
+serial_test = { workspace = true }
+tokio = { workspace = true }
 
 [dev-dependencies.lldap_test_utils]
 path = "../test-utils"
-
-[dev-dependencies.tokio]
-features = ["full"]
-version = "1.25"
-
-#[dev-dependencies.lldap_auth]
-#path = "../auth"
-#features = ["test"]
-#
-#[dev-dependencies.lldap_opaque_handler]
-#path = "../opaque-handler"
-#features = ["test"]
-
-#[dev-dependencies.lldap_sql_backend_handler]
-#path = "../sql-backend-handler"
-#features = ["test"]

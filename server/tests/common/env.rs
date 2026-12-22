@@ -11,18 +11,6 @@ pub fn database_url() -> String {
     url.unwrap_or("sqlite://e2e_test.db?mode=rwc".to_string())
 }
 
-pub fn ldap_url() -> String {
-    let port = var("LLDAP_LDAP_PORT").ok();
-    let port = port.unwrap_or("3890".to_string());
-    format!("ldap://localhost:{port}")
-}
-
-pub fn http_url() -> String {
-    let port = var("LLDAP_HTTP_PORT").ok();
-    let port = port.unwrap_or("17170".to_string());
-    format!("http://localhost:{port}")
-}
-
 pub fn admin_dn() -> String {
     let user = var("LLDAP_LDAP_USER_DN").ok();
     user.unwrap_or("admin".to_string())

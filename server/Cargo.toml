@@ -1,6 +1,6 @@
 [package]
 name = "lldap"
-version = "0.7.2"
+version.workspace = true
 description = "Super-simple and lightweight LDAP server"
 categories = ["authentication", "command-line-utilities"]
 edition.workspace = true
@@ -11,15 +11,19 @@ license.workspace = true
 repository.workspace = true
 rust-version.workspace = true
 
+[features]
+# Aborts a password change at a named step (LLDAP_TEST_KILL_POINT); for kill tests only.
+kill-points = ["lldap_domain_handlers/kill-points"]
+# Answers Kerberos logins from test files (LLDAP_TEST_ADMISSION_*); for the gate only.
+test-admission = ["lldap-kerberos/test-admission"]
+
 [dependencies]
-actix = "0.13"
-actix-files = "0.6"
+actix-files = "0.7"
 actix-http = "3"
 actix-rt = "2"
 actix-server = "2"
 actix-service = "2"
-actix-tls = { version = "3", features = ["default", "rustls-0_23"] }
-actix-web = { version = "4.12.1", features = ["rustls-0_23"] }
+actix-web = { version = "4.23.1", default-features = false, features = ["macros", "cookies-0_18", "unicode", "compat", "ws", "rustls-0_23"] }
 actix-web-httpauth = "0.8"
 anyhow = { workspace = true }
 async-trait = { workspace = true }
@@ -36,22 +40,20 @@ futures-util = "0"
 hmac = "0.12"
 juniper = { workspace = true }
 jwt = { workspace = true }
-keycloak = "~26.5"
+krb5-types = { workspace = true }
 ldap3_proto = { workspace = true }
 lettre = { version = "0.11.19", features = ["builder", "serde", "smtp-transport", "tokio1-rustls-tls"], default-features = false }
 log = { workspace = true }
-opaque-ke = { workspace = true }
 rand = { workspace = true }
 rand_chacha = "0.3"
 reqwest = { workspace = true, features = ["rustls-tls-webpki-roots"] }
-rustls = { version = "0.23", default-features = false, features = ["ring", "logging", "std", "tls12"] }
-rustls-pemfile = "2"
-rustls-pki-types = "1"
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum", "logging", "std", "tls12"] }
 sea-orm = { workspace = true }
 secstr = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = "0.10"
+socket2 = "0.6"
 strum = { workspace = true }
 thiserror = { workspace = true }
 time = "0.3"
@@ -61,14 +63,11 @@ tokio-stream = "0"
 tokio-util = "0.7"
 tracing = { workspace = true }
 tracing-actix-web = "0.7"
-tracing-attributes = "^0.1.21"
 tracing-forest = { version = "0.3", features = ["smallvec", "chrono", "tokio"] }
-tracing-log = { workspace = true }
 tracing-subscriber = { workspace = true }
 url = { version = "2", features = ["serde"] }
-urlencoding = { workspace = true }
 uuid = { workspace = true, features = ["v1", "v3", "v4", "serde"] }
-webpki-roots = "1"
+zeroize = { workspace = true }
 
 [dependencies.lldap_access_control]
 path = "../crates/access-control"
@@ -92,8 +91,14 @@ path = "../crates/frontend-options"
 [dependencies.lldap_graphql_server]
 path = "../crates/graphql-server"
 
+[dependencies.lldap_keycloak]
+path = "../crates/keycloak"
+
 [dependencies.lldap_ldap]
 path = "../crates/ldap"
+
+[dependencies.lldap-kerberos]
+path = "../crates/kerberos"
 
 [dependencies.lldap_opaque_handler]
 path = "../crates/opaque-handler"
@@ -101,33 +106,36 @@ path = "../crates/opaque-handler"
 [dependencies.lldap_sql_backend_handler]
 path = "../crates/sql-backend-handler"
 
-[dependencies.lldap_validation]
-path = "../crates/validation"
-
 [dev-dependencies]
 assert_cmd = "2"
+base64 = { workspace = true }
+getrandom = { version = "0.4", features = ["sys_rng"] }
 graphql_client = { workspace = true, features = ["graphql_query_derive", "reqwest"] }
 ldap3 = { workspace = true }
 mockall = { workspace = true }
 nix = { version = "0.31", features = ["process", "signal"] }
 pretty_assertions = { workspace = true }
+rsa = "0.10.0"
+tempfile = "3"
 uuid = { workspace = true }
 
 [dev-dependencies.lldap_auth]
 path = "../crates/auth"
-features = ["test"]
 
 [dev-dependencies.lldap_domain]
 path = "../crates/domain"
 features = ["test"]
 
+[dev-dependencies.lldap_mfa]
+path = "../crates/mfa"
+default-features = false
+
 [dev-dependencies.lldap_opaque_handler]
 path = "../crates/opaque-handler"
-features = ["test"]
 
 [dev-dependencies.lldap_sql_backend_handler]
 path = "../crates/sql-backend-handler"
-features = ["test"]
+features = ["test-clock"]
 
 [dev-dependencies.lldap_test_utils]
 path = "../crates/test-utils"
@@ -136,11 +144,6 @@ path = "../crates/test-utils"
 workspace = true
 default-features = false
 features = ["json", "blocking", "rustls-tls"]
-
-[dev-dependencies.serial_test]
-version = "2.0.0"
-default-features = false
-features = ["file_locks"]
 
 [dev-dependencies.figment]
 features = ["test"]

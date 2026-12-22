@@ -1,12 +1,14 @@
-use crate::components::ou_selector::OuSelector;
-use crate::components::status_modal::StatusModal;
+use crate::components::{
+    modal_dialog::ModalDialog, ou_dropdown::OuPicker, ou_tree::disabled_ous_for_users,
+    status_modal::StatusModal,
+};
+use crate::infra::form_utils::input_value;
 use crate::infra::{
     common_component::{CommonComponent, CommonComponentParts},
-    modal::Modal,
+    modal::ModalHandle,
 };
 use anyhow::{Error, Result};
 use graphql_client::GraphQLQuery;
-use wasm_bindgen::JsCast;
 use yew::prelude::*;
 
 #[derive(GraphQLQuery)]
@@ -20,12 +22,14 @@ pub struct CreateOuQuery;
 
 pub struct CreateOu {
     common: CommonComponentParts<Self>,
-    node_ref: NodeRef,
-    modal: Option<Modal>,
+    modal: ModalHandle,
     is_primary: bool,
+    primary_name: String,
+    /// The primary OU a new secondary goes under.
     selected_primary: String,
     secondary_name: String,
     status_message: Option<(String, bool)>,
+    opened: u32,
 }
 
 #[derive(yew::Properties, Clone, PartialEq, Debug)]
@@ -33,7 +37,12 @@ pub struct CreateOuProps {
     pub on_ou_created: Callback<String>,
     pub on_error: Callback<Error>,
     pub ous: Vec<String>,
+    #[prop_or_default]
+    pub domain: Option<String>,
     pub default_primary: String, // "people" or "groups"
+    /// The dialog has no button of its own: it opens each time this number changes.
+    #[prop_or_default]
+    pub open: u32,
 }
 
 pub enum Msg {
@@ -43,6 +52,7 @@ pub enum Msg {
     CreateOuResponse(Result<create_ou_query::ResponseData>),
     ToggleMode(bool),
     PrimarySelected(String),
+    PrimaryNameChanged(String),
     SecondaryNameChanged(String),
     ShowStatus(String, bool),
     DismissStatus,
@@ -58,18 +68,15 @@ impl CommonComponent<CreateOu> for CreateOu {
             Msg::ClickedCreateOu => {
                 self.common.error = None;
                 self.is_primary = true;
+                self.primary_name = String::new();
                 self.selected_primary = ctx.props().default_primary.clone();
                 self.secondary_name = String::new();
                 self.status_message = None;
-                self.modal.as_ref().expect("modal not initialized").show();
+                self.modal.show();
                 Ok(true)
             }
             Msg::ConfirmCreateOu => {
-                let final_name = if self.is_primary {
-                    self.selected_primary.clone()
-                } else {
-                    format!("{}\\{}", self.selected_primary, self.secondary_name)
-                };
+                let final_name = self.new_ou();
                 if final_name.trim().is_empty() {
                     return Ok(true);
                 }
@@ -84,17 +91,13 @@ impl CommonComponent<CreateOu> for CreateOu {
                 Ok(true)
             }
             Msg::DismissModal => {
-                self.modal.as_ref().expect("modal not initialized").hide();
+                self.modal.hide();
                 Ok(true)
             }
             Msg::CreateOuResponse(response) => {
                 match response {
                     Ok(_) => {
-                        let final_name = if self.is_primary {
-                            self.selected_primary.clone()
-                        } else {
-                            format!("{}\\{}", self.selected_primary, self.secondary_name)
-                        };
+                        let final_name = self.new_ou();
                         let msg = format!("Successfully created OU: {}", final_name);
                         ctx.props().on_ou_created.emit(final_name);
                         ctx.link().send_message(Msg::ShowStatus(msg, true));
@@ -105,7 +108,7 @@ impl CommonComponent<CreateOu> for CreateOu {
                         ctx.link().send_message(Msg::ShowStatus(msg, false));
                     }
                 }
-                self.modal.as_ref().expect("modal not initialized").hide();
+                self.modal.hide();
                 Ok(true)
             }
             Msg::ToggleMode(is_primary) => {
@@ -117,6 +120,10 @@ impl CommonComponent<CreateOu> for CreateOu {
             }
             Msg::PrimarySelected(ou) => {
                 self.selected_primary = ou;
+                Ok(true)
+            }
+            Msg::PrimaryNameChanged(name) => {
+                self.primary_name = name;
                 Ok(true)
             }
             Msg::SecondaryNameChanged(name) => {
@@ -146,23 +153,26 @@ impl Component for CreateOu {
     fn create(ctx: &Context<Self>) -> Self {
         Self {
             common: CommonComponentParts::<Self>::create(),
-            node_ref: NodeRef::default(),
-            modal: None,
+            modal: ModalHandle::new(),
             is_primary: true,
+            primary_name: String::new(),
             selected_primary: ctx.props().default_primary.clone(),
             secondary_name: String::new(),
             status_message: None,
+            opened: ctx.props().open,
         }
     }
 
-    fn rendered(&mut self, _: &Context<Self>, first_render: bool) {
-        if first_render {
-            self.modal = Some(Modal::new(
-                self.node_ref
-                    .cast::<web_sys::Element>()
-                    .expect("Modal node is not an element"),
-            ));
+    fn changed(&mut self, ctx: &Context<Self>) -> bool {
+        if ctx.props().open != self.opened {
+            self.opened = ctx.props().open;
+            ctx.link().send_message(Msg::ClickedCreateOu);
         }
+        true
+    }
+
+    fn rendered(&mut self, _: &Context<Self>, first_render: bool) {
+        self.modal.init_on_first_render(first_render);
     }
 
     fn update(&mut self, ctx: &Context<Self>, msg: Self::Message) -> bool {
@@ -186,13 +196,6 @@ impl Component for CreateOu {
 
         html! {
           <>
-          <button
-            class="btn btn-primary"
-            disabled={self.common.is_task_running()}
-            onclick={link.callback(|_| Msg::ClickedCreateOu)}>
-            <i class="bi-plus-circle me-2" aria-label="Create OU" />
-            {"Create OU"}
-          </button>
           {self.show_create_modal(ctx)}
           {status_html}
           </>
@@ -201,6 +204,23 @@ impl Component for CreateOu {
 }
 
 impl CreateOu {
+    /// The OU the dialog creates: a primary by its own name, or a secondary under its primary.
+    fn new_ou(&self) -> String {
+        if self.is_primary {
+            self.primary_name.clone()
+        } else {
+            format!("{}\\{}", self.selected_primary, self.secondary_name)
+        }
+    }
+
+    fn missing_name(&self) -> bool {
+        if self.is_primary {
+            self.primary_name.trim().is_empty()
+        } else {
+            self.selected_primary.trim().is_empty() || self.secondary_name.trim().is_empty()
+        }
+    }
+
     fn show_create_modal(&self, ctx: &Context<Self>) -> Html {
         let link = &ctx.link();
 
@@ -240,13 +260,15 @@ impl CreateOu {
 
             html! {
                 <div class="mb-3">
-                    <label class="form-label">{"Primary OU"}</label>
-                    <OuSelector
+                    <label class="form-label" for="co-parent">{"Primary OU"}</label>
+                    <OuPicker
+                        id="co-parent"
                         ous={primaries}
-                        current_ou={self.selected_primary.clone()}
-                        on_ou_changed={link.callback(Msg::PrimarySelected)}
-                        label={None::<String>}
-                        show_all={false} />
+                        domain={ctx.props().domain.clone()}
+                        current={self.selected_primary.clone()}
+                        off={disabled_ous_for_users()}
+                        full_width=true
+                        on_pick={link.callback(Msg::PrimarySelected)} />
                 </div>
             }
         } else {
@@ -258,15 +280,12 @@ impl CreateOu {
                 <input
                     type="text"
                     class="form-control"
+                    id="co-name"
                     placeholder="Enter primary OU name (e.g. office)"
-                    value={self.selected_primary.clone()}
+                    value={self.primary_name.clone()}
                     oninput={link.callback(|e: InputEvent| {
-                        let value = e.target()
-                            .unwrap()
-                            .dyn_into::<web_sys::HtmlInputElement>()
-                            .unwrap()
-                            .value();
-                        Msg::PrimarySelected(value)
+                        let value = input_value(&e);
+                        Msg::PrimaryNameChanged(value)
                     })} />
             }
         } else {
@@ -274,67 +293,38 @@ impl CreateOu {
                 <input
                     type="text"
                     class="form-control"
+                    id="co-name"
                     placeholder="Enter secondary OU name (e.g. accounting)"
                     value={self.secondary_name.clone()}
                     oninput={link.callback(|e: InputEvent| {
-                        let value = e.target()
-                            .unwrap()
-                            .dyn_into::<web_sys::HtmlInputElement>()
-                            .unwrap()
-                            .value();
+                        let value = input_value(&e);
                         Msg::SecondaryNameChanged(value)
                     })} />
             }
         };
 
         html! {
-          <div
-            class="modal fade"
+          <ModalDialog
             id="createOuModal"
-            tabindex="-1"
-            aria-labelledby="createOuModalLabel"
-            aria-hidden="true"
-            ref={self.node_ref.clone()}>
-            <div class="modal-dialog">
-              <div class="modal-content">
-                <div class="modal-header">
-                  <h5 class="modal-title" id="createOuModalLabel">{"Create New Organizational Unit"}</h5>
-                  <button
-                    type="button"
-                    class="btn-close"
-                    aria-label="Close"
-                    onclick={link.callback(|_| Msg::DismissModal)} />
-                </div>
-                <div class="modal-body">
-                  {mode_selector}
-                  {primary_selector}
-                  <label class="form-label">
-                    {if self.is_primary { "Primary OU name" } else { "Secondary OU name" }}
-                  </label>
-                  {name_input}
-                </div>
-                <div class="modal-footer">
-                  <button
-                    type="button"
-                    class="btn btn-secondary"
-                    onclick={link.callback(|_| Msg::DismissModal)}>
-                    <i class="bi-x-circle me-2"></i>
-                    {"Cancel"}
-                  </button>
-                  <button
-                    type="button"
-                    onclick={link.callback(|_| Msg::ConfirmCreateOu)}
-                    class="btn btn-primary"
-                    disabled={self.common.is_task_running() ||
-                              (self.is_primary && self.selected_primary.trim().is_empty()) ||
-                              (!self.is_primary && (self.selected_primary.trim().is_empty() || self.secondary_name.trim().is_empty()))}>
-                    <i class="bi-check-circle me-2"></i>
-                    {"Create OU"}
-                  </button>
-                </div>
-              </div>
-            </div>
-          </div>
+            node_ref={self.modal.node_ref()}
+            title="Create New Organizational Unit"
+            on_close={link.callback(|_| Msg::DismissModal)}
+            confirm_label="Create OU"
+            confirm_class="btn btn-primary"
+            confirm_disabled={self.common.is_task_running() || self.missing_name()}
+            on_confirm={link.callback(|_| Msg::ConfirmCreateOu)}>
+            {mode_selector}
+            {primary_selector}
+            <label class="form-label" for="co-name">
+              {if self.is_primary { "Primary OU name" } else { "Secondary OU name" }}
+            </label>
+            {name_input}
+            {if self.missing_name() {
+                html! { <div class="form-text">{"Enter a name."}</div> }
+            } else {
+                html! {}
+            }}
+          </ModalDialog>
         }
     }
 }

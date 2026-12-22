@@ -1,16 +1,14 @@
 use super::inputs::AttributeValue;
 use crate::api::{Context, field_error_callback};
 use anyhow::anyhow;
-use base64::{Engine as _, engine::general_purpose};
 use juniper::FieldResult;
 use lldap_access_control::{AdminBackendHandler, ReadonlyBackendHandler};
 use lldap_domain::{
-    images::process_avatar_input,
+    deserialize::deserialize_attribute_value,
     requests::CreateGroupRequest,
-    types::{Attribute as DomainAttribute, AttributeName, Email, Serialized},
+    types::{Attribute as DomainAttribute, AttributeName, Email, ou_reads_as_users},
 };
 use lldap_domain_handlers::handler::{BackendHandler, ReadSchemaBackendHandler};
-use lldap_domain_model::model::deserialize::deserialize_attribute_value;
 use lldap_opaque_handler::OpaqueHandler;
 use lldap_schema::{PublicSchema, schema::AttributeList};
 use std::{collections::BTreeMap, sync::Arc};
@@ -46,7 +44,6 @@ fn validate_ssh_public_key(key: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Resolve an attribute name (which may be an alias) to its canonical name using the schema.
 fn resolve_canonical_name(attribute_list: &AttributeList, name: &str) -> String {
     attribute_list
         .resolve_canonical_name(name)
@@ -117,9 +114,8 @@ pub fn consolidate_attributes(
         })
         .collect::<BTreeMap<_, _>>();
 
-    // Special fields (deprecated top-level) are merged using alias names for .name,
-    // but keyed by (lowercased) canonical to deduplicate aliases like "first_name" + "firstname".
-    // This ensures attributes list takes precedence and no duplicate canonical entries.
+    // Keyed by canonical name, so the deprecated top-level fields never duplicate an alias
+    // already given in the attribute list.
     let field_attrs = [
         ("first_name", first_name),
         ("last_name", last_name),
@@ -143,6 +139,16 @@ pub fn consolidate_attributes(
     provided_attributes.into_values().collect()
 }
 
+pub(super) fn refuse_user_ou_for_group(ou: &str) -> FieldResult<()> {
+    if ou_reads_as_users(ou) {
+        let why = format!(
+            r#"OU "{ou}" reads as a user OU in LDAP; a group needs an OU outside "people""#
+        );
+        return Err(why.into());
+    }
+    Ok(())
+}
+
 pub async fn create_group_with_details<Handler: BackendHandler + OpaqueHandler>(
     context: &Context<Handler>,
     request: super::inputs::CreateGroupInput,
@@ -161,6 +167,7 @@ pub async fn create_group_with_details<Handler: BackendHandler + OpaqueHandler>(
         .find(|a| resolve_canonical_name(schema.group_attributes(), &a.name) == "ou")
         .and_then(|a| a.value.first().cloned())
         .unwrap_or_else(|| "groups".to_string());
+    refuse_user_ou_for_group(&ou_value)?;
 
     let attributes_for_unpack: Vec<_> = raw_attributes
         .into_iter()
@@ -175,9 +182,7 @@ pub async fn create_group_with_details<Handler: BackendHandler + OpaqueHandler>(
     let mut final_attributes = attributes;
     final_attributes.push(DomainAttribute {
         name: AttributeName::from("ou"),
-        value: lldap_domain::types::AttributeValue::String(
-            lldap_domain::types::Cardinality::Singleton(ou_value),
-        ),
+        value: ou_value.into(),
     });
 
     let request = CreateGroupRequest {
@@ -195,14 +200,12 @@ pub fn deserialize_attribute(
     attribute: AttributeValue,
     is_admin: bool,
 ) -> FieldResult<DomainAttribute> {
-    // Resolve to canonical name so that aliases defined in PublicSchema
-    // are normalized before being stored. This prevents duplicates like
-    // firstname + first_name.
+    // Stored under the canonical name, never an alias.
     let canonical_name = resolve_canonical_name(attribute_schema, &attribute.name);
     let attribute_name = AttributeName::from(canonical_name.as_str());
 
     let attr_schema = attribute_schema
-        .get_attribute_schema(attribute_name.as_str())
+        .get_by_name_or_alias(attribute_name.as_str())
         .ok_or_else(|| anyhow!("Attribute {} is not defined in the schema", attribute.name))?;
 
     if attr_schema.is_readonly {
@@ -228,44 +231,72 @@ pub fn deserialize_attribute(
         }
     }
 
-    let is_avatar = canonical_name.eq_ignore_ascii_case("avatar");
-    // jpegphoto (and variants) resolve to canonical "avatar" via resolve_canonical_name above
-
-    let serialized = if is_avatar && !attr_schema.is_list {
-        let val = attribute
-            .value
-            .first()
-            .cloned()
-            .unwrap_or_default()
-            .trim()
-            .to_string();
-
-        if val.is_empty() {
-            Serialized(vec![])
-        } else {
-            match general_purpose::STANDARD.decode(&val) {
-                Ok(raw_bytes) => match process_avatar_input(&raw_bytes) {
-                    Ok(jpeg) => Serialized(jpeg),
-                    Err(e) => return Err(anyhow!("Invalid avatar upload: {}", e).into()),
-                },
-                Err(e) => {
-                    tracing::error!(target: "avatar_debug", "Avatar base64 decode FAILED: {}", e);
-                    return Err(anyhow!("Invalid base64 avatar data: {}", e).into());
-                }
-            }
-        }
-    } else if attr_schema.is_list {
-        Serialized(serde_json::to_vec(&attribute.value).unwrap_or_else(|_| b"[]".to_vec()))
-    } else {
-        let val = attribute.value.first().cloned().unwrap_or_default();
-        Serialized(val.into_bytes())
-    };
-
-    let value =
-        deserialize_attribute_value(&serialized, attr_schema.attribute_type, attr_schema.is_list);
-
+    let value = deserialize_attribute_value(
+        &attribute.value,
+        attr_schema.attribute_type,
+        attr_schema.is_list,
+    )
+    .map_err(|e| anyhow!("Invalid value for attribute {}: {:#}", attribute.name, e))?;
     Ok(DomainAttribute {
         name: attribute_name,
         value,
     })
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use lldap_domain::types::{AttributeType, AttributeValue as DomainValue, Cardinality};
+    use lldap_schema::schema::{AttributeList, AttributeSchema};
+    use pretty_assertions::assert_eq;
+
+    fn attr_input(name: &str, values: &[&str]) -> AttributeValue {
+        AttributeValue {
+            name: name.to_string(),
+            value: values.iter().map(|s| s.to_string()).collect(),
+        }
+    }
+
+    fn schema_of(attr: AttributeSchema) -> AttributeList {
+        AttributeList {
+            attributes: vec![attr],
+        }
+    }
+
+    #[test]
+    fn test_deserialize_attribute_inputs() {
+        let date = schema_of(AttributeSchema::editable("mydate", AttributeType::DateTime));
+        let ints = schema_of(AttributeSchema::editable("myints", AttributeType::Integer).list());
+        for (label, schema, name, values, expected) in [
+            (
+                "rfc3339 datetime",
+                &date,
+                "mydate",
+                vec!["2024-05-01T12:00:00Z"],
+                Some(DomainValue::DateTime(Cardinality::Singleton(
+                    "2024-05-01T12:00:00".parse().unwrap(),
+                ))),
+            ),
+            (
+                "integer list",
+                &ints,
+                "myints",
+                vec!["1", "-2"],
+                Some(DomainValue::Integer(Cardinality::Unbounded(vec![1, -2]))),
+            ),
+            ("empty non-list", &date, "mydate", vec![], None),
+            (
+                "invalid datetime",
+                &date,
+                "mydate",
+                vec!["not-a-date"],
+                None,
+            ),
+        ] {
+            let result = deserialize_attribute(schema, attr_input(name, &values), false);
+            match expected {
+                Some(value) => assert_eq!(result.unwrap().value, value, "{label}"),
+                None => assert!(result.is_err(), "{label}"),
+            }
+        }
+    }
 }

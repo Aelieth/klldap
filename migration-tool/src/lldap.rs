@@ -2,6 +2,7 @@ use std::collections::{HashMap, HashSet};
 
 use anyhow::{Context, Result, anyhow, bail};
 use graphql_client::GraphQLQuery;
+use lldap_auth::zeroize::Zeroizing;
 use requestty::{Question, prompt_one};
 use reqwest::blocking::{Client, ClientBuilder};
 use smallvec::SmallVec;
@@ -60,18 +61,28 @@ impl GraphQLClient {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct User {
     pub user_input: create_user::CreateUserInput,
-    pub password: Option<String>,
+    pub password: Option<Zeroizing<String>>,
     pub dn: String,
+}
+
+impl std::fmt::Debug for User {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("User")
+            .field("user_input", &self.user_input)
+            .field("password", &self.password.as_ref().map(|_| "***********"))
+            .field("dn", &self.dn)
+            .finish()
+    }
 }
 
 impl User {
     // https://github.com/graphql-rust/graphql-client/issues/386
     pub fn new(
         user_input: create_user::CreateUserInput,
-        password: Option<String>,
+        password: Option<Zeroizing<String>>,
         dn: String,
     ) -> User {
         User {
@@ -151,12 +162,20 @@ fn try_login(
         );
     }
     let login_start_response = response.json::<lldap_auth::login::ServerLoginStartResponse>()?;
-    let _login_finish = finish_login(
+    let login_finish = finish_login(
         state,
         password.as_bytes(),
         login_start_response.credential_response,
         &mut rng,
     )?;
+    let req = ClientLoginFinishRequest {
+        server_data: login_start_response.server_data,
+        credential_finalization: login_finish.message,
+        totp_code: None,
+        enrollment_proof: None,
+        mfa_reset_proof: None,
+        session: None,
+    };
     let response = client
         .post(format!("{}/auth/opaque/login/finish", lldap_server))
         .json(&req)
@@ -167,7 +186,16 @@ fn try_login(
             response.status().as_str()
         );
     }
-    let json = serde_json::from_str::<lldap_auth::login::ServerLoginResponse>(&response.text()?)
+    let body = response.text()?;
+    // An enrolled account answers with a challenge instead of a token.
+    if serde_json::from_str::<lldap_auth::login::ServerMfaRequiredResponse>(&body)
+        .is_ok_and(|response| response.mfa_required)
+    {
+        bail!(
+            "{username} has two-factor authentication enabled, which this tool does not support. Migrate with an unenrolled account, or one in the lldap_mfa_disabled group."
+        );
+    }
+    let json = serde_json::from_str::<lldap_auth::login::ServerLoginResponse>(&body)
         .context("Could not parse response")?;
     Ok(json.token)
 }
@@ -205,7 +233,7 @@ pub fn get_lldap_user_and_password(
             })
             .build();
         let answer = prompt_one(question)?;
-        answer.as_string().unwrap().to_owned()
+        Zeroizing::new(answer.as_string().unwrap().to_owned())
     };
     match try_login(lldap_server, &username, &password, client) {
         Err(e) => {
@@ -497,4 +525,29 @@ fn get_lldap_server(client: &Client) -> Result<String> {
             .unwrap()
             .unwrap(),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_a_users_debug_prints_no_password() {
+        let input = CreateUserInput {
+            id: "bob".to_owned(),
+            email: Some("bob@example.com".to_owned()),
+            display_name: None,
+            first_name: None,
+            last_name: None,
+            avatar: None,
+            attributes: None,
+        };
+        let held: Option<Zeroizing<String>> = Some(Zeroizing::new("Imported-Pass-1".to_owned()));
+        let printed = format!("{:?}", User::new(input, held, "uid=bob".to_owned()));
+        assert!(!printed.contains("Imported-Pass-1"), "{printed}");
+        assert!(
+            printed.contains(r#"password: Some("***********")"#),
+            "{printed}"
+        );
+    }
 }

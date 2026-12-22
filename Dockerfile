@@ -1,9 +1,9 @@
-# Use almalinux minimal for builder and runtime (glibc consistency + reliable bindgen)
+# Use almalinux minimal for builder and runtime (one glibc for both)
 FROM quay.io/almalinuxorg/10-minimal AS chef
 
 # Install build deps (Fedora packages)
 RUN microdnf install -y --assumeyes \
-    shadow-utils pkgconf openssl-devel gcc make perl curl gzip krb5-devel clang llvm \
+    shadow-utils pkgconf openssl-devel gcc make perl curl gzip \
     && microdnf clean all
 
 # Create /app directory and lldap user (home = /app)
@@ -24,7 +24,12 @@ ENV PATH="/app/.cargo/bin:${PATH}"
 # Verify Rust/Cargo
 RUN rustc --version && cargo --version
 
-ENV CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS="-C target-cpu=x86-64"
+# x86-64-v2 for release images. `make test` overrides with native.
+# Set the flag only through this variable: RUSTFLAGS would replace .cargo/config.toml's p384 cfg.
+ARG CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS="-C target-cpu=x86-64-v2"
+ENV CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS=$CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS
+ARG CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS
+ENV CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS=$CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS
 
 # Install cargo-chef for dependency caching, add wasm target
 RUN cargo install cargo-chef && rustup target add wasm32-unknown-unknown
@@ -39,56 +44,76 @@ RUN cargo chef cook --release --recipe-path recipe.json
 
 COPY --chown=lldap:lldap . .
 
+# Empty for every release image; `make test-kill-points` sets lldap/kill-points lldap/test-admission.
+ARG LLDAP_FEATURES=
 RUN cargo build --release \
     -p lldap \
     -p lldap_migration_tool \
-    -p lldap_set_password \
-    -p lldap-kerberos
+    -p lldap_set_password ${LLDAP_FEATURES:+--features "$LLDAP_FEATURES"}
 
 # Install wasm tools
 RUN cargo install wasm-pack --locked
 RUN cargo install wasm-bindgen-cli --locked
 
 # Build the frontend
-RUN cd app && wasm-pack build --target web --release
-RUN cd app && gzip -9 -k -f pkg/lldap_app_bg.wasm
+RUN ./app/build.sh
 
-# Final runtime image
-FROM quay.io/almalinuxorg/10-minimal
-
-# Gosu for privilege drop
-ENV GOSU_VERSION=1.17
+# Fetch and GPG-verify tini and gosu in a build-only stage so wget and gnupg stay out of runtime.
+# AlmaLinux 10 does not package tini; its README names subkey
+# 595E85A6B1B4779EA4DAAEC70B588DFF0527A9B7, fetched by its primary key from keys.openpgp.org.
+FROM quay.io/almalinuxorg/10-minimal AS runtime-tools
+ENV TINI_VERSION=v0.19.0 GOSU_VERSION=1.17
 RUN microdnf install -y --assumeyes ca-certificates wget gnupg && \
     arch="$(uname -m)" && \
     case "${arch}" in \
-        x86_64) gosuArch='amd64' ;; \
-        aarch64) gosuArch='arm64' ;; \
+        x86_64) binArch='amd64' ;; \
+        aarch64) binArch='arm64' ;; \
         *) echo >&2 "error: unsupported architecture: '${arch}'"; exit 1 ;; \
     esac && \
-    wget -O /usr/local/bin/gosu "https://github.com/tianon/gosu/releases/download/${GOSU_VERSION}/gosu-${gosuArch}" && \
-    wget -O /usr/local/bin/gosu.asc "https://github.com/tianon/gosu/releases/download/${GOSU_VERSION}/gosu-${gosuArch}.asc" && \
-    export GNUPGHOME="$(mktemp -d)" && \
+    wget -O /usr/local/bin/tini "https://github.com/krallin/tini/releases/download/${TINI_VERSION}/tini-static-${binArch}" && \
+    wget -O /usr/local/bin/tini.asc "https://github.com/krallin/tini/releases/download/${TINI_VERSION}/tini-static-${binArch}.asc" && \
+    GNUPGHOME="$(mktemp -d)" && export GNUPGHOME && \
+    gpg --batch --keyserver hkps://keys.openpgp.org --recv-keys 6380DC428747F6C393FEACA59A84159D7001A4E5 && \
+    gpg --batch --status-fd 1 --verify /usr/local/bin/tini.asc /usr/local/bin/tini \
+        | grep -q '^\[GNUPG:\] VALIDSIG 595E85A6B1B4779EA4DAAEC70B588DFF0527A9B7 ' && \
+    gpgconf --kill all && \
+    rm -rf "$GNUPGHOME" /usr/local/bin/tini.asc && \
+    chmod +x /usr/local/bin/tini && \
+    tini --version && \
+    wget -O /usr/local/bin/gosu "https://github.com/tianon/gosu/releases/download/${GOSU_VERSION}/gosu-${binArch}" && \
+    wget -O /usr/local/bin/gosu.asc "https://github.com/tianon/gosu/releases/download/${GOSU_VERSION}/gosu-${binArch}.asc" && \
+    GNUPGHOME="$(mktemp -d)" && export GNUPGHOME && \
     gpg --batch --keyserver hkps://keys.openpgp.org --recv-keys B42F6819007F00F88E364FD4036A9C25BF357DD4 && \
     gpg --batch --verify /usr/local/bin/gosu.asc /usr/local/bin/gosu && \
     gpgconf --kill all && \
     rm -rf "$GNUPGHOME" /usr/local/bin/gosu.asc && \
     chmod +x /usr/local/bin/gosu && \
+    gosu --version && \
     gosu nobody true && \
     microdnf clean all
 
-# Recreate lldap user
-RUN groupadd -g 1000 lldap && \
-    useradd -u 1000 -g lldap -d /app -s /bin/bash lldap && \
-    chown -R lldap:lldap /app
+# Runtime base, shared by the default and the rootless image (upstream's debian-base)
+FROM quay.io/almalinuxorg/10-minimal AS runtime
 
-# Runtime deps (Kerberos + LLDAP needs)
+# Recreate lldap user (shadow-utils provides groupadd and useradd, removed right after so it does
+# not stay in the image). useradd makes /app 0700; -rootless needs it readable by another user.
+RUN microdnf install -y --assumeyes shadow-utils && \
+    groupadd -g 1000 lldap && \
+    useradd -u 1000 -g lldap -d /app -s /bin/bash lldap && \
+    chown -R lldap:lldap /app && \
+    chmod 0755 /app && \
+    microdnf remove -y shadow-utils && \
+    microdnf clean all
+
+# Runtime deps: Kerberos and LDAP client tools for docker exec
 RUN microdnf install -y --assumeyes \
-    tzdata bash openssl cyrus-sasl-gssapi krb5-server krb5-libs krb5-workstation openldap-clients procps-ng ca-certificates sudo strace \
+    tzdata bash openssl cyrus-sasl-gssapi krb5-libs krb5-workstation openldap-clients procps-ng ca-certificates \
     && microdnf clean all
+COPY --from=runtime-tools /usr/local/bin/tini /usr/local/bin/tini
 
 # Pre-create persistent directories with correct ownership
-RUN mkdir -p /data/cert /var/kerberos/krb5kdc /var/log/krb5 && \
-    chown -R lldap:lldap /data /var/kerberos /var/log/krb5
+RUN mkdir -p /data/cert /var/kerberos/krb5kdc && \
+    chown -R lldap:lldap /data /var/kerberos
 
 WORKDIR /app
 
@@ -97,47 +122,57 @@ COPY --from=builder --chown=lldap:lldap /app/target/release/lldap /app/target/re
 COPY --from=builder --chown=lldap:lldap /app/app/static /app/app/static
 COPY --from=builder --chown=lldap:lldap /app/app/pkg /app/app/pkg
 COPY --from=builder --chown=lldap:lldap /app/app/index.html /app/app/index.html
-COPY --from=builder --chown=lldap:lldap /app/target/release/kerberos_manager /app/
 
 # Copy configs and templates
 COPY --chown=lldap:lldap lldap_config.docker_template.toml /app/
 COPY --chown=lldap:lldap scripts/bootstrap.sh /app/
-COPY --chown=lldap:lldap kerberos/kerberos_config.template.toml /app/kerberos_config.template.toml
-COPY --chown=lldap:lldap kerberos/krb5.template.conf /app/krb5.template.conf
-COPY --chown=lldap:lldap kerberos/kdc.template.conf /app/kdc.template.conf
-COPY --chown=lldap:lldap kerberos/kadm5.template.acl /app/kadm5.template.acl
-COPY --chown=lldap:lldap kerberos/keycloak_config.template.toml /app/keycloak_config.template.toml
-
-# Combined entrypoint
-COPY --chown=lldap:lldap entrypoint.sh /entrypoint.sh
-COPY --chown=lldap:lldap start-lldap.sh /start-lldap.sh
-RUN chmod +x /entrypoint.sh
-RUN chmod +x /start-lldap.sh
-
-# Setup sudo for kadmin.local
-COPY sudoers-lldap /etc/sudoers.d/lldap
-RUN chmod 0440 /etc/sudoers.d/lldap
 
 # Volumes for persistence
 VOLUME /data /var/kerberos/krb5kdc
 
 # Ports
-EXPOSE 3890 17170 88/tcp 88/udp 749/tcp
+EXPOSE 3890 17170 1088/tcp 1088/udp 1464/tcp 1464/udp
 
-# UID/GID can be overridden at runtime for rootless deployments (e.g. podman rootless,
-# docker --user, or kubernetes securityContext). Scripts + gosu will use them.
-# Default matches the lldap user created below (1000:1000). The named "lldap" user/group
-# is intentionally kept so that kerberos_manager's sudo/chown steps (which reference the
-# name) continue to act as a sanity check that the user exists in the image.
+# UID and GID choose the server's user, as upstream's do; KLLDAP 0.7.2's LLDAP_UID and
+# LLDAP_GID still work and win when set. The entrypoint reads them with printenv.
 ENV UID=1000 GID=1000
+# The realm runs inside the server; client tools in the container read the krb5.conf it writes.
+# The KDC listens on 1088, kpasswd on 1464 and kadmin on 127.0.0.1:1749 (the code's defaults):
+# publish 88:1088 and 464:1464.
+# The code's paths are relative to the working directory, as upstream's are; the image keeps them
+# where 0.7.2 had them, which a 0.7.2 config does not name.
+ENV KRB5_CONFIG=/data/krb5.conf \
+    LLDAP_KERBEROS_OPTIONS__DATA_DIR=/var/kerberos/krb5kdc \
+    LLDAP_KERBEROS_OPTIONS__ADMIN_KEYTAB=/data/kadm5.keytab \
+    LLDAP_KEYCLOAK_OPTIONS__KEYTAB=/data/keytab/keycloak-http.keytab \
+    LLDAP_KERBEROS_OPTIONS__CLIENT_CONFIG=/data/krb5.conf \
+    LLDAP_KEYCLOAK_OPTIONS__CONFIG_FILE=/data/keycloak_config.toml
 
 # Entry & health — pass --config-file explicitly (like upstream LLDAP) so the prepared
 # /data/lldap_config.toml (with key_seed, database_url pointing at the volume, etc.) is
-# always used for both the long-lived server and healthchecks.
-ENTRYPOINT ["/entrypoint.sh"]
+# always used for both the long-lived server and healthchecks. The plain healthcheck passes a
+# server whose Kerberos realm did not open and which serves the directory alone
+# (directory-only); an admin-only server is unhealthy. "healthcheck --kerberos" is the command
+# that fails unless the realm serves.
+ENTRYPOINT ["tini", "--", "/docker-entrypoint.sh"]
 CMD ["run", "--config-file", "/data/lldap_config.toml"]
-HEALTHCHECK CMD ["/app/lldap", "healthcheck", "--config-file", "/data/lldap_config.toml"]
+HEALTHCHECK --start-period=90s --interval=30s --retries=3 \
+    CMD ["/app/lldap", "healthcheck", "--config-file", "/data/lldap_config.toml"]
 
+ARG VERSION=dev
 LABEL maintainer="Aelieth <https://github.com/Aelieth>" \
-      version="0.7.2" \
-      description="KLLDAP"
+      version="${VERSION}" \
+      description="KLLDAP" \
+      org.opencontainers.image.licenses="GPL-3.0-only"
+
+# Rootless image (upstream's -rootless): the server runs as lldap from the start.
+FROM runtime AS rootless
+COPY --chown=lldap:lldap docker-entrypoint-rootless.sh /docker-entrypoint.sh
+RUN chmod +x /docker-entrypoint.sh
+USER lldap
+
+# Default image, last so a plain build gives it: a root start, ownership repair, then gosu.
+FROM runtime AS default
+COPY --from=runtime-tools /usr/local/bin/gosu /usr/local/bin/gosu
+COPY --chown=lldap:lldap docker-entrypoint.sh /docker-entrypoint.sh
+RUN chmod +x /docker-entrypoint.sh

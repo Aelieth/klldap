@@ -8,29 +8,34 @@
 # verbose=false
 
 ## The host address that the LDAP server will be bound to.
-## To enable IPv6 support, simply switch "ldap_host" to "::":
+## The default "::" listens on both IPv6 and IPv4. Where IPv6 is not available, the server
+## listens on "0.0.0.0" and says so. To listen on IPv4 only, change it to "0.0.0.0".
 ## To only allow connections from localhost (if you want to restrict to local self-hosted services),
 ## change it to "127.0.0.1" ("::1" in case of IPv6).
-## If LLDAP server is running in docker, set it to "0.0.0.0" ("::" for IPv6) to allow connections
-## originating from outside the container.
-#ldap_host = "0.0.0.0"
+## If LLDAP server is running in docker, the default already allows connections originating
+## from outside the container.
+#ldap_host = "::"
 
 ## The port on which to have the LDAP server.
 #ldap_port = 3890
 
 ## The host address that the HTTP server will be bound to.
-## To enable IPv6 support, simply switch "http_host" to "::".
+## The default "::" listens on both IPv6 and IPv4. Where IPv6 is not available, the server
+## listens on "0.0.0.0" and says so. To listen on IPv4 only, change it to "0.0.0.0".
 ## To only allow connections from localhost (if you want to restrict to local self-hosted services),
 ## change it to "127.0.0.1" ("::1" in case of IPv6).
-## If LLDAP server is running in docker, set it to "0.0.0.0" ("::" for IPv6) to allow connections
-## originating from outside the container.
-#http_host = "0.0.0.0"
+## If LLDAP server is running in docker, the default already allows connections originating
+## from outside the container.
+#http_host = "::"
 
 ## The port on which to have the HTTP server, for user login and
 ## administration.
 #http_port = 17170
 
-## The public URL of the server, for password reset links.
+## The public URL of the server, for password reset links. Required when
+## smtp_options.enable_password_reset is true: the emailed link is built from it,
+## so a loopback value (the default) is unreachable by recipients. Set it to your
+## real UI URL, e.g. https://ldap.example.com (env: LLDAP_HTTP_URL).
 #http_url = "http://localhost"
 
 ## The path to the front-end assets (relative to the working directory).
@@ -86,7 +91,48 @@
 ## can set this to true to force a reset of the admin password to the value
 ## of ldap_user_pass above.
 ## Alternatively, you can set it to "always" to reset every time the server starts.
+## If the admin has Kerberos sync and Kerberos cannot take part (disabled, the
+## realm does not open, a start pass fails, or the reset with the realm fails),
+## the reset turns the admin's Kerberos sync off, with a warning and one log row.
+## Stop every other server that uses the database first, as for an upgrade. See
+## docs/kerberos.md.
 # force_ldap_user_pass_reset = false
+
+## Accept a private key (key_file / key_seed) that differs from the one the database
+## was created with. Every stored password becomes unusable; combine with
+## force_ldap_user_pass_reset and have users reset their passwords. Env variable:
+## LLDAP_FORCE_UPDATE_PRIVATE_KEY
+# force_update_private_key = false
+
+## Second factor (TOTP) for every user: "off"; "enabled" = users who enrolled an
+## authenticator give its code too: the web login asks for it after the password, and LDAP
+## binds and /auth/simple/login take password:code (yourpassword:123456); "always" = every
+## user must enroll. 0.8.0's false and true still mean "off" and "enabled". Left unset, as
+## here, each OU's policy item enable-mfa decides (off by default); once set, this line
+## overrides every OU. Members of the lldap_mfa_disabled group are exempt.
+## Env variable: LLDAP_ENABLE_MFA
+# enable_mfa = "enabled"
+
+## The time zone the OUs' login-hours windows are read in: an IANA name such as
+## "America/Chicago", read once at start from the system's zone files
+## (/usr/share/zoneinfo, or TZDIR when it is set); "UTC" is built in. Name the zone
+## itself: names under right/ or posix/, localtime and posixrules are refused. An unknown
+## name, or a file that is not a zone file, refuses the start. A tzdata update takes effect
+## at the next start.
+## Env variable: LLDAP_LOGIN_HOURS_TIMEZONE
+# login_hours_timezone = "UTC"
+
+## Reverse proxies whose X-Forwarded-For header the OUs' allowed-networks believe: one
+## string of comma-separated CIDRs. Only a request whose socket peer is inside one of them
+## is judged by the header, read from the right: the first address that is not itself a
+## listed proxy is the client's. An entry on the way that is not a bare address (a port,
+## brackets, a name, an empty element) leaves the client unknown, which a non-empty list
+## refuses; a listed proxy that sends no header is itself the client. List a proxy only if
+## it appends the address it saw. Empty, as here, the header is never read for a decision.
+## The Forwarded header is not read. A bad entry refuses the start, naming it. LDAP and
+## Kerberos always judge their socket peer. See docs/allowed-networks.md.
+## Env variable: LLDAP_TRUSTED_PROXIES
+# trusted_proxies = "10.0.0.2/32, 2001:db8::2/128"
 
 ## Database URL.
 ## This encodes the type of database (SQlite, MySQL, or PostgreSQL)
@@ -101,15 +147,34 @@
 ## This can be overridden with the LLDAP_DATABASE_URL env variable.
 database_url = "sqlite:////data/users.db?mode=rwc"
 
+## Workers answering LDAP, LDAPS and HTTP; 1 by default, up to the number of
+## cores. On SQLite more workers do not raise the read rate: every read waits
+## for the one database connection.
+## This can be overridden with the LLDAP_WORKERS env variable.
+#workers = 1
+
+## The database pool's size. Unset, it is 1 on SQLite and 5 on PostgreSQL or
+## MySQL/MariaDB. SQLite takes one connection only: more stops the start.
+## This can be overridden with the LLDAP_DATABASE_MAX_CONNECTIONS env variable.
+#database_max_connections = 5
+
+## Seconds allowed for an orderly stop (draining clients, stopping the Kerberos
+## realm, flushing logs and closing the database pool). Set container or systemd
+## stop timeouts above this value.
+## This can be overridden with the LLDAP_SHUTDOWN_GRACE_SECONDS env variable.
+#shutdown_grace_seconds = 5
+
 ## Private key file.
 ## Not recommended, use key_seed instead.
 ## Contains the secret private key used to store the passwords safely.
 ## Note that even with a database dump and the private key, an attacker
 ## would still have to perform an (expensive) brute force attack to find
 ## each password.
-## Randomly generated on first run if it doesn't exist.
+## Randomly generated on first run if it doesn't exist. The default is
+## "server_key" relative to the working directory (/app in the image, which is
+## not persisted): in Docker, use a path under /data.
 ## Env variable: LLDAP_KEY_FILE
-#key_file = "/data/private_key"
+#key_file = "/data/server_key"
 
 ## Seed to generate the server private key, see key_file above.
 ## This can be any random string, the recommendation is that it's at least 12
@@ -118,10 +183,10 @@ database_url = "sqlite:////data/users.db?mode=rwc"
 key_seed = "RanD0m STR1ng"
 
 ## Ignored attributes.
-## Some services will request attributes that are not present in LLDAP. When it
-## is the case, LLDAP will warn about the attribute being unknown. If you want
-## to ignore the attribute and the service works without, you can add it to this
-## list to silence the warning.
+## Some services (e.g. SSSD enumeration) request attributes KLLDAP doesn't model. Common ones
+## (shadow*, authorizedService, host, rhost, userPassword) are recognized as built-in no-ops and
+## never logged. Anything else is quietly dropped and logged only at debug level; add such names
+## here to suppress that debug line too.
 #ignored_user_attributes = [ "sAMAccountName" ]
 #ignored_group_attributes = [ "mail", "userPrincipalName" ]
 
@@ -131,12 +196,21 @@ key_seed = "RanD0m STR1ng"
 [smtp_options]
 ## Whether to enabled password reset via email, from LLDAP.
 #enable_password_reset=true
+## A user's reset request sends mail at most once in this many seconds, and never
+## while a reset link of theirs is still open. A request inside it answers the same and
+## sends nothing. 0 turns this off.
+#reset_request_interval_seconds=300
 ## The SMTP server.
 #server="smtp.gmail.com"
 ## The SMTP port.
 #port=587
 ## How the connection is encrypted, either "NONE" (no encryption), "TLS" or "STARTTLS".
 #smtp_encryption = "TLS"
+## PEM of the CA certificate(s) that signed the SMTP server's certificate, trusted
+## in addition to the roots in the binary. A self-signed server certificate that is
+## itself marked as a CA (what `openssl req -x509` makes by default) is refused as a
+## server certificate, so sign the server's certificate with that CA.
+#tls_root_cert_file = "/data/smtp-root.pem"
 ## The SMTP user, usually your email address.
 #user="sender@gmail.com"
 ## The SMTP password.
@@ -159,6 +233,11 @@ key_seed = "RanD0m STR1ng"
 #cert_file="/data/cert.pem"
 ## Certificate key file.
 #key_file="/data/key.pem"
+## Whether the plain LDAP port offers StartTLS, with the same certificate and key.
+#starttls_enabled=false
+## With LDAPS or StartTLS on: refuse a bind, a password change or a userPassword write made
+## without TLS (confidentialityRequired). It does nothing while neither is on.
+#require_tls_for_bind=false
 
 ## Options to configure the healthcheck command.
 ## To set these options from environment variables, use the following format
@@ -172,3 +251,112 @@ key_seed = "RanD0m STR1ng"
 ## If "ldap_host" is set to a specific IP address, this must be set to match if the built-in
 ## healthcheck command is used.
 #ldap_host = "localhost"
+
+## Options for the Kerberos realm that runs beside the directory.
+## To set these options from environment variables, use the following format
+## (example with realm): LLDAP_KERBEROS_OPTIONS__REALM
+[kerberos_options]
+## Run Kerberos with the directory: users with kerberossync get principals, and the
+## healthcheck of a ready realm also requires the KDC and the admin keytab. Set false to run
+## without a realm.
+#enabled = true
+## The realm. Defaults to the domain of ldap_base_dn, uppercased (dc=example,dc=com gives
+## EXAMPLE.COM).
+#realm = "EXAMPLE.COM"
+## Ticket lifetimes take a Kerberos duration ("24h", "7d", "36000s") or a
+## bare number of seconds ("36000"), quoted or not, in the file or the
+## environment. Zero and a negative are refused, and a ticket_lifetime of ten minutes
+## or less (the armor ticket of the code at kinit).
+#ticket_lifetime = "24h"
+#renew_lifetime = "7d"
+## Issue forwardable tickets.
+#forwardable = true
+## Match a client principal without regard to case
+## (LLDAP_KERBEROS_OPTIONS__CLIENT_CASE_FOLD). kinit Livebob finds livebob, and
+## the ticket carries the name as typed unless the client asks for the canonical
+## name. At start the server warns once for each set of principals that differ
+## only in case. Set false to match names exactly.
+#client_case_fold = true
+## A user who must give a second factor at the directory (enable_mfa or an OU's
+## enable-mfa at "always", or at "enabled" once enrolled) gets a Kerberos ticket only
+## within this long after a sign-in with password and code at a directory door (an LDAP
+## bind or /auth/simple/login with "password:code", the web login, or the finish of an
+## enrolment or of a replacement of the factor). A Kerberos
+## duration ("10m", "1h") or a bare number of seconds ("600"). "0" opens no window: such
+## a user's kinit then needs the code (kinit -l 5m, then kinit -T). A negative is refused.
+## Unset, each OU's policy item mfa-proof-window-seconds decides (default 600); set, this
+## overrides every OU.
+#mfa_proof_window = "10m"
+## Ask that kinit come from the address the code was given from. Unset, each OU's
+## mfa-proof-address decides (default any-address); set, this overrides every OU.
+#mfa_proof_same_address = false
+## Session and long-term keys. Accepts aes256-cts-hmac-sha1-96,
+## aes128-cts-hmac-sha1-96, aes256-cts-hmac-sha384-192 and
+## aes128-cts-hmac-sha256-128. 3DES and RC4 are refused as deprecated
+## (RFC 8429). Camellia is refused because the embedded KDC does not serve it.
+## One type name per item: family names such as "aes" or "default", +/- prefixes and two
+## names in one item are refused. A new first type rolls krbtgt's key at the next boot.
+#supported_enctypes = ["aes256-cts-hmac-sha1-96"]
+## KDC listen address and port (UDP and TCP). Publish 1088 as 88.
+#kdc_host = "0.0.0.0"
+#kdc_port = 1088
+## kadmin listen address and port, on the container's loopback. Use it with docker exec.
+#kadmin_host = "127.0.0.1"
+#kadmin_port = 1749
+## kpasswd: a user's change of their own password, UDP and TCP. Publish 1464 as 464.
+## Another principal's password is never set through it.
+#enable_kpasswd = true
+#kpasswd_host = "0.0.0.0"
+#kpasswd_port = 1464
+## Extra kadmin ACL lines, read until kadmin rights are saved on the web interface's Kerberos
+## page (Admin rights); from then on the database's are used. admin/admin@REALM * is always granted.
+#kadmin_acl = "/data/kadm5.acl"
+## What the server goes on serving when the realm does not open at start
+## (LLDAP_KERBEROS_OPTIONS__ON_REALM_FAILURE).
+## "directory-only": the directory serves everyone as configured, while the KDC and kadmin
+## do not serve and every change that needs a Kerberos principal is refused.
+## "admin-only": only admins may sign in, and LDAP, LDAPS and the web interface listen on
+## loopback only. Until 0.8.1 that was the only behaviour.
+## A server stays admin-only whatever is set here when the realm's lockout file is missing,
+## unreadable or not a lockout file, when the database has never held a realm, and when it
+## cannot learn that it holds the realm. /health answers 200 for directory-only;
+## "lldap healthcheck --kerberos" fails unless the realm serves.
+#on_realm_failure = "directory-only"
+## The image sets these paths by ENV too; the code's defaults are relative to the working
+## directory.
+## Database and stash. The directory itself is mode 0700.
+data_dir = "/var/kerberos/krb5kdc"
+## Admin keytab, rewritten every boot at mode 0600.
+admin_keytab = "/data/kadm5.keytab"
+## Client krb5.conf written at every boot, for tools inside the container.
+client_config = "/data/krb5.conf"
+
+## Options to configure the event log.
+## To set these options from environment variables, use the following format
+## (example with retention_days): LLDAP_LOG_OPTIONS__RETENTION_DAYS
+[log_options]
+## Persist events (logins, binds, directory changes, denials) to the database.
+## The terminal lines are printed either way; the two limits below still apply.
+#persist = true
+## Delete events older than this many days (a longer history: 90). 0 keeps them forever.
+#retention_days = 30
+## Keep at most this many events, oldest first (a longer history: 100000). 0 means unlimited.
+#max_entries = 50000
+## Store one successful bind per user, protocol and address within this many seconds, so
+## service accounts that bind constantly do not fill max_entries. 0 stores every bind.
+#bind_coalesce_seconds = 300
+
+## Options for the Keycloak federation tab.
+## To set these options from environment variables, use the following format
+## (example with admin_pass): LLDAP_KEYCLOAK_OPTIONS__ADMIN_PASS
+## A secret may also be read from a file: LLDAP_KEYCLOAK_OPTIONS__ADMIN_PASS_FILE
+## If both are set, the plain value wins.
+[keycloak_options]
+## Where the Federation tab stores the URL, realm, admin user and Keycloak's host names.
+config_file = "/data/keycloak_config.toml"
+## Keycloak HTTP keytab, written by Export keytab: HTTP/<host> for each saved host name.
+keytab = "/data/keytab/keycloak-http.keytab"
+## PEM certificates trusted for Keycloak besides the bundled roots and the system's store.
+#ca_file = "/data/keycloak-ca.pem"
+## Keycloak admin password. No default. Not written into the file above.
+#admin_pass = "changeme"

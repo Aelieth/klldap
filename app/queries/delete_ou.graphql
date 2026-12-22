@@ -1,5 +1,9 @@
-mutation DeleteOuQuery($name: String!) {
-  deleteOu(name: $name) {
-    ok
+mutation DeleteOuQuery($name: String!, $members: OuMembers) {
+  deleteOu(name: $name, members: $members) {
+    moved
+    removed
+    retired
+    policies
+    warnings
   }
 }

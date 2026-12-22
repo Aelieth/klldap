@@ -1,20 +1,35 @@
 ###
-### lldap - podman quadlet file
+### klldap - podman quadlet file (adapted from upstream LLDAP's; untested with rootless podman)
 ### https://docs.podman.io/en/latest/markdown/podman-systemd.unit.5.html
 ###
 
 [Unit]
-Description=LLDAP container
-Documentation=https://github.com/lldap/lldap
+Description=KLLDAP container
+Documentation=https://github.com/Aelieth/klldap
 Requires=lldap-db.service
 
 [Service]
 Restart=on-failure
+TimeoutStopSec=30
 
 [Container]
-AutoUpdate=registry
+# The image is built first (see docs/install.md); podman keeps a locally built image under localhost/.
 ContainerName=lldap
-Image=docker.io/lldap/lldap:stable-debian
+Image=localhost/aelieth/klldap:0.8.6
+# Above KLLDAP's shutdown_grace_seconds (default 5s); on Podman 5.4+ StopTimeout=15 is equivalent.
+PodmanArgs=--stop-timeout=15
+
+# /data holds the config, keytabs and (for sqlite) the database; the KDC database has
+# its own volume. Both must persist.
+Volume=lldap-data.volume:/data:Z
+Volume=lldap-kdc.volume:/var/kerberos/krb5kdc:Z
+
+# Kerberos clients need the KDC on 88 and kpasswd on 464; the image listens on 1088 and 1464.
+# kadmin listens on loopback inside the container and is not published.
+PublishPort=88:1088/tcp
+PublishPort=88:1088/udp
+PublishPort=464:1464/tcp
+PublishPort=464:1464/udp
 
 # using multiple networks for traefik and db, not essential
 Network=lldap-frontend.network
@@ -33,11 +48,13 @@ Environment=LLDAP_JWT_SECRET_FILE=/run/secrets/lldap-jwt-secret
 Environment=LLDAP_LDAP_USER_PASS_FILE=/run/secrets/lldap-ldap-user-pass
 
 
-# health check
-HealthCmd=/app/lldap healthcheck
+# health check (the start period covers the realm's first start). It passes a server whose
+# Kerberos realm did not open and which serves the directory alone; add --kerberos after
+# "healthcheck" to have it fail unless the realm serves.
+HealthCmd=/app/lldap healthcheck --config-file /data/lldap_config.toml
 HealthInterval=30s
 HealthRetries=3
-HealthStartPeriod=15s
+HealthStartPeriod=90s
 HealthTimeout=30s
 
 # if using traefik, automatically configure to proxy the web service

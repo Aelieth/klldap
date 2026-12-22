@@ -10,6 +10,42 @@ use lldap_opaque_handler::OpaqueHandler;
 use lldap_schema::{AttributeSchema as SchemaAttributeSchema, PublicSchema};
 use serde::{Deserialize, Serialize};
 
+// GraphQL-facing projection of lldap_schema::AttributeType, whose photo type is stored as
+// Avatar: listed as JPEG_PHOTO, as LLDAP lists it; AVATAR is an accepted alias (owed 6).
+#[derive(PartialEq, Eq, Debug, Clone, Copy, juniper::GraphQLEnum)]
+#[graphql(name = "AttributeType")]
+pub enum GraphQLAttributeType {
+    String,
+    Integer,
+    JpegPhoto,
+    DateTime,
+    #[graphql(deprecated = "Accepted alias for JPEG_PHOTO")]
+    Avatar,
+}
+
+impl From<GraphQLAttributeType> for lldap_domain::types::AttributeType {
+    fn from(t: GraphQLAttributeType) -> Self {
+        match t {
+            GraphQLAttributeType::String => Self::String,
+            GraphQLAttributeType::Integer => Self::Integer,
+            GraphQLAttributeType::Avatar | GraphQLAttributeType::JpegPhoto => Self::Avatar,
+            GraphQLAttributeType::DateTime => Self::DateTime,
+        }
+    }
+}
+
+impl From<lldap_domain::types::AttributeType> for GraphQLAttributeType {
+    fn from(t: lldap_domain::types::AttributeType) -> Self {
+        use lldap_domain::types::AttributeType;
+        match t {
+            AttributeType::String => Self::String,
+            AttributeType::Integer => Self::Integer,
+            AttributeType::Avatar => Self::JpegPhoto,
+            AttributeType::DateTime => Self::DateTime,
+        }
+    }
+}
+
 #[derive(PartialEq, Eq, Debug, Serialize, Deserialize, Clone)]
 pub struct AttributeSchema<Handler: BackendHandler> {
     schema: SchemaAttributeSchema,
@@ -35,8 +71,8 @@ impl<Handler: BackendHandler + OpaqueHandler> AttributeSchema<Handler> {
         self.schema.aliases.clone()
     }
 
-    fn attribute_type(&self) -> lldap_domain::types::AttributeType {
-        self.schema.attribute_type
+    fn attribute_type(&self) -> GraphQLAttributeType {
+        self.schema.attribute_type.into()
     }
 
     fn is_list(&self) -> bool {
@@ -69,6 +105,10 @@ pub struct AttributeValue<Handler: BackendHandler> {
 
 #[graphql_object(context = Context<Handler>)]
 impl<Handler: BackendHandler + OpaqueHandler> AttributeValue<Handler> {
+    pub(crate) fn name(&self) -> &str {
+        self.attribute.name.as_str()
+    }
+
     fn value(&self) -> FieldResult<Vec<String>> {
         Ok(serialize_attribute_to_graphql(&self.attribute.value))
     }
@@ -79,10 +119,6 @@ impl<Handler: BackendHandler + OpaqueHandler> AttributeValue<Handler> {
 }
 
 impl<Handler: BackendHandler> AttributeValue<Handler> {
-    pub(crate) fn name(&self) -> &str {
-        self.attribute.name.as_str()
-    }
-
     fn from_value(attr: DomainAttribute, schema: SchemaAttributeSchema) -> Self {
         Self {
             attribute: attr,
@@ -126,19 +162,16 @@ pub fn serialize_attribute_to_graphql(attribute_value: &DomainAttributeValue) ->
     }
 }
 
+// Callers pass the canonical schema name (s.name); alias arms would be unreachable.
 fn get_hardcoded_user_value(user: &DomainUser, name: &str) -> Option<DomainAttributeValue> {
     match name {
-        "userid" | "user_id" | "uid" => Some(user.user_id.clone().into_string().into()),
-        "creationdate" | "creation_date" => Some(user.creation_date.into()),
-        "modifieddate" | "modified_date" => Some(user.modified_date.into()),
-        "passwordmodifieddate" | "password_modified_date" => {
-            Some(user.password_modified_date.into())
-        }
+        "userid" => Some(user.user_id.clone().into_string().into()),
+        "creationdate" => Some(user.creation_date.into()),
+        "modifieddate" => Some(user.modified_date.into()),
+        "passwordmodifieddate" => Some(user.password_modified_date.into()),
         "mail" => Some(user.email.clone().into_string().into()),
         "uuid" => Some(user.uuid.clone().into_string().into()),
-        "displayname" | "display_name" | "cn" => {
-            user.display_name.as_ref().map(|d| d.clone().into())
-        }
+        "displayname" => user.display_name.as_ref().map(|d| d.clone().into()),
         _ => None,
     }
 }
@@ -146,12 +179,10 @@ fn get_hardcoded_user_value(user: &DomainUser, name: &str) -> Option<DomainAttri
 fn get_hardcoded_group_value(group: &DomainGroup, name: &str) -> Option<DomainAttributeValue> {
     match name {
         "groupid" => Some((group.id.0 as i64).into()),
-        "creationdate" | "creation_date" => Some(group.creation_date.into()),
-        "modifieddate" | "modified_date" => Some(group.modified_date.into()),
+        "creationdate" => Some(group.creation_date.into()),
+        "modifieddate" => Some(group.modified_date.into()),
         "uuid" => Some(group.uuid.clone().into_string().into()),
-        "displayname" | "display_name" | "cn" => {
-            Some(group.display_name.clone().into_string().into())
-        }
+        "displayname" => Some(group.display_name.clone().into_string().into()),
         _ => None,
     }
 }
@@ -162,12 +193,10 @@ fn get_hardcoded_group_details_value(
 ) -> Option<DomainAttributeValue> {
     match name {
         "groupid" => Some((group.group_id.0 as i64).into()),
-        "creationdate" | "creation_date" => Some(group.creation_date.into()),
-        "modifieddate" | "modified_date" => Some(group.modified_date.into()),
+        "creationdate" => Some(group.creation_date.into()),
+        "modifieddate" => Some(group.modified_date.into()),
         "uuid" => Some(group.uuid.clone().into_string().into()),
-        "displayname" | "display_name" | "cn" => {
-            Some(group.display_name.clone().into_string().into())
-        }
+        "displayname" => Some(group.display_name.clone().into_string().into()),
         _ => None,
     }
 }
@@ -267,5 +296,104 @@ impl<Handler: BackendHandler> AttributeValue<Handler> {
             .for_each(|v| all.push(v));
 
         all
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::{TimeZone, Utc};
+    use lldap_domain::types::{GroupId, UserId, Uuid};
+
+    fn ts() -> chrono::NaiveDateTime {
+        Utc.timestamp_opt(42, 0).unwrap().naive_utc()
+    }
+
+    #[test]
+    fn test_hardcoded_values_resolve_canonical_only() {
+        let user = DomainUser {
+            user_id: UserId::new("bob"),
+            email: "bob@example.com".into(),
+            display_name: Some("Bob".to_string()),
+            creation_date: ts(),
+            uuid: Uuid::from_name_and_date("bob", &ts()),
+            attributes: vec![],
+            modified_date: ts(),
+            password_modified_date: ts(),
+            krb_principal_name: None,
+            mfa_type: None,
+            code_at_kinit: false,
+            mfa_changed_at: None,
+        };
+        for name in [
+            "userid",
+            "creationdate",
+            "modifieddate",
+            "passwordmodifieddate",
+            "mail",
+            "uuid",
+            "displayname",
+        ] {
+            assert!(
+                get_hardcoded_user_value(&user, name).is_some(),
+                "user canonical {name}"
+            );
+        }
+        for alias in [
+            "uid",
+            "user_id",
+            "creation_date",
+            "display_name",
+            "cn",
+            "nope",
+        ] {
+            assert!(
+                get_hardcoded_user_value(&user, alias).is_none(),
+                "user alias {alias}"
+            );
+        }
+
+        let group = DomainGroup {
+            id: GroupId(1),
+            display_name: "group".into(),
+            creation_date: ts(),
+            uuid: Uuid::from_name_and_date("group", &ts()),
+            users: vec![],
+            attributes: vec![],
+            modified_date: ts(),
+        };
+        let details = GroupDetails {
+            group_id: GroupId(1),
+            display_name: "group".into(),
+            creation_date: ts(),
+            uuid: Uuid::from_name_and_date("group", &ts()),
+            attributes: vec![],
+            modified_date: ts(),
+        };
+        for name in [
+            "groupid",
+            "creationdate",
+            "modifieddate",
+            "uuid",
+            "displayname",
+        ] {
+            assert!(
+                get_hardcoded_group_value(&group, name).is_some(),
+                "group canonical {name}"
+            );
+            assert!(
+                get_hardcoded_group_details_value(&details, name).is_some(),
+                "group details canonical {name}"
+            );
+        }
+        for alias in ["creation_date", "display_name", "cn"] {
+            assert!(
+                get_hardcoded_group_value(&group, alias).is_none(),
+                "group alias {alias}"
+            );
+            assert!(
+                get_hardcoded_group_details_value(&details, alias).is_none(),
+                "group details alias {alias}"
+            );
+        }
     }
 }

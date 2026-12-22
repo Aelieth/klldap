@@ -9,10 +9,30 @@ use validator::ValidationError;
 pub(crate) enum AttributeType {
     String,
     Integer,
-    #[strum(serialize = "DATE_TIME", serialize = "DATETIME")]
+    #[strum(serialize = "DATE_TIME", serialize = "DateTime")]
     DateTime,
-    #[strum(serialize = "AVATAR", serialize = "AVATAR")]
+    #[serde(rename = "JPEG_PHOTO", alias = "AVATAR")]
+    #[strum(serialize = "Avatar", serialize = "JPEG_PHOTO")]
     Avatar,
+}
+
+#[derive(Serialize, Deserialize, Debug, Copy, Clone, PartialEq, Eq, Hash, Display)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub(crate) enum PolicyScope {
+    User,
+    Group,
+    Computer,
+    Server,
+}
+
+#[derive(Serialize, Deserialize, Debug, Copy, Clone, PartialEq, Eq, Hash, Display)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub(crate) enum PolicyValueKind {
+    Bool,
+    Int,
+    Enum,
+    String,
+    StringList,
 }
 
 pub fn validate_attribute_type(attribute_type: &str) -> Result<(), ValidationError> {
@@ -42,6 +62,12 @@ mod tests {
 
         let attr_type: AttributeType = "AVATAR".try_into().unwrap();
         assert_eq!(attr_type, AttributeType::Avatar);
+
+        let attr_type: AttributeType = "JPEG_PHOTO".try_into().unwrap();
+        assert_eq!(attr_type, AttributeType::Avatar);
+        let listed: AttributeType = serde_json::from_str(r#""JPEG_PHOTO""#).unwrap();
+        assert_eq!(listed, AttributeType::Avatar);
+        assert_eq!(serde_json::to_string(&listed).unwrap(), r#""JPEG_PHOTO""#);
 
         // Case insensitivity check
         let attr_type: AttributeType = "avatar".try_into().unwrap();

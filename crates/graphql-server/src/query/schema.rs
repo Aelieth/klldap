@@ -6,7 +6,6 @@ use lldap_ldap::{get_default_group_object_classes, get_default_user_object_class
 use lldap_opaque_handler::OpaqueHandler;
 use serde::{Deserialize, Serialize};
 
-// Single source of truth for GraphQL schema wrapper (user + group + system + POSIX + Kerberos)
 use lldap_schema::{AttributeList as SchemaAttributeList, PublicSchema};
 
 #[derive(PartialEq, Eq, Debug, Serialize, Deserialize)]
@@ -99,6 +98,7 @@ impl<Handler: BackendHandler + OpaqueHandler> Schema<Handler> {
                 .get_schema()
                 .extra_user_object_classes
                 .iter()
+                .filter(|s| !PublicSchema::is_builtin_user_object_class(s))
                 .map(|s| lldap_domain::types::LdapObjectClass::from(s.as_str()))
                 .collect(),
         )
@@ -112,12 +112,12 @@ impl<Handler: BackendHandler + OpaqueHandler> Schema<Handler> {
                 .get_schema()
                 .extra_group_object_classes
                 .iter()
+                .filter(|s| !PublicSchema::is_builtin_group_object_class(s))
                 .map(|s| lldap_domain::types::LdapObjectClass::from(s.as_str()))
                 .collect(),
         )
     }
 
-    // NEW: Dedicated system schema section (allowedous and future system attributes)
     fn system_schema(&self) -> AttributeList<Handler> {
         AttributeList::<Handler>::new(
             self.schema.system_attributes().clone(),

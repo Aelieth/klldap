@@ -9,4 +9,8 @@ extern "C" {
 
     #[wasm_bindgen(constructor, js_namespace = bootstrap)]
     pub fn new(e: web_sys::Element) -> Tooltip;
+
+    /// Hides the tooltip and unbinds it from its element.
+    #[wasm_bindgen(method, js_namespace = bootstrap)]
+    pub fn dispose(this: &Tooltip);
 }

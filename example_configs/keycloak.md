@@ -33,9 +33,16 @@ Test the connection and authentication, it should work.
 In the "Advanced Settings", you can "Query Supported Extensions", or just
 enable the "LDAPv3 Password Modify Extended Operation".
 
-Turn "Pagination" off.
+Leave "Pagination" on: KLLDAP answers LDAP's paged-results control, and KLLDAP's
+Push To Keycloak leaves it on.
 
 Save the provider.
+
+## Keep a record of sign-ins
+
+Keycloak stores no login events until they are turned on: "Realm settings", the
+"Events" tab, "User events settings", then "Save events". KLLDAP's Push To Keycloak
+leaves them off.
 
 ## Configure group mapping
 
@@ -70,3 +77,10 @@ Since Keycloak and LLDAP use different attributes for different parts of a user'
 Go back to "User Federation", edit your LDAP integration and click on the "Mappers" tab.
 
 Find or create the "first name" mapper (it should have type `user-attribute-ldap-mapper`) and ensure the "LDAP Attribute" setting is set to `givenName`. Keycloak may have defaulted to `cn` which LLDAP uses for the "Display Name" of a user.
+
+## A disabled user
+
+Push To Keycloak makes an "account enabled" mapper (type `user-attribute-ldap-mapper`, "LDAP
+Attribute" `accountEnabled`, "User Model Attribute" `enabled`, read-only, always read from LDAP),
+so Keycloak shows a member of `lldap_disabled` as disabled. To set it up by hand, create that mapper
+on the "Mappers" tab. How soon a change shows in Keycloak depends on Keycloak's cache of the user.

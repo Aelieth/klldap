@@ -1,9 +1,9 @@
-#![forbid(unsafe_code)]
 use sea_orm::{
     ConnectionTrait, DeriveIden,
-    sea_query::{ColumnDef, ForeignKey, ForeignKeyAction, Table},
+    sea_query::{ColumnDef, ForeignKey, ForeignKeyAction, Index, IntoIden, Table},
 };
 
+use lldap_sql_backend_handler::sql_migrations::{add_column_if_missing, ensure_indexes_on};
 pub use lldap_sql_backend_handler::{sql_migrations::Users, sql_tables::DbConnection};
 
 /// Contains the refresh tokens for a given user.
@@ -13,6 +13,7 @@ pub enum JwtRefreshStorage {
     RefreshTokenHash,
     UserId,
     ExpiryDate,
+    WithCode,
 }
 
 /// Contains the blacklisted JWT that haven't expired yet.
@@ -34,11 +35,20 @@ pub enum PasswordResetTokens {
     ExpiryDate,
 }
 
+/// A row from before 0.8.3 reads false: not made with a code (Addendum AA).
+fn with_code() -> ColumnDef {
+    ColumnDef::new(JwtRefreshStorage::WithCode)
+        .boolean()
+        .not_null()
+        .default(false)
+        .to_owned()
+}
+
 /// This needs to be initialized after the domain tables are.
 pub async fn init_table(pool: &DbConnection) -> std::result::Result<(), sea_orm::DbErr> {
     let builder = pool.get_database_backend();
 
-    pool.execute(
+    pool.execute_raw(
         builder.build(
             Table::create()
                 .table(JwtRefreshStorage::Table)
@@ -59,6 +69,7 @@ pub async fn init_table(pool: &DbConnection) -> std::result::Result<(), sea_orm:
                         .date_time()
                         .not_null(),
                 )
+                .col(with_code())
                 .foreign_key(
                     ForeignKey::create()
                         .name("JwtRefreshStorageUserForeignKey")
@@ -70,8 +81,10 @@ pub async fn init_table(pool: &DbConnection) -> std::result::Result<(), sea_orm:
         ),
     )
     .await?;
+    let (table, column) = (JwtRefreshStorage::Table, JwtRefreshStorage::WithCode);
+    add_column_if_missing(pool, table.into_iden(), column.into_iden(), with_code()).await?;
 
-    pool.execute(
+    pool.execute_raw(
         builder.build(
             Table::create()
                 .table(JwtStorage::Table)
@@ -110,7 +123,7 @@ pub async fn init_table(pool: &DbConnection) -> std::result::Result<(), sea_orm:
     )
     .await?;
 
-    pool.execute(
+    pool.execute_raw(
         builder.build(
             Table::create()
                 .table(PasswordResetTokens::Table)
@@ -143,5 +156,63 @@ pub async fn init_table(pool: &DbConnection) -> std::result::Result<(), sea_orm:
     )
     .await?;
 
+    ensure_indexes_on(
+        pool,
+        [
+            Index::create()
+                .name("jwt-refresh-storage-user-id")
+                .table(JwtRefreshStorage::Table)
+                .col(JwtRefreshStorage::UserId)
+                .to_owned(),
+            Index::create()
+                .name("jwt-refresh-storage-expiry-date")
+                .table(JwtRefreshStorage::Table)
+                .col(JwtRefreshStorage::ExpiryDate)
+                .to_owned(),
+            Index::create()
+                .name("jwt-storage-user-id")
+                .table(JwtStorage::Table)
+                .col(JwtStorage::UserId)
+                .to_owned(),
+            Index::create()
+                .name("jwt-storage-expiry-date")
+                .table(JwtStorage::Table)
+                .col(JwtStorage::ExpiryDate)
+                .to_owned(),
+            Index::create()
+                .name("password-reset-tokens-user-id")
+                .table(PasswordResetTokens::Table)
+                .col(PasswordResetTokens::UserId)
+                .to_owned(),
+            Index::create()
+                .name("password-reset-tokens-expiry-date")
+                .table(PasswordResetTokens::Table)
+                .col(PasswordResetTokens::ExpiryDate)
+                .to_owned(),
+        ],
+    )
+    .await?;
+
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use lldap_sql_backend_handler::sql_tables;
+    use sea_orm::{ConnectOptions, Database, DbBackend, Statement};
+
+    #[tokio::test]
+    async fn test_lookup_indexes() {
+        let mut opt = ConnectOptions::new("sqlite::memory:");
+        opt.max_connections(1);
+        let pool = Database::connect(opt).await.unwrap();
+        for _ in 0..2 {
+            sql_tables::init_table(&pool).await.unwrap();
+            init_table(&pool).await.unwrap();
+        }
+        let sql = "SELECT name FROM sqlite_master WHERE type='index' AND sql IS NOT NULL";
+        let q = Statement::from_string(DbBackend::Sqlite, sql);
+        assert_eq!(pool.query_all_raw(q).await.unwrap().len(), 25);
+    }
 }

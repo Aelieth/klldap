@@ -1,7 +1,11 @@
-use crate::components::{ou_selector::OuSelector, status_modal::StatusModal};
+use crate::components::{
+    modal_dialog::ModalDialog,
+    ou_tree::{OuTree, disabled_ous_for_groups, disabled_ous_for_users},
+    status_modal::StatusModal,
+};
 use crate::infra::{
     common_component::{CommonComponent, CommonComponentParts},
-    modal::Modal,
+    modal::ModalHandle,
 };
 use anyhow::{Error, Result};
 use graphql_client::GraphQLQuery;
@@ -35,14 +39,15 @@ pub enum OuChangeKind {
 pub struct ChangeOuProps {
     pub kind: OuChangeKind,
     pub ous: Vec<String>,
+    #[prop_or_default]
+    pub domain: Option<String>,
     pub on_ou_changed: Callback<String>,
     pub on_error: Callback<Error>,
 }
 
 pub struct ChangeOu {
     common: CommonComponentParts<Self>,
-    node_ref: NodeRef,
-    modal: Option<Modal>,
+    modal: ModalHandle,
     selected_ou: String,
     status_message: Option<(String, bool)>,
 }
@@ -54,7 +59,15 @@ pub enum Msg {
     NewOuSelected(String),
     ShowStatus(String, bool),
     DismissStatus,
-    ChangeOuResponse(Result<()>), // unified response type
+    ChangeOuResponse(Result<()>),
+}
+
+/// The rows the tree turns off: the realm, and for groups every row that reads as users.
+fn turned_off(kind: &OuChangeKind, ous: &[String]) -> Vec<String> {
+    match kind {
+        OuChangeKind::Users(_) => disabled_ous_for_users(),
+        OuChangeKind::Groups(_) => disabled_ous_for_groups(ous),
+    }
 }
 
 impl CommonComponent<ChangeOu> for ChangeOu {
@@ -78,7 +91,7 @@ impl CommonComponent<ChangeOu> for ChangeOu {
                     OuChangeKind::Groups(_) => "groups".to_string(),
                 };
                 self.status_message = None;
-                self.modal.as_ref().expect("modal not initialized").show();
+                self.modal.show();
                 Ok(true)
             }
             Msg::ConfirmChangeOu => {
@@ -112,7 +125,7 @@ impl CommonComponent<ChangeOu> for ChangeOu {
                 Ok(true)
             }
             Msg::DismissModal => {
-                self.modal.as_ref().expect("modal not initialized").hide();
+                self.modal.hide();
                 Ok(true)
             }
             Msg::NewOuSelected(ou) => {
@@ -134,9 +147,11 @@ impl CommonComponent<ChangeOu> for ChangeOu {
                             OuChangeKind::Users(ids) => ids.len(),
                             OuChangeKind::Groups(ids) => ids.len(),
                         };
-                        let entity = match &ctx.props().kind {
-                            OuChangeKind::Users(_) => "user(s)",
-                            OuChangeKind::Groups(_) => "group(s)",
+                        let entity = match (&ctx.props().kind, count) {
+                            (OuChangeKind::Users(_), 1) => "user",
+                            (OuChangeKind::Users(_), _) => "users",
+                            (OuChangeKind::Groups(_), 1) => "group",
+                            (OuChangeKind::Groups(_), _) => "groups",
                         };
                         let msg = format!(
                             "Successfully moved {} {} to OU: {}",
@@ -155,7 +170,7 @@ impl CommonComponent<ChangeOu> for ChangeOu {
                         ctx.link().send_message(Msg::ShowStatus(err_msg, false));
                     }
                 }
-                self.modal.as_ref().expect("modal not initialized").hide();
+                self.modal.hide();
                 Ok(true)
             }
         }
@@ -173,21 +188,14 @@ impl Component for ChangeOu {
     fn create(_: &Context<Self>) -> Self {
         Self {
             common: CommonComponentParts::<Self>::create(),
-            node_ref: NodeRef::default(),
-            modal: None,
+            modal: ModalHandle::new(),
             selected_ou: "people".to_string(), // default, overridden on click
             status_message: None,
         }
     }
 
     fn rendered(&mut self, _: &Context<Self>, first_render: bool) {
-        if first_render {
-            self.modal = Some(Modal::new(
-                self.node_ref
-                    .cast::<web_sys::Element>()
-                    .expect("Modal node is not an element"),
-            ));
-        }
+        self.modal.init_on_first_render(first_render);
     }
 
     fn update(&mut self, ctx: &Context<Self>, msg: Self::Message) -> bool {
@@ -243,58 +251,46 @@ impl ChangeOu {
             OuChangeKind::Users(ids) => ids.len(),
             OuChangeKind::Groups(ids) => ids.len(),
         };
-        let entity = match &ctx.props().kind {
-            OuChangeKind::Users(_) => "users",
-            OuChangeKind::Groups(_) => "groups",
+        let entity = match (&ctx.props().kind, count) {
+            (OuChangeKind::Users(_), 1) => "user",
+            (OuChangeKind::Users(_), _) => "users",
+            (OuChangeKind::Groups(_), 1) => "group",
+            (OuChangeKind::Groups(_), _) => "groups",
         };
 
         html! {
-          <div
-            class="modal fade"
+          <ModalDialog
             id="changeOuModal"
-            tabindex="-1"
-            aria-labelledby="changeOuModalLabel"
-            aria-hidden="true"
-            ref={self.node_ref.clone()}>
-            <div class="modal-dialog">
-              <div class="modal-content">
-                <div class="modal-header">
-                  <h5 class="modal-title" id="changeOuModalLabel">{format!("Change OU for {} selected {}", count, entity)}</h5>
-                  <button
-                    type="button"
-                    class="btn-close"
-                    aria-label="Close"
-                    onclick={link.callback(|_| Msg::DismissModal)} />
-                </div>
-                <div class="modal-body">
-                  <label class="form-label">{"New Organizational Unit"}</label>
-                  <OuSelector
-                    ous={ctx.props().ous.clone()}
-                    current_ou={self.selected_ou.clone()}
-                    on_ou_changed={link.callback(Msg::NewOuSelected)}
-                    label={None::<String>}
-                    show_all={false} />
-                </div>
-                <div class="modal-footer">
-                  <button
-                    type="button"
-                    class="btn btn-secondary"
-                    onclick={link.callback(|_| Msg::DismissModal)}>
-                    <i class="bi-x-circle me-2"></i>
-                    {"Cancel"}
-                  </button>
-                  <button
-                    type="button"
-                    onclick={link.callback(|_| Msg::ConfirmChangeOu)}
-                    class="btn btn-primary"
-                    disabled={self.selected_ou.is_empty() || self.common.is_task_running()}>
-                    <i class="bi-check-circle me-2"></i>
-                    {"Change OU"}
-                  </button>
-                </div>
-              </div>
+            node_ref={self.modal.node_ref()}
+            title={format!("Change OU for {} selected {}", count, entity)}
+            on_close={link.callback(|_| Msg::DismissModal)}
+            confirm_label="Change OU"
+            confirm_class="btn btn-primary"
+            confirm_disabled={self.selected_ou.is_empty() || self.common.is_task_running()}
+            on_confirm={link.callback(|_| Msg::ConfirmChangeOu)}>
+            <div class="form-label">{"New Organizational Unit"}</div>
+            <div class="border rounded py-1 ou-box">
+              <OuTree
+                ous={ctx.props().ous.clone()}
+                domain={ctx.props().domain.clone()}
+                selected={Some(self.selected_ou.clone())}
+                on_pick={link.callback(Msg::NewOuSelected)}
+                off={turned_off(&ctx.props().kind, &ctx.props().ous)} />
             </div>
-          </div>
+          </ModalDialog>
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_a_group_cannot_be_moved_into_people_or_under_it() {
+        let ous = ["people\\labs", "groups", "servers"].map(str::to_owned);
+        let groups = turned_off(&OuChangeKind::Groups(Vec::new()), &ous);
+        assert_eq!(groups, ["", "people", "people\\labs"]);
+        assert_eq!(turned_off(&OuChangeKind::Users(Vec::new()), &ous), [""]);
     }
 }

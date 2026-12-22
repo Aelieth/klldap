@@ -1,4 +1,6 @@
-use juniper::{GraphQLInputObject, GraphQLObject};
+use juniper::{GraphQLEnum, GraphQLInputObject, GraphQLObject};
+use lldap_domain::types::TotpEnrollmentStart;
+use lldap_domain_handlers::handler;
 
 #[derive(Clone, PartialEq, Eq, Debug, GraphQLInputObject)]
 // This conflicts with the attribute values returned by the user/group queries.
@@ -12,7 +14,7 @@ pub struct AttributeValue {
     /// Integers (signed 64 bits) are represented as strings.
     /// Dates are represented as strings in RFC3339 format, e.g. "2019-10-12T07:20:50.52Z".
     /// Avatars are represented as base64 encoded strings. Maximum size 512x512
-    /// (PNG, BMP, or JPEG — automatically converted to optimized JPEG on storage).
+    /// (PNG, BMP, or JPEG; converted to JPEG on storage).
     pub value: Vec<String>,
 }
 
@@ -85,16 +87,79 @@ pub struct UpdateGroupInput {
 #[derive(PartialEq, Eq, Debug, GraphQLObject)]
 pub struct Success {
     ok: bool,
+    warnings: Vec<String>,
 }
 
 impl Success {
     pub fn new() -> Self {
-        Self { ok: true }
+        Self {
+            ok: true,
+            warnings: Vec::new(),
+        }
+    }
+
+    pub fn with_warnings(warnings: Vec<String>) -> Self {
+        Self { ok: true, warnings }
     }
 }
 
 impl Default for Success {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+/// What a delete moved, removed and retired, and the policies that stopped applying.
+#[derive(PartialEq, Eq, Debug, GraphQLObject)]
+pub struct DeleteOutcome {
+    ok: bool,
+    warnings: Vec<String>,
+    moved: Vec<String>,
+    removed: Vec<String>,
+    /// uidNumbers and gidNumbers that are not given again.
+    retired: Vec<String>,
+    policies: Vec<String>,
+}
+
+impl From<handler::DeleteOutcome> for DeleteOutcome {
+    fn from(outcome: handler::DeleteOutcome) -> Self {
+        Self {
+            ok: true,
+            warnings: outcome.warnings,
+            moved: outcome.moved,
+            removed: outcome.removed,
+            retired: outcome.retired,
+            policies: outcome.policies,
+        }
+    }
+}
+
+/// What an OU's delete does with the users and groups in it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, GraphQLEnum)]
+pub enum OuMembers {
+    /// Move the users to people and the groups to groups.
+    Move,
+    /// Refuse the delete while the OU holds any.
+    Refuse,
+}
+
+#[derive(GraphQLObject)]
+/// A pending TOTP enrollment, to be completed with `finishMfaEnrollment`.
+pub struct MfaEnrollmentStart {
+    /// The otpauth:// URI to display as a QR code.
+    pub otpauth_uri: String,
+    /// The TOTP secret in base32, for manual entry.
+    pub secret_base32: String,
+    /// Opaque server-sealed state to echo back on finish.
+    pub state: String,
+}
+
+impl From<TotpEnrollmentStart> for MfaEnrollmentStart {
+    fn from(start: TotpEnrollmentStart) -> Self {
+        Self {
+            otpauth_uri: start.otpauth_uri,
+            secret_base32: start.secret_base32,
+            state: start.state,
+        }
     }
 }

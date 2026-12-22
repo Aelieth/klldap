@@ -5,29 +5,49 @@ use graphql_client::GraphQLQuery;
 use lldap_auth::{JWTClaims, login, registration};
 
 use lldap_frontend_options::Options;
-use serde::{Serialize, de::DeserializeOwned};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use web_sys::RequestCredentials;
-
-#[derive(GraphQLQuery)]
-#[graphql(
-    schema_path = "../schema.graphql",
-    query_path = "queries/get_kerberos_info.graphql",
-    response_derives = "Debug,Clone,PartialEq,Eq",
-    custom_scalars_module = "crate::infra::graphql"
-)]
-pub struct GetKerberosInfo;
-
-#[derive(GraphQLQuery)]
-#[graphql(
-    schema_path = "../schema.graphql",
-    query_path = "queries/sync_kerberos.graphql",
-    response_derives = "Debug",
-    custom_scalars_module = "crate::infra::graphql"
-)]
-pub struct SyncKerberosPassword;
 
 #[derive(Default)]
 pub struct HostService {}
+
+pub enum LoginOutcome {
+    Success {
+        user_id: String,
+        is_admin: bool,
+        mfa_enrollment_required: bool,
+    },
+    Verified {
+        enrollment_proof: Option<String>,
+        mfa_reset_proof: Option<String>,
+    },
+    MfaRequired {
+        mfa_reset_proof: Option<String>,
+    },
+}
+
+impl LoginOutcome {
+    /// The proof for the user's own factor reset, when the finish asked for one.
+    pub fn reset_proof(self) -> Option<String> {
+        match self {
+            LoginOutcome::Verified {
+                mfa_reset_proof, ..
+            }
+            | LoginOutcome::MfaRequired { mfa_reset_proof } => mfa_reset_proof,
+            LoginOutcome::Success { .. } => None,
+        }
+    }
+}
+
+// The success bodies of the login finish endpoint, told apart by a key only each one has:
+// `mfaRequired`, `token`, `verified`.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum LoginServerResponse {
+    MfaRequired(login::ServerMfaRequiredResponse),
+    Success(login::ServerLoginResponse),
+    Verified(login::ServerLoginVerifiedResponse),
+}
 
 fn get_claims_from_jwt(jwt: &str) -> Result<JWTClaims> {
     use jwt::*;
@@ -41,6 +61,8 @@ enum RequestType<Body: Serialize> {
 }
 
 const GET_REQUEST: RequestType<()> = RequestType::Get;
+const UNREADABLE: &str = "The server's answer could not be read. Try again.";
+const SIGN_IN_FAILED: &str = "Sign-in failed. Try again.";
 
 fn base_url() -> String {
     yew_router::utils::base_url().unwrap_or_default()
@@ -84,7 +106,7 @@ where
     CallbackResult: DeserializeOwned + 'static,
 {
     let data = call_server(url, request, error_message).await?;
-    serde_json::from_str(&data).context("Could not parse response")
+    serde_json::from_str(&data).context(UNREADABLE)
 }
 
 async fn call_server_empty_response_with_error_message<Body: Serialize>(
@@ -95,13 +117,19 @@ async fn call_server_empty_response_with_error_message<Body: Serialize>(
     call_server(url, request, error_message).await.map(|_| ())
 }
 
-fn set_cookies_from_jwt(response: login::ServerLoginResponse) -> Result<(String, bool)> {
-    let jwt_claims = get_claims_from_jwt(response.token.as_str()).context("Could not parse JWT")?;
+fn set_cookies_from_jwt(response: login::ServerLoginResponse) -> Result<(String, bool, bool)> {
+    let jwt_claims = get_claims_from_jwt(response.token.as_str()).context(SIGN_IN_FAILED)?;
     let is_admin = jwt_claims.groups.contains("lldap_admin");
+    let mfa_exempt = jwt_claims.groups.contains("lldap_mfa_disabled");
     set_cookie("user_id", &jwt_claims.user, &jwt_claims.exp)
-        .map(|_| set_cookie("is_admin", &is_admin.to_string(), &jwt_claims.exp))
-        .map(|_| (jwt_claims.user.clone(), is_admin))
-        .context("Error setting cookie")
+        .and_then(|_| set_cookie("is_admin", &is_admin.to_string(), &jwt_claims.exp))
+        .and_then(|_| set_cookie("mfa_exempt", &mfa_exempt.to_string(), &jwt_claims.exp))
+        .context(SIGN_IN_FAILED)?;
+    Ok((
+        jwt_claims.user,
+        is_admin,
+        response.mfa_enrollment_required.unwrap_or(false),
+    ))
 }
 
 impl HostService {
@@ -114,15 +142,17 @@ impl HostService {
     {
         let unwrap_graphql_response = |graphql_client::Response { data, errors, .. }| {
             data.ok_or_else(|| {
-                anyhow!(
-                    "Errors: [{}]",
-                    errors
-                        .unwrap_or_default()
-                        .iter()
-                        .map(ToString::to_string)
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                )
+                // The server's own sentences, without the query path and position.
+                let said: Vec<_> = errors
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|error| error.message)
+                    .collect();
+                if said.is_empty() {
+                    anyhow!(UNREADABLE)
+                } else {
+                    anyhow!(said.join(" "))
+                }
             })
         };
         let request_body = QueryType::build_query(variables);
@@ -136,8 +166,8 @@ impl HostService {
     }
 
     pub async fn login_start(
-        request: login::ClientLoginStartRequest,
-    ) -> Result<Box<login::ServerLoginStartResponse>> {
+        request: login::ClientLoginStart,
+    ) -> Result<Box<login::ServerLoginStart>> {
         call_server_json_with_error_message(
             &(base_url() + "/auth/opaque/login/start"),
             RequestType::Post(request),
@@ -146,14 +176,37 @@ impl HostService {
         .await
     }
 
-    pub async fn login_finish(request: login::ClientLoginFinishRequest) -> Result<(String, bool)> {
-        call_server_json_with_error_message::<login::ServerLoginResponse, _>(
+    pub async fn login_finish(request: login::ClientLoginFinishRequest) -> Result<LoginOutcome> {
+        match call_server_json_with_error_message::<LoginServerResponse, _>(
             &(base_url() + "/auth/opaque/login/finish"),
             RequestType::Post(request),
             "Could not finish authentication",
         )
-        .await
-        .and_then(set_cookies_from_jwt)
+        .await?
+        {
+            LoginServerResponse::MfaRequired(response) if response.mfa_required => {
+                Ok(LoginOutcome::MfaRequired {
+                    mfa_reset_proof: response.mfa_reset_proof,
+                })
+            }
+            LoginServerResponse::Verified(response) if response.verified => {
+                Ok(LoginOutcome::Verified {
+                    enrollment_proof: response.enrollment_proof,
+                    mfa_reset_proof: response.mfa_reset_proof,
+                })
+            }
+            LoginServerResponse::MfaRequired(_) | LoginServerResponse::Verified(_) => {
+                Err(anyhow!("Invalid response to login finish"))
+            }
+            LoginServerResponse::Success(response) => {
+                let (user_id, is_admin, mfa_enrollment_required) = set_cookies_from_jwt(response)?;
+                Ok(LoginOutcome::Success {
+                    user_id,
+                    is_admin,
+                    mfa_enrollment_required,
+                })
+            }
+        }
     }
 
     pub async fn get_settings() -> Result<Options> {
@@ -167,7 +220,7 @@ impl HostService {
 
     pub async fn register_start(
         request: registration::ClientRegistrationStartRequest,
-    ) -> Result<Box<registration::ServerRegistrationStartResponse>> {
+    ) -> Result<Box<registration::ServerRegistrationStart>> {
         call_server_json_with_error_message(
             &(base_url() + "/auth/opaque/register/start"),
             RequestType::Post(request),
@@ -176,9 +229,7 @@ impl HostService {
         .await
     }
 
-    pub async fn register_finish(
-        request: registration::ClientRegistrationFinishRequest,
-    ) -> Result<()> {
+    pub async fn register_finish(request: registration::ClientRegistrationFinish) -> Result<()> {
         call_server_empty_response_with_error_message(
             &(base_url() + "/auth/opaque/register/finish"),
             RequestType::Post(request),
@@ -187,7 +238,7 @@ impl HostService {
         .await
     }
 
-    pub async fn refresh() -> Result<(String, bool)> {
+    pub async fn refresh() -> Result<(String, bool, bool)> {
         call_server_json_with_error_message::<login::ServerLoginResponse, _>(
             &(base_url() + "/auth/refresh"),
             GET_REQUEST,
@@ -197,7 +248,6 @@ impl HostService {
         .and_then(set_cookies_from_jwt)
     }
 
-    // The `_request` parameter is to make it the same shape as the other functions.
     pub async fn logout() -> Result<()> {
         call_server_empty_response_with_error_message(
             &(base_url() + "/auth/logout"),
@@ -224,10 +274,49 @@ impl HostService {
         token: String,
     ) -> Result<lldap_auth::password_reset::ServerPasswordResetResponse> {
         call_server_json_with_error_message(
-            &format!("{}/auth/reset/step2/{}", base_url(), token),
+            &format!(
+                "{}/auth/reset/step2/{}",
+                base_url(),
+                url_escape::encode_query(&token)
+            ),
             GET_REQUEST,
             "Could not validate token",
         )
         .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_login_finish_bodies_parse_into_their_variant() {
+        let challenge: LoginServerResponse =
+            serde_json::from_str(r#"{"mfaRequired": true}"#).unwrap();
+        assert!(matches!(challenge, LoginServerResponse::MfaRequired(r) if r.mfa_required));
+        let token: LoginServerResponse = serde_json::from_str(
+            r#"{"token": "t", "refreshToken": "r", "mfaEnrollmentRequired": true}"#,
+        )
+        .unwrap();
+        assert!(
+            matches!(token, LoginServerResponse::Success(r) if r.mfa_enrollment_required == Some(true))
+        );
+        let plain: LoginServerResponse = serde_json::from_str(r#"{"token": "t"}"#).unwrap();
+        assert!(
+            matches!(plain, LoginServerResponse::Success(r) if r.mfa_enrollment_required.is_none())
+        );
+        let checked: LoginServerResponse = serde_json::from_str(r#"{"verified": true}"#).unwrap();
+        assert!(
+            matches!(checked, LoginServerResponse::Verified(r) if r.verified && r.enrollment_proof.is_none())
+        );
+        let proof: LoginServerResponse =
+            serde_json::from_str(r#"{"verified": true, "enrollmentProof": "p"}"#).unwrap();
+        assert!(
+            matches!(proof, LoginServerResponse::Verified(r) if r.enrollment_proof.as_deref() == Some("p"))
+        );
+        assert!(
+            serde_json::from_str::<LoginServerResponse>(r#"{"enrollmentProof": "p"}"#).is_err()
+        );
     }
 }

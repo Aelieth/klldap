@@ -1,4 +1,4 @@
-# Bootstrapping lldap using [bootstrap.sh](/scripts/bootstrap.sh) script
+# Bootstrapping lldap using [bootstrap.sh](../../scripts/bootstrap.sh) script
 
 bootstrap.sh allows managing your lldap in a git-ops, declarative way using JSON config files.
 
@@ -52,13 +52,17 @@ Group configs are used to define groups that will be created by the script
 Fields description:
 
 * `name`: name of the group (**MANDATORY**)
+* `ou`: the group's organizational unit (KLLDAP; the OU must exist, `groups` by default)
+* any other key is applied as a group attribute (`gidnumber`, custom attributes)
 
 ```json
 {
   "name": "group-1"
 }
 {
-  "name": "group-2"
+  "name": "group-2",
+  "ou": "lab",
+  "gidnumber": 4200
 }
 ```
 
@@ -72,6 +76,7 @@ Fields description:
 * `id`: it's just username (**MANDATORY**)
 * `email`: self-explanatory (**MANDATORY**)
 * `password`: would be used to set the password using `lldap_set_password` utility
+* `password_file`: path to a file containing the password otherwise same as above
 * `displayName`: self-explanatory
 * `firstName`: self-explanatory
 * `lastName`: self-explanatory
@@ -80,6 +85,10 @@ Fields description:
 * `gravatar_avatar` (`false` by default): the script will try to get an avatar from [gravatar](https://gravatar.com/) by previously specified `email` (has the highest priority)
 * `weserv_avatar` (`false` by default): avatar file from `avatar_url` or `gravatar_avatar` would be converted to jpeg using [wsrv.nl](https://wsrv.nl) (useful when your avatar is png)
 * `groups`: an array of groups the user would be a member of (all the groups must be specified in group config files)
+* `ou`: the user's organizational unit (KLLDAP; the OU must exist, `people` by default)
+* any other key is applied as a user attribute: `kerberossync` (`"1"` to give the user a
+  Kerberos principal on the next password set), `uidnumber`, `gidnumber`, `homedirectory`,
+  `loginshell`, `sshpublickey` (a list), and custom attributes
 
 ```json
 {
@@ -96,7 +105,10 @@ Fields description:
   "groups": [
     "group-1",
     "group-2"
-  ]
+  ],
+  "ou": "lab",
+  "kerberossync": "1",
+  "sshpublickey": ["ssh-ed25519 AAAA... user@host"]
 }
 
 ```
@@ -202,7 +214,7 @@ version: "3"
 
 services:
   lldap:
-    image: lldap/lldap:v0.5.0
+    image: aelieth/klldap:0.8.6
     volumes:
       - ./bootstrap:/bootstrap
     ports:
@@ -246,7 +258,7 @@ spec:
       restartPolicy: OnFailure
       containers:
         - name: lldap-bootstrap
-          image: lldap/lldap:latest
+          image: aelieth/klldap:0.8.6
 
           command:
             - /app/bootstrap.sh

@@ -6,8 +6,123 @@ schema {
 enum AttributeType {
   STRING
   INTEGER
-  AVATAR
+  JPEG_PHOTO
   DATE_TIME
+  AVATAR @deprecated(reason: "Accepted alias for JPEG_PHOTO")
+}
+
+enum LogDimension {
+  ACTOR
+  TARGET
+  KIND
+  PROTOCOL
+  PEER
+  SUCCESS
+  DAY
+  HOUR
+}
+
+enum LogKind {
+  BIND
+  LOGIN
+  LOGOUT
+  TOKEN_REFRESH
+  PASSWORD_RESET_REQUEST
+  PASSWORD_RESET_COMPLETE
+  PASSWORD_CHANGE
+  USER_CREATE
+  USER_UPDATE
+  USER_DELETE
+  GROUP_CREATE
+  GROUP_UPDATE
+  GROUP_DELETE
+  MEMBERSHIP_ADD
+  MEMBERSHIP_REMOVE
+  SCHEMA_CHANGE
+  SYSTEM_CONFIG_CHANGE
+  POSIX_CHANGE
+  KERBEROS_SYNC
+  KEYTAB_EXPORT
+  KEYCLOAK_CHANGE
+  ACCESS_DENIED
+  SERVER_START
+  ADMIN_BOOTSTRAP
+  LOG_GAP
+  BIND_FLOOD
+  ACCESS_DENIED_FLOOD
+  MFA_ENROLL
+  MFA_RESET
+  POLICY_CHANGE
+  ACCOUNT_LOCK
+  SOURCE_REFUSED
+  ACCOUNT_UNLOCK
+  ACCOUNT_REENABLE
+  SIGN_IN_FLOOD
+  COMPUTER_CREATE
+  COMPUTER_UPDATE
+  COMPUTER_DELETE
+  KEYTAB_ROTATE
+  KERBEROS_ACL_CHANGE
+  KERBEROS_SETTINGS_CHANGE
+}
+
+enum LogProtocol {
+  LDAP
+  HTTP
+  GRAPHQL
+  SYSTEM
+  KADMIN
+  KERBEROS
+}
+
+"What an OU's delete does with the users and groups in it."
+enum OuMembers {
+  "Move the users to people and the groups to groups." MOVE
+  "Refuse the delete while the OU holds any." REFUSE
+}
+
+enum PolicyChangeKind {
+  UPDATE_POLICY
+  SET_OU_POLICY
+  CLEAR_OU_POLICY
+  SET_OU_POLICY_INHERITANCE
+  DELETE_POLICY
+}
+
+enum PolicyScope {
+  USER
+  GROUP
+  COMPUTER
+  SERVER
+}
+
+enum PolicyValueKind {
+  BOOL
+  INT
+  ENUM
+  STRING
+  STRING_LIST
+}
+
+enum PrincipalClass {
+  USER
+  DEVICE
+  ADMIN_NAME
+  REALM
+  ALIAS
+  OTHER
+}
+
+enum RightsOperation {
+  CREATE
+  DELETE
+  CHANGE_PASSWORD
+  INQUIRE
+  EXTRACT
+  MODIFY
+  SET_KEY
+  LIST
+  PROPAGATE
 }
 
 input AttributeValueInput {
@@ -21,7 +136,7 @@ input AttributeValueInput {
     Integers (signed 64 bits) are represented as strings.
     Dates are represented as strings in RFC3339 format, e.g. "2019-10-12T07:20:50.52Z".
     Avatars are represented as base64 encoded strings. Maximum size 512x512
-    (PNG, BMP, or JPEG — automatically converted to optimized JPEG on storage).
+    (PNG, BMP, or JPEG; converted to JPEG on storage).
   """ value: [String!]!
 }
 
@@ -56,6 +171,64 @@ input EqualityConstraint {
   value: String!
 }
 
+input KerberosSettingsInput {
+  ticketLifetimeSeconds: Int!
+  renewLifetimeSeconds: Int!
+  forwardable: Boolean!
+  keyTypes: [String!]!
+  kdcHost: String!
+  kdcPort: Int!
+  kadminHost: String!
+  kadminPort: Int!
+  kpasswdEnabled: Boolean!
+  kpasswdHost: String!
+  kpasswdPort: Int!
+}
+
+"""
+  Every field narrows the result; `since`/`until` are inclusive, `kinds` empty means any,
+  `memberOf`/`memberOfId` keep the events of the current members of a group.
+"""
+input LogFilter {
+  actor: String
+  target: String
+  kinds: [LogKind!]
+  success: Boolean
+  protocol: LogProtocol
+  peer: String
+  since: DateTime
+  until: DateTime
+  memberOf: String
+  memberOfId: Int
+}
+
+input NfsHostCheckInInput {
+  name: String!
+  revision: String!
+  shares: [NfsShareInput!]!
+}
+
+input NfsShareInput {
+  name: String!
+  pseudo: String!
+  security: String!
+  rw: Boolean!
+  acl: Boolean!
+}
+
+input PolicyChangeInput {
+  kind: PolicyChangeKind!
+  policyId: Int
+  ou: String
+  blocked: Boolean
+  items: [PolicyItemInput!]
+}
+
+input PolicyItemInput {
+  key: String!
+  value: String!
+}
+
 input PosixSettingsInput {
   userUidnumberAssign: Boolean!
   userUidnumberStart: Int!
@@ -81,6 +254,8 @@ input PushRealmToKeycloakInput {
   syncPassword: String!
   enableHsts: Boolean!
   enableBruteForce: Boolean!
+  dryRun: Boolean
+  webClient: Boolean
 }
 
 """
@@ -100,6 +275,8 @@ input SaveKeycloakConfigInput {
   url: String!
   realm: String!
   adminUser: String!
+  hosts: [String!]!
+  expectedVersion: Int!
 }
 
 input TestKeycloakConnectionInput {
@@ -184,8 +361,30 @@ type AttributeSchema {
 }
 
 type AttributeValue {
+  name: String!
   value: [String!]!
   schema: AttributeSchema!
+}
+
+"What a delete moved, removed and retired, and the policies that stopped applying."
+type DeleteOutcome {
+  ok: Boolean!
+  warnings: [String!]!
+  moved: [String!]!
+  removed: [String!]!
+  "uidNumbers and gidNumbers that are not given again."
+  retired: [String!]!
+  policies: [String!]!
+}
+
+type EffectivePolicyItem {
+  key: String!
+  scope: PolicyScope!
+  value: String!
+  enforced: Boolean!
+  sourcePolicyId: Int
+  sourcePolicyName: String
+  sourceOu: String
 }
 
 type ExportKeytabForKeycloakResponse {
@@ -199,48 +398,228 @@ type Group {
   displayName: String!
   creationDate: DateTime!
   uuid: String!
-  "Single-layer OU (defaults to \"groups\" — editable by admin only)"
+  "The OU of the group, \"groups\" by default. Admin-editable."
   ou: String!
-  "Real member count (used by group_table.rs)"
+  "The number of members."
   memberCount: Int!
-  "User-defined attributes (includes ou for legacy clients)."
+  "User-defined attributes, including ou for legacy clients."
   attributes: [AttributeValue!]!
   "The users that belong to this group."
   users: [User!]!
 }
 
+"A device's keytab, answered once by the make or the rotate that issued it, never again."
+type IssuedKeytabResponse {
+  principal: String!
+  kvno: Int!
+  enctypes: [String!]!
+  keytabBase64: String!
+}
+
+type KerberosAdminRights {
+  "\"database\" once saved here, \"file\" while kerberos_options.kadmin_acl serves, else \"built-in\"."
+  source: String!
+  builtInLine: String!
+  text: String!
+  "The newest saved version; 0: never saved."
+  version: Int!
+  inEffectVersion: Int
+  holdsRealm: Boolean!
+  "A save applies while the realm runs, within about 30 seconds; false: at its next start."
+  appliesLive: Boolean!
+  startProblem: String
+  history: [RightsSaved!]!
+}
+
 type KerberosInfo {
-  publicKeyDerBase64: String
+  enabled: Boolean!
+  realm: String!
+  "The realm's state, in the words of /health."
+  state: String!
+  "Why the realm is in that state, in full; answered to admins only."
+  cause: String
+}
+
+type KerberosOverview {
+  enabled: Boolean!
+  realm: String!
+  state: String!
+  cause: String
+  holdsRealm: Boolean!
+  kdcListen: [String!]!
+  kadminListen: [String!]!
+  enctypes: [String!]!
+  ticketLifetimeSeconds: Float!
+  renewLifetimeSeconds: Float!
+  adminRightsFile: Boolean!
+  "The newest saved version of the admin rights; 0: never saved."
+  adminRightsVersion: Int!
+  adminRightsSavedBy: String
+  adminRightsSavedAt: DateTime
+  "The saved settings; none: never saved, and the config file's values serve."
+  settings: KerberosSettingsValues
+  "Where the values in effect come from: \"database\" or \"file\"."
+  settingsSource: String!
+  "The saved settings' version; 0: never saved."
+  settingsVersion: Int!
+  """
+    The saved version this server laid at its start, its realm open or closed; none: the
+    config file's values.
+  """
+  settingsInEffectVersion: Int
+  "Why the realm did not open on all of the newest saved settings."
+  settingsProblem: String
+  settingsSavedBy: String
+  settingsSavedAt: DateTime
+  "The values the realm opened on; none: no realm serves here."
+  inEffect: KerberosSettingsValues
+  keyTypeChoices: [String!]!
+  users: Int!
+  devices: Int!
+  adminNames: Int!
+  realmPrincipals: Int!
+  others: Int!
+}
+
+"A principal as the page lists it. Realm principals carry their name and dates only."
+type KerberosPrincipal {
+  name: String!
+  class: PrincipalClass!
+  service: String
+  host: String
+  userId: String
+  disabled: Boolean
+  kvno: Int
+  modifiedDate: DateTime!
+  expiration: DateTime
+  aliasTarget: String
+  note: String
+  createdBy: String
+  createdAt: DateTime
+  "The key version of the last keytab issued here; none: \"made outside this page\"."
+  issuedKvno: Int
+  issuedAt: DateTime
+  issuedBy: String
+  "The Federation page's Keycloak export owns this principal's keys."
+  keycloak: Boolean!
+  "A device's names, its first name first; any other principal's own name alone."
+  names: [String!]!
+}
+
+type KerberosSettingsAnswer {
+  "False after a check alone, and after a refused save."
+  saved: Boolean!
+  "The saved settings' version after the call; 0: never saved."
+  version: Int!
+  errors: [SettingLine!]!
+  warnings: [SettingLine!]!
+  "The principals left without a key of the listed types; none: not counted."
+  principalsWithoutKey: Int
+}
+
+type KerberosSettingsValues {
+  ticketLifetimeSeconds: Int!
+  renewLifetimeSeconds: Int!
+  forwardable: Boolean!
+  keyTypes: [String!]!
+  kdcHost: String!
+  kdcPort: Int!
+  kadminHost: String!
+  kadminPort: Int!
+  kpasswdEnabled: Boolean!
+  kpasswdHost: String!
+  kpasswdPort: Int!
 }
 
 type KeycloakConfigResponse {
   url: String!
   realm: String!
   adminUser: String!
+  hosts: [String!]!
+  version: Int!
 }
 
 type KeycloakSuggestedConfig {
   url: String!
   realm: String!
   adminUsername: String!
-  keycloakHostname: String!
+  hosts: [String!]!
+}
+
+"""
+  `failuresSinceLastSuccess` counts the failures recorded after `lastSuccess` (all of
+  them when there is none), within `since` when given.
+"""
+type LogActivity {
+  actor: String!
+  lastSuccess: LogEntry
+  lastFailure: LogEntry
+  failuresSinceLastSuccess: Int!
+}
+
+"""
+  One row of `logSummary`: only the grouped dimensions are set (`day` is `YYYY-MM-DD`,
+  `hour` 0-23, both UTC).
+"""
+type LogBucket {
+  actor: String
+  target: String
+  kind: LogKind
+  protocol: LogProtocol
+  peer: String
+  success: Boolean
+  day: String
+  hour: Int
+  count: Int!
+  first: DateTime!
+  last: DateTime!
+}
+
+type LogEntry {
+  id: ID!
+  timestamp: DateTime!
+  kind: LogKind!
+  success: Boolean!
+  protocol: LogProtocol!
+  actor: String
+  target: String
+  peer: String
+  forwardedFor: String
+  detail: String
+}
+
+"A pending TOTP enrollment, to be completed with `finishMfaEnrollment`."
+type MfaEnrollmentStart {
+  "The otpauth:// URI to display as a QR code."
+  otpauthUri: String!
+  "The TOTP secret in base32, for manual entry."
+  secretBase32: String!
+  "Opaque server-sealed state to echo back on finish."
+  state: String!
 }
 
 type Mutation {
   createUser(user: CreateUserInput!): User!
   setUserPassword(userId: String!, password: String!): Success!
-  createGroup(group: CreateGroupInput!): Group!
+  createGroup(name: String, group: CreateGroupInput): Group!
   createGroupWithDetails(request: CreateGroupInput!): Group!
   updateUser(user: UpdateUserInput!): Success!
   updateGroup(group: UpdateGroupInput!): Success!
   addUserToGroup(userId: String!, groupId: Int!): Success!
   removeUserFromGroup(userId: String!, groupId: Int!): Success!
-  deleteUser(userId: String!): Success!
-  deleteGroup(groupId: Int!): Success!
+  deleteUser(userId: String!, confirmUserId: String): DeleteOutcome!
+  deleteGroup(groupId: Int!): DeleteOutcome!
   createOu(name: String!): Success!
-  deleteOu(name: String!): Success!
+  "With members in the OU, `members` must be MOVE; without it, the delete is refused."
+  deleteOu(name: String!, members: OuMembers): DeleteOutcome!
   changeUserOu(userIds: [String!]!, newOu: String!): Success!
   changeGroupOu(groupIds: [Int!]!, newOu: String!): Success!
+  createPolicy(name: String!, description: String, items: [PolicyItemInput!]): Policy!
+  updatePolicy(policyId: Int!, name: String, description: String, items: [PolicyItemInput!]): Success!
+  deletePolicy(policyId: Int!): Success!
+  setOuPolicy(ou: String!, policyId: Int!): Success!
+  clearOuPolicy(ou: String!): Success!
+  setOuPolicyInheritance(ou: String!, blocked: Boolean!): Success!
   addUserAttribute(name: String!, attributeType: AttributeType!, isList: Boolean!, isVisible: Boolean!, isEditable: Boolean!): Success!
   addGroupAttribute(name: String!, attributeType: AttributeType!, isList: Boolean!, isVisible: Boolean!, isEditable: Boolean!): Success!
   deleteUserAttribute(name: String!): Success!
@@ -249,8 +628,21 @@ type Mutation {
   addGroupObjectClass(name: String!): Success!
   deleteUserObjectClass(name: String!): Success!
   deleteGroupObjectClass(name: String!): Success!
-  syncKerberosPassword(userId: String!, encryptedPassword: String!): Boolean!
-  exportKeytabForKeycloak(hostname: String!): ExportKeytabForKeycloakResponse!
+  exportKeytabForKeycloak: ExportKeytabForKeycloakResponse!
+  "Makes one device of `service/<host>` for each host; the answer carries its keytab, once."
+  createKerberosDevice(service: String!, host: String!, note: String, otherHosts: [String!]): IssuedKeytabResponse!
+  "`keep_old`: the old key version stays until tickets made with it run out."
+  rotateKerberosDeviceKeys(name: String!, keepOld: Boolean!): IssuedKeytabResponse!
+  setKerberosDeviceEnabled(name: String!, enabled: Boolean!): Success!
+  setKerberosDeviceNote(name: String!, note: String): Success!
+  deleteKerberosDevice(name: String!, confirmName: String!): Success!
+  "Saves the rights as the next version, if `expected_version` is still the newest."
+  saveKerberosAdminRights(text: String!, expectedVersion: Int!): RightsSaved!
+  """
+    Checks the Kerberos settings, and saves them as the next version unless `checkOnly` or
+    an error; they apply at the realm's next start.
+  """
+  saveKerberosSettings(input: KerberosSettingsInput!, expectedVersion: Int!, checkOnly: Boolean!): KerberosSettingsAnswer!
   testKeycloakConnection(input: TestKeycloakConnectionInput!): TestKeycloakConnectionResponse!
   saveKeycloakConfig(input: SaveKeycloakConfigInput!): SaveKeycloakConfigResponse!
   pushRealmToKeycloak(input: PushRealmToKeycloakInput!): PushRealmResponse!
@@ -260,11 +652,78 @@ type Mutation {
   reassignUserHomedirectories: PosixSettingsResponse!
   reassignUserLoginshells: PosixSettingsResponse!
   reassignGidNumbers: PosixSettingsResponse!
+  resetUserMfa(userId: String!): Success!
+  resetOwnMfa(code: String!, passwordProof: String!): Success!
+  startMfaEnrollment(currentCode: String, enrollmentProof: String): MfaEnrollmentStart!
+  finishMfaEnrollment(state: String!, code: String!): Success!
+  setCodeAtKinit(on: Boolean!): Success!
+  unlockUser(userId: String!): Success!
+  reenableUser(userId: String!): Success!
+  checkInNfsHost(input: NfsHostCheckInInput!): Success!
+}
+
+type NfsHost {
+  name: String!
+  account: String!
+  address: String
+  lastSeen: DateTime!
+  revision: String!
+  shares: [NfsShare!]!
+}
+
+type NfsShare {
+  name: String!
+  pseudo: String!
+  security: String!
+  rw: Boolean!
+  acl: Boolean!
 }
 
 type ObjectClassInfo {
   objectClass: String!
   isHardcoded: Boolean!
+}
+
+type OuPolicyState {
+  ou: String!
+  policyId: Int
+  policyName: String
+  blockInheritance: Boolean!
+}
+
+type Policy {
+  id: Int!
+  name: String!
+  description: String!
+  items: [PolicyItem!]!
+  "Lowercase OU keys; the empty string is the domain root."
+  linkedOus: [String!]!
+  "Guidance on the policy's own items, as a save of them gets it."
+  warnings: [String!]!
+}
+
+type PolicyCatalogItem {
+  key: String!
+  scope: PolicyScope!
+  valueKind: PolicyValueKind!
+  intMin: Int
+  intMax: Int
+  allowedValues: [String!]
+  defaultValue: String!
+  enforced: Boolean!
+  description: String!
+  serverWide: String
+}
+
+type PolicyChangeImpact {
+  callerBlocked: [String!]!
+  lastAdminBlocked: Boolean!
+  recoveryCommand: String
+}
+
+type PolicyItem {
+  key: String!
+  value: String!
 }
 
 type PosixSettings {
@@ -285,6 +744,8 @@ type PosixSettings {
 type PosixSettingsResponse {
   success: Boolean!
   message: String!
+  "What the saved settings leave odd but allowed; empty for the reassign actions."
+  warnings: [String!]!
 }
 
 type PushRealmResponse {
@@ -294,21 +755,98 @@ type PushRealmResponse {
 
 type Query {
   apiVersion: String!
+  "What a delete would move, remove and retire, without writing; admins only."
+  deleteOutcome(userId: String, groupId: Int, ou: String, members: OuMembers): DeleteOutcome!
+  "The address allowed-networks judges for this request; null when it has none."
+  clientAddress: String
   user(userId: String!): User!
-  users(where: RequestFilter): [User!]!
+  users(where: RequestFilter, filters: RequestFilter): [User!]!
   groups: [Group!]!
   group(groupId: Int!): Group!
   schema: Schema!
   kerberosInfo: KerberosInfo!
+  kerberosOverview: KerberosOverview!
+  "The principals of one class, or of every class when `class` is null."
+  kerberosPrincipals(class: PrincipalClass): [KerberosPrincipal!]!
+  kerberosDevice(name: String!): KerberosPrincipal
+  kerberosAdminRights: KerberosAdminRights!
+  "Errors by line from kerber-rust's own parser, and the difference from the current text."
+  checkKerberosAdminRights(text: String!): RightsCheckResponse!
+  """
+    What the rights say for one actor, operation and target; `text`: a draft, else the
+    current rights. The directory's own rules and lockdown_keys still apply.
+  """
+  whoMayDoWhat(actor: String!, operation: RightsOperation!, target: String, text: String): WhoMayResponse!
   keycloakSuggestedConfig: KeycloakSuggestedConfig!
   keycloakConfig: KeycloakConfigResponse!
   listOus: [String!]!
+  policies: [Policy!]!
+  policy(policyId: Int!): Policy!
+  policyItemCatalog: [PolicyCatalogItem!]!
+  effectivePolicyItems(ou: String!): [EffectivePolicyItem!]!
+  ouPolicyStates: [OuPolicyState!]!
+  "Read-only preview of whether a policy change would lock out the caller or all admins."
+  checkPolicyChange(change: PolicyChangeInput!): PolicyChangeImpact!
   posixSettings: PosixSettings!
+  "Newest first; `beforeId` pages back, `afterId` pages forward oldest first."
+  logs(filter: LogFilter, limit: Int, beforeId: ID, afterId: ID): [LogEntry!]!
+  """
+    Counts per distinct combination of `groupBy`, most frequent first; no `groupBy` gives
+    the total.
+  """
+  logSummary(filter: LogFilter, groupBy: [LogDimension!], limit: Int): [LogBucket!]!
+  """
+    One user's last success and failure among `kinds` (default: bind and login) and the
+    failures since that success.
+  """
+  logActivity(actor: String!, kinds: [LogKind!], since: DateTime): LogActivity!
+  nfsHosts: [NfsHost!]!
+}
+
+type RightsCheckResponse {
+  errors: [RightsLine!]!
+  warnings: [RightsLine!]!
+  lines: [RightsLineView!]!
+  diff: [RightsDiffLine!]!
+  builtIn: RightsLineView
+}
+
+type RightsDiffLine {
+  "\"kept\", \"added\" or \"removed\"."
+  change: String!
+  text: String!
+  view: RightsLineView
+}
+
+type RightsLine {
+  "The line of the text as saved, from 1; 0: the text as a whole."
+  line: Int!
+  message: String!
+}
+
+"A line's fields as written: shown and edited, never used to match."
+type RightsLineView {
+  line: Int!
+  "\"rule\", \"comment\" or \"blank\"."
+  kind: String!
+  client: String!
+  letters: String!
+  target: String
+  restrictions: String!
+  "What kerber-rust reads the line to grant; none: not a rule it read."
+  grants: [RightsOperation!]
+}
+
+type RightsSaved {
+  version: Int!
+  savedBy: String!
+  savedAt: DateTime!
 }
 
 type SaveKeycloakConfigResponse {
   ok: Boolean!
   message: String!
+  version: Int!
 }
 
 type Schema {
@@ -317,8 +855,29 @@ type Schema {
   systemSchema: AttributeList!
 }
 
+type SettingLine {
+  "The input field it is about, or `expectedVersion`."
+  key: String!
+  message: String!
+}
+
+"Whether the doors refuse a user now (admins only)."
+type SignInState {
+  "Refused by the lockout now."
+  locked: Boolean!
+  "The lock's end; null while it holds until an admin unlocks, or when not locked."
+  lockedUntil: DateTime
+  "Refused by inactivity-days now."
+  inactive: Boolean!
+  "When the idle time passed the limit; null when not inactive."
+  inactiveSince: DateTime
+  "Under lockout-action slow-source, the addresses refused for this user now."
+  refusedSources: Int!
+}
+
 type Success {
   ok: Boolean!
+  warnings: [String!]!
 }
 
 type TestKeycloakConnectionResponse {
@@ -333,16 +892,34 @@ type User {
   firstName: String!
   lastName: String!
   avatar: String
-  "Single-layer OU (defaults to \"people\" — editable by admin only)"
+  "The OU of the user, \"people\" by default. Admin-editable."
   ou: String!
-  "SSH public keys (multi-value list — exactly like authorized_keys)"
+  "SSH public keys, one per authorized_keys line."
   sshPublicKeys: [String!]!
   creationDate: DateTime!
   uuid: String!
-  "Whether the user is disabled (member of the built-in lldap_disabled group)."
+  "Whether the user is a member of the built-in lldap_disabled group."
   isDisabled: Boolean!
-  "User-defined attributes (includes ou + sshpublickey for legacy clients)."
+  "Whether the user has a second factor enrolled (admin or self)."
+  mfaEnrolled: Boolean
+  "The user's resolved enable_mfa: off, enabled or always (self)."
+  mfaMode: String
+  "Whether kinit asks the user's code after a short password ticket (admin or self)."
+  codeAtKinit: Boolean
+  "Whether the doors refuse the user now: the lock and inactivity (admins only, and only under `user(userId)`)."
+  signInState: SignInState
+  "User-defined attributes, including ou and sshpublickey for legacy clients."
   attributes: [AttributeValue!]!
   "The groups to which this user belongs."
   groups: [Group!]!
+}
+
+type WhoMayResponse {
+  "What the ACL says; the directory's own rules and lockdown_keys still apply."
+  allowed: Boolean!
+  """
+    The line that decided, as kerber-rust's matcher finds it (0: the built-in line); none:
+    no line matched.
+  """
+  line: Int
 }

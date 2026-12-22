@@ -5,12 +5,10 @@ use crate::common::{
     graphql::{GetUserDetails, ListUsers, get_user_details, list_users, post},
 };
 use reqwest::blocking::ClientBuilder;
-use serial_test::file_serial;
 use std::collections::HashSet;
 mod common;
 
 #[test]
-#[file_serial]
 fn list_users() {
     let mut fixture = LLDAPFixture::new();
     let prefix = "graphql-list_users-";
@@ -32,9 +30,14 @@ fn list_users() {
         .redirect(reqwest::redirect::Policy::none())
         .build()
         .expect("failed to make http client");
-    let token = get_token(&client);
-    let result =
-        post::<ListUsers>(&client, &token, list_users::Variables {}).expect("failed to list users");
+    let token = get_token(&client, &fixture.http_url());
+    let result = post::<ListUsers>(
+        &client,
+        &fixture.http_url(),
+        &token,
+        list_users::Variables {},
+    )
+    .expect("failed to list users");
     let users: HashSet<String> = result.users.iter().map(|user| user.id.clone()).collect();
     assert!(users.contains(&user1_name));
     assert!(users.contains(&user2_name));
@@ -42,9 +45,8 @@ fn list_users() {
 }
 
 #[test]
-#[file_serial]
 fn get_admin() {
-    let mut _fixture = LLDAPFixture::new();
+    let fixture = LLDAPFixture::new();
     let client = ClientBuilder::new()
         .connect_timeout(std::time::Duration::from_secs(2))
         .timeout(std::time::Duration::from_secs(5))
@@ -53,9 +55,10 @@ fn get_admin() {
         .expect("failed to make http client");
     let admin_name = env::admin_dn();
     let admin_group_name = "lldap_admin";
-    let token = get_token(&client);
+    let token = get_token(&client, &fixture.http_url());
     let result = post::<GetUserDetails>(
         &client,
+        &fixture.http_url(),
         &token,
         get_user_details::Variables { id: admin_name },
     )
@@ -67,4 +70,83 @@ fn get_admin() {
         .map(|group| group.display_name.clone())
         .collect();
     assert!(admin_groups.contains(admin_group_name));
+}
+
+fn graphql_get(
+    client: &reqwest::blocking::Client,
+    base_url: &str,
+    token: &str,
+    query: &str,
+    operation_name: Option<&str>,
+) -> reqwest::blocking::Response {
+    let mut params = vec![("query", query)];
+    if let Some(name) = operation_name {
+        params.push(("operationName", name));
+    }
+    client
+        .get(format!("{base_url}/api/graphql"))
+        .header(reqwest::header::AUTHORIZATION, format!("Bearer {token}"))
+        .query(&params)
+        .send()
+        .expect("graphql GET")
+}
+
+#[test]
+fn get_refuses_a_mutation_and_answers_a_query() {
+    let mut fixture = LLDAPFixture::new();
+    let user_name = new_id(Some("graphql-get-"));
+    fixture.load_state(&vec![User::new(&user_name, vec![])]);
+    let client = ClientBuilder::new()
+        .connect_timeout(std::time::Duration::from_secs(2))
+        .timeout(std::time::Duration::from_secs(5))
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .expect("failed to make http client");
+    let token = get_token(&client, &fixture.http_url());
+    let base = fixture.http_url();
+
+    let listed = graphql_get(
+        &client,
+        &base,
+        &token,
+        "{ users(where: null) { id } }",
+        None,
+    );
+    assert!(listed.status().is_success(), "{}", listed.status());
+    let body: serde_json::Value = listed.json().expect("query json");
+    let ids: Vec<&str> = body["data"]["users"]
+        .as_array()
+        .expect("users")
+        .iter()
+        .filter_map(|user| user["id"].as_str())
+        .collect();
+    assert!(ids.contains(&user_name.as_str()), "{body}");
+
+    let mixed = format!(
+        r#"query Q {{ users(where: null) {{ id }} }} mutation M {{ deleteUser(userId: "{user_name}") {{ ok }} }}"#
+    );
+    let named = graphql_get(&client, &base, &token, &mixed, Some("Q"));
+    assert!(named.status().is_success(), "{}", named.status());
+    let named_body: serde_json::Value = named.json().expect("named query json");
+    let named_ids: Vec<&str> = named_body["data"]["users"]
+        .as_array()
+        .expect("users")
+        .iter()
+        .filter_map(|user| user["id"].as_str())
+        .collect();
+    assert!(named_ids.contains(&user_name.as_str()), "{named_body}");
+
+    let mutation = format!(r#"mutation {{ deleteUser(userId: "{user_name}") {{ ok }} }}"#);
+    let refused = graphql_get(&client, &base, &token, &mutation, None);
+    let status = refused.status();
+    let text = refused.text().expect("mutation body");
+    assert!(!status.is_success(), "{status} {text}");
+    assert!(
+        text.contains("Only a single query operation is accepted over GET"),
+        "{text}"
+    );
+
+    let result = post::<ListUsers>(&client, &base, &token, list_users::Variables {})
+        .expect("user still listed");
+    assert!(result.users.iter().any(|user| user.id == user_name));
 }

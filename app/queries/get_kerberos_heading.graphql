@@ -1,0 +1,8 @@
+query GetKerberosHeading {
+  kerberosInfo {
+    enabled
+    realm
+    state
+    cause
+  }
+}

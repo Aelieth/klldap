@@ -1,370 +1,14 @@
-//! Filter conversion logic
-//!
-//! This module handles conversion of LDAP filters to domain-specific request filters.
-//! Kept here so search/handler.rs can orchestrate cleanly while core/ stays slim.
-
-use crate::core::error::{LdapError, LdapResult};
-use crate::dn::{
-    get_group_id_from_distinguished_name_or_plain_name,
-    get_user_id_from_distinguished_name_or_plain_name,
-};
+use crate::core::{error::LdapResult, utils::LdapInfo};
 use ldap3_proto::LdapFilter;
-use lldap_domain::deserialize::deserialize_attribute_value;
-use lldap_domain::public_schema::PublicSchema;
-use lldap_domain::types::{AttributeName, AttributeType, UserId};
 use lldap_domain_handlers::handler::{GroupRequestFilter, UserRequestFilter};
-use tracing::warn;
-
-use crate::core::utils::LdapInfo;
-
-// USER FILTER CONVERSION
-
-fn get_user_attribute_equality_filter(
-    field: &AttributeName,
-    typ: AttributeType,
-    is_list: bool,
-    value: &str,
-) -> UserRequestFilter {
-    let value_lc = value.to_ascii_lowercase();
-    let attribute_value = deserialize_attribute_value(&[value.to_owned()], typ, is_list);
-    let attribute_value_lc =
-        deserialize_attribute_value(std::slice::from_ref(&value_lc), typ, is_list);
-    match (attribute_value, attribute_value_lc) {
-        (Ok(v), Ok(v_lc)) => UserRequestFilter::Or(vec![
-            UserRequestFilter::AttributeEquality(field.clone(), v),
-            UserRequestFilter::AttributeEquality(field.clone(), v_lc),
-        ]),
-        (Ok(_), Err(e)) => {
-            warn!("Invalid value for attribute {} (lowercased): {}", field, e);
-            UserRequestFilter::False
-        }
-        (Err(e), _) => {
-            warn!("Invalid value for attribute {}: {}", field, e);
-            UserRequestFilter::False
-        }
-    }
-}
+use lldap_schema::PublicSchema;
 
 pub fn convert_user_filter(
     ldap_info: &LdapInfo,
     filter: &LdapFilter,
     schema: &PublicSchema,
 ) -> LdapResult<UserRequestFilter> {
-    let rec = |f| convert_user_filter(ldap_info, f, schema);
-    match filter {
-        LdapFilter::Equality(field, value) if field.eq_ignore_ascii_case("objectclass") => {
-            let v = value.to_ascii_lowercase();
-            let standard_user_classes = [
-                "top",
-                "person",
-                "inetorgperson",
-                "posixaccount",
-                "ldappublickey",
-            ];
-            let extra_classes: Vec<String> = schema
-                .get_schema()
-                .extra_user_object_classes
-                .iter()
-                .map(|c| c.to_ascii_lowercase())
-                .collect();
-            if standard_user_classes.contains(&v.as_str()) || extra_classes.contains(&v) {
-                Ok(UserRequestFilter::True)
-            } else {
-                Ok(UserRequestFilter::False)
-            }
-        }
-
-        LdapFilter::And(filters) => {
-            let res = filters
-                .iter()
-                .map(rec)
-                .filter(|c| !matches!(c, Ok(UserRequestFilter::True)))
-                .flat_map(|f| match f {
-                    Ok(UserRequestFilter::And(v)) => v.into_iter().map(Ok).collect(),
-                    f => vec![f],
-                })
-                .collect::<LdapResult<Vec<_>>>()?;
-            if res.is_empty() {
-                Ok(UserRequestFilter::True)
-            } else if res.len() == 1 {
-                Ok(res.into_iter().next().unwrap())
-            } else {
-                Ok(UserRequestFilter::And(res))
-            }
-        }
-        LdapFilter::Or(filters) => {
-            let res = filters
-                .iter()
-                .map(rec)
-                .filter(|c| !matches!(c, Ok(UserRequestFilter::False)))
-                .flat_map(|f| match f {
-                    Ok(UserRequestFilter::Or(v)) => v.into_iter().map(Ok).collect(),
-                    f => vec![f],
-                })
-                .collect::<LdapResult<Vec<_>>>()?;
-            if res.is_empty() {
-                Ok(UserRequestFilter::False)
-            } else if res.len() == 1 {
-                Ok(res.into_iter().next().unwrap())
-            } else {
-                Ok(UserRequestFilter::Or(res))
-            }
-        }
-        LdapFilter::Not(filter) => Ok(match rec(filter)? {
-            UserRequestFilter::True => UserRequestFilter::False,
-            UserRequestFilter::False => UserRequestFilter::True,
-            f => UserRequestFilter::Not(Box::new(f)),
-        }),
-        LdapFilter::Equality(field, value) => {
-            let field = AttributeName::from(field.as_str());
-            let value_lc = value.to_ascii_lowercase();
-
-            // RFC/standards-mapped virtual attributes (loginDisabled, sudoHost).
-            // These are synthesized from lldap_* group membership (see attributes.rs + subschema.rs).
-            // Translate filters on the standardized names into the equivalent MemberOf on the
-            // source built-in group. This makes (loginDisabled=TRUE) etc. work for "proper search"
-            // and avoids the generic "unknown attribute" warning + False for these now-published attrs.
-            let fname = field.as_str();
-            if fname.eq_ignore_ascii_case("logindisabled") {
-                if value_lc == "true" || value_lc == "1" || value_lc == "yes" {
-                    return Ok(UserRequestFilter::MemberOf("lldap_disabled".into()));
-                } else {
-                    return Ok(UserRequestFilter::False);
-                }
-            }
-            if fname.eq_ignore_ascii_case("sudohost") {
-                // Support common "has the flag" assertions (clients may send *, ALL, or true-ish).
-                if value_lc == "*" || value_lc == "all" || value_lc == "true" || value_lc == "1" {
-                    return Ok(UserRequestFilter::MemberOf("lldap_sudohost".into()));
-                } else {
-                    return Ok(UserRequestFilter::False);
-                }
-            }
-
-            match crate::schema::get_schema_manager().map_user_field(&field, schema) {
-                crate::core::utils::UserFieldType::PrimaryField(
-                    lldap_domain_model::model::UserColumn::UserId,
-                ) => Ok(UserRequestFilter::UserId(UserId::new(&value_lc))),
-                crate::core::utils::UserFieldType::PrimaryField(
-                    lldap_domain_model::model::UserColumn::Email,
-                ) => Ok(UserRequestFilter::Equality(
-                    lldap_domain_model::model::UserColumn::LowercaseEmail,
-                    value_lc,
-                )),
-                crate::core::utils::UserFieldType::PrimaryField(field) => {
-                    Ok(UserRequestFilter::Equality(field, value_lc))
-                }
-                crate::core::utils::UserFieldType::Attribute(field, typ, is_list) => Ok(
-                    get_user_attribute_equality_filter(&field, typ, is_list, value),
-                ),
-                crate::core::utils::UserFieldType::NoMatch => {
-                    if !ldap_info.ignored_user_attributes.contains(&field) {
-                        warn!(
-                            r#"Ignoring unknown user attribute "{}" in filter.\n\
-                                      To disable this warning, add it to "ignored_user_attributes" in the config"#,
-                            field
-                        );
-                    }
-                    Ok(UserRequestFilter::False)
-                }
-                crate::core::utils::UserFieldType::ObjectClass => {
-                    Ok(UserRequestFilter::And(vec![]))
-                }
-                crate::core::utils::UserFieldType::MemberOf => {
-                    Ok(get_group_id_from_distinguished_name_or_plain_name(
-                        &value_lc,
-                        &ldap_info.base_dn,
-                        &ldap_info.base_dn_str,
-                    )
-                    .map(UserRequestFilter::MemberOf)
-                    .unwrap_or_else(|e| {
-                        warn!("Invalid memberOf filter: {}", e);
-                        UserRequestFilter::False
-                    }))
-                }
-                crate::core::utils::UserFieldType::EntryDn
-                | crate::core::utils::UserFieldType::Dn => {
-                    Ok(get_user_id_from_distinguished_name_or_plain_name(
-                        value_lc.as_str(),
-                        &ldap_info.base_dn,
-                        &ldap_info.base_dn_str,
-                    )
-                    .map(UserRequestFilter::UserId)
-                    .unwrap_or_else(|_| {
-                        warn!("Invalid dn filter on user: {}", value_lc);
-                        UserRequestFilter::False
-                    }))
-                }
-                crate::core::utils::UserFieldType::EntryUuid => {
-                    // entryUUID maps to the internal user uuid column
-                    match lldap_domain::types::Uuid::try_from(value.as_str()) {
-                        Ok(_) => Ok(UserRequestFilter::Equality(
-                            lldap_domain_model::model::UserColumn::Uuid,
-                            value.to_string(),
-                        )),
-                        Err(e) => Err(LdapError {
-                            code: ldap3_proto::LdapResultCode::Other,
-                            message: format!("Invalid UUID in filter: {e:#}"),
-                        }),
-                    }
-                }
-            }
-        }
-        LdapFilter::GreaterOrEqual(field, value) => {
-            let field = AttributeName::from(field.as_str());
-            match crate::schema::get_schema_manager().map_user_field(&field, schema) {
-                crate::core::utils::UserFieldType::PrimaryField(f)
-                    if matches!(
-                        f,
-                        lldap_domain_model::model::UserColumn::CreationDate
-                            | lldap_domain_model::model::UserColumn::ModifiedDate
-                            | lldap_domain_model::model::UserColumn::PasswordModifiedDate
-                    ) =>
-                {
-                    Ok(UserRequestFilter::GreaterOrEqual(f, value.to_string()))
-                }
-                crate::core::utils::UserFieldType::Attribute(name, AttributeType::DateTime, _) => {
-                    Ok(UserRequestFilter::AttributeGreaterOrEqual(
-                        name,
-                        value.to_string(),
-                    ))
-                }
-                _ => Err(LdapError {
-                    code: ldap3_proto::LdapResultCode::UnwillingToPerform,
-                    message: format!("GreaterOrEqual not supported on this attribute: {}", field),
-                }),
-            }
-        }
-        LdapFilter::LessOrEqual(field, value) => {
-            let field = AttributeName::from(field.as_str());
-            match crate::schema::get_schema_manager().map_user_field(&field, schema) {
-                crate::core::utils::UserFieldType::PrimaryField(f)
-                    if matches!(
-                        f,
-                        lldap_domain_model::model::UserColumn::CreationDate
-                            | lldap_domain_model::model::UserColumn::ModifiedDate
-                            | lldap_domain_model::model::UserColumn::PasswordModifiedDate
-                    ) =>
-                {
-                    Ok(UserRequestFilter::LessOrEqual(f, value.to_string()))
-                }
-                crate::core::utils::UserFieldType::Attribute(name, AttributeType::DateTime, _) => {
-                    Ok(UserRequestFilter::AttributeLessOrEqual(
-                        name,
-                        value.to_string(),
-                    ))
-                }
-                _ => Err(LdapError {
-                    code: ldap3_proto::LdapResultCode::UnwillingToPerform,
-                    message: format!("LessOrEqual not supported on this attribute: {}", field),
-                }),
-            }
-        }
-        LdapFilter::Present(field) => {
-            let field = AttributeName::from(field.as_str());
-
-            // Same virtual attr translation as Equality: presence of loginDisabled/sudoHost
-            // means "member of the corresponding lldap_* built-in group".
-            let fname = field.as_str();
-            if fname.eq_ignore_ascii_case("logindisabled") {
-                return Ok(UserRequestFilter::MemberOf("lldap_disabled".into()));
-            }
-            if fname.eq_ignore_ascii_case("sudohost") {
-                return Ok(UserRequestFilter::MemberOf("lldap_sudohost".into()));
-            }
-
-            Ok(
-                match crate::schema::get_schema_manager().map_user_field(&field, schema) {
-                    crate::core::utils::UserFieldType::Attribute(name, _, _) => {
-                        UserRequestFilter::CustomAttributePresent(name)
-                    }
-                    crate::core::utils::UserFieldType::NoMatch => UserRequestFilter::False,
-                    _ => UserRequestFilter::True,
-                },
-            )
-        }
-        LdapFilter::Substring(field, substring_filter) => {
-            let field = AttributeName::from(field.as_str());
-            match crate::schema::get_schema_manager().map_user_field(&field, schema) {
-                crate::core::utils::UserFieldType::PrimaryField(
-                    lldap_domain_model::model::UserColumn::UserId,
-                ) => Ok(UserRequestFilter::UserIdSubString(
-                    substring_filter.clone().into(),
-                )),
-                // === NEW: Support substring on custom String attributes ===
-                // This fixes Keycloak admin searches on givenName, sn, displayName, etc.
-                crate::core::utils::UserFieldType::Attribute(
-                    name,
-                    lldap_schema::AttributeType::String,
-                    _,
-                ) => Ok(UserRequestFilter::AttributeSubString(
-                    name,
-                    substring_filter.clone().into(),
-                )),
-                // Non-string custom attributes still get rejected (makes sense)
-                crate::core::utils::UserFieldType::Attribute(_, _, _) => Err(LdapError {
-                    code: ldap3_proto::LdapResultCode::UnwillingToPerform,
-                    message: format!("Unsupported user attribute for substring filter: {field:?}"),
-                }),
-                crate::core::utils::UserFieldType::ObjectClass
-                | crate::core::utils::UserFieldType::MemberOf
-                | crate::core::utils::UserFieldType::Dn
-                | crate::core::utils::UserFieldType::EntryDn
-                | crate::core::utils::UserFieldType::EntryUuid
-                | crate::core::utils::UserFieldType::PrimaryField(
-                    lldap_domain_model::model::UserColumn::CreationDate,
-                )
-                | crate::core::utils::UserFieldType::PrimaryField(
-                    lldap_domain_model::model::UserColumn::Uuid,
-                ) => Err(LdapError {
-                    code: ldap3_proto::LdapResultCode::UnwillingToPerform,
-                    message: format!("Unsupported user attribute for substring filter: {field:?}"),
-                }),
-                crate::core::utils::UserFieldType::NoMatch => Ok(UserRequestFilter::False),
-                crate::core::utils::UserFieldType::PrimaryField(
-                    lldap_domain_model::model::UserColumn::Email,
-                ) => Ok(UserRequestFilter::SubString(
-                    lldap_domain_model::model::UserColumn::LowercaseEmail,
-                    substring_filter.clone().into(),
-                )),
-                crate::core::utils::UserFieldType::PrimaryField(field) => Ok(
-                    UserRequestFilter::SubString(field, substring_filter.clone().into()),
-                ),
-            }
-        }
-        _ => Err(LdapError {
-            code: ldap3_proto::LdapResultCode::UnwillingToPerform,
-            message: format!("Unsupported user filter: {filter:?}"),
-        }),
-    }
-}
-
-// GROUP FILTER CONVERSION
-
-fn get_group_attribute_equality_filter(
-    field: &AttributeName,
-    typ: AttributeType,
-    is_list: bool,
-    value: &str,
-) -> GroupRequestFilter {
-    let value_lc = value.to_ascii_lowercase();
-    let serialized_value = deserialize_attribute_value(&[value.to_owned()], typ, is_list);
-    let serialized_value_lc =
-        deserialize_attribute_value(std::slice::from_ref(&value_lc), typ, is_list);
-    match (serialized_value, serialized_value_lc) {
-        (Ok(v), Ok(v_lc)) => GroupRequestFilter::Or(vec![
-            GroupRequestFilter::AttributeEquality(field.clone(), v),
-            GroupRequestFilter::AttributeEquality(field.clone(), v_lc),
-        ]),
-        (Ok(_), Err(e)) => {
-            warn!("Invalid value for attribute {} (lowercased): {}", field, e);
-            GroupRequestFilter::False
-        }
-        (Err(e), _) => {
-            warn!("Invalid value for attribute {}: {}", field, e);
-            GroupRequestFilter::False
-        }
-    }
+    super::compiler::compile_user_filter(ldap_info, filter, schema)
 }
 
 pub fn convert_group_filter(
@@ -372,322 +16,260 @@ pub fn convert_group_filter(
     filter: &LdapFilter,
     schema: &PublicSchema,
 ) -> LdapResult<GroupRequestFilter> {
-    let rec = |f| convert_group_filter(ldap_info, f, schema);
-    match filter {
-        LdapFilter::Equality(field, value) if field.eq_ignore_ascii_case("objectclass") => {
-            let v = value.to_ascii_lowercase();
-            let standard_group_classes = ["groupofuniquenames", "groupofnames", "posixgroup"];
-            let extra_classes: Vec<String> = schema
-                .get_schema()
-                .extra_group_object_classes
-                .iter()
-                .map(|c| c.to_ascii_lowercase())
-                .collect();
-            if standard_group_classes.contains(&v.as_str()) || extra_classes.contains(&v) {
-                Ok(GroupRequestFilter::True)
-            } else {
-                Ok(GroupRequestFilter::False)
-            }
-        }
-
-        LdapFilter::Equality(field, value) => {
-            let field = AttributeName::from(field.as_str());
-            let value_lc = value.to_ascii_lowercase();
-            match crate::schema::get_schema_manager().map_group_field(&field, schema) {
-                crate::core::utils::GroupFieldType::GroupId => Ok(value_lc
-                    .parse::<i32>()
-                    .map(|id| GroupRequestFilter::GroupId(lldap_domain::types::GroupId(id)))
-                    .unwrap_or_else(|_| {
-                        warn!("Given group id is not a valid integer: {}", value_lc);
-                        GroupRequestFilter::False
-                    })),
-                crate::core::utils::GroupFieldType::DisplayName => {
-                    Ok(GroupRequestFilter::DisplayName(value_lc.into()))
-                }
-                crate::core::utils::GroupFieldType::Uuid => {
-                    lldap_domain::types::Uuid::try_from(value_lc.as_str())
-                        .map(GroupRequestFilter::Uuid)
-                        .map_err(|e| LdapError {
-                            code: ldap3_proto::LdapResultCode::Other,
-                            message: format!("Invalid UUID: {e:#}"),
-                        })
-                }
-                crate::core::utils::GroupFieldType::Member
-                | crate::core::utils::GroupFieldType::UniqueMember
-                | crate::core::utils::GroupFieldType::MemberOf => {
-                    // "member" and "uniqueMember" are the standards; "memberof"/"ismemberof"
-                    // are accepted as aliases pointing to the same membership filter semantics
-                    // for groups (enables client compatibility + faster lookups).
-                    Ok(get_user_id_from_distinguished_name_or_plain_name(
-                        &value_lc,
-                        &ldap_info.base_dn,
-                        &ldap_info.base_dn_str,
-                    )
-                    .map(GroupRequestFilter::Member)
-                    .unwrap_or_else(|e| {
-                        warn!("Invalid member/uniqueMember/memberOf filter on group: {}", e);
-                        GroupRequestFilter::False
-                    }))
-                }
-                crate::core::utils::GroupFieldType::ObjectClass => {
-                    Ok(GroupRequestFilter::And(vec![]))
-                }
-                crate::core::utils::GroupFieldType::Dn
-                | crate::core::utils::GroupFieldType::EntryDn => {
-                    Ok(get_group_id_from_distinguished_name_or_plain_name(
-                        value_lc.as_str(),
-                        &ldap_info.base_dn,
-                        &ldap_info.base_dn_str,
-                    )
-                    .map(GroupRequestFilter::DisplayName)
-                    .unwrap_or_else(|_| {
-                        warn!("Invalid dn filter on group: {}", value_lc);
-                        GroupRequestFilter::False
-                    }))
-                }
-                crate::core::utils::GroupFieldType::EntryUuid => {
-                    lldap_domain::types::Uuid::try_from(value.as_str())
-                        .map(GroupRequestFilter::Uuid)
-                        .map_err(|e| LdapError {
-                            code: ldap3_proto::LdapResultCode::Other,
-                            message: format!("Invalid UUID in filter: {e:#}"),
-                        })
-                }
-                crate::core::utils::GroupFieldType::NoMatch => {
-                    if !ldap_info.ignored_group_attributes.contains(&field) {
-                        warn!(
-                            r#"Ignoring unknown group attribute "{}" in filter.\n\
-                                To disable this warning, add it to "ignored_group_attributes" in the config."#,
-                            field
-                        );
-                    }
-                    Ok(GroupRequestFilter::False)
-                }
-                crate::core::utils::GroupFieldType::Attribute(field, typ, is_list) => Ok(
-                    get_group_attribute_equality_filter(&field, typ, is_list, value),
-                ),
-                crate::core::utils::GroupFieldType::CreationDate => Err(LdapError {
-                    code: ldap3_proto::LdapResultCode::UnwillingToPerform,
-                    message: "Creation date filter for groups not supported".to_owned(),
-                }),
-                crate::core::utils::GroupFieldType::ModifiedDate => Err(LdapError {
-                    code: ldap3_proto::LdapResultCode::UnwillingToPerform,
-                    message: "Modified date filter for groups not supported".to_owned(),
-                }),
-            }
-        }
-        LdapFilter::GreaterOrEqual(field, value) => {
-            let field = AttributeName::from(field.as_str());
-            match crate::schema::get_schema_manager().map_group_field(&field, schema) {
-                crate::core::utils::GroupFieldType::CreationDate
-                | crate::core::utils::GroupFieldType::ModifiedDate => {
-                    // Use the authoritative PublicSchema (passed in) + resolve_group_canonical_name
-                    // so aliases ("createTimestamp", "modifyTimestamp", "creation_date", etc.)
-                    // are properly translated to the internal canonical names ("creationdate"/"modifieddate").
-                    let canonical = schema
-                        .resolve_group_canonical_name(field.as_str())
-                        .map(|s| s.to_string())
-                        .unwrap_or_else(|| field.as_str().to_string());
-                    Ok(GroupRequestFilter::GreaterOrEqual(
-                        canonical,
-                        value.to_string(),
-                    ))
-                }
-                crate::core::utils::GroupFieldType::Attribute(name, AttributeType::DateTime, _) => {
-                    Ok(GroupRequestFilter::AttributeGreaterOrEqual(
-                        name,
-                        value.to_string(),
-                    ))
-                }
-                _ => Err(LdapError {
-                    code: ldap3_proto::LdapResultCode::UnwillingToPerform,
-                    message: format!(
-                        "GreaterOrEqual is only supported on timestamp attributes for groups (got: {})",
-                        field
-                    ),
-                }),
-            }
-        }
-        LdapFilter::LessOrEqual(field, value) => {
-            let field = AttributeName::from(field.as_str());
-            match crate::schema::get_schema_manager().map_group_field(&field, schema) {
-                crate::core::utils::GroupFieldType::CreationDate
-                | crate::core::utils::GroupFieldType::ModifiedDate => {
-                    // Use the authoritative PublicSchema (passed in) + resolve_group_canonical_name
-                    // (see GreaterOrEqual comment for full rationale)
-                    let canonical = schema
-                        .resolve_group_canonical_name(field.as_str())
-                        .map(|s| s.to_string())
-                        .unwrap_or_else(|| field.as_str().to_string());
-                    Ok(GroupRequestFilter::LessOrEqual(
-                        canonical,
-                        value.to_string(),
-                    ))
-                }
-                crate::core::utils::GroupFieldType::Attribute(name, AttributeType::DateTime, _) => {
-                    Ok(GroupRequestFilter::AttributeLessOrEqual(
-                        name,
-                        value.to_string(),
-                    ))
-                }
-                _ => Err(LdapError {
-                    code: ldap3_proto::LdapResultCode::UnwillingToPerform,
-                    message: format!(
-                        "LessOrEqual is only supported on timestamp attributes for groups (got: {})",
-                        field
-                    ),
-                }),
-            }
-        }
-        LdapFilter::And(filters) => {
-            let res = filters
-                .iter()
-                .map(rec)
-                .filter(|f| !matches!(f, Ok(GroupRequestFilter::True)))
-                .flat_map(|f| match f {
-                    Ok(GroupRequestFilter::And(v)) => v.into_iter().map(Ok).collect(),
-                    f => vec![f],
-                })
-                .collect::<LdapResult<Vec<_>>>()?;
-            if res.is_empty() {
-                Ok(GroupRequestFilter::True)
-            } else if res.len() == 1 {
-                Ok(res.into_iter().next().unwrap())
-            } else {
-                Ok(GroupRequestFilter::And(res))
-            }
-        }
-        LdapFilter::Or(filters) => {
-            let res = filters
-                .iter()
-                .map(rec)
-                .filter(|c| !matches!(c, Ok(GroupRequestFilter::False)))
-                .flat_map(|f| match f {
-                    Ok(GroupRequestFilter::Or(v)) => v.into_iter().map(Ok).collect(),
-                    f => vec![f],
-                })
-                .collect::<LdapResult<Vec<_>>>()?;
-            if res.is_empty() {
-                Ok(GroupRequestFilter::False)
-            } else if res.len() == 1 {
-                Ok(res.into_iter().next().unwrap())
-            } else {
-                Ok(GroupRequestFilter::Or(res))
-            }
-        }
-        LdapFilter::Not(filter) => Ok(match rec(filter)? {
-            GroupRequestFilter::True => GroupRequestFilter::False,
-            GroupRequestFilter::False => GroupRequestFilter::True,
-            f => GroupRequestFilter::Not(Box::new(f)),
-        }),
-        LdapFilter::Present(field) => {
-            let field = AttributeName::from(field.as_str());
-            Ok(
-                match crate::schema::get_schema_manager().map_group_field(&field, schema) {
-                    crate::core::utils::GroupFieldType::Attribute(name, _, _) => {
-                        GroupRequestFilter::CustomAttributePresent(name)
-                    }
-                    crate::core::utils::GroupFieldType::NoMatch => GroupRequestFilter::False,
-                    _ => GroupRequestFilter::True,
-                },
-            )
-        }
-        LdapFilter::Substring(field, substring_filter) => {
-            let field = AttributeName::from(field.as_str());
-            match crate::schema::get_schema_manager().map_group_field(&field, schema) {
-                crate::core::utils::GroupFieldType::DisplayName => Ok(
-                    GroupRequestFilter::DisplayNameSubString(substring_filter.clone().into()),
-                ),
-                // NEW: Support substring filters on custom String attributes for groups
-                crate::core::utils::GroupFieldType::Attribute(name, AttributeType::String, _) => {
-                    Ok(GroupRequestFilter::AttributeSubString(
-                        name,
-                        substring_filter.clone().into(),
-                    ))
-                }
-                crate::core::utils::GroupFieldType::NoMatch => Ok(GroupRequestFilter::False),
-                _ => Err(LdapError {
-                    code: ldap3_proto::LdapResultCode::UnwillingToPerform,
-                    message: format!(
-                        "Unsupported group attribute for substring filter: \"{field}\""
-                    ),
-                }),
-            }
-        }
-        _ => Err(LdapError {
-            code: ldap3_proto::LdapResultCode::UnwillingToPerform,
-            message: format!("Unsupported group filter: {filter:?}"),
-        }),
-    }
+    super::compiler::compile_group_filter(ldap_info, filter, schema)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ldap3_proto::proto::LdapSubstringFilter;
-    use lldap_domain::public_schema::PublicSchema;
+    use chrono::NaiveDateTime;
+    use ldap3_proto::{LdapFilter as F, LdapResultCode as E, proto::LdapSubstringFilter};
+    use lldap_domain::types::{
+        ACCOUNT_ENABLED, AttributeName as A, AttributeType, DISABLED_GROUP, GroupId, UserId,
+    };
+    use lldap_domain_handlers::handler::{GroupRequestFilter as G, UserRequestFilter as U};
+    use lldap_domain_model::model::UserColumn as C;
+    use lldap_schema::{AttributeSchema, PublicSchema};
+    use pretty_assertions::assert_eq;
 
-    #[test]
-    fn test_convert_user_filter_substring_on_custom_string_attribute() {
-        let schema = PublicSchema::get();
-        let ldap_info = crate::core::utils::LdapInfo {
-            base_dn: vec![],
-            base_dn_str: "dc=example,dc=com".to_string(),
-            ignored_user_attributes: vec![],
-            ignored_group_attributes: vec![],
+    fn info() -> LdapInfo {
+        LdapInfo::new("dc=example,dc=com", vec![], vec![]).unwrap()
+    }
+
+    fn schema() -> PublicSchema {
+        let mut s = PublicSchema::get();
+        s.0.extra_user_object_classes = vec!["myUserClass".into()];
+        s.0.extra_group_object_classes = vec!["myGroupClass".into()];
+        let custom = |n| AttributeSchema {
+            is_hardcoded: false,
+            ..AttributeSchema::editable(n, AttributeType::DateTime)
         };
+        s.0.user_attributes.attributes.push(custom("birthday"));
+        s.0.group_attributes.attributes.push(custom("founded"));
+        s
+    }
 
-        let filter = LdapFilter::Substring(
-            "givenName".to_string(),
-            LdapSubstringFilter {
-                initial: Some("jo".to_string()),
-                any: vec![],
-                final_: None,
-            },
-        );
+    fn eq(n: &str, v: &str) -> F {
+        F::Equality(n.to_owned(), v.to_owned())
+    }
 
-        let result = convert_user_filter(&ldap_info, &filter, &schema);
-        assert!(result.is_ok());
-
-        // Should produce AttributeSubString (not an error)
-        match result.unwrap() {
-            UserRequestFilter::AttributeSubString(name, _) => {
-                assert_eq!(name.as_str(), "firstname"); // canonical name
-            }
-            other => panic!("Expected AttributeSubString, got {:?}", other),
+    fn sf(any: &str) -> LdapSubstringFilter {
+        LdapSubstringFilter {
+            initial: None,
+            any: vec![any.to_owned()],
+            final_: None,
         }
     }
 
+    fn at(s: &str) -> NaiveDateTime {
+        NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M:%S%.f").unwrap()
+    }
+
     #[test]
-    fn test_convert_group_filter_memberof_points_to_member() {
-        let schema = PublicSchema::get();
-        let ldap_info = crate::core::utils::LdapInfo {
-            base_dn: vec![],
-            base_dn_str: "dc=example,dc=com".to_string(),
-            ignored_user_attributes: vec![],
-            ignored_group_attributes: vec![],
+    fn test_user_filter_compilation_table() {
+        let s = schema();
+        let run = |f| convert_user_filter(&info(), &f, &s).map_err(|e| e.code);
+        let dis = U::MemberOf(DISABLED_GROUP.into());
+        let span = |a, b| {
+            U::And(vec![
+                U::GreaterOrEqual(C::ModifiedDate, at(a)),
+                U::Not(Box::new(U::GreaterOrEqual(C::ModifiedDate, at(b)))),
+            ])
         };
-
-        // memberof (and ismemberof) on group filter should point to Member semantics
-        let filter = LdapFilter::Equality("memberof".to_string(), "someuser".to_string());
-        let result = convert_group_filter(&ldap_info, &filter, &schema);
-        assert!(result.is_ok());
-        match result.unwrap() {
-            GroupRequestFilter::Member(uid) => {
-                assert_eq!(uid.as_str(), "someuser");
-            }
-            other => panic!("Expected Member for memberof group filter, got {:?}", other),
+        let u53 = Err(E::UnwillingToPerform);
+        let d = at("2026-12-02 19:38:54");
+        let bday = |v| U::AttributeEquality(A::from("birthday"), v);
+        let uid = |u| U::UserId(UserId::new(u));
+        let ueq = |c, v: &str| U::Equality(c, v.into());
+        let sp1 = span("2026-12-02 19:38:54", "2026-12-02 19:38:55");
+        let sp2 = span("2026-12-02 19:38:54.123456", "2026-12-02 19:38:54.123457");
+        for (n, v, want) in [
+            ("uid", "Bob", uid("bob")),
+            ("user_id", "Bob", uid("bob")),
+            ("email", "A@B.co", ueq(C::LowercaseEmail, "a@b.co")),
+            ("cn", "Bob", ueq(C::DisplayName, "bob")),
+            ("gecos", "Bob", ueq(C::DisplayName, "bob")),
+            ("krbPrincipalName", "A@EX", ueq(C::KrbPrincipalName, "a@ex")),
+            (
+                "memberOf",
+                "cn=adm,ou=groups,dc=example,dc=com",
+                U::MemberOf("adm".into()),
+            ),
+            ("isMemberOf", "adm", U::MemberOf("adm".into())),
+            ("member", "bob", U::False),
+            ("memberUid", "bob", U::False),
+            ("groupid", "7", U::False),
+            ("loginDisabled", "TRUE", dis.clone()),
+            ("loginDisabled", "nope", U::False),
+            (ACCOUNT_ENABLED, "TRUE", U::Not(Box::new(dis.clone()))),
+            (ACCOUNT_ENABLED, "no", dis),
+            (ACCOUNT_ENABLED, "maybe", U::False),
+            ("sudoHost", "ALL", U::MemberOf("lldap_sudohost".into())),
+            ("sudoHost", "nope", U::False),
+            ("objectClass", "inetOrgPerson", U::True),
+            ("objectClass", "myUserClass", U::True),
+            (
+                "objectClass",
+                "posixAccount",
+                U::CustomAttributePresent(A::from("uidnumber")),
+            ),
+            ("objectClass", "groupOfNames", U::False),
+            ("objectClass", "posixGroup", U::False),
+            ("objectClass", "myGroupClass", U::False),
+            ("objectClass", "bogus", U::False),
+            ("no_such_attr", "x", U::False),
+            ("birthday", "20261202193854Z", bday(d.into())),
+            ("birthday", "2026-12-02T19:38:54Z", bday(d.into())),
+            ("birthday", "yesterday", U::False),
+            ("modifyTimestamp", "20261202193854Z", sp1),
+            ("modifyTimestamp", "20261202193854.123456789Z", sp2),
+        ] {
+            assert_eq!(run(eq(n, v)), Ok(want), "{n}={v}");
         }
+        let sub = |a: &str, v| F::Substring(a.into(), sf(v));
+        let pres = |a: &str| F::Present(a.into());
+        let ge = |a: &str, v: &str| F::GreaterOrEqual(a.into(), v.into());
+        let le = |a: &str, v: &str| F::LessOrEqual(a.into(), v.into());
+        let grp = |g: &str| Ok(U::MemberOf(g.into()));
+        let d_half = at("2026-12-02 19:38:54.5");
+        let extra: Vec<(F, Result<U, E>)> = vec![
+            (pres(ACCOUNT_ENABLED), Ok(U::True)),
+            (pres("memberOf"), Ok(U::MemberOfAnyGroup)),
+            (
+                ge("createTimestamp", "20261202193854.5Z"),
+                Ok(U::GreaterOrEqual(C::CreationDate, d_half)),
+            ),
+            (
+                le("pwdChangedTime", "2026-12-02T20:38:54+01:00"),
+                Ok(U::LessOrEqual(C::PasswordModifiedDate, d)),
+            ),
+            (ge("modifyTimestamp", "yesterday"), Ok(U::False)),
+            (eq("pwdChangedTime", "20261399"), Ok(U::False)),
+            (eq("sshPublicKey", "k"), u53.clone()),
+            (sub("sshPublicKey", "ssh-"), u53.clone()),
+            (
+                sub("cn", "ae"),
+                Ok(U::SubString(C::DisplayName, sf("ae").into())),
+            ),
+            (
+                sub("givenName", "jo"),
+                Ok(U::AttributeSubString(A::from("firstname"), sf("jo").into())),
+            ),
+            (sub("memberOf", "adm"), u53.clone()),
+            (sub("sudoHost", "+"), Ok(U::False)),
+            (sub("sudoHost", "AL"), grp("lldap_sudohost")),
+            (sub("loginDisabled", "TR"), grp(DISABLED_GROUP)),
+            (sub(ACCOUNT_ENABLED, "FA"), grp(DISABLED_GROUP)),
+            (sub(ACCOUNT_ENABLED, "E"), Ok(U::True)),
+            (F::Approx("uid".into(), "bob".into()), u53),
+            (
+                F::And(vec![eq("objectClass", "posixGroup"), eq("uid", "bob")]),
+                Ok(U::False),
+            ),
+            (
+                F::Or(vec![eq("objectClass", "person"), eq("uid", "bob")]),
+                Ok(U::True),
+            ),
+            (
+                F::Not(Box::new(F::Not(Box::new(eq("uid", "bob"))))),
+                Ok(uid("bob")),
+            ),
+            (
+                F::And(vec![
+                    eq("objectClass", "posixAccount"),
+                    eq("uidNumber", "1000"),
+                ]),
+                Ok(U::AttributeEquality(A::from("uidnumber"), 1000i64.into())),
+            ),
+            (
+                F::And(vec![eq("objectClass", "posixAccount"), pres("uidNumber")]),
+                Ok(U::CustomAttributePresent(A::from("uidnumber"))),
+            ),
+        ];
+        let (lines, _guard) = lldap_domain_handlers::logging::capture::Lines::capture();
+        for (f, want) in extra {
+            assert_eq!(run(f.clone()), want, "{f:?}");
+        }
+        let msg = "Invalid date in LDAP filter for modifytimestamp; matched no entries.";
+        assert!(
+            lines
+                .take()
+                .into_iter()
+                .any(|l| l.level == tracing::Level::WARN && l.text == msg)
+        );
+        let p = U::ColumnPresent(C::KrbPrincipalName);
+        assert_eq!(run(pres("krbPrincipalName")), Ok(p));
+    }
 
-        // Also via the standard "member" name (plain value is accepted and lowercased)
-        let filter2 = LdapFilter::Equality("member".to_string(), "bar".to_string());
-        let result2 = convert_group_filter(&ldap_info, &filter2, &schema);
-        assert!(result2.is_ok());
-        match result2.unwrap() {
-            GroupRequestFilter::Member(uid) => {
-                assert_eq!(uid.as_str(), "bar");
-            }
-            other => panic!("Expected Member for member group filter, got {:?}", other),
+    #[test]
+    fn test_group_filter_compilation_table() {
+        let s = schema();
+        let run = |f| convert_group_filter(&info(), &f, &s).map_err(|e| e.code);
+        let d = at("2026-12-02 19:38:54");
+        let span = G::And(vec![
+            G::GreaterOrEqual("modifieddate".into(), d),
+            G::Not(Box::new(G::GreaterOrEqual(
+                "modifieddate".into(),
+                at("2026-12-02 19:38:55"),
+            ))),
+        ]);
+        let u53 = Err(E::UnwillingToPerform);
+        let mem = |u| G::Member(UserId::new(u));
+        let fnd = G::AttributeEquality(A::from("founded"), d.into());
+        for (n, v, want) in [
+            ("member", "bar", mem("bar")),
+            ("uniqueMember", "bar", mem("bar")),
+            ("memberUid", "bar", mem("bar")),
+            ("memberOf", "bar", G::False),
+            ("isMemberOf", "bar", G::False),
+            ("uid", "bob", G::False),
+            ("cn", "Admins", G::DisplayName("admins".into())),
+            ("group_id", "7", G::GroupId(GroupId(7))),
+            ("objectClass", "groupOfNames", G::True),
+            ("objectClass", "myGroupClass", G::True),
+            (
+                "objectClass",
+                "posixGroup",
+                G::CustomAttributePresent(A::from("gidnumber")),
+            ),
+            ("objectClass", "posixAccount", G::False),
+            ("objectClass", "person", G::False),
+            ("objectClass", "myUserClass", G::False),
+            ("no_such_attr", "x", G::False),
+            ("modifyTimestamp", "20261202193854Z", span),
+            ("founded", "20261202193854Z", fnd),
+            ("founded", "yesterday", G::False),
+        ] {
+            assert_eq!(run(eq(n, v)), Ok(want), "{n}={v}");
+        }
+        let sub = |a: &str, v| F::Substring(a.into(), sf(v));
+        let ge = |a: &str, v: &str| F::GreaterOrEqual(a.into(), v.into());
+        for (f, want) in [
+            (
+                F::LessOrEqual("createTimestamp".into(), "yesterday".into()),
+                Ok(G::False),
+            ),
+            (ge("pwdChangedTime", "20261202193854Z"), Ok(G::False)),
+            (F::Present("memberOf".into()), Ok(G::False)),
+            (sub("member", "bo"), u53.clone()),
+            (sub("nope", "x"), Ok(G::False)),
+            (F::Approx("cn".into(), "admins".into()), u53),
+            (
+                F::And(vec![
+                    eq("objectClass", "posixAccount"),
+                    eq("memberUid", "bob"),
+                ]),
+                Ok(G::False),
+            ),
+            (
+                F::And(vec![
+                    eq("objectClass", "posixGroup"),
+                    eq("gidNumber", "2000"),
+                ]),
+                Ok(G::AttributeEquality(A::from("gidnumber"), 2000i64.into())),
+            ),
+        ] {
+            assert_eq!(run(f.clone()), want, "{f:?}");
         }
     }
 }

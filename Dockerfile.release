@@ -1,18 +1,20 @@
 # Dockerfile.release
 # AlmaLinux 10-based reproducible builder for KLLDAP release tarballs.
-# Matches the AlmaLinux runtime image (quay.io/almalinuxorg/10-minimal)
-# so Kerberos (krb5) headers, libraries, and behavior are consistent
-# between the release build environment and the final containers.
+# Matches the AlmaLinux runtime image (quay.io/almalinuxorg/10-minimal),
+# so the release build links against the same glibc as the containers.
 #
-# Produces both x86_64 (baseline CPU) and armv7 glibc tarballs.
+# One builder per platform: linux/amd64/v2 builds the x86_64 tarball and the web app, linux/arm64
+# (emulated where the host is x86_64) the aarch64 tarball. KLLDAP is 64-bit only.
+# x86-64-v2, how: this base's v2 build has gcc default to -march=x86-64-v2, and prepare-release.sh
+# also sets it for rustc and gcc, then checks the built binary for any instruction outside x86-64-v2.
 #
 # Usage:
 #   make prepare-release-docker
 
 FROM quay.io/almalinuxorg/10-minimal
+ARG TARGETARCH
 
 # Install build dependencies with microdnf (AlmaLinux/Fedora)
-# krb5-devel is critical for bindgen + Kerberos consistency
 RUN microdnf install -y --assumeyes \
     shadow-utils \
     pkgconf \
@@ -23,12 +25,9 @@ RUN microdnf install -y --assumeyes \
     curl \
     git \
     gzip \
-    krb5-devel \
-    clang \
-    llvm \
+    tar \
     ca-certificates \
     wget \
-    docker \
     && microdnf clean all
 
 # Create lldap user (consistent with main Dockerfile)
@@ -44,11 +43,8 @@ WORKDIR /app
 RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain stable
 ENV PATH="/app/.cargo/bin:${PATH}"
 
-# Install cross (for armv7 cross-compilation) and wasm-pack (frontend)
-RUN cargo install cross wasm-pack
-
-# Pre-add targets
-RUN rustup target add x86_64-unknown-linux-gnu armv7-unknown-linux-gnueabihf
+# Install wasm-pack (frontend), on amd64 only: the arm64 run reuses the web files the amd64 run built.
+RUN if [ "$TARGETARCH" = amd64 ]; then cargo install --locked wasm-pack --version 0.15.1; fi
 
 # Default command (overridden by Makefile)
 CMD ["bash"]

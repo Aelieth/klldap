@@ -6,6 +6,9 @@ query GetUserDetails($id: String!) {
     displayName
     creationDate
     uuid
+    mfaEnrolled
+    mfaMode
+    codeAtKinit
     groups {
       id
       displayName

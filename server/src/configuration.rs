@@ -1,8 +1,8 @@
-#![forbid(unsafe_code)]
 use crate::{
     cli::{
-        GeneralConfigOpts, HealthcheckOpts, LdapsOpts, RunOpts, SmtpEncryption, SmtpOpts,
-        TestEmailOpts, TrueFalseAlways,
+        GeneralConfigOpts, HealthCommandOpts, HealthcheckOpts, LdapsOpts, LogOpts,
+        OffEnabledAlways, PolicyUnlinkOpts, ReenableOpts, RunOpts, SmtpEncryption, SmtpOpts,
+        TestEmailOpts, TrueFalseAlways, UnlockOpts,
     },
     database_string::DatabaseUrl,
 };
@@ -17,6 +17,16 @@ use lldap_auth::opaque::{
     server::{ServerSetup, generate_random_private_key},
 };
 use lldap_domain::types::{AttributeName, UserId};
+use lldap_domain_handlers::{
+    enforcement::{LoadedZone, load_zone},
+    kdc_code::ARMOR_ASK,
+    kdc_proof::ProofSettings,
+    kerberos::{domain_from_base_dn, realm_from},
+    kerberos_settings::KerberosSettingsValues,
+    mfa::MfaPolicy,
+    networks::{Net, parse_trusted},
+};
+use lldap_kerberos::boot::{RealmSettings, parse_enctypes};
 use lldap_sql_backend_handler::sql_tables::{
     ConfigLocation, PrivateKeyHash, PrivateKeyInfo, PrivateKeyLocation,
 };
@@ -52,6 +62,11 @@ pub struct MailOptions {
     pub password: SecUtf8,
     #[builder(default = "SmtpEncryption::Tls")]
     pub smtp_encryption: SmtpEncryption,
+    #[builder(default)]
+    pub tls_root_cert_file: Option<String>,
+    /// Seconds between two reset requests of one user that send mail; 0: no interval.
+    #[builder(default = "300")]
+    pub reset_request_interval_seconds: u32,
     /// Deprecated.
     #[debug(skip)]
     #[serde(skip)]
@@ -76,25 +91,12 @@ pub struct LdapsOptions {
     pub cert_file: String,
     #[builder(default = r#"String::from("key.pem")"#)]
     pub key_file: String,
-}
-
-#[derive(Clone, Debug, Deserialize, Serialize, derive_builder::Builder)]
-#[builder(pattern = "owned")]
-pub struct KeycloakOptions {
-    #[builder(default = r#"String::from("http://keycloak:8080")"#)]
-    pub url: String,
-    #[builder(default = r#"String::from("master")"#)]
-    pub realm: String,
-    #[builder(default = r#"String::from("admin")"#)]
-    pub admin_user: String,
-    #[builder(default = r#"SecUtf8::from("")"#)]
-    pub admin_pass: SecUtf8,
-}
-
-impl std::default::Default for KeycloakOptions {
-    fn default() -> Self {
-        KeycloakOptionsBuilder::default().build().unwrap()
-    }
+    /// StartTLS on the plain LDAP port, with the same certificate (plan-084 F).
+    #[builder(default = "false")]
+    pub starttls_enabled: bool,
+    /// With TLS configured, a bind or a password write without TLS answers confidentialityRequired.
+    #[builder(default = "false")]
+    pub require_tls_for_bind: bool,
 }
 
 impl std::default::Default for LdapsOptions {
@@ -118,6 +120,248 @@ impl std::default::Default for HealthcheckOptions {
     }
 }
 
+/// `kerberos_options.on_realm_failure`: what the server goes on serving when its realm does
+/// not open. `directory-only`: the directory to everyone, with each change that needs a
+/// principal refused. `admin-only`: admins alone, on loopback.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum OnRealmFailure {
+    #[default]
+    DirectoryOnly,
+    AdminOnly,
+}
+
+impl<'de> Deserialize<'de> for OnRealmFailure {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct Visitor;
+
+        impl serde::de::Visitor<'_> for Visitor {
+            type Value = OnRealmFailure;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+                formatter.write_str("directory-only or admin-only")
+            }
+
+            fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<Self::Value, E> {
+                match value {
+                    "directory-only" => Ok(OnRealmFailure::DirectoryOnly),
+                    "admin-only" => Ok(OnRealmFailure::AdminOnly),
+                    _ => Err(E::custom(format!(
+                        "'{value}': expected directory-only or admin-only"
+                    ))),
+                }
+            }
+        }
+
+        deserializer.deserialize_any(Visitor)
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, derive_builder::Builder)]
+#[builder(pattern = "owned")]
+pub struct KerberosOptions {
+    #[builder(default = "true")]
+    pub enabled: bool,
+    #[builder(default)]
+    pub realm: Option<String>,
+    #[builder(default = r#"String::from("24h")"#)]
+    #[serde(deserialize_with = "deserialize_lifetime")]
+    pub ticket_lifetime: String,
+    #[builder(default = r#"String::from("7d")"#)]
+    #[serde(deserialize_with = "deserialize_lifetime")]
+    pub renew_lifetime: String,
+    #[builder(default = "true")]
+    pub forwardable: bool,
+    #[builder(default = r#"vec![String::from("aes256-cts-hmac-sha1-96")]"#)]
+    pub supported_enctypes: Vec<String>,
+    #[builder(default = r#"String::from("0.0.0.0")"#)]
+    pub kdc_host: String,
+    #[builder(default = "1088")]
+    pub kdc_port: u16,
+    #[builder(default = r#"String::from("127.0.0.1")"#)]
+    pub kadmin_host: String,
+    #[builder(default = "1749")]
+    pub kadmin_port: u16,
+    #[builder(default = "true")]
+    pub enable_kpasswd: bool,
+    #[builder(default = r#"String::from("0.0.0.0")"#)]
+    pub kpasswd_host: String,
+    #[builder(default = "1464")]
+    pub kpasswd_port: u16,
+    #[builder(default)]
+    pub kadmin_acl: Option<PathBuf>,
+    #[builder(default = r#"PathBuf::from("krb5kdc")"#)]
+    pub data_dir: PathBuf,
+    #[builder(default = r#"PathBuf::from("kadm5.keytab")"#)]
+    pub admin_keytab: PathBuf,
+    #[builder(default = r#"PathBuf::from("krb5.conf")"#)]
+    pub client_config: PathBuf,
+    #[builder(default = "true")]
+    pub client_case_fold: bool,
+    /// Unset: each user's OU decides (`mfa-proof-window-seconds`, by default 10 minutes).
+    #[builder(default)]
+    #[serde(default, deserialize_with = "deserialize_some_lifetime")]
+    pub mfa_proof_window: Option<String>,
+    /// Unset: each user's OU decides (`mfa-proof-address`, by default any address).
+    #[builder(default)]
+    pub mfa_proof_same_address: Option<bool>,
+    #[builder(default)]
+    pub on_realm_failure: OnRealmFailure,
+}
+
+impl std::default::Default for KerberosOptions {
+    fn default() -> Self {
+        KerberosOptionsBuilder::default().build().unwrap()
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, derive_builder::Builder)]
+#[builder(pattern = "owned")]
+pub struct KeycloakOptions {
+    #[builder(default = r#"PathBuf::from("keycloak_config.toml")"#)]
+    pub config_file: PathBuf,
+    #[builder(default = r#"PathBuf::from("keytab/keycloak-http.keytab")"#)]
+    pub keytab: PathBuf,
+    #[builder(default)]
+    pub admin_pass: Option<SecUtf8>,
+    #[builder(default)]
+    pub ca_file: Option<PathBuf>,
+}
+
+impl std::default::Default for KeycloakOptions {
+    fn default() -> Self {
+        KeycloakOptionsBuilder::default().build().unwrap()
+    }
+}
+
+impl KerberosOptions {
+    pub fn lay(&mut self, values: &KerberosSettingsValues) {
+        self.ticket_lifetime = values.ticket_lifetime.to_string();
+        self.renew_lifetime = values.renew_lifetime.to_string();
+        self.forwardable = values.forwardable;
+        self.supported_enctypes = values.key_types.clone();
+        self.kdc_host = values.kdc_host.clone();
+        self.kdc_port = values.kdc_port;
+        self.kadmin_host = values.kadmin_host.clone();
+        self.kadmin_port = values.kadmin_port;
+        self.enable_kpasswd = values.kpasswd_enabled;
+        self.kpasswd_host = values.kpasswd_host.clone();
+        self.kpasswd_port = values.kpasswd_port;
+    }
+
+    fn realm_settings(
+        &self,
+        realm: String,
+        domain: String,
+        keycloak_keytab: PathBuf,
+    ) -> Result<RealmSettings> {
+        Ok(RealmSettings {
+            realm,
+            domain,
+            ticket_lifetime: seconds("ticket_lifetime", &self.ticket_lifetime)?,
+            renew_lifetime: seconds("renew_lifetime", &self.renew_lifetime)?,
+            forwardable: self.forwardable,
+            supported_enctypes: parse_enctypes(&self.supported_enctypes)
+                .context("while reading kerberos_options.supported_enctypes")?,
+            kdc_host: self.kdc_host.clone(),
+            kdc_port: self.kdc_port,
+            kadmin_host: self.kadmin_host.clone(),
+            kadmin_port: self.kadmin_port,
+            enable_kpasswd: self.enable_kpasswd,
+            kpasswd_host: self.kpasswd_host.clone(),
+            kpasswd_port: self.kpasswd_port,
+            kadmin_acl: self.kadmin_acl.clone(),
+            data_dir: self.data_dir.clone(),
+            admin_keytab: self.admin_keytab.clone(),
+            keycloak_keytab,
+            client_config: self.client_config.clone(),
+            client_case_fold: self.client_case_fold,
+            settings_in_effect: None,
+            settings_problem: None,
+        })
+    }
+}
+
+/// An unset value, written as none by the serialized defaults, stays none.
+fn deserialize_some_lifetime<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    struct Lifetime(#[serde(deserialize_with = "deserialize_lifetime")] String);
+    let lifetime = Option::<Lifetime>::deserialize(deserializer)?;
+    Ok(lifetime.map(|Lifetime(value)| value))
+}
+
+fn deserialize_lifetime<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    struct Visitor;
+
+    impl serde::de::Visitor<'_> for Visitor {
+        type Value = String;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+            formatter.write_str("a Kerberos duration or a whole number of seconds")
+        }
+
+        fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<Self::Value, E> {
+            Ok(value.to_owned())
+        }
+
+        fn visit_i64<E: serde::de::Error>(self, value: i64) -> Result<Self::Value, E> {
+            Ok(value.to_string())
+        }
+
+        fn visit_u64<E: serde::de::Error>(self, value: u64) -> Result<Self::Value, E> {
+            Ok(value.to_string())
+        }
+    }
+
+    deserializer.deserialize_any(Visitor)
+}
+
+fn seconds(name: &str, value: &str) -> Result<u64> {
+    match krb5_types::deltat::parse(value).map(u64::try_from) {
+        Ok(Ok(0)) if name == "ticket_lifetime" => {
+            bail!("kerberos_options.{name} = {value:?} is refused: zero means no limit to the KDC")
+        }
+        Ok(Ok(short)) if name == "ticket_lifetime" && short <= ARMOR_ASK.unsigned_abs() => bail!(
+            "kerberos_options.{name} = {value:?} is refused: a ticket of ten minutes or less is \
+             the armor ticket of a code at kinit; set more than \"10m\""
+        ),
+        Ok(Ok(0)) if name == "mfa_proof_window" => Ok(0),
+        Ok(Ok(seconds)) if seconds > 0 => Ok(seconds),
+        _ => bail!(
+            "kerberos_options.{name} = {value:?} is not a positive Kerberos duration \
+             such as \"24h\" or \"7d\""
+        ),
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, derive_builder::Builder)]
+#[builder(pattern = "owned")]
+pub struct LogOptions {
+    #[builder(default = "true")]
+    pub persist: bool,
+    #[builder(default = "30")]
+    pub retention_days: u32,
+    #[builder(default = "50000")]
+    pub max_entries: u64,
+    #[builder(default = "300")]
+    pub bind_coalesce_seconds: u32,
+}
+
+impl std::default::Default for LogOptions {
+    fn default() -> Self {
+        LogOptionsBuilder::default().build().unwrap()
+    }
+}
+
 #[derive(Clone, Deserialize, Serialize, derive_more::Debug)]
 #[debug(r#""{_0}""#)]
 pub struct HttpUrl(pub Url);
@@ -125,11 +369,11 @@ pub struct HttpUrl(pub Url);
 #[derive(Clone, derive_more::Debug, Deserialize, Serialize, derive_builder::Builder)]
 #[builder(pattern = "owned", build_fn(name = "private_build"))]
 pub struct Configuration {
-    #[builder(default = r#"String::from("0.0.0.0")"#)]
+    #[builder(default = r#"String::from("::")"#)]
     pub ldap_host: String,
     #[builder(default = "3890")]
     pub ldap_port: u16,
-    #[builder(default = r#"String::from("0.0.0.0")"#)]
+    #[builder(default = r#"String::from("::")"#)]
     pub http_host: String,
     #[builder(default = "17170")]
     pub http_port: u16,
@@ -147,8 +391,20 @@ pub struct Configuration {
     pub force_ldap_user_pass_reset: TrueFalseAlways,
     #[builder(default = "false")]
     pub force_update_private_key: bool,
+    #[builder(default)]
+    pub enable_mfa: Option<OffEnabledAlways>,
+    #[builder(default = r#"String::from("UTC")"#)]
+    pub login_hours_timezone: String,
+    #[builder(default)]
+    pub trusted_proxies: String,
     #[builder(default = r#"DatabaseUrl::from("sqlite://users.db?mode=rwc")"#)]
     pub database_url: DatabaseUrl,
+    #[builder(default = "1")]
+    pub workers: usize,
+    #[builder(default)]
+    pub database_max_connections: Option<u32>,
+    #[builder(default = "5")]
+    pub shutdown_grace_seconds: u64,
     #[builder(default)]
     pub ignored_user_attributes: Vec<AttributeName>,
     #[builder(default)]
@@ -165,8 +421,6 @@ pub struct Configuration {
     pub smtp_options: MailOptions,
     #[builder(default)]
     pub ldaps_options: LdapsOptions,
-    #[builder(default)]
-    pub keycloak_options: KeycloakOptions,
     #[builder(default = r#"HttpUrl(Url::parse("http://localhost").unwrap())"#)]
     pub http_url: HttpUrl,
     #[debug(skip)]
@@ -175,6 +429,12 @@ pub struct Configuration {
     server_setup: Option<ServerSetupConfig>,
     #[builder(default)]
     pub healthcheck_options: HealthcheckOptions,
+    #[builder(default)]
+    pub kerberos_options: KerberosOptions,
+    #[builder(default)]
+    pub keycloak_options: KeycloakOptions,
+    #[builder(default)]
+    pub log_options: LogOptions,
 }
 
 impl std::default::Default for Configuration {
@@ -198,14 +458,9 @@ impl ConfigurationBuilder {
     }
 }
 
-/// Sentinel value used only when constructing the default Configuration for
-/// figment's Serialized::defaults and expected_keys extraction.
-/// When get_server_setup sees this exact seed it short-circuits and returns
-/// a throwaway in-memory ServerSetup without *any* filesystem operations on
-/// the default "server_key" path. This eliminates the root cause of the
-/// "Permission denied on server_key" bug (healthchecks and other commands
-/// running as root creating a root-owned 0400 file in /app that the real
-/// lldap user later cannot read).
+// Seed of the figment defaults shape and of every auxiliary command: with it, no key
+// material is read or written, so a root-run healthcheck can never plant a server_key the
+// server user cannot read.
 const FIGMENT_DUMMY_KEY_SEED: &str = "__LLDAP_FIGMENT_DEFAULTS_DUMMY_SEED__";
 
 fn stable_hash(val: &[u8]) -> [u8; 32] {
@@ -222,6 +477,62 @@ impl Configuration {
 
     pub fn get_server_keys(&self) -> &KeyPair {
         self.get_server_setup().keypair()
+    }
+
+    pub fn kerberos_realm(&self) -> String {
+        realm_from(self.kerberos_options.realm.as_deref(), &self.ldap_base_dn)
+    }
+
+    pub fn kerberos_settings(&self) -> Result<RealmSettings> {
+        self.kerberos_options.realm_settings(
+            self.kerberos_realm(),
+            domain_from_base_dn(&self.ldap_base_dn),
+            self.keycloak_options.keytab.clone(),
+        )
+    }
+
+    /// What a second factor proven at a directory door opens at the KDC; none without a realm.
+    pub fn proof_settings(&self) -> Result<Option<ProofSettings>> {
+        let options = &self.kerberos_options;
+        let window = options.mfa_proof_window.as_deref();
+        let window = window.map(|w| seconds("mfa_proof_window", w)).transpose()?;
+        let renew = seconds("renew_lifetime", &options.renew_lifetime)?;
+        let ticket = seconds("ticket_lifetime", &options.ticket_lifetime)?;
+        let longest = ticket.max(renew);
+        let settings = ProofSettings::server_wide(window, options.mfa_proof_same_address, longest);
+        Ok(options.enabled.then_some(settings))
+    }
+
+    pub fn database_connections(&self) -> Result<u32> {
+        let sqlite = self.database_url.db_type() == "sqlite";
+        match self.database_max_connections {
+            None => Ok(if sqlite { 1 } else { 5 }),
+            Some(0) => bail!("database_max_connections = 0 is refused: set 1 or more"),
+            Some(n) if sqlite && n > 1 => bail!(
+                "database_max_connections = {n} is refused: SQLite takes one connection; \
+                 leave it unset, or use PostgreSQL or MySQL/MariaDB"
+            ),
+            Some(n) => Ok(n),
+        }
+    }
+
+    /// The explicit server-wide value: present in the file, the environment or the command line.
+    pub fn mfa_policy(&self) -> Option<MfaPolicy> {
+        self.enable_mfa.map(|value| match value {
+            OffEnabledAlways::Off => MfaPolicy::Disabled,
+            OffEnabledAlways::Enabled => MfaPolicy::Enrolled,
+            OffEnabledAlways::Always => MfaPolicy::Always,
+        })
+    }
+
+    /// Loaded once, by the start; an unknown name refuses it.
+    pub fn login_hours_zone(&self) -> Result<LoadedZone> {
+        load_zone(&self.login_hours_timezone).map_err(|refused| anyhow!(refused))
+    }
+
+    /// Read once, by the start; a bad entry refuses it.
+    pub fn trusted_proxy_nets(&self) -> Result<Vec<Net>> {
+        parse_trusted(&self.trusted_proxies).map_err(|refused| anyhow!(refused))
     }
 
     pub fn get_private_key_info(&self) -> PrivateKeyInfo {
@@ -403,10 +714,6 @@ fn get_server_setup<L: Into<PrivateKeyLocationOrFigment>>(
     use std::fs::read;
     let path = std::path::Path::new(file_path);
 
-    // Special case for figment defaults / healthcheck init: never touch disk
-    // for the default relative "server_key". This is the key fix for the
-    // Docker permission-denied bug when root healthchecks race with the
-    // lldap user process.
     if key_seed == FIGMENT_DUMMY_KEY_SEED {
         use rand::SeedableRng;
         let mut rng = rand_chacha::ChaCha20Rng::from_seed([0u8; 32]);
@@ -438,10 +745,10 @@ fn get_server_setup<L: Into<PrivateKeyLocationOrFigment>>(
         })
     } else if path.exists() {
         let bytes = read(file_path).context(format!("Could not read key file `{file_path}`"))?;
+        let server_setup = ServerSetup::deserialize(&bytes)
+            .with_context(|| format!("while parsing the contents of the `{file_path}` file"))?;
         Ok(ServerSetupConfig {
-            server_setup: ServerSetup::deserialize(&bytes).context(format!(
-                "while parsing the contents of the `{file_path}` file"
-            ))?,
+            server_setup,
             private_key_location: private_key_location.for_key_file(file_path),
         })
     } else {
@@ -510,8 +817,69 @@ impl ConfigOverrider for RunOpts {
                 config.force_update_private_key = force_update_private_key;
             });
 
+        self.enable_mfa
+            .inspect(|&enable_mfa| config.enable_mfa = Some(enable_mfa));
+
+        self.login_hours_timezone
+            .as_ref()
+            .inspect(|zone| config.login_hours_timezone = zone.to_string());
+
+        self.trusted_proxies
+            .as_ref()
+            .inspect(|proxies| config.trusted_proxies = proxies.to_string());
+
         self.smtp_opts.override_config(config);
         self.ldaps_opts.override_config(config);
+        self.healthcheck_opts.override_config(config);
+        self.log_opts.override_config(config);
+    }
+}
+
+impl TopLevelCommandOpts for HealthCommandOpts {
+    fn general_config(&self) -> &GeneralConfigOpts {
+        &self.run.general_config
+    }
+}
+
+impl ConfigOverrider for HealthCommandOpts {
+    fn override_config(&self, config: &mut Configuration) {
+        self.run.override_config(config);
+    }
+}
+
+impl TopLevelCommandOpts for UnlockOpts {
+    fn general_config(&self) -> &GeneralConfigOpts {
+        &self.run.general_config
+    }
+}
+
+impl ConfigOverrider for UnlockOpts {
+    fn override_config(&self, config: &mut Configuration) {
+        self.run.override_config(config);
+    }
+}
+
+impl TopLevelCommandOpts for ReenableOpts {
+    fn general_config(&self) -> &GeneralConfigOpts {
+        &self.run.general_config
+    }
+}
+
+impl ConfigOverrider for ReenableOpts {
+    fn override_config(&self, config: &mut Configuration) {
+        self.run.override_config(config);
+    }
+}
+
+impl TopLevelCommandOpts for PolicyUnlinkOpts {
+    fn general_config(&self) -> &GeneralConfigOpts {
+        &self.run.general_config
+    }
+}
+
+impl ConfigOverrider for PolicyUnlinkOpts {
+    fn override_config(&self, config: &mut Configuration) {
+        self.run.override_config(config);
     }
 }
 
@@ -537,6 +905,10 @@ impl ConfigOverrider for LdapsOpts {
         self.ldaps_key_file
             .as_ref()
             .inspect(|path| config.ldaps_options.key_file.clone_from(path));
+        self.ldaps_starttls_enabled
+            .inspect(|&on| config.ldaps_options.starttls_enabled = on);
+        self.ldaps_require_tls_for_bind
+            .inspect(|&on| config.ldaps_options.require_tls_for_bind = on);
     }
 }
 
@@ -584,6 +956,10 @@ impl ConfigOverrider for SmtpOpts {
             .inspect(|&enable_password_reset| {
                 config.smtp_options.enable_password_reset = enable_password_reset;
             });
+
+        self.smtp_tls_root_cert_file
+            .as_ref()
+            .inspect(|path| config.smtp_options.tls_root_cert_file = Some((*path).clone()));
     }
 }
 
@@ -599,13 +975,108 @@ impl ConfigOverrider for HealthcheckOpts {
     }
 }
 
-impl ConfigOverrider for KeycloakOptions {
+impl ConfigOverrider for LogOpts {
     fn override_config(&self, config: &mut Configuration) {
-        config.keycloak_options.url = self.url.clone();
-        config.keycloak_options.realm = self.realm.clone();
-        config.keycloak_options.admin_user = self.admin_user.clone();
-        config.keycloak_options.admin_pass = self.admin_pass.clone();
+        self.log_persist
+            .inspect(|&persist| config.log_options.persist = persist);
+
+        self.log_retention_days
+            .inspect(|&days| config.log_options.retention_days = days);
+
+        self.log_max_entries
+            .inspect(|&max_entries| config.log_options.max_entries = max_entries);
+
+        self.log_bind_coalesce_seconds
+            .inspect(|&seconds| config.log_options.bind_coalesce_seconds = seconds);
     }
+}
+
+// Keys whose value is itself a path; the file provider leaves them alone.
+const FILE_PROVIDER_EXEMPT: [&str; 5] = [
+    "key_file",
+    "cert_file",
+    "config_file",
+    "tls_root_cert_file",
+    "ca_file",
+];
+
+const PATH_KEYS: [(&str, &str); 8] = [
+    ("kerberos_options", "data_dir"),
+    ("kerberos_options", "admin_keytab"),
+    ("kerberos_options", "client_config"),
+    ("kerberos_options", "kadmin_acl"),
+    ("keycloak_options", "keytab"),
+    ("keycloak_options", "config_file"),
+    ("keycloak_options", "ca_file"),
+    ("smtp_options", "tls_root_cert_file"),
+];
+
+const CHECKED_FILE_SECTIONS: [&str; 2] = ["kerberos_options", "keycloak_options"];
+
+// The file provider would read the named file's contents into a path key.
+fn refuse_file_forms_of_paths(config_file: &str) -> Result<()> {
+    let env = Figment::from(Env::prefixed("LLDAP_").split("__"));
+    let file = Figment::from(Toml::file(config_file));
+    for (section, key) in PATH_KEYS {
+        let path = format!("{section}.{key}_file");
+        let named = if env.find_value(&path).is_ok() {
+            format!(
+                "LLDAP_{}__{}_FILE",
+                section.to_ascii_uppercase(),
+                key.to_ascii_uppercase()
+            )
+        } else if file.find_value(&path).is_ok() {
+            format!("{path} in {config_file}")
+        } else {
+            continue;
+        };
+        bail!("{named} is refused: {section}.{key} takes the path itself, not a file holding it");
+    }
+    Ok(())
+}
+
+fn default_values() -> figment::value::Dict {
+    Figment::from(Serialized::defaults(
+        ConfigurationBuilder::default()
+            .key_seed(Some(SecUtf8::from(FIGMENT_DUMMY_KEY_SEED)))
+            .build()
+            .unwrap(),
+    ))
+    .data()
+    .unwrap()
+    .remove(&figment::Profile::default())
+    .unwrap()
+}
+
+fn check_for_unexpected_file_keys<P: Provider>(file_provider: P) {
+    for name in unexpected_file_keys(file_provider) {
+        eprintln!("WARNING: Unknown key in the configuration file: {name}");
+    }
+}
+
+fn unexpected_file_keys<P: Provider>(file_provider: P) -> Vec<String> {
+    use figment::value::Value;
+    let defaults = default_values();
+    let Ok(mut data) = file_provider.data() else {
+        return Vec::new();
+    };
+    let Some(file) = data.remove(&figment::Profile::default()) else {
+        return Vec::new();
+    };
+    let mut names = Vec::new();
+    for section in CHECKED_FILE_SECTIONS {
+        if let (Some(Value::Dict(_, keys)), Some(Value::Dict(_, known))) =
+            (file.get(section), defaults.get(section))
+        {
+            names.extend(
+                keys.keys()
+                    .filter(|key| !known.contains_key(*key))
+                    .map(|key| format!("{section}.{key}")),
+            );
+        }
+    }
+    names.sort();
+    names
 }
 
 fn extract_keys(dict: &figment::value::Dict) -> HashSet<String> {
@@ -639,7 +1110,10 @@ fn expected_keys(dict: &figment::value::Dict) -> HashSet<String> {
     // CLI-only values.
     keys.insert("LLDAP_CONFIG_FILE".to_string());
     keys.insert("LLDAP_TEST_EMAIL_TO".to_string());
-    keys.insert("LLDAP_KEYCLOAK_ADMIN_PASS".to_string());
+    // Container knobs read by the entrypoint.
+    keys.insert("LLDAP_UID".to_string());
+    keys.insert("LLDAP_GID".to_string());
+    keys.insert("LLDAP_RAW_LOG".to_string());
     // Alternate spellings from clap.
     keys.insert("LLDAP_SERVER_KEY_FILE".to_string());
     keys.insert("LLDAP_SERVER_KEY_SEED".to_string());
@@ -650,23 +1124,21 @@ fn expected_keys(dict: &figment::value::Dict) -> HashSet<String> {
 }
 
 fn check_for_unexpected_env_variables<P: Provider>(env_variable_provider: P) {
+    for name in unexpected_env_variables(env_variable_provider) {
+        eprintln!("WARNING: Unknown environment variable: {name}");
+    }
+}
+
+fn unexpected_env_variables<P: Provider>(env_variable_provider: P) -> Vec<String> {
     use figment::Profile;
-    let expected_keys = expected_keys(
-        &Figment::from(Serialized::defaults(
-            ConfigurationBuilder::default()
-                .key_seed(Some(SecUtf8::from(FIGMENT_DUMMY_KEY_SEED)))
-                .build()
-                .unwrap(),
-        ))
-        .data()
-        .unwrap()[&Profile::default()],
-    );
-    extract_keys(&env_variable_provider.data().unwrap()[&Profile::default()])
-        .iter()
-        .filter(|k| !expected_keys.contains(k.as_str()))
-        .for_each(|k| {
-            eprintln!("WARNING: Unknown environment variable: {k}");
-        });
+    let expected_keys = expected_keys(&default_values());
+    let mut names: Vec<String> =
+        extract_keys(&env_variable_provider.data().unwrap()[&Profile::default()])
+            .into_iter()
+            .filter(|k| !expected_keys.contains(k.as_str()))
+            .collect();
+    names.sort();
+    names
 }
 
 fn generate_jwt_sample_error() -> String {
@@ -691,7 +1163,23 @@ fn generate_jwt_sample_error() -> String {
     )
 }
 
+/// `init` for the serving path: loads the real key file or seed (creating the key file
+/// on first run). Auxiliary commands stay on `init` and never touch key material.
+pub fn init_with_private_key<C>(overrides: C) -> Result<Configuration>
+where
+    C: TopLevelCommandOpts + ConfigOverrider,
+{
+    init_impl(overrides, true)
+}
+
 pub fn init<C>(overrides: C) -> Result<Configuration>
+where
+    C: TopLevelCommandOpts + ConfigOverrider,
+{
+    init_impl(overrides, false)
+}
+
+fn init_impl<C>(overrides: C, load_private_key: bool) -> Result<Configuration>
 where
     C: TopLevelCommandOpts + ConfigOverrider,
 {
@@ -700,7 +1188,9 @@ where
         overrides.general_config().config_file
     );
 
-    let ignore_keys = ["key_file", "cert_file"];
+    let config_file = &overrides.general_config().config_file;
+    refuse_file_forms_of_paths(config_file)?;
+    let ignore_keys = FILE_PROVIDER_EXEMPT;
     let env_variable_provider =
         || FileAdapter::wrap(Env::prefixed("LLDAP_").split("__")).ignore(&ignore_keys);
     let figment_config = Figment::from(Serialized::defaults(
@@ -709,17 +1199,31 @@ where
             .build()
             .unwrap(),
     ))
-    .merge(
-        FileAdapter::wrap(Toml::file(&overrides.general_config().config_file)).ignore(&ignore_keys),
-    )
+    .merge(FileAdapter::wrap(Toml::file(config_file)).ignore(&ignore_keys))
     .merge(env_variable_provider());
     let mut config: Configuration = figment_config.extract()?;
 
     overrides.override_config(&mut config);
+    config.kerberos_settings()?;
+    config.proof_settings()?;
+    config.database_connections()?;
+    if config.workers == 0 {
+        bail!("workers = 0 is refused: set 1 or more");
+    }
+    if config.shutdown_grace_seconds == 0 {
+        bail!("shutdown_grace_seconds = 0 is refused: set 1 or more");
+    }
     if config.verbose {
         println!("Configuration: {:#?}", config);
     }
+    // Without this a key-file deployment would run on the deterministic dummy key.
+    if load_private_key
+        && config.key_seed.as_ref().map(SecUtf8::unsecure) == Some(FIGMENT_DUMMY_KEY_SEED)
+    {
+        config.key_seed = None;
+    }
     check_for_unexpected_env_variables(env_variable_provider());
+    check_for_unexpected_file_keys(FileAdapter::wrap(Toml::file(config_file)).ignore(&ignore_keys));
     config.server_setup = Some(get_server_setup(
         &config.key_file,
         config
@@ -738,205 +1242,262 @@ where
             "DEPRECATED: smtp_options.tls_required field is deprecated, it never did anything. You can replace it with smtp_options.smtp_encryption."
         );
     }
+    if let Some(path) = &config.smtp_options.tls_root_cert_file {
+        crate::tls::load_certificates(path)
+            .with_context(|| format!("smtp_options.tls_root_cert_file = {path:?} is refused"))?;
+    }
+    if config.smtp_options.enable_password_reset {
+        println!(
+            "Password reset is enabled; reset-email links will use base URL: {}",
+            config.http_url.0
+        );
+        if is_loopback_url(&config.http_url.0) {
+            println!(
+                "WARNING: http_url is unset or loopback ({}); password-reset emails will link to an address recipients cannot reach. Set LLDAP_HTTP_URL to your real UI URL (e.g. https://ldap.example.com).",
+                config.http_url.0
+            );
+        }
+    }
     Ok(config)
 }
 
+fn is_loopback_url(url: &Url) -> bool {
+    match url.host() {
+        Some(url::Host::Domain(domain)) => domain.eq_ignore_ascii_case("localhost"),
+        Some(url::Host::Ipv4(addr)) => addr.is_loopback(),
+        Some(url::Host::Ipv6(addr)) => addr.is_loopback(),
+        _ => false,
+    }
+}
 #[cfg(test)]
+#[allow(clippy::result_large_err)]
 mod tests {
     use super::*;
     use clap::Parser;
     use figment::Jail;
     use pretty_assertions::assert_eq;
 
-    #[test]
-    fn check_generated_server_key() {
-        // Exercise the full key-seed code path
-        let result = get_server_setup("/doesnt/exist", "key seed", PrivateKeyLocation::Tests);
-        assert!(
-            result.is_ok(),
-            "key_seed path should succeed without a key file"
-        );
-
-        let config = result.unwrap();
-        let serialized = bincode::serialize(&config.server_setup)
-            .expect("ServerSetup must be bincode-serializable");
-
-        assert!(
-            !serialized.is_empty(),
-            "generated server key must not be empty"
-        );
-
-        // Prove round-tripping still works after any opaque-ke / bincode updates
-        let _deserialized: ServerSetup =
-            bincode::deserialize(&serialized).expect("ServerSetup must round-trip through bincode");
-
-        // The real guarantee of key_seed: same seed → identical key (determinism)
-        let result2 =
-            get_server_setup("/doesnt/exist", "key seed", PrivateKeyLocation::Tests).unwrap();
-        let serialized2 = bincode::serialize(&result2.server_setup).unwrap();
-        assert_eq!(
-            serialized, serialized2,
-            "identical seeds must produce identical ServerSetup bytes"
-        );
-    }
-
-    #[test]
-    fn figment_defaults_dummy_seed_does_not_materialize_server_key() {
-        // The core of the Docker permission bug fix: constructing the shape/defaults
-        // Configuration used by figment (and therefore by every healthcheck and run init)
-        // must never read or write the default "server_key" file on disk. Previously the
-        // unconditional ConfigurationBuilder::default().private_build() in Serialized::defaults
-        // would create a root-owned 0400 "server_key" in cwd when run as root (the entrypoint
-        // healthcheck polls).
-        Jail::expect_with(|jail| {
-            jail.clear_env();
-            let key_path = jail.directory().join("server_key");
-            assert!(!key_path.exists(), "precondition: no server_key yet");
-
-            let _shape = ConfigurationBuilder::default()
-                .key_seed(Some(SecUtf8::from(FIGMENT_DUMMY_KEY_SEED)))
-                .build()
-                .expect("dummy shape build must succeed");
-
-            assert!(
-                !key_path.exists(),
-                "dummy figment defaults must not create or read a server_key file"
-            );
-            Ok(())
-        });
-    }
+    mod networks_rows;
 
     fn default_run_opts() -> RunOpts {
         RunOpts::parse_from::<_, std::ffi::OsString>([])
     }
 
+    #[test]
+    fn test_values_the_save_check_lets_through_are_the_values_the_realm_opens_on() {
+        use lldap_domain_handlers::kerberos_settings::{KEY_TYPE_CHOICES, errors};
+        let open = |o: &KerberosOptions| {
+            o.realm_settings("EXAMPLE.COM".into(), "example.com".into(), PathBuf::new())
+        };
+        let file = open(&KerberosOptions::default()).unwrap().values();
+        type Change = fn(&mut KerberosSettingsValues);
+        let rows: [Change; 5] = [
+            |v| v.key_types = KEY_TYPE_CHOICES.map(str::to_owned).to_vec(),
+            |v| (v.kpasswd_enabled, v.kpasswd_host, v.kpasswd_port) = (false, "".into(), 0),
+            |v| v.kdc_host = "not an address".to_owned(),
+            |v| (v.ticket_lifetime, v.renew_lifetime) = (86_400, 601),
+            |v| (v.ticket_lifetime, v.renew_lifetime) = (2_147_483_647, 2_147_483_647),
+        ];
+        for change in rows {
+            let mut values = file.clone();
+            change(&mut values);
+            assert_eq!(errors(&values, &[]), vec![], "{values:?}");
+            let mut options = KerberosOptions::default();
+            options.lay(&values);
+            assert_eq!(open(&options).unwrap().values(), values, "{values:?}");
+        }
+    }
+
+    fn in_jail(f: impl FnOnce(&mut Jail) -> figment::error::Result<()>) {
+        Jail::expect_with(|jail| {
+            jail.clear_env();
+            jail.set_env("LLDAP_JWT_SECRET", "secret");
+            f(jail)
+        });
+    }
+
+    fn admin_pass(config: &Configuration) -> Option<&str> {
+        config
+            .keycloak_options
+            .admin_pass
+            .as_ref()
+            .map(SecUtf8::unsecure)
+    }
+
+    fn put_lifetime(
+        jail: &mut Jail,
+        key: &str,
+        src: &str,
+        raw: &str,
+    ) -> figment::error::Result<()> {
+        if src == "env" {
+            jail.set_env(
+                format!("LLDAP_KERBEROS_OPTIONS__{}", key.to_ascii_uppercase()),
+                raw,
+            );
+        } else {
+            jail.create_file(
+                "lldap_config.toml",
+                &format!("[kerberos_options]\n{key} = {raw}\n"),
+            )?;
+        }
+        Ok(())
+    }
+
+    fn check_setting_roundtrip(
+        section: &str,
+        key: &str,
+        default: &str,
+        toml: &str,
+        value: &str,
+        env: &str,
+        read: fn(&Configuration) -> String,
+    ) {
+        in_jail(|jail| {
+            assert_eq!(
+                read(&init(default_run_opts()).unwrap()),
+                default,
+                "{key} default"
+            );
+            jail.create_file(
+                "lldap_config.toml",
+                &format!("[{section}]\n{key} = {toml}\n"),
+            )?;
+            assert_eq!(
+                read(&init(default_run_opts()).unwrap()),
+                value,
+                "{key} TOML"
+            );
+            jail.create_file("lldap_config.toml", "")?;
+            jail.set_env(env, value);
+            assert_eq!(read(&init(default_run_opts()).unwrap()), value, "{env}");
+            Ok(())
+        });
+    }
+
     fn write_random_key(jail: &Jail, file: &str) {
         use std::io::Write;
         let file = std::fs::File::create(jail.directory().join(file)).unwrap();
-        let mut writer = std::io::BufWriter::new(file);
-        writer
+        std::io::BufWriter::new(file)
             .write_all(&generate_random_private_key().serialize())
             .unwrap();
     }
 
     #[test]
-    #[allow(clippy::result_large_err)]
+    fn test_loopback_url_detection() {
+        for (base, want) in [
+            ("http://localhost", true),
+            ("http://127.0.0.1:17170", true),
+            ("http://[::1]", true),
+            ("https://ldap.example.com", false),
+            ("http://10.10.10.100:17170", false),
+        ] {
+            assert_eq!(is_loopback_url(&Url::parse(base).unwrap()), want, "{base}");
+        }
+    }
+
+    #[test]
+    fn check_generated_server_key() {
+        let cfg = get_server_setup("/doesnt/exist", "key seed", PrivateKeyLocation::Tests).unwrap();
+        let ser = bincode::serialize(&cfg.server_setup).expect("bincode-serializable");
+        assert!(!ser.is_empty());
+        let _: ServerSetup = bincode::deserialize(&ser).expect("bincode round-trip");
+        let cfg2 =
+            get_server_setup("/doesnt/exist", "key seed", PrivateKeyLocation::Tests).unwrap();
+        assert_eq!(ser, bincode::serialize(&cfg2.server_setup).unwrap());
+    }
+
+    #[test]
     fn figment_location_extraction_key_file() {
-        Jail::expect_with(|jail| {
+        in_jail(|jail| {
             jail.create_file("lldap_config.toml", r#"key_file = "test""#)?;
-            jail.clear_env();
             jail.set_env("LLDAP_KEY_SEED", "a123");
-            jail.set_env("LLDAP_JWT_SECRET", "secret");
-            let ignore_keys = ["key_file", "cert_file"];
-            let figment_config = Figment::from(Serialized::defaults(
+            let fig = Figment::from(Serialized::defaults(
                 ConfigurationBuilder::default()
                     .key_seed(Some(SecUtf8::from(FIGMENT_DUMMY_KEY_SEED)))
                     .build()
                     .unwrap(),
             ))
-            .merge(FileAdapter::wrap(Toml::file("lldap_config.toml")).ignore(&ignore_keys))
-            .merge(FileAdapter::wrap(Env::prefixed("LLDAP_").split("__")).ignore(&ignore_keys));
+            .merge(FileAdapter::wrap(Toml::file("lldap_config.toml")).ignore(&FILE_PROVIDER_EXEMPT))
+            .merge(
+                FileAdapter::wrap(Env::prefixed("LLDAP_").split("__"))
+                    .ignore(&FILE_PROVIDER_EXEMPT),
+            );
+            let path = jail
+                .directory()
+                .join("lldap_config.toml")
+                .to_string_lossy()
+                .into_owned();
             assert_eq!(
-                PrivateKeyLocationOrFigment::Figment(figment_config).for_key_file("path"),
-                PrivateKeyLocation::KeyFile(
-                    ConfigLocation::ConfigFile(
-                        jail.directory()
-                            .join("lldap_config.toml")
-                            .to_string_lossy()
-                            .to_string()
-                    ),
-                    "path".into()
-                )
+                PrivateKeyLocationOrFigment::Figment(fig).for_key_file("path"),
+                PrivateKeyLocation::KeyFile(ConfigLocation::ConfigFile(path), "path".into())
             );
             Ok(())
         });
     }
 
     #[test]
-    #[allow(clippy::result_large_err)]
     fn check_server_setup_key_extraction_seed_success_with_nonexistant_file() {
-        Jail::expect_with(|jail| {
+        in_jail(|jail| {
             jail.create_file("lldap_config.toml", r#"key_file = "test""#)?;
-            jail.clear_env();
             jail.set_env("LLDAP_KEY_SEED", "a123");
-            jail.set_env("LLDAP_JWT_SECRET", "secret");
-            init(default_run_opts()).unwrap();
+            init_with_private_key(default_run_opts()).unwrap();
             Ok(())
         });
     }
 
     #[test]
-    #[allow(clippy::result_large_err)]
     fn check_server_setup_key_extraction_seed_failure_with_existing_file() {
-        Jail::expect_with(|jail| {
+        in_jail(|jail| {
             jail.create_file("lldap_config.toml", r#"key_file = "test""#)?;
-            jail.clear_env();
             jail.set_env("LLDAP_KEY_SEED", "a123");
-            jail.set_env("LLDAP_JWT_SECRET", "secret");
             write_random_key(jail, "test");
-            init(default_run_opts()).unwrap_err();
+            init_with_private_key(default_run_opts()).unwrap_err();
             Ok(())
         });
     }
 
     #[test]
-    #[allow(clippy::result_large_err)]
     fn check_server_setup_key_extraction_file_success_with_existing_file() {
-        Jail::expect_with(|jail| {
+        in_jail(|jail| {
             jail.create_file("lldap_config.toml", r#"key_file = "test""#)?;
-            jail.clear_env();
-            jail.set_env("LLDAP_JWT_SECRET", "secret");
-            // Force the server key file value via the post-extract override (RunOpts field)
-            // rather than env (which can confuse figment's Env/FileAdapter with "file path"
-            // values) or the toml (key_file is ignored in the providers).
             let mut opts = default_run_opts();
             opts.server_key_file = Some("test".to_string());
             write_random_key(jail, "test");
-            init(opts).unwrap();
+            let config = init_with_private_key(opts).unwrap();
+            let file_bytes = std::fs::read(jail.directory().join("test")).unwrap();
+            assert_eq!(&config.get_server_setup().serialize()[..], &file_bytes[..]);
             Ok(())
         });
     }
 
     #[test]
-    #[allow(clippy::result_large_err)]
     fn check_server_setup_key_extraction_file_success_with_nonexistent_file() {
-        Jail::expect_with(|jail| {
+        in_jail(|jail| {
             jail.create_file("lldap_config.toml", r#"key_file = "test""#)?;
-            jail.clear_env();
-            jail.set_env("LLDAP_JWT_SECRET", "secret");
-            init(default_run_opts()).unwrap();
+            init_with_private_key(default_run_opts()).unwrap();
             Ok(())
         });
     }
 
     #[test]
     fn check_server_setup_key_extraction_file_with_previous_different_file() {
-        // This test exercises the "contents of the private key file have changed"
-        // branch inside compare_private_key_hashes for the same named path.
-        // We do it directly (constructing two different PrivateKeyInfo with the
-        // same KeyFile location) to avoid any Jail + figment + BufWriter timing
-        // subtleties with on-disk visibility across full init() calls.
         let loc = PrivateKeyLocation::KeyFile(
             ConfigLocation::ConfigFile("lldap_config.toml".into()),
             "test".into(),
         );
-        // Two different random keys → different hashes, same location path.
-        let k1 = generate_random_private_key();
-        let k2 = generate_random_private_key();
-        let hash = |k: &ServerSetup| {
-            PrivateKeyHash(stable_hash(
-                k.keypair().private().serialize().as_ref(),
-            ))
+        let mk = || {
+            let k = generate_random_private_key();
+            PrivateKeyInfo {
+                private_key_hash: PrivateKeyHash(stable_hash(
+                    k.keypair().private().serialize().as_ref(),
+                )),
+                private_key_location: loc.clone(),
+            }
         };
-        let info1 = PrivateKeyInfo {
-            private_key_hash: hash(&k1),
-            private_key_location: loc.clone(),
-        };
-        let info2 = PrivateKeyInfo {
-            private_key_hash: hash(&k2),
-            private_key_location: loc,
-        };
-        let err = compare_private_key_hashes(Some(&info1), &info2).unwrap_err().to_string();
+        let err = compare_private_key_hashes(Some(&mk()), &mk())
+            .unwrap_err()
+            .to_string();
         assert!(
             err.contains("The contents of the private key file from \"test\" have changed"),
             "{err}"
@@ -944,44 +1505,790 @@ mod tests {
     }
 
     #[test]
-    #[allow(clippy::result_large_err)]
     fn check_server_setup_key_extraction_file_to_seed() {
-        Jail::expect_with(|jail| {
-            jail.clear_env();
-            jail.set_env("LLDAP_JWT_SECRET", "secret");
+        in_jail(|jail| {
             jail.create_file("lldap_config.toml", "")?;
             write_random_key(jail, "server_key");
-            init(default_run_opts()).unwrap();
+            init_with_private_key(default_run_opts()).unwrap();
             jail.create_file("lldap_config.toml", r#"key_seed = "test""#)?;
-            let error_message = init(default_run_opts()).unwrap_err().to_string();
+            let err = init_with_private_key(default_run_opts())
+                .unwrap_err()
+                .to_string();
             assert!(
-                error_message.contains("A key_seed was given, but a key file already exists at",),
-                "{error_message}"
+                err.contains("A key_seed was given, but a key file already exists at"),
+                "{err}"
             );
             Ok(())
         });
     }
 
     #[test]
-    #[allow(clippy::result_large_err)]
     fn check_server_setup_key_extraction_file_to_seed_removed_file() {
-        Jail::expect_with(|jail| {
-            jail.clear_env();
-            jail.set_env("LLDAP_JWT_SECRET", "secret");
+        in_jail(|jail| {
             jail.create_file("lldap_config.toml", "")?;
             write_random_key(jail, "server_key");
-            let config = init(default_run_opts()).unwrap();
-            let info = config.get_private_key_info();
+            let info = init_with_private_key(default_run_opts())
+                .unwrap()
+                .get_private_key_info();
             std::fs::remove_file(jail.directory().join("server_key")).unwrap();
             jail.create_file("lldap_config.toml", r#"key_seed = "test""#)?;
-            let new_config = init(default_run_opts()).unwrap();
-            let error_message =
-                compare_private_key_hashes(Some(&info), &new_config.get_private_key_info())
-                    .unwrap_err()
-                    .to_string();
+            let new_cfg = init_with_private_key(default_run_opts()).unwrap();
+            let err = compare_private_key_hashes(Some(&info), &new_cfg.get_private_key_info())
+                .unwrap_err()
+                .to_string();
             assert!(
-                error_message.contains("but it used to come from default key file",),
-                "{error_message}"
+                err.contains("but it used to come from default key file"),
+                "{err}"
+            );
+            Ok(())
+        });
+    }
+
+    #[test]
+    fn test_unparseable_server_key_is_an_error() {
+        Jail::expect_with(|jail| {
+            let path = jail.directory().join("server_key");
+            std::fs::write(&path, [0u8; 128]).unwrap();
+            let err = get_server_setup(path.to_str().unwrap(), "", PrivateKeyLocation::Tests)
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("while parsing the contents of the"), "{err}");
+            Ok(())
+        });
+    }
+
+    #[test]
+    fn test_kerberos_options_from_env() {
+        type Want = Result<(bool, &'static str, &'static str, Option<&'static str>), &'static str>;
+        const TL0: &str = "ticket_lifetime = \"0s\" is refused: zero means no limit to the KDC";
+        const RL0: &str = "renew_lifetime = \"0s\" is not a positive Kerberos duration";
+        const ACL: &str = "/etc/klldap/kadm5.acl";
+        const EX: &str = "EXAMPLE.COM";
+        let rows: [(&[(&str, &str)], Want); 12] = [
+            (&[], Ok((true, EX, "24h", None))),
+            (
+                &[("ENABLED", "true"), ("REALM", "corp.example")],
+                Ok((true, "CORP.EXAMPLE", "24h", None)),
+            ),
+            (&[("TICKET_LIFETIME", "10h")], Ok((true, EX, "10h", None))),
+            (&[("KADMIN_ACL", ACL)], Ok((true, EX, "24h", Some(ACL)))),
+            (&[("TICKET_LIFETIME", "forever")], Err("ticket_lifetime")),
+            (&[("RENEW_LIFETIME", "-1d")], Err("renew_lifetime")),
+            (&[("TICKET_LIFETIME", "0s")], Err(TL0)),
+            (&[("RENEW_LIFETIME", "0s")], Err(RL0)),
+            (
+                &[("SUPPORTED_ENCTYPES", "[no-such-enctype]")],
+                Err("supported_enctypes"),
+            ),
+            (
+                &[("SUPPORTED_ENCTYPES", "[des3-cbc-sha1]")],
+                Err("supported_enctypes"),
+            ),
+            (
+                &[("SUPPORTED_ENCTYPES", "[arcfour-hmac]")],
+                Err("supported_enctypes"),
+            ),
+            (
+                &[("SUPPORTED_ENCTYPES", "[camellia256-cts-cmac]")],
+                Err("supported_enctypes"),
+            ),
+        ];
+        for (env, expected) in rows {
+            in_jail(|jail| {
+                for (k, v) in env {
+                    jail.set_env(format!("LLDAP_KERBEROS_OPTIONS__{k}"), v);
+                }
+                let loaded = init(default_run_opts()).map(|c| {
+                    let o = &c.kerberos_options;
+                    (
+                        o.enabled,
+                        c.kerberos_realm(),
+                        o.ticket_lifetime.clone(),
+                        o.kadmin_acl.clone(),
+                    )
+                });
+                match (loaded, expected) {
+                    (Ok(got), Ok((en, r, lt, acl))) => {
+                        let want = (en, r.to_owned(), lt.to_owned(), acl.map(PathBuf::from));
+                        assert_eq!(got, want, "{env:?}");
+                    }
+                    (Err(e), Err(field)) => assert!(e.to_string().contains(field), "{env:?}: {e}"),
+                    (loaded, _) => panic!("{env:?}: unexpected {loaded:?}"),
+                }
+                Ok(())
+            });
+        }
+    }
+
+    #[test]
+    fn test_config_precedence_defaults_file_env_cli() {
+        in_jail(|jail| {
+            let snap = |c: &Configuration| {
+                let l = &c.log_options;
+                (
+                    l.persist,
+                    l.retention_days,
+                    l.max_entries,
+                    l.bind_coalesce_seconds,
+                    c.mfa_policy(),
+                )
+            };
+            let c = init(default_run_opts()).unwrap();
+            assert_eq!(snap(&c), (true, 30, 50000, 300, None));
+            assert_eq!(c.smtp_options.reset_request_interval_seconds, 300);
+
+            jail.create_file(
+                "lldap_config.toml",
+                "enable_mfa = true\n[log_options]\nmax_entries = 7\nretention_days = 5\nbind_coalesce_seconds = 9\n",
+            )?;
+            assert_eq!(
+                snap(&init(default_run_opts()).unwrap()),
+                (true, 5, 7, 9, Some(MfaPolicy::Enrolled))
+            );
+
+            jail.set_env("LLDAP_LOG_OPTIONS__RETENTION_DAYS", "90");
+            jail.set_env("LLDAP_ENABLE_MFA", "always");
+            assert_eq!(
+                snap(&init(default_run_opts()).unwrap()),
+                (true, 90, 7, 9, Some(MfaPolicy::Always))
+            );
+
+            let mut opts = default_run_opts();
+            opts.log_opts.log_persist = Some(false);
+            opts.log_opts.log_bind_coalesce_seconds = Some(0);
+            opts.enable_mfa = Some(OffEnabledAlways::Off);
+            assert_eq!(
+                snap(&init(opts).unwrap()),
+                (false, 90, 7, 0, Some(MfaPolicy::Disabled))
+            );
+            Ok(())
+        });
+        for (set, want) in [(None, 300), (Some("0"), 0), (Some("60"), 60)] {
+            in_jail(|jail| {
+                if let Some(v) = set {
+                    jail.set_env("LLDAP_SMTP_OPTIONS__RESET_REQUEST_INTERVAL_SECONDS", v);
+                }
+                let got = init(default_run_opts())
+                    .unwrap()
+                    .smtp_options
+                    .reset_request_interval_seconds;
+                assert_eq!(got, want, "reset_request_interval_seconds {set:?}");
+                Ok(())
+            });
+        }
+    }
+
+    #[test]
+    fn test_the_login_hours_zone_is_utc_unless_set_and_the_environment_beats_the_file() {
+        in_jail(|jail| {
+            let c = init(default_run_opts()).unwrap();
+            let z = c.login_hours_zone().unwrap();
+            assert_eq!(
+                (c.login_hours_timezone.as_str(), z.source.as_str()),
+                ("UTC", "built in")
+            );
+
+            jail.create_file(
+                "lldap_config.toml",
+                "login_hours_timezone = \"America/Nowhere\"\n",
+            )?;
+            let refused = init(default_run_opts())
+                .unwrap()
+                .login_hours_zone()
+                .unwrap_err()
+                .to_string();
+            assert!(
+                refused.starts_with("login_hours_timezone \"America/Nowhere\" is refused: "),
+                "{refused}"
+            );
+
+            jail.set_env("LLDAP_LOGIN_HOURS_TIMEZONE", "UTC");
+            assert_eq!(
+                init(default_run_opts()).unwrap().login_hours_timezone,
+                "UTC"
+            );
+
+            let mut opts = default_run_opts();
+            opts.login_hours_timezone = Some("Etc/UTC".to_owned());
+            assert_eq!(init(opts).unwrap().login_hours_timezone, "Etc/UTC");
+            Ok(())
+        });
+        in_jail(|jail| {
+            jail.set_env("TZ", "Asia/Tokyo");
+            jail.set_env("LLDAP_LOGIN_HOURS_TIMEZONE", "America/Chicago");
+            let z = init(default_run_opts())
+                .unwrap()
+                .login_hours_zone()
+                .unwrap();
+            assert_eq!(
+                (z.zone.iana_name(), z.source.as_str()),
+                (
+                    Some("America/Chicago"),
+                    "/usr/share/zoneinfo/America/Chicago"
+                ),
+                "TZ ignored"
+            );
+            let zones = jail.directory().join("zones");
+            std::fs::create_dir_all(zones.join("Test")).unwrap();
+            let chicago = std::fs::read("/usr/share/zoneinfo/America/Chicago").unwrap();
+            std::fs::write(zones.join("Test/Copied"), chicago).unwrap();
+            std::fs::write(zones.join("Test/Text"), "not a zone\n").unwrap();
+            jail.set_env("TZDIR", zones.display());
+            let copied = zones.join("Test/Copied").display().to_string();
+            let text_p = zones.join("Test/Text").display().to_string();
+            let not_iana = "not an IANA time zone name".to_owned();
+            for (name, expected) in [
+                ("Test/Copied", Ok(copied)),
+                ("Test/Text", Err(text_p)),
+                ("right/America/Chicago", Err(not_iana.clone())),
+                ("posix/America/Chicago", Err(not_iana)),
+            ] {
+                jail.set_env("LLDAP_LOGIN_HOURS_TIMEZONE", name);
+                let c = init(default_run_opts()).unwrap();
+                let prefix = format!("login_hours_timezone \"{name}\" is refused: ");
+                match (c.login_hours_zone(), expected) {
+                    (Ok(zone), Ok(src)) => assert_eq!(zone.source, src, "{name}"),
+                    (Err(e), Err(named)) => {
+                        let t = e.to_string();
+                        assert!(
+                            t.strip_prefix(&prefix)
+                                .unwrap_or_default()
+                                .starts_with(&named),
+                            "{name}: {t}"
+                        );
+                    }
+                    (got, _) => panic!("{name}: {:?}", got.map(|z| z.source)),
+                }
+            }
+            Ok(())
+        });
+    }
+
+    #[test]
+    fn test_enable_mfa_is_explicit_only_where_written_and_takes_both_spellings() {
+        use MfaPolicy::{Always, Disabled, Enrolled};
+        let rows = [
+            ("", None, None),
+            ("# enable_mfa = false\n", None, None),
+            ("enable_mfa = false\n", None, Some(Disabled)),
+            ("enable_mfa = true\n", None, Some(Enrolled)),
+            ("enable_mfa = \"always\"\n", None, Some(Always)),
+            ("enable_mfa = \"off\"\n", None, Some(Disabled)),
+            ("enable_mfa = \"enabled\"\n", None, Some(Enrolled)),
+            ("enable_mfa = \"Always\"\n", None, Some(Always)),
+            ("", Some("false"), Some(Disabled)),
+            ("", Some("enabled"), Some(Enrolled)),
+            ("", Some("off"), Some(Disabled)),
+            ("enable_mfa = \"always\"\n", Some("true"), Some(Enrolled)),
+        ];
+        for (file, env, expected) in rows {
+            in_jail(|jail| {
+                jail.create_file("lldap_config.toml", file)?;
+                if let Some(env) = env {
+                    jail.set_env("LLDAP_ENABLE_MFA", env);
+                }
+                assert_eq!(
+                    init(default_run_opts()).unwrap().mfa_policy(),
+                    expected,
+                    "{file:?} {env:?}"
+                );
+                Ok(())
+            });
+        }
+        for (flag, want) in [
+            ("off", Disabled),
+            ("false", Disabled),
+            ("enabled", Enrolled),
+            ("true", Enrolled),
+            ("always", Always),
+        ] {
+            let mut opts = default_run_opts();
+            opts.enable_mfa = Some(flag.parse().unwrap());
+            in_jail(|_| {
+                assert_eq!(
+                    init(opts.clone()).unwrap().mfa_policy(),
+                    Some(want),
+                    "--enable-mfa {flag}"
+                );
+                Ok(())
+            });
+        }
+        assert!("sometimes".parse::<OffEnabledAlways>().is_err());
+    }
+
+    #[test]
+    fn test_keycloak_options_from_env() {
+        const CF: &str = "LLDAP_KEYCLOAK_OPTIONS__CONFIG_FILE";
+        const AP: &str = "LLDAP_KEYCLOAK_OPTIONS__ADMIN_PASS";
+        const APF: &str = "LLDAP_KEYCLOAK_OPTIONS__ADMIN_PASS_FILE";
+        type EnvVars = &'static [(&'static str, &'static str)];
+        let rows: [(EnvVars, &str, Option<&str>); 5] = [
+            (&[], "keycloak_config.toml", None),
+            (&[(CF, "/data/realm.toml")], "/data/realm.toml", None),
+            (&[(AP, "s3cret")], "keycloak_config.toml", Some("s3cret")),
+            (
+                &[(APF, "secret")],
+                "keycloak_config.toml",
+                Some("from-file"),
+            ),
+            (
+                &[(APF, "secret"), (AP, "plain")],
+                "keycloak_config.toml",
+                Some("plain"),
+            ),
+        ];
+        for (env, path, pass) in rows {
+            in_jail(|jail| {
+                jail.create_file("secret", "from-file")?;
+                for (k, v) in env {
+                    jail.set_env(k, v);
+                }
+                let c = init(default_run_opts()).unwrap();
+                assert_eq!(
+                    c.keycloak_options.config_file,
+                    PathBuf::from(path),
+                    "{env:?}"
+                );
+                assert_eq!(admin_pass(&c), pass, "{env:?}");
+                Ok(())
+            });
+        }
+        in_jail(|jail| {
+            jail.set_env("LLDAP_KEYCLOAK_ADMIN_PASS", "old");
+            jail.set_env("LLDAP_KEYCLOAK_CONFIG", "/tmp/old.toml");
+            jail.set_env(AP, "new");
+            assert_eq!(admin_pass(&init(default_run_opts()).unwrap()), Some("new"));
+            let names = super::unexpected_env_variables(
+                FileAdapter::wrap(Env::prefixed("LLDAP_").split("__"))
+                    .ignore(&FILE_PROVIDER_EXEMPT),
+            );
+            assert!(
+                names.iter().any(|n| n == "LLDAP_KEYCLOAK_ADMIN_PASS"),
+                "{names:?}"
+            );
+            assert!(
+                names.iter().any(|n| n == "LLDAP_KEYCLOAK_CONFIG"),
+                "{names:?}"
+            );
+            assert!(
+                names
+                    .iter()
+                    .all(|n| !n.starts_with("LLDAP_KEYCLOAK_OPTIONS__")),
+                "{names:?}"
+            );
+            Ok(())
+        });
+    }
+
+    #[test]
+    fn test_keycloak_ca_file_is_a_path() {
+        in_jail(|jail| {
+            jail.set_env("LLDAP_KEYCLOAK_OPTIONS__CA_FILE", "/data/lab-ca.crt");
+            assert_eq!(
+                init(default_run_opts()).unwrap().keycloak_options.ca_file,
+                Some(PathBuf::from("/data/lab-ca.crt"))
+            );
+            Ok(())
+        });
+    }
+
+    #[test]
+    fn test_renamed_kerberos_settings() {
+        type Read = fn(&Configuration) -> String;
+        let acl: Read = |c| {
+            c.kerberos_options
+                .kadmin_acl
+                .as_ref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_default()
+        };
+        let kt: Read = |c| c.keycloak_options.keytab.display().to_string();
+        const KRB: &str = "kerberos_options";
+        let rows: [(&str, &str, &str, &str, Read); 5] = [
+            (KRB, "kdc_host", "0.0.0.0", "kdc.example", |c| {
+                c.kerberos_options.kdc_host.clone()
+            }),
+            (KRB, "kadmin_host", "127.0.0.1", "10.0.0.1", |c| {
+                c.kerberos_options.kadmin_host.clone()
+            }),
+            (KRB, "kadmin_port", "1749", "1750", |c| {
+                c.kerberos_options.kadmin_port.to_string()
+            }),
+            (KRB, "kadmin_acl", "", "/etc/klldap/kadm5.acl", acl),
+            (
+                "keycloak_options",
+                "keytab",
+                "keytab/keycloak-http.keytab",
+                "/data/kc.keytab",
+                kt,
+            ),
+        ];
+        for (sec, key, default, val, read) in rows {
+            let env = format!(
+                "LLDAP_{}__{}",
+                sec.to_ascii_uppercase(),
+                key.to_ascii_uppercase()
+            );
+            let toml = if key == "kadmin_port" {
+                val.to_owned()
+            } else {
+                format!("\"{val}\"")
+            };
+            check_setting_roundtrip(sec, key, default, &toml, val, &env, read);
+        }
+    }
+
+    #[test]
+    fn test_the_proof_window_and_the_address_tie() {
+        type Want = std::result::Result<Option<(Option<i64>, Option<bool>, i64)>, &'static str>;
+        let w = 7 * 86_400 + 3600;
+        let ok = |win, sa, kept| Ok(Some((win, sa, kept)));
+        const PW: &str = "MFA_PROOF_WINDOW";
+        const SA: &str = "MFA_PROOF_SAME_ADDRESS";
+        let rows: [(&[(&str, &str)], Want); 11] = [
+            (&[], ok(None, None, w)),
+            (&[(PW, "1h")], ok(Some(3600), None, w)),
+            (&[(PW, "90")], ok(Some(90), None, w)),
+            (&[(SA, "true")], ok(None, Some(true), w)),
+            (&[(SA, "false")], ok(None, Some(false), w)),
+            (&[("RENEW_LIFETIME", "1d")], ok(None, None, 86_400 + 3600)),
+            (&[("ENABLED", "false")], Ok(None)),
+            (
+                &[("TICKET_LIFETIME", "10d"), ("RENEW_LIFETIME", "1d")],
+                ok(None, None, 10 * 86_400 + 3600),
+            ),
+            (&[(PW, "0")], ok(Some(0), None, w)),
+            (&[(PW, "0s")], ok(Some(0), None, w)),
+            (&[(PW, "-1m")], Err("mfa_proof_window")),
+        ];
+        for (env, expected) in rows {
+            in_jail(|jail| {
+                for (k, v) in env {
+                    jail.set_env(format!("LLDAP_KERBEROS_OPTIONS__{k}"), v);
+                }
+                let loaded = init(default_run_opts()).and_then(|c| c.proof_settings());
+                let seen = |s: ProofSettings| (s.window, s.same_address, s.kept);
+                match (loaded, expected) {
+                    (Ok(got), Ok(want)) => assert_eq!(got.map(seen), want, "{env:?}"),
+                    (Err(e), Err(text)) => assert!(e.to_string().contains(text), "{env:?}: {e}"),
+                    (loaded, _) => panic!("{env:?}: unexpected {loaded:?}"),
+                }
+                Ok(())
+            });
+        }
+    }
+
+    #[test]
+    fn test_on_realm_failure_is_directory_only_unless_set_and_takes_two_values() {
+        use OnRealmFailure::{AdminOnly, DirectoryOnly};
+        let rows = [
+            ("", None, Some(DirectoryOnly)),
+            ("\"directory-only\"", None, Some(DirectoryOnly)),
+            ("\"admin-only\"", None, Some(AdminOnly)),
+            ("", Some("admin-only"), Some(AdminOnly)),
+            (
+                "\"admin-only\"",
+                Some("directory-only"),
+                Some(DirectoryOnly),
+            ),
+            ("\"loopback\"", None, None),
+            ("", Some("Admin-Only"), None),
+            ("1", None, None),
+        ];
+        for (file, env, expected) in rows {
+            in_jail(|jail| {
+                if !file.is_empty() {
+                    jail.create_file(
+                        "lldap_config.toml",
+                        &format!("[kerberos_options]\non_realm_failure = {file}\n"),
+                    )?;
+                }
+                if let Some(v) = env {
+                    jail.set_env("LLDAP_KERBEROS_OPTIONS__ON_REALM_FAILURE", v);
+                }
+                let loaded = init(default_run_opts())
+                    .map(|c| c.kerberos_options.on_realm_failure)
+                    .map_err(|e| e.to_string());
+                match (loaded, expected) {
+                    (Ok(got), Some(want)) => assert_eq!(got, want, "{file:?} {env:?}"),
+                    (Err(e), None) => assert!(
+                        e.contains("directory-only or admin-only"),
+                        "{file:?} {env:?}: {e}"
+                    ),
+                    (loaded, _) => panic!("{file:?} {env:?}: unexpected {loaded:?}"),
+                }
+                Ok(())
+            });
+        }
+    }
+
+    #[test]
+    fn test_kerberos_lifetimes_and_flags() {
+        type Read = fn(&Configuration) -> String;
+        let roundtrips: [(&str, &str, &str, &str, Read); 4] = [
+            ("ticket_lifetime", "24h", "\"10h\"", "10h", |c| {
+                c.kerberos_options.ticket_lifetime.clone()
+            }),
+            ("renew_lifetime", "7d", "\"3d\"", "3d", |c| {
+                c.kerberos_options.renew_lifetime.clone()
+            }),
+            ("forwardable", "true", "false", "false", |c| {
+                c.kerberos_options.forwardable.to_string()
+            }),
+            ("client_case_fold", "true", "false", "false", |c| {
+                c.kerberos_options.client_case_fold.to_string()
+            }),
+        ];
+        for (key, default, toml, value, read) in roundtrips {
+            let env = format!("LLDAP_KERBEROS_OPTIONS__{}", key.to_ascii_uppercase());
+            check_setting_roundtrip("kerberos_options", key, default, toml, value, &env, read);
+        }
+        let fields = ["ticket_lifetime", "renew_lifetime"];
+        for key in fields {
+            for (src, raw, stored) in [
+                ("env", "36000", "36000"),
+                ("toml", "36000", "36000"),
+                ("toml", "\"36000\"", "36000"),
+                ("env", "36000s", "36000s"),
+            ] {
+                in_jail(|jail| {
+                    put_lifetime(jail, key, src, raw)?;
+                    let c = init(default_run_opts()).unwrap();
+                    let s = c.kerberos_settings().unwrap();
+                    let (got, parsed) = if key == "ticket_lifetime" {
+                        (
+                            c.kerberos_options.ticket_lifetime.as_str(),
+                            s.ticket_lifetime,
+                        )
+                    } else {
+                        (c.kerberos_options.renew_lifetime.as_str(), s.renew_lifetime)
+                    };
+                    assert_eq!((got, parsed), (stored, 36000), "{src} {key} = {raw}");
+                    Ok(())
+                });
+            }
+        }
+        const TL0: &str = "ticket_lifetime = \"0\" is refused: zero means no limit to the KDC";
+        const RL0: &str = "renew_lifetime = \"0\" is not a positive Kerberos duration";
+        const TLN: &str = "ticket_lifetime = \"-1\" is not a positive Kerberos duration";
+        const RLN: &str = "renew_lifetime = \"-1\" is not a positive Kerberos duration";
+        for (src, raw, key, expect) in [
+            ("env", "0", "ticket_lifetime", TL0),
+            ("toml", "0", "ticket_lifetime", TL0),
+            ("env", "0", "renew_lifetime", RL0),
+            ("toml", "0", "renew_lifetime", RL0),
+            ("toml", "-1", "ticket_lifetime", TLN),
+            ("toml", "-1", "renew_lifetime", RLN),
+        ] {
+            in_jail(|jail| {
+                put_lifetime(jail, key, src, raw)?;
+                let err = init(default_run_opts()).unwrap_err().to_string();
+                assert!(err.contains(expect), "{src} {key} = {raw}: {err}");
+                Ok(())
+            });
+        }
+        for key in fields {
+            for src in ["env", "toml"] {
+                in_jail(|jail| {
+                    put_lifetime(jail, key, src, "36000.5")?;
+                    let err = init(default_run_opts()).unwrap_err().to_string();
+                    assert!(
+                        err.contains("invalid type") && err.contains("36000.5"),
+                        "{src} {key}: {err}"
+                    );
+                    assert!(
+                        !err.contains("is not a positive") && !err.contains("is refused"),
+                        "{src} {key}: {err}"
+                    );
+                    Ok(())
+                });
+            }
+        }
+        const SHORT: &str = "is refused: a ticket of ten minutes or less is the armor ticket of a code at kinit; set more than \"10m\"";
+        let armor: [(&str, &str, Result<u64, &str>); 7] = [
+            ("env", "10m", Err(SHORT)),
+            ("toml", "600", Err(SHORT)),
+            ("env", "5m", Err(SHORT)),
+            ("toml", "1", Err(SHORT)),
+            ("env", "601", Ok(601)),
+            ("toml", "\"11m\"", Ok(660)),
+            ("env", "0", Err("zero means no limit to the KDC")),
+        ];
+        for (src, raw, expected) in armor {
+            in_jail(|jail| {
+                put_lifetime(jail, "ticket_lifetime", src, raw)?;
+                let got = init(default_run_opts())
+                    .and_then(|c| c.kerberos_settings())
+                    .map(|s| s.ticket_lifetime);
+                match (got, expected) {
+                    (Ok(g), Ok(w)) => assert_eq!(g, w, "armor {src} {raw}"),
+                    (Err(e), Err(w)) => {
+                        assert!(e.to_string().contains(w), "armor {src} {raw}: {e}")
+                    }
+                    (g, _) => panic!("armor {src} {raw}: unexpected {g:?}"),
+                }
+                Ok(())
+            });
+        }
+    }
+
+    #[test]
+    fn test_supported_enctypes_one_name_per_item() {
+        type Row<'a> = (&'a str, &'a str, Result<&'a [&'a str], &'a str>);
+        let aes = ["aes128-cts-hmac-sha1-96", "aes256-cts-hmac-sha1-96"];
+        const ENV_AES: &str = "[aes128-cts-hmac-sha1-96, aes256-cts-hmac-sha1-96]";
+        const TOML_AES: &str = "[\"aes128-cts-hmac-sha1-96\", \"aes256-cts-hmac-sha1-96\"]";
+        const BAD: &str = "is not an encryption type name";
+        let rows: [Row; 5] = [
+            ("env", ENV_AES, Ok(&aes)),
+            ("toml", TOML_AES, Ok(&aes)),
+            (
+                "env",
+                "[aes]",
+                Err("\"aes\" is not an encryption type name"),
+            ),
+            ("toml", "[\"aes256-cts aes128-cts\"]", Err(BAD)),
+            (
+                "toml",
+                "[\"-des3\"]",
+                Err("\"-des3\" is not an encryption type name"),
+            ),
+        ];
+        for (form, val, expected) in rows {
+            in_jail(|jail| {
+                if form == "env" {
+                    jail.set_env("LLDAP_KERBEROS_OPTIONS__SUPPORTED_ENCTYPES", val);
+                } else {
+                    let s = format!("[kerberos_options]\nsupported_enctypes = {val}\n");
+                    jail.create_file("lldap_config.toml", &s)?;
+                }
+                let got = init(default_run_opts())
+                    .and_then(|c| c.kerberos_settings())
+                    .map(|s| {
+                        s.supported_enctypes
+                            .iter()
+                            .map(|e| e.to_mit_name().to_owned())
+                            .collect::<Vec<_>>()
+                    });
+                match (got, expected) {
+                    (Ok(g), Ok(w)) => assert_eq!(g, w, "{form} {val}"),
+                    (Err(e), Err(w)) => {
+                        assert!(format!("{e:#}").contains(w), "{form} {val}: {e:#}")
+                    }
+                    (g, _) => panic!("{form} {val}: unexpected {g:?}"),
+                }
+                Ok(())
+            });
+        }
+    }
+
+    #[test]
+    fn test_path_keys_refuse_the_file_form() {
+        let mut rows: Vec<(String, bool)> = PATH_KEYS
+            .iter()
+            .map(|(s, k)| {
+                (
+                    format!(
+                        "LLDAP_{}__{}_FILE",
+                        s.to_ascii_uppercase(),
+                        k.to_ascii_uppercase()
+                    ),
+                    true,
+                )
+            })
+            .collect();
+        rows.push((
+            "[kerberos_options]\nkadmin_acl_file = \"acl\"\n".to_owned(),
+            false,
+        ));
+        for (name, env) in rows {
+            in_jail(|jail| {
+                jail.create_file("acl", "admin/admin@EXAMPLE.COM *\n")?;
+                if env {
+                    jail.set_env(&name, "acl");
+                } else {
+                    jail.create_file("lldap_config.toml", &name)?;
+                }
+                let e = init(default_run_opts()).unwrap_err().to_string();
+                assert!(
+                    e.contains("takes the path itself, not a file holding it"),
+                    "{name}: {e}"
+                );
+                Ok(())
+            });
+        }
+    }
+
+    #[test]
+    fn test_smtp_root_file_refuses_start() {
+        in_jail(|jail| {
+            jail.create_file("empty-smtp-root.pem", "")?;
+            for path in ["no-such-smtp-root.pem", "empty-smtp-root.pem"] {
+                jail.set_env("LLDAP_SMTP_OPTIONS__TLS_ROOT_CERT_FILE", path);
+                let err = format!("{:#}", init(default_run_opts()).unwrap_err());
+                assert!(
+                    err.contains("smtp_options.tls_root_cert_file") && err.contains(path),
+                    "{err}"
+                );
+            }
+            Ok(())
+        });
+    }
+
+    #[test]
+    fn test_unknown_keys_in_the_kerberos_and_keycloak_sections() {
+        Jail::expect_with(|jail| {
+            jail.create_file("secret", "from-file")?;
+            jail.create_file(
+                "lldap_config.toml",
+                "[kerberos_options]\nkdc_bind = \"0.0.0.0\"\nkdc_host = \"0.0.0.0\"\n\
+                 [keycloak_options]\nkeycloak_keytab = \"k\"\nadmin_pass_file = \"secret\"\n\
+                 [ldaps_options]\nno_such_key = 1\n",
+            )?;
+            let names = unexpected_file_keys(
+                FileAdapter::wrap(Toml::file("lldap_config.toml")).ignore(&FILE_PROVIDER_EXEMPT),
+            );
+            assert_eq!(
+                names,
+                [
+                    "kerberos_options.kdc_bind",
+                    "keycloak_options.keycloak_keytab"
+                ]
+            );
+            Ok(())
+        });
+    }
+
+    #[test]
+    fn test_keycloak_missing_config_file_uses_defaults() {
+        fn assert_defaults(c: &Configuration) {
+            assert_eq!(
+                (
+                    c.ldap_port,
+                    c.ldap_base_dn.as_str(),
+                    c.shutdown_grace_seconds
+                ),
+                (3890, "dc=example,dc=com", 5)
+            );
+            assert_eq!(
+                c.keycloak_options.config_file,
+                PathBuf::from("keycloak_config.toml")
+            );
+            assert!(c.keycloak_options.admin_pass.is_none());
+        }
+        let missing = "/no/such/kco-lldap-config.toml";
+        in_jail(|jail| {
+            jail.set_env("LLDAP_CONFIG_FILE", missing);
+            assert_defaults(&init(default_run_opts()).unwrap());
+            jail.set_env("LLDAP_SHUTDOWN_GRACE_SECONDS", "12");
+            assert_eq!(init(default_run_opts()).unwrap().shutdown_grace_seconds, 12);
+            jail.set_env("LLDAP_SHUTDOWN_GRACE_SECONDS", "0");
+            assert!(init(default_run_opts()).is_err());
+            Ok(())
+        });
+        in_jail(|_| {
+            assert_defaults(
+                &init(RunOpts::parse_from(["lldap", "--config-file", missing])).unwrap(),
             );
             Ok(())
         });

@@ -1,5 +1,7 @@
 query GetKerberosInfo {
   kerberosInfo {
-    publicKeyDerBase64
+    enabled
+    state
+    cause
   }
 }

@@ -1,23 +1,25 @@
-#![forbid(unsafe_code)]
-use crate::tcp_backend_handler::TcpBackendHandler;
+use crate::tcp_backend_handler::{ResetStart, TcpBackendHandler};
 use async_trait::async_trait;
-use chrono::NaiveDateTime;
+use chrono::{NaiveDateTime, SubsecRound};
 use lldap_domain::types::UserId;
 use lldap_domain_model::{
     error::*,
     model::{self, JwtRefreshStorageColumn, JwtStorageColumn, PasswordResetTokensColumn},
 };
-use lldap_sql_backend_handler::SqlBackendHandler;
+use lldap_sql_backend_handler::{ResetClaim, SqlBackendHandler};
 use sea_orm::{
-    ActiveModelTrait, ColumnTrait, EntityTrait, IntoActiveModel, QueryFilter, QuerySelect,
-    sea_query::{Cond, Expr},
+    ActiveModelTrait, ColumnTrait, EntityTrait, IntoActiveModel, QueryFilter, sea_query::Expr,
 };
-use std::collections::HashSet;
 use tracing::{debug, instrument};
 
+/// A refresh token's life; its row's made-at is its end less this.
+fn refresh_life() -> chrono::Duration {
+    chrono::Duration::days(30)
+}
+
 fn gen_random_string(len: usize) -> String {
-    use rand::{Rng, SeedableRng, distributions::Alphanumeric, rngs::SmallRng};
-    let mut rng = SmallRng::from_entropy();
+    use rand::{Rng, distributions::Alphanumeric, rngs::OsRng};
+    let mut rng = OsRng;
     std::iter::repeat(())
         .map(|()| rng.sample(Alphanumeric))
         .map(char::from)
@@ -28,21 +30,11 @@ fn gen_random_string(len: usize) -> String {
 #[async_trait]
 impl TcpBackendHandler for SqlBackendHandler {
     #[instrument(skip_all, level = "debug")]
-    async fn get_jwt_blacklist(&self) -> anyhow::Result<HashSet<u64>> {
-        Ok(model::JwtStorage::find()
-            .select_only()
-            .column(JwtStorageColumn::JwtHash)
-            .filter(JwtStorageColumn::Blacklisted.eq(true))
-            .into_tuple::<(i64,)>()
-            .all(self.pool())
-            .await?
-            .into_iter()
-            .map(|m| m.0 as u64)
-            .collect::<HashSet<u64>>())
-    }
-
-    #[instrument(skip_all, level = "debug")]
-    async fn create_refresh_token(&self, user: &UserId) -> Result<(String, chrono::Duration)> {
+    async fn create_refresh_token(
+        &self,
+        user: &UserId,
+        with_code: bool,
+    ) -> Result<(String, chrono::Duration)> {
         debug!(?user);
         // TODO: Initialize the rng only once. Maybe Arc<Cell>?
         let refresh_token = gen_random_string(100);
@@ -53,11 +45,12 @@ impl TcpBackendHandler for SqlBackendHandler {
             refresh_token.hash(&mut s);
             s.finish()
         };
-        let duration = chrono::Duration::days(30);
+        let duration = refresh_life();
         let new_token = model::jwt_refresh_storage::Model {
             refresh_token_hash: refresh_token_hash as i64,
             user_id: user.clone(),
-            expiry_date: chrono::Utc::now().naive_utc() + duration,
+            expiry_date: chrono::Utc::now().naive_utc().trunc_subsecs(0) + duration,
+            with_code,
         }
         .into_active_model();
         new_token.insert(self.pool()).await?;
@@ -96,28 +89,37 @@ impl TcpBackendHandler for SqlBackendHandler {
     }
 
     #[instrument(skip_all, level = "debug")]
-    async fn blacklist_jwts(&self, user: &UserId) -> Result<HashSet<u64>> {
+    async fn refresh_with_code(
+        &self,
+        refresh_token_hash: u64,
+        user: &UserId,
+    ) -> Result<Option<(bool, NaiveDateTime)>> {
+        let found = model::JwtRefreshStorage::find_by_id(refresh_token_hash as i64)
+            .filter(JwtRefreshStorageColumn::UserId.eq(user))
+            .one(self.pool())
+            .await?;
+        Ok(found.map(|row| (row.with_code, row.expiry_date - refresh_life())))
+    }
+
+    #[instrument(skip_all, level = "debug")]
+    async fn blacklist_jwts(&self, user: &UserId) -> Result<()> {
         debug!(?user);
-        let valid_tokens = model::JwtStorage::find()
-            .select_only()
-            .column(JwtStorageColumn::JwtHash)
-            .filter(
-                Cond::all()
-                    .add(JwtStorageColumn::UserId.eq(user))
-                    .add(JwtStorageColumn::Blacklisted.eq(false)),
-            )
-            .into_tuple::<(i64,)>()
-            .all(self.pool())
-            .await?
-            .into_iter()
-            .map(|t| t.0 as u64)
-            .collect::<HashSet<u64>>();
         model::JwtStorage::update_many()
             .col_expr(JwtStorageColumn::Blacklisted, Expr::value(true))
             .filter(JwtStorageColumn::UserId.eq(user))
             .exec(self.pool())
             .await?;
-        Ok(valid_tokens)
+        Ok(())
+    }
+
+    #[instrument(skip_all, level = "debug")]
+    async fn blacklist_jwt(&self, jwt_hash: u64) -> Result<()> {
+        model::JwtStorage::update_many()
+            .col_expr(JwtStorageColumn::Blacklisted, Expr::value(true))
+            .filter(JwtStorageColumn::JwtHash.eq(jwt_hash as i64))
+            .exec(self.pool())
+            .await?;
+        Ok(())
     }
 
     #[instrument(skip_all, level = "debug")]
@@ -129,7 +131,17 @@ impl TcpBackendHandler for SqlBackendHandler {
     }
 
     #[instrument(skip_all, level = "debug")]
-    async fn start_password_reset(&self, user: &UserId) -> Result<Option<String>> {
+    async fn delete_refresh_tokens(&self, user: &UserId) -> Result<()> {
+        debug!(?user);
+        model::JwtRefreshStorage::delete_many()
+            .filter(JwtRefreshStorageColumn::UserId.eq(user))
+            .exec(self.pool())
+            .await?;
+        Ok(())
+    }
+
+    #[instrument(skip_all, level = "debug")]
+    async fn start_password_reset(&self, user: &UserId, interval: u32) -> Result<ResetStart> {
         debug!(?user);
         if model::User::find_by_id(user.clone())
             .one(self.pool())
@@ -137,7 +149,18 @@ impl TcpBackendHandler for SqlBackendHandler {
             .is_none()
         {
             debug!("User not found");
-            return Ok(None);
+            return Ok(ResetStart::Refused);
+        }
+        if self.is_user_disabled(user).await? {
+            debug!("Password reset denied for disabled user");
+            return Ok(ResetStart::Refused);
+        }
+        let now = chrono::Utc::now().naive_utc();
+        if interval > 0
+            && let ResetClaim::Limited { noted } =
+                self.claim_password_reset(user, now, interval).await?
+        {
+            return Ok(ResetStart::Limited { noted });
         }
 
         let token = gen_random_string(100);
@@ -146,11 +169,25 @@ impl TcpBackendHandler for SqlBackendHandler {
         let new_token = model::password_reset_tokens::Model {
             token: token.clone(),
             user_id: user.clone(),
-            expiry_date: chrono::Utc::now().naive_utc() + duration,
+            expiry_date: now + duration,
         }
         .into_active_model();
         new_token.insert(self.pool()).await?;
-        Ok(Some(token))
+        Ok(ResetStart::Token(token))
+    }
+
+    #[instrument(skip_all, level = "debug")]
+    async fn release_password_reset(
+        &self,
+        user: &UserId,
+        token: &str,
+        interval: u32,
+    ) -> Result<bool> {
+        model::PasswordResetTokens::delete_by_id(token.to_owned())
+            .exec(self.pool())
+            .await?;
+        let now = chrono::Utc::now().naive_utc();
+        Ok(self.release_reset_claim(user, now, interval).await?)
     }
 
     #[instrument(skip_all, level = "debug", ret)]

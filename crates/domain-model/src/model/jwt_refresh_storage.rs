@@ -12,6 +12,8 @@ pub struct Model {
     pub refresh_token_hash: i64,
     pub user_id: UserId,
     pub expiry_date: chrono::NaiveDateTime,
+    /// The session's sign-in verified a second factor's code; false for a row from before.
+    pub with_code: bool,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]

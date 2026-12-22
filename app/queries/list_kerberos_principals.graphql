@@ -1,0 +1,22 @@
+query ListKerberosPrincipals($class: PrincipalClass) {
+  kerberosPrincipals(class: $class) {
+    name
+    class
+    service
+    host
+    userId
+    disabled
+    kvno
+    modifiedDate
+    issuedKvno
+    issuedAt
+    issuedBy
+    keycloak
+    names
+  }
+  kerberosInfo {
+    realm
+    state
+    cause
+  }
+}

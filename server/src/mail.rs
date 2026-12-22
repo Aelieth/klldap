@@ -1,9 +1,12 @@
-#![forbid(unsafe_code)]
 use crate::{cli::SmtpEncryption, configuration::MailOptions};
-use anyhow::{Ok, Result, anyhow};
+use anyhow::{Context, Ok, Result, anyhow};
 use lettre::{
-    AsyncSmtpTransport, AsyncTransport, Message, Tokio1Executor, message::Mailbox,
-    transport::smtp::authentication::Credentials,
+    AsyncSmtpTransport, AsyncTransport, Message, Tokio1Executor,
+    message::Mailbox,
+    transport::smtp::{
+        authentication::Credentials,
+        client::{Certificate, Tls, TlsParameters},
+    },
 };
 use std::time::Duration;
 use tokio::time::sleep;
@@ -52,6 +55,17 @@ async fn send_email(
             AsyncSmtpTransport::<Tokio1Executor>::starttls_relay(&options.server)?
         }
     };
+    if options.tls_root_cert_file.is_some() {
+        match options.smtp_encryption {
+            SmtpEncryption::None => {}
+            SmtpEncryption::Tls => {
+                mailer = mailer.tls(Tls::Wrapper(smtp_tls_parameters(options)?));
+            }
+            SmtpEncryption::StartTls => {
+                mailer = mailer.tls(Tls::Required(smtp_tls_parameters(options)?));
+            }
+        }
+    }
     if options.user.as_str() != "" {
         let creds = Credentials::new(
             options.user.clone(),
@@ -80,6 +94,31 @@ async fn send_email(
     }
 }
 
+fn smtp_tls_parameters(options: &MailOptions) -> Result<TlsParameters> {
+    let path = options
+        .tls_root_cert_file
+        .as_deref()
+        .ok_or_else(|| anyhow!("smtp_options.tls_root_cert_file is unset"))?;
+    let pem = std::fs::read(path)
+        .with_context(|| format!("smtp_options.tls_root_cert_file = {path:?} is refused"))?;
+    let cert = Certificate::from_pem(&pem)
+        .map_err(|e| anyhow!("smtp_options.tls_root_cert_file = {path:?} is refused: {e}"))?;
+    TlsParameters::builder(options.server.clone())
+        .add_root_certificate(cert)
+        .build()
+        .map_err(|e| anyhow!("smtp_options.tls_root_cert_file = {path:?} is refused: {e}"))
+}
+
+fn build_reset_url(server_url: &url::Url, token: &str) -> url::Url {
+    let mut reset_url = server_url.clone();
+    reset_url
+        .path_segments_mut()
+        .expect("http(s) base URL is always a valid base")
+        .pop_if_empty()
+        .extend(["reset-password", "step2", token]);
+    reset_url
+}
+
 pub async fn send_password_reset_email(
     display_name: &str,
     username: &str,
@@ -89,11 +128,7 @@ pub async fn send_password_reset_email(
     options: &MailOptions,
 ) -> Result<()> {
     let to = to.parse()?;
-    let mut reset_url = server_url.clone();
-    reset_url
-        .path_segments_mut()
-        .unwrap()
-        .extend(["reset-password", "step2", token]);
+    let reset_url = build_reset_url(server_url, token);
     let body = format!(
         "Hello {display_name},
 
@@ -130,4 +165,23 @@ pub async fn send_test_email(to: Mailbox, options: &MailOptions) -> Result<()> {
         &url::Url::parse("http://localhost").unwrap(),
     )
     .await
+}
+#[cfg(test)]
+mod tests {
+    use super::build_reset_url;
+    use pretty_assertions::assert_eq;
+
+    #[test]
+    fn test_reset_url_join() {
+        for base in [
+            "http://localhost",
+            "https://ui.example.com",
+            "https://host/lldap",
+            "https://host/lldap/",
+        ] {
+            let got = build_reset_url(&url::Url::parse(base).unwrap(), "TOK123").to_string();
+            let want = format!("{}/reset-password/step2/TOK123", base.trim_end_matches('/'));
+            assert_eq!(got, want, "{base}");
+        }
+    }
 }

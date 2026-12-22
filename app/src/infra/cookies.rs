@@ -3,24 +3,20 @@ use chrono::prelude::*;
 use wasm_bindgen::JsCast;
 use web_sys::HtmlDocument;
 
+const COOKIES_BLOCKED: &str = "The browser blocked cookies. Allow them for this site.";
+
 fn get_document() -> Result<HtmlDocument> {
     web_sys::window()
         .and_then(|w| w.document())
-        .ok_or_else(|| anyhow!("Could not get window document"))
+        .ok_or_else(|| anyhow!(COOKIES_BLOCKED))
         .and_then(|d| {
             d.dyn_into::<web_sys::HtmlDocument>()
-                .map_err(|_| anyhow!("Document is not an HTMLDocument"))
+                .map_err(|_| anyhow!(COOKIES_BLOCKED))
         })
 }
 
 pub fn set_cookie(cookie_name: &str, value: &str, expiration: &DateTime<Utc>) -> Result<()> {
-    let doc = web_sys::window()
-        .and_then(|w| w.document())
-        .ok_or_else(|| anyhow!("Could not get window document"))
-        .and_then(|d| {
-            d.dyn_into::<web_sys::HtmlDocument>()
-                .map_err(|_| anyhow!("Document is not an HTMLDocument"))
-        })?;
+    let doc = get_document()?;
     let cookie_string = format!(
         "{}={}; expires={}; sameSite=Strict; path={}/",
         cookie_name,
@@ -29,13 +25,13 @@ pub fn set_cookie(cookie_name: &str, value: &str, expiration: &DateTime<Utc>) ->
         yew_router::utils::base_url().unwrap_or_default()
     );
     doc.set_cookie(&cookie_string)
-        .map_err(|_| anyhow!("Could not set cookie"))
+        .map_err(|_| anyhow!(COOKIES_BLOCKED))
 }
 
 pub fn get_cookie(cookie_name: &str) -> Result<Option<String>> {
     let cookies = get_document()?
         .cookie()
-        .map_err(|_| anyhow!("Could not access cookies"))?;
+        .map_err(|_| anyhow!(COOKIES_BLOCKED))?;
     Ok(cookies
         .split(';')
         .filter_map(|c| c.split_once('='))

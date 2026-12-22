@@ -1,0 +1,9 @@
+query DeleteOutcomeQuery($userId: String, $groupId: Int, $ou: String, $members: OuMembers) {
+  deleteOutcome(userId: $userId, groupId: $groupId, ou: $ou, members: $members) {
+    moved
+    removed
+    retired
+    policies
+    warnings
+  }
+}

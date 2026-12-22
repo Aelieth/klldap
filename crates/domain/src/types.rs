@@ -1,6 +1,3 @@
-// crates/domain/src/types.rs
-// KLLDAP 7.0 — Avatar refactor complete (centralized in images.rs)
-
 use base64::Engine;
 use base64::engine::general_purpose;
 use bytes::Bytes;
@@ -10,7 +7,6 @@ pub use lldap_auth::types::UserId;
 pub use lldap_schema::AttributeType;
 use sea_orm::{
     DbErr, DeriveValueType, TryFromU64, Value,
-    entity::IntoActiveValue,
     sea_query::{SeaRc, StringLen, extension::mysql::MySqlType},
 };
 use serde::{Deserialize, Serialize};
@@ -22,7 +18,6 @@ pub use crate::images::{
     process_avatar_input, validate_stored_avatar_bytes,
 };
 
-// ==================== UUID ====================
 #[derive(
     PartialEq,
     Hash,
@@ -75,7 +70,6 @@ impl<'a> std::convert::TryFrom<&'a str> for Uuid {
     }
 }
 
-// ==================== SERIALIZED ====================
 #[derive(Clone, PartialEq, Eq, Hash, Serialize, Deserialize, DeriveValueType)]
 #[sea_orm(
     column_type = "Custom(SeaRc::new(MySqlType::LongBlob))",
@@ -87,7 +81,7 @@ impl std::fmt::Debug for Serialized {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         if self.0.is_empty() {
             f.debug_tuple("Serialized").field(&"empty").finish()
-        } else if let Ok(s) = String::from_utf8(self.0.clone()) {
+        } else if let Ok(s) = std::str::from_utf8(&self.0) {
             if let Ok(i) = s.parse::<i64>() {
                 f.debug_tuple("Serialized").field(&i).finish()
             } else {
@@ -101,42 +95,6 @@ impl std::fmt::Debug for Serialized {
     }
 }
 
-impl<'a, T: Serialize + ?Sized> From<&'a T> for Serialized {
-    fn from(t: &'a T) -> Self {
-        Self(bincode::serialize(&t).expect("bincode serialize should never fail for our types"))
-    }
-}
-
-impl Serialized {
-    pub fn unwrap<'a, T: Deserialize<'a> + Default>(&'a self) -> T {
-        self.convert_to().unwrap_or_default()
-    }
-
-    pub fn expect<'a, T: Deserialize<'a>>(&'a self, message: &str) -> T {
-        self.convert_to().expect(message)
-    }
-
-    fn convert_to<'a, T: Deserialize<'a>>(&'a self) -> bincode::Result<T> {
-        bincode::deserialize(&self.0)
-    }
-}
-
-impl From<AttributeValue> for Serialized {
-    fn from(val: AttributeValue) -> Serialized {
-        match &val {
-            AttributeValue::String(Cardinality::Singleton(s)) => Serialized::from(s),
-            AttributeValue::String(Cardinality::Unbounded(l)) => Serialized::from(l),
-            AttributeValue::Integer(Cardinality::Singleton(i)) => Serialized::from(i),
-            AttributeValue::Integer(Cardinality::Unbounded(l)) => Serialized::from(l),
-            AttributeValue::Avatar(Cardinality::Singleton(p)) => Serialized::from(p),
-            AttributeValue::Avatar(Cardinality::Unbounded(l)) => Serialized::from(l),
-            AttributeValue::DateTime(Cardinality::Singleton(dt)) => Serialized::from(dt),
-            AttributeValue::DateTime(Cardinality::Unbounded(l)) => Serialized::from(l),
-        }
-    }
-}
-
-// ==================== CASE-INSENSITIVE STRINGS ====================
 fn compare_str_case_insensitive(s1: &str, s2: &str) -> Ordering {
     let mut it_1 = s1.chars().flat_map(|c| c.to_lowercase());
     let mut it_2 = s2.chars().flat_map(|c| c.to_lowercase());
@@ -188,7 +146,10 @@ macro_rules! make_case_insensitive_comparable_string {
         }
         impl std::hash::Hash for $c {
             fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-                self.0.to_lowercase().hash(state)
+                for c in self.0.chars().flat_map(char::to_lowercase) {
+                    c.hash(state);
+                }
+                state.write_u8(0xff);
             }
         }
         impl $c {
@@ -197,6 +158,9 @@ macro_rules! make_case_insensitive_comparable_string {
             }
             pub fn as_str(&self) -> &str {
                 self.0.as_str()
+            }
+            pub fn eq_str(&self, other: &str) -> bool {
+                compare_str_case_insensitive(&self.0, other) == Ordering::Equal
             }
             pub fn into_string(self) -> String {
                 self.0
@@ -215,14 +179,6 @@ macro_rules! make_case_insensitive_comparable_string {
         impl From<&$c> for Value {
             fn from(v: &$c) -> Self {
                 v.as_str().into()
-            }
-        }
-        impl TryFromU64 for $c {
-            fn try_from_u64(_n: u64) -> Result<Self, DbErr> {
-                Err(DbErr::ConvertFromU64(concat!(
-                    stringify!($c),
-                    " cannot be constructed from u64"
-                )))
             }
         }
     };
@@ -291,32 +247,30 @@ impl TryFromU64 for AttributeName {
     }
 }
 
-// ==================== AVATAR (delegates to images.rs) ====================
-// All validation, exact 512x512 dimension enforcement, PNG/BMP→JPEG conversion,
-// and quality control (JPEG_QUALITY) now live in crates/domain/src/images.rs.
-// This struct is a thin wrapper around Vec<u8> containing only JPEG bytes.
 #[derive(PartialEq, Eq, Clone, Serialize, Deserialize, DeriveValueType, Hash)]
 #[sea_orm(column_type = "Blob", array_type = "Bytes")]
 pub struct Avatar(pub Vec<u8>);
 
 impl Avatar {
-    /// Canonical constructor — ALWAYS converts PNG/BMP → JPEG via process_avatar_input.
+    /// Converts PNG/BMP to JPEG; unprocessable input yields an empty avatar.
     pub fn new(bytes: Vec<u8>) -> Self {
         match images::process_avatar_input(&bytes) {
             Ok(jpeg) => Self(jpeg),
             Err(e) => {
                 tracing::error!(
                     target: "avatar_critical",
-                    "Avatar processing FAILED: {} — REJECTING upload (no fallback)",
+                    "Avatar processing failed, rejecting the upload: {}",
                     e
                 );
-                // Return empty avatar instead of storing invalid data
                 Self(vec![])
             }
         }
     }
 
-    /// Creates Avatar from raw bytes (for internal use with already-validated stored data).
+    pub(crate) fn from_processed(bytes: Vec<u8>) -> Self {
+        Self(bytes)
+    }
+
     pub fn from_bytes(bytes: Bytes) -> Self {
         let _ = images::validate_stored_avatar_bytes(&bytes);
         Self::new(bytes.into())
@@ -332,25 +286,8 @@ impl Avatar {
         Bytes::from(self.0)
     }
 
-    /// Returns the raw JPEG bytes (for serialization / LDAP responses).
     pub fn as_bytes(&self) -> &[u8] {
         &self.0
-    }
-
-    #[cfg(any(feature = "test", test))]
-    pub fn for_tests() -> Self {
-        use image::{ImageFormat, Rgb, RgbImage};
-        let img = RgbImage::from_fn(TARGET_AVATAR_SIZE, TARGET_AVATAR_SIZE, |x, y| {
-            if (x + y) % 2 == 0 {
-                Rgb([0, 0, 0])
-            } else {
-                Rgb([255, 255, 255])
-            }
-        });
-        let mut buf = Vec::new();
-        img.write_to(&mut std::io::Cursor::new(&mut buf), ImageFormat::Jpeg)
-            .unwrap();
-        Self::new(buf)
     }
 }
 
@@ -367,14 +304,13 @@ impl TryFrom<&[u8]> for Avatar {
             return Ok(Self::null());
         }
 
-        // Defense-in-depth: validate any bytes entering the Avatar struct
+        // Any bytes entering the struct are validated and processed.
         images::validate_stored_avatar_bytes(bytes).map_err(|e| anyhow::anyhow!("{}", e))?;
 
-        // For new uploads this will also enforce full processing + conversion.
         let jpeg_bytes =
             images::process_avatar_input(bytes).map_err(|e| anyhow::anyhow!("{}", e))?;
 
-        Ok(Self::new(jpeg_bytes))
+        Ok(Self(jpeg_bytes))
     }
 }
 
@@ -401,14 +337,7 @@ impl From<&Avatar> for String {
 
 impl std::fmt::Debug for Avatar {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let mut encoded = general_purpose::STANDARD.encode(&self.0);
-        if encoded.len() > 100 {
-            encoded.truncate(100);
-            encoded.push_str(" ...");
-        }
-        f.debug_tuple("Avatar")
-            .field(&format!("b64[{} bytes]", self.0.len()))
-            .finish()
+        write!(f, r#"Avatar("b64[{} bytes]")"#, self.0.len())
     }
 }
 
@@ -418,30 +347,10 @@ impl Default for Avatar {
     }
 }
 
-impl IntoActiveValue<Avatar> for Avatar {
-    fn into_active_value(self) -> sea_orm::ActiveValue<Avatar> {
-        if self.is_empty() {
-            sea_orm::ActiveValue::NotSet
-        } else {
-            sea_orm::ActiveValue::Set(self)
-        }
-    }
-}
-
-// ==================== ATTRIBUTE VALUE ====================
 #[derive(PartialEq, Eq, Debug, Clone, Serialize, Deserialize, Hash)]
 pub enum Cardinality<T: Clone> {
     Singleton(T),
     Unbounded(Vec<T>),
-}
-
-impl<T: Clone> Cardinality<T> {
-    pub fn into_vec(self) -> Vec<T> {
-        match self {
-            Self::Singleton(v) => vec![v],
-            Self::Unbounded(l) => l,
-        }
-    }
 }
 
 #[derive(PartialEq, Eq, Debug, Clone, Serialize, Deserialize, Hash)]
@@ -471,13 +380,6 @@ impl AttributeValue {
     pub fn into_string(self) -> Option<String> {
         if let AttributeValue::String(Cardinality::Singleton(s)) = self {
             Some(s)
-        } else {
-            None
-        }
-    }
-    pub fn as_avatar(&self) -> Option<&Avatar> {
-        if let AttributeValue::Avatar(Cardinality::Singleton(p)) = self {
-            Some(p)
         } else {
             None
         }
@@ -525,14 +427,12 @@ impl From<Vec<NaiveDateTime>> for AttributeValue {
     }
 }
 
-// ==================== ATTRIBUTE ====================
 #[derive(PartialEq, Eq, Debug, Clone, Serialize, Deserialize, Hash)]
 pub struct Attribute {
     pub name: AttributeName,
     pub value: AttributeValue,
 }
 
-// ==================== USER / GROUP ====================
 #[derive(PartialEq, Eq, Debug, Clone, Serialize, Deserialize)]
 pub struct User {
     pub user_id: UserId,
@@ -544,6 +444,10 @@ pub struct User {
     pub modified_date: NaiveDateTime,
     pub password_modified_date: NaiveDateTime,
     pub krb_principal_name: Option<String>,
+    pub mfa_type: Option<String>,
+    #[serde(default)]
+    pub code_at_kinit: bool,
+    pub mfa_changed_at: Option<i64>,
 }
 
 impl User {
@@ -586,10 +490,28 @@ pub struct GroupDetails {
     pub modified_date: NaiveDateTime,
 }
 
+/// A group as a user's group list carries it: always whole, with the OU its DN is built from.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct GroupRef {
+    pub group_id: GroupId,
+    pub display_name: GroupName,
+    pub ou: String,
+}
+
+impl From<&Group> for GroupRef {
+    fn from(group: &Group) -> Self {
+        Self {
+            group_id: group.id,
+            display_name: group.display_name.clone(),
+            ou: group_ou(&group.attributes),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UserAndGroups {
     pub user: User,
-    pub groups: Option<Vec<GroupDetails>>,
+    pub groups: Option<Vec<GroupRef>>,
 }
 
 #[cfg(feature = "test")]
@@ -606,8 +528,37 @@ impl Default for User {
             modified_date: epoch,
             password_modified_date: epoch,
             krb_principal_name: None,
+            mfa_type: None,
+            code_at_kinit: false,
+            mfa_changed_at: None,
         }
     }
+}
+
+/// Value of `mfa_type` while a TOTP authenticator is enrolled.
+pub const MFA_TYPE_TOTP: &str = "totp";
+
+#[derive(derive_more::Debug, Clone, PartialEq, Eq)]
+pub struct TotpEnrollmentStart {
+    #[debug(skip)]
+    pub otpauth_uri: String,
+    #[debug(skip)]
+    pub secret_base32: String,
+    #[debug(skip)]
+    pub state: String,
+}
+
+/// The web login after the password verified: a session, or a second factor to present.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LoginOutcome {
+    Authenticated {
+        user_id: UserId,
+        mfa_enrollment_pending: bool,
+        /// The sign-in verified a second factor's code.
+        with_code: bool,
+    },
+    /// The password verified; the code is still to come.
+    TotpRequired { user_id: UserId },
 }
 
 #[derive(
@@ -616,28 +567,148 @@ impl Default for User {
 #[debug("{_0}")]
 pub struct GroupId(pub i32);
 
-impl TryFromU64 for GroupId {
-    fn try_from_u64(n: u64) -> Result<Self, DbErr> {
-        Ok(GroupId(i32::try_from_u64(n)?))
-    }
-}
 impl From<&GroupId> for Value {
     fn from(id: &GroupId) -> Self {
         (*id).into()
     }
 }
 
-/// Built-in groups whose exact names are load-bearing invariants of lldap.
-/// They must not be renamed or deleted.
+/// Integer(1) or the string forms "1"/"true" enable sync; aliases resolve through the schema.
+pub fn kerberos_sync_enabled(attrs: &[Attribute]) -> bool {
+    let schema = lldap_schema::PublicSchema::shared();
+    attrs
+        .iter()
+        .find(|a| {
+            schema.resolve_user_canonical_name(a.name.as_str()) == Some(lldap_schema::KERBEROS_SYNC)
+        })
+        .map(|a| match &a.value {
+            AttributeValue::Integer(Cardinality::Singleton(i)) => *i == 1,
+            AttributeValue::String(Cardinality::Singleton(s)) => {
+                s == "1" || s.to_lowercase() == "true"
+            }
+            _ => false,
+        })
+        .unwrap_or(false)
+}
+
+pub const DEFAULT_PRIMARY_USER_OU: &str = "people";
+
+pub fn get_ou_from_attributes(attributes: &[Attribute], default: &str) -> String {
+    attributes
+        .iter()
+        .find(|a| a.name.as_str().eq_ignore_ascii_case("ou"))
+        .and_then(|a| match &a.value {
+            AttributeValue::String(Cardinality::Singleton(s)) => Some(s.clone()),
+            AttributeValue::String(Cardinality::Unbounded(list)) if !list.is_empty() => {
+                Some(list[0].clone())
+            }
+            _ => None,
+        })
+        .unwrap_or_else(|| default.to_string())
+}
+
+/// The one reading of a user's OU, shared by the LDAP DNs and the policy seam.
+pub fn user_ou(attributes: &[Attribute]) -> String {
+    get_ou_from_attributes(attributes, DEFAULT_PRIMARY_USER_OU)
+}
+
+pub const DEFAULT_PRIMARY_GROUP_OU: &str = "groups";
+
+pub fn group_ou(attributes: &[Attribute]) -> String {
+    get_ou_from_attributes(attributes, DEFAULT_PRIMARY_GROUP_OU)
+}
+
+/// Whether a DN under this OU reads as a user's: `people`, an OU under it, or no OU at all.
+pub fn ou_reads_as_users(ou: &str) -> bool {
+    let top = ou.split('\\').map(str::trim).find(|part| !part.is_empty());
+    top.is_none_or(|top| top.eq_ignore_ascii_case(DEFAULT_PRIMARY_USER_OU))
+}
+
+pub const DISABLED_GROUP: &str = "lldap_disabled";
+pub const ACCOUNT_ENABLED: &str = "accountEnabled";
+
+/// Built-in groups whose exact names are load-bearing; never renamed or deleted.
 pub const BUILTIN_GROUPS: &[&str] = &[
     "lldap_admin",
     "lldap_password_manager",
     "lldap_strict_readonly",
-    "lldap_disabled",
+    DISABLED_GROUP,
     "lldap_sudohost",
 ];
 
-/// Returns true if `name` matches one of the built-in protected group names.
+pub fn is_disabled_group(name: &GroupName) -> bool {
+    name.eq_str(DISABLED_GROUP)
+}
+
 pub fn is_builtin_group(name: &str) -> bool {
-    BUILTIN_GROUPS.iter().any(|&g| g == name)
+    BUILTIN_GROUPS
+        .iter()
+        .any(|builtin| builtin.eq_ignore_ascii_case(name))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Attribute, AttributeValue, Cardinality, GroupName, is_builtin_group, user_ou};
+
+    #[test]
+    fn test_case_insensitive_hash_matches_eq() {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        let hash = |v: &GroupName| {
+            let mut h = DefaultHasher::new();
+            v.hash(&mut h);
+            h.finish()
+        };
+        let (a, b) = (GroupName::new("ΟΣ"), GroupName::new("οσ"));
+        assert_eq!(a, b);
+        assert_eq!(hash(&a), hash(&b));
+    }
+
+    #[test]
+    fn test_is_builtin_group_is_case_insensitive() {
+        assert!(is_builtin_group("lldap_admin"));
+        assert!(is_builtin_group("LLDAP_ADMIN"));
+        assert!(is_builtin_group("Lldap_Disabled"));
+        assert!(!is_builtin_group("family"));
+    }
+
+    #[test]
+    fn test_user_ou_table() {
+        let ou = |value: AttributeValue| {
+            vec![Attribute {
+                name: "OU".into(),
+                value,
+            }]
+        };
+        let rows = [
+            ("no ou", vec![], "people"),
+            (
+                "one",
+                ou(AttributeValue::String(Cardinality::Singleton(
+                    "people\\labs".to_owned(),
+                ))),
+                "people\\labs",
+            ),
+            (
+                "first of a list",
+                ou(AttributeValue::String(Cardinality::Unbounded(vec![
+                    "a".to_owned(),
+                    "b".to_owned(),
+                ]))),
+                "a",
+            ),
+            (
+                "empty list",
+                ou(AttributeValue::String(Cardinality::Unbounded(vec![]))),
+                "people",
+            ),
+            (
+                "not a string",
+                ou(AttributeValue::Integer(Cardinality::Singleton(7))),
+                "people",
+            ),
+        ];
+        for (row, attributes, expected) in rows {
+            assert_eq!(user_ou(&attributes), expected, "{row}");
+        }
+    }
 }

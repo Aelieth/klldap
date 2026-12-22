@@ -23,13 +23,14 @@ pub struct Model {
     pub uuid: Uuid,
     pub modified_date: chrono::NaiveDateTime,
     pub password_modified_date: chrono::NaiveDateTime,
-    // NEW: Protected krbPrincipalName in main table (exactly like creation_date / modified_date)
-    // Only backend code ever sets it — tied strictly to kerberossync = 1
+    // Only backend code sets it, and only while kerberossync = 1.
     pub krb_principal_name: Option<String>,
+    pub code_at_kinit: bool,
+    pub mfa_changed_at: Option<i64>,
 }
 
 impl EntityName for Entity {
-    fn table_name(&self) -> &str {
+    fn table_name(&self) -> &'static str {
         "users"
     }
 }
@@ -47,8 +48,9 @@ pub enum Column {
     Uuid,
     ModifiedDate,
     PasswordModifiedDate,
-    // NEW: Protected krbPrincipalName column
     KrbPrincipalName,
+    CodeAtKinit,
+    MfaChangedAt,
 }
 
 impl ColumnTrait for Column {
@@ -67,8 +69,9 @@ impl ColumnTrait for Column {
             Column::Uuid => ColumnType::String(StringLen::N(36)),
             Column::ModifiedDate => ColumnType::DateTime,
             Column::PasswordModifiedDate => ColumnType::DateTime,
-            // NEW: Protected krbPrincipalName column
             Column::KrbPrincipalName => ColumnType::String(StringLen::N(255)),
+            Column::CodeAtKinit => ColumnType::Boolean,
+            Column::MfaChangedAt => ColumnType::BigInteger,
         }
         .def()
     }
@@ -136,8 +139,10 @@ impl From<Model> for lldap_domain::types::User {
             attributes: Vec::new(),
             modified_date: user.modified_date,
             password_modified_date: user.password_modified_date,
-            // NEW: Protected krbPrincipalName in domain model (for consistency)
             krb_principal_name: user.krb_principal_name,
+            mfa_type: user.mfa_type,
+            code_at_kinit: user.code_at_kinit,
+            mfa_changed_at: user.mfa_changed_at,
         }
     }
 }

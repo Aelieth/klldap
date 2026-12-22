@@ -9,11 +9,15 @@ use crate::{
     },
     infra::{
         common_component::{CommonComponent, CommonComponentParts},
-        form_utils::{AttributeValue, EmailIsRequired, IsAdmin, read_all_form_attributes},
+        form_utils::{
+            AttributeValue, EmailIsRequired, IsAdmin, format_static_attribute_value,
+            read_all_form_attributes,
+        },
     },
 };
 use anyhow::{Ok, Result};
 use graphql_client::GraphQLQuery;
+use std::collections::HashMap;
 use yew::prelude::*;
 
 /// The GraphQL query sent to the server to update the group details.
@@ -35,11 +39,13 @@ pub struct GroupDetailsForm {
     updated_group_name: bool,
     group: Group,
     form_ref: NodeRef,
+    /// What this page's saves have set, by name: a save compares with these first.
+    saved: HashMap<String, Vec<String>>,
+    /// What the save in flight sends.
+    sending: Vec<(String, Vec<String>)>,
 }
 
 pub enum Msg {
-    /// A form field changed.
-    Update,
     /// The "Submit" button was clicked.
     SubmitClicked,
     /// We got the response from the server about our update message.
@@ -62,10 +68,10 @@ impl CommonComponent<GroupDetailsForm> for GroupDetailsForm {
         msg: <Self as Component>::Message,
     ) -> Result<bool> {
         match msg {
-            Msg::Update => Ok(true),
             Msg::SubmitClicked => self.submit_group_update_form(ctx),
             Msg::GroupUpdated(Err(e)) => Err(e),
             Msg::GroupUpdated(Result::Ok(_)) => {
+                self.saved.extend(std::mem::take(&mut self.sending));
                 self.just_updated = true;
                 if self.updated_group_name {
                     self.updated_group_name = false;
@@ -92,6 +98,8 @@ impl Component for GroupDetailsForm {
             updated_group_name: false,
             group: ctx.props().group.clone(),
             form_ref: NodeRef::default(),
+            saved: HashMap::new(),
+            sending: Vec::new(),
         }
     }
 
@@ -146,7 +154,7 @@ impl Component for GroupDetailsForm {
             {
               if let Some(e) = &self.common.error {
                 html! {
-                  <div class="alert alert-danger">
+                  <div class="alert alert-danger mt-3">
                     {e.to_string() }
                   </div>
                 }
@@ -199,7 +207,7 @@ fn get_custom_attribute_static(
         .unwrap_or_default();
     html! {
         <StaticValue label={attribute_schema.name.clone()} id={attribute_schema.name.clone()}>
-            {values.into_iter().map(|x| html!{<div>{x}</div>}).collect::<Vec<_>>()}
+            {values.into_iter().map(|x| html!{<div>{format_static_attribute_value(attribute_schema.attribute_type, x)}</div>}).collect::<Vec<_>>()}
         </StaticValue>
     }
 }
@@ -214,13 +222,20 @@ impl GroupDetailsForm {
         )?;
         let base_attributes = &self.group.attributes;
         all_values.retain(|a| {
-            let base_val = base_attributes
-                .iter()
-                .find(|base_val| base_val.schema.name == a.name);
+            let base_val = self.saved.get(&a.name).or_else(|| {
+                base_attributes
+                    .iter()
+                    .find(|base_val| base_val.schema.name == a.name)
+                    .map(|v| &v.value)
+            });
             base_val
-                .map(|v| v.value != a.values)
+                .map(|v| v != &a.values)
                 .unwrap_or(!a.values.is_empty())
         });
+        self.sending = all_values
+            .iter()
+            .map(|a| (a.name.clone(), a.values.clone()))
+            .collect();
         if all_values.iter().any(|a| a.name == "displayname") {
             self.updated_group_name = true;
         }
@@ -266,6 +281,7 @@ impl GroupDetailsForm {
             Msg::GroupUpdated,
             "Error trying to update group",
         );
-        Ok(false)
+        // Render now: Save stays disabled until the answer moves the baseline.
+        Ok(true)
     }
 }

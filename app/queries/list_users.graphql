@@ -4,6 +4,7 @@ query ListUsersQuery($where: RequestFilter) {
     email
     displayName
     creationDate
+    mfaEnrolled
     isDisabled
     attributes {
       schema {
@@ -11,12 +12,5 @@ query ListUsersQuery($where: RequestFilter) {
       }
       value
     }
-  }
-}
-
-query ListUserNames($where: RequestFilter) {
-  users(where: $where) {
-    id
-    displayName
   }
 }

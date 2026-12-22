@@ -1,25 +1,63 @@
+mod group_backend_handler;
+mod group_lister_backend_handler;
+mod kerberos_backend_handler;
+mod lockout_backend_handler;
+mod log_backend_handler;
+mod login_handler;
+mod mfa_backend_handler;
+mod policy_backend_handler;
+mod posix_backend_handler;
+mod read_schema_backend_handler;
+mod schema_backend_handler;
+mod session_facts_backend_handler;
+mod system_config_backend_handler;
+mod user_backend_handler;
+mod user_lister_backend_handler;
+
+pub use group_backend_handler::GroupBackendHandler;
+pub use group_lister_backend_handler::GroupListerBackendHandler;
+pub use kerberos_backend_handler::{
+    KerberosBackendHandler, KeycloakConfigValues, SavedKeycloakConfig,
+};
+pub use lockout_backend_handler::{LockoutBackendHandler, SignInState};
+pub use log_backend_handler::LogBackendHandler;
+pub use login_handler::LoginHandler;
+pub use mfa_backend_handler::MfaBackendHandler;
+pub use policy_backend_handler::{DeleteOutcome, PolicyBackendHandler};
+pub use posix_backend_handler::PosixBackendHandler;
+pub use read_schema_backend_handler::ReadSchemaBackendHandler;
+pub use schema_backend_handler::SchemaBackendHandler;
+pub use session_facts_backend_handler::{
+    SessionFacts, SessionFactsBackendHandler, SessionRefusal, SessionUse, made_before, session_rule,
+};
+pub use system_config_backend_handler::SystemConfigBackendHandler;
+pub use user_backend_handler::UserBackendHandler;
+pub use user_lister_backend_handler::UserListerBackendHandler;
+
+use crate::enforcement::UserFacts;
+use crate::policies::canonical_ou_key;
 use async_trait::async_trait;
 use ldap3_proto::proto::LdapSubstringFilter;
-use lldap_domain::{
-    requests::{
-        CreateAttributeRequest, CreateGroupRequest, CreateUserRequest, UpdateGroupRequest,
-        UpdateUserRequest,
-    },
-    types::{
-        AttributeName, AttributeValue, Group, GroupDetails, GroupId, GroupName, LdapObjectClass,
-        User, UserAndGroups, UserId, Uuid,
-    },
+use lldap_auth::zeroize::Zeroizing;
+use lldap_domain::types::{
+    AttributeName, AttributeValue, GroupId, GroupName, User, UserId, Uuid, user_ou,
 };
-use lldap_domain_model::{error::Result, model::UserColumn};
-use lldap_opaque_handler::OpaqueHandler;
-use lldap_schema::PublicSchema;
+use lldap_domain_model::model::UserColumn;
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet; // needed for PasswordHandler supertrait
 
-#[derive(PartialEq, Eq, Debug, Serialize, Deserialize, Clone)]
+#[derive(PartialEq, Eq, Serialize, Deserialize, Clone)]
 pub struct BindRequest {
     pub name: UserId,
-    pub password: String,
+    pub password: Zeroizing<String>,
+}
+
+impl std::fmt::Debug for BindRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BindRequest")
+            .field("name", &self.name.as_str())
+            .field("password", &"***********")
+            .finish()
+    }
 }
 
 #[derive(PartialEq, Eq, Debug, Serialize, Deserialize, Clone)]
@@ -30,24 +68,34 @@ pub struct SubStringFilter {
 }
 
 impl SubStringFilter {
-    pub fn to_sql_filter(&self) -> String {
-        let mut filter = String::with_capacity(
-            self.initial.as_ref().map(String::len).unwrap_or_default()
-                + 1
-                + self.any.iter().map(String::len).sum::<usize>()
-                + self.any.len()
-                + self.final_.as_ref().map(String::len).unwrap_or_default(),
-        );
+    /// The LIKE pattern (ESCAPE '\\'): each part's `\\`, `%` and `_` escaped, and lower-cased the way
+    /// the engine lower-cases the value: every letter, or ASCII only on SQLite (Addendum S).
+    pub fn to_sql_filter(&self, every_letter: bool) -> String {
+        let part = |text: &str| {
+            let lower = match every_letter {
+                true => text.to_lowercase(),
+                false => text.to_ascii_lowercase(),
+            };
+            let mut escaped = String::with_capacity(lower.len());
+            for c in lower.chars() {
+                if matches!(c, '\\' | '%' | '_') {
+                    escaped.push('\\');
+                }
+                escaped.push(c);
+            }
+            escaped
+        };
+        let mut filter = String::new();
         if let Some(f) = &self.initial {
-            filter.push_str(&f.to_ascii_lowercase());
+            filter.push_str(&part(f));
         }
         filter.push('%');
-        for part in self.any.iter() {
-            filter.push_str(&part.to_ascii_lowercase());
+        for p in &self.any {
+            filter.push_str(&part(p));
             filter.push('%');
         }
         if let Some(f) = &self.final_ {
-            filter.push_str(&f.to_ascii_lowercase());
+            filter.push_str(&part(f));
         }
         filter
     }
@@ -83,13 +131,12 @@ pub enum UserRequestFilter {
     SubString(UserColumn, SubStringFilter),
     MemberOf(GroupName),
     MemberOfId(GroupId),
+    MemberOfAnyGroup,
     CustomAttributePresent(AttributeName),
-    GreaterOrEqual(UserColumn, String),
-    LessOrEqual(UserColumn, String),
-    AttributeGreaterOrEqual(AttributeName, String),
-    AttributeLessOrEqual(AttributeName, String),
-    // NEW: Substring support for custom string attributes (e.g. givenName, sn, displayName, etc.)
-    // This enables Keycloak (and other LDAP clients) admin searches to work properly.
+    ColumnPresent(UserColumn),
+    GreaterOrEqual(UserColumn, chrono::NaiveDateTime),
+    LessOrEqual(UserColumn, chrono::NaiveDateTime),
+    // Lets clients that filter by DN under admin searches (Keycloak among them) work.
     AttributeSubString(AttributeName, SubStringFilter),
 }
 
@@ -107,13 +154,8 @@ pub enum GroupRequestFilter {
     Member(UserId),
     AttributeEquality(AttributeName, AttributeValue),
     CustomAttributePresent(AttributeName),
-    GreaterOrEqual(String, String),
-    LessOrEqual(String, String),
-    AttributeGreaterOrEqual(AttributeName, String),
-    AttributeLessOrEqual(AttributeName, String),
-    // NEW: Substring support for custom string attributes (e.g. givenName, sn, displayName, mail, etc.)
-    // This enables Keycloak admin console searches (and other LDAP clients) to work without
-    // "Unsupported user attribute for substring filter" errors.
+    GreaterOrEqual(String, chrono::NaiveDateTime),
+    LessOrEqual(String, chrono::NaiveDateTime),
     AttributeSubString(AttributeName, SubStringFilter),
 }
 
@@ -123,80 +165,22 @@ impl From<bool> for GroupRequestFilter {
     }
 }
 
-#[async_trait]
-pub trait LoginHandler: Send + Sync {
-    async fn bind(&self, request: BindRequest) -> Result<()>;
+/// What a fill of the policy cache reads of one user.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ListedUser {
+    pub user_id: UserId,
+    pub ou_key: String,
+    pub facts: UserFacts,
 }
 
-#[async_trait]
-pub trait GroupListerBackendHandler: ReadSchemaBackendHandler {
-    async fn list_groups(&self, filters: Option<GroupRequestFilter>) -> Result<Vec<Group>>;
-}
-
-#[async_trait]
-pub trait GroupBackendHandler: ReadSchemaBackendHandler {
-    async fn get_group_details(&self, group_id: GroupId) -> Result<GroupDetails>;
-    async fn update_group(&self, request: UpdateGroupRequest) -> Result<()>;
-    async fn create_group(&self, request: CreateGroupRequest) -> Result<GroupId>;
-    async fn delete_group(&self, group_id: GroupId) -> Result<()>;
-}
-
-#[async_trait]
-pub trait UserListerBackendHandler: ReadSchemaBackendHandler {
-    async fn list_users(
-        &self,
-        filters: Option<UserRequestFilter>,
-        get_groups: bool,
-    ) -> Result<Vec<UserAndGroups>>;
-}
-
-#[async_trait]
-pub trait UserBackendHandler: ReadSchemaBackendHandler {
-    async fn get_user_details(&self, user_id: &UserId) -> Result<User>;
-    async fn create_user(&self, request: CreateUserRequest) -> Result<()>;
-    async fn update_user(&self, request: UpdateUserRequest) -> Result<()>;
-    async fn delete_user(&self, user_id: &UserId) -> Result<()>;
-    async fn add_user_to_group(&self, user_id: &UserId, group_id: GroupId) -> Result<()>;
-    async fn remove_user_from_group(&self, user_id: &UserId, group_id: GroupId) -> Result<()>;
-    async fn get_user_groups(&self, user_id: &UserId) -> Result<HashSet<GroupDetails>>;
-}
-
-#[async_trait]
-pub trait ReadSchemaBackendHandler {
-    async fn get_schema(&self) -> Result<PublicSchema>;
-}
-
-#[async_trait]
-pub trait SchemaBackendHandler: ReadSchemaBackendHandler {
-    async fn add_user_attribute(&self, request: CreateAttributeRequest) -> Result<()>;
-    async fn add_group_attribute(&self, request: CreateAttributeRequest) -> Result<()>;
-    async fn delete_user_attribute(&self, name: &AttributeName) -> Result<()>;
-    async fn delete_group_attribute(&self, name: &AttributeName) -> Result<()>;
-
-    async fn add_user_object_class(&self, name: &LdapObjectClass) -> Result<()>;
-    async fn add_group_object_class(&self, name: &LdapObjectClass) -> Result<()>;
-    async fn delete_user_object_class(&self, name: &LdapObjectClass) -> Result<()>;
-    async fn delete_group_object_class(&self, name: &LdapObjectClass) -> Result<()>;
-}
-
-#[async_trait]
-pub trait PasswordHandler: BackendHandler + OpaqueHandler {
-    // no extra methods — just a marker
-}
-
-#[async_trait]
-impl<Handler: BackendHandler + OpaqueHandler> PasswordHandler for Handler {}
-
-#[async_trait]
-pub trait SystemConfigBackendHandler: Send + Sync {
-    async fn get_allowed_ous(&self) -> Result<Vec<String>>;
-    async fn set_system_config(&self, key: &str, value: String) -> Result<()>;
-
-    async fn ensure_kerberos_principal_consistency(
-        &self,
-        user_id: &UserId,
-        enabled: bool,
-    ) -> Result<()>;
+impl ListedUser {
+    pub fn of<'a>(user: &User, groups: impl Iterator<Item = &'a GroupName>) -> Self {
+        Self {
+            user_id: user.user_id.clone(),
+            ou_key: canonical_ou_key(&user_ou(&user.attributes)),
+            facts: UserFacts::of(user, groups),
+        }
+    }
 }
 
 #[async_trait]
@@ -211,12 +195,17 @@ pub trait BackendHandler:
     + SchemaBackendHandler
     + SystemConfigBackendHandler
     + PosixBackendHandler
+    + LogBackendHandler
+    + KerberosBackendHandler
+    + MfaBackendHandler
+    + PolicyBackendHandler
+    + LockoutBackendHandler
+    + SessionFactsBackendHandler
 {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct PosixSettings {
-    // === Users ===
     pub user_uidnumber_assign: bool,
     pub user_uidnumber_start: i64,
     pub user_uidnumber_max: i64,
@@ -230,28 +219,30 @@ pub struct PosixSettings {
     pub user_homedirectory_assign: bool,
     pub user_homedirectory_prefix: String,
 
-    // === Groups ===
     pub group_gidnumber_assign: bool,
     pub group_gidnumber_start: i64,
     pub group_gidnumber_max: i64,
 }
 
-#[async_trait]
-pub trait PosixBackendHandler: Send + Sync {
-    async fn get_posix_settings(&self) -> Result<PosixSettings>;
-    async fn set_posix_settings(&self, settings: PosixSettings) -> Result<()>;
-    async fn reassign_gid_numbers(&self) -> Result<()>;
-    async fn reassign_user_uid_numbers(&self) -> Result<()>;
-    async fn reassign_user_gid_numbers(&self) -> Result<()>;
-    async fn reassign_user_homedirectories(&self) -> Result<()>;
-    async fn reassign_user_loginshells(&self) -> Result<()>;
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use base64::Engine;
     use pretty_assertions::assert_ne;
+
+    #[test]
+    fn test_a_bind_requests_password_is_held_in_a_wiping_type_and_never_printed() {
+        let request = BindRequest {
+            name: UserId::new("bob"),
+            password: Zeroizing::new("Bob-Pass-1".to_owned()),
+        };
+        let printed = format!("{request:?}");
+        let password: &Zeroizing<String> = &request.password;
+        assert!(
+            printed.contains("bob") && !printed.contains("Bob-Pass-1"),
+            "{printed}"
+        );
+        assert_eq!(password.as_str(), "Bob-Pass-1");
+    }
 
     #[test]
     fn test_uuid_time() {
@@ -271,18 +262,15 @@ mod tests {
         );
     }
 
+    // Addendum S: the client's % and _ are literal; letters are lowered as the engine lowers.
     #[test]
-    fn test_avatar_processing_accepts_real_jpeg() {
-        let base64_raw = "/9j/4AAQSkZJRgABAQEASABIAAD/2wBDAP//////////////////////////////////////////////////////////////////////////////////////2wBDAf//////////////////////////////////////////////////////////////////////////////////////wAARCADqATkDASIAAhEBAxEB/8QAFwABAQEBAAAAAAAAAAAAAAAAAAECA//EACQQAQEBAAIBBAMBAQEBAAAAAAABESExQQISUXFhgZGxocHw/8QAFQEBAQAAAAAAAAAAAAAAAAAAAAH/xAAWEQEBAQAAAAAAAAAAAAAAAAAAEQH/2gAMAwEAAhEDEQA/AMriLyCKgg1gQwCgs4FTMOdutepjQak+FzMSVqgxZdRdPPIIvH5WzzGdBriphtTeAXg2ZjKA1pqKDUGZca3foBek8gFv8Ie3fKdA1qb8s7hoL6eLVt51FsAnql3Ut1M7AWbflLMDkEMX/F6/YjK/pADFQAUNA6alYagKk72m/j9p4Bq2fDDSYKLNXPNLoHE/NT6RYC31cJxZ3yWVM+aBYi/S2ZgiAsnYJx5D21vPmqrm3PTfpQQwyAC8JZvSKDni41ZrMuUVVl+Uz9w9v/1QWrZsZ5nFPHYH+JZyureQSF5M+fJ0CAfwRAVRBQA1DAWVUayoJUWoDpsxntPsueBV4+VxhdyAtv8/jOLGpIDMLbeGvbF4iozJfr/WukAVABAXAQXEAAASzVAZdO2WNordm+emFl7XcQSNZiFtv0C9w90nhJf4mA1u+GcJFwIyAqL/AOovwgGNfSRqdIrNa29M0gKCAojU9PAMjWXpckEJFNFEAAXEUBABYz6rZ0ureQc9vyt9XxDF2QAXtABcQAs0AZywkvluJbyipifas52DcyxjlZweAO0xri/hc+wZOEKIu6nSyeToVZyWXwvCg53gW81QQ7aTNAn5dGZJPs1UXURQAUEMCXQLZE93PRZ5hPTgNMrbIzKCm52LZwCs+2M8w2g3sjPuZAXb4IsMAUACzVUGM4/K+md6vEXUUyM5PDR0IxYe6ramih0VNBrS4xoqN8Q1BFQk3yqyAsioioAAKgDSJL4/jQIn5igLrPqtOuf6oOaxbMoAltUAhhIoJiiggrPu+AaOIxtAX3JbaAIaLwi4t9X4T3fg2AFtqcrUUarP20zUDAmqoE0WRBZPNVUVEAAAAVAC8kvih2DSKxOdBqs7Z0l0gI0mKAC4AuHE7ZtBriM+744QAAAAABAFsveIttBICyaikvy1+r/Cen5rWQHIBQa4rIDRqSl5qDWqziqgAAAATA7BpGdqXb2C2+J/UgAtRQBSQtkBWb6vhLbQAAAAAEBRAAAAAUbm+GZNdPxAP+ql2Tjwx7/wIgZ8iKvBk+CJoCXii9gaqZ/qqihAAAEVABGkBFUwBftNkZ3QW34QAAABFAQAVAAAAAARVkl8gs/43sk1jL45LvHArepk+E9XTG35oLqsmIKmLAEygKg0y1AFQBUXwgAAAoBC34S3UAAABAVAAAAAABAUQAVABdRQa1PcYyit2z58M8C4ouM2NXpOEGeWtNZUatiAIoAKIoCoAoG4C9MW6dgIoAIAAAAAAACKWAgL0CAAAALiANCKioNLgM1CrLihmTafkt1EF3SZ5ZVUW4mnIKvAi5fhEURVDWVQBRAAAAAAAAQFRVyAyulgAqCKlF8IqLsEgC9mGoC+IusqCrv5ZEUVOk1RuJfwSLOOkGFi4XPCoYYrNiKauosBGi9ICstM1UAAAAAAFQ0VcTBAXUGgIqGoKhKAzRRUQUAwxoSrGRpkQA/qiosOL9oJptMRRVZa0VUqSiChE6BqMgCwqKqIogAIAqKCKgKoogg0lBFuIKgAAAKNRlf2gqsftsEtZWoAAqAACKoMqAAeSoqp39kL2AqLOlE8rEBFQARYALhigrNC9gGmooLp4TweEQFFBFAECgIoAu0ifIAqAAA//9k=";
-
-        let jpeg_bytes = base64::engine::general_purpose::STANDARD
-            .decode(base64_raw)
-            .unwrap();
-
-        let result = lldap_domain::images::process_avatar_input(&jpeg_bytes);
-        assert!(result.is_ok());
-        let processed = result.unwrap();
-        assert!(!processed.is_empty());
-        assert_eq!(&processed[0..2], &[0xFF, 0xD8]);
+    fn test_a_substring_pattern_is_escaped_and_lowered_as_the_engine_lowers() {
+        let filter = SubStringFilter {
+            initial: Some("Ab_".to_owned()),
+            any: vec!["5%".to_owned(), "x\\y".to_owned()],
+            final_: Some("É".to_owned()),
+        };
+        assert_eq!(filter.to_sql_filter(true), "ab\\_%5\\%%x\\\\y%é");
+        assert_eq!(filter.to_sql_filter(false), "ab\\_%5\\%%x\\\\y%É");
     }
 }

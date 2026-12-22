@@ -1,5 +1,7 @@
-mutation DeleteUserQuery($user: String!) {
-  deleteUser(userId: $user) {
-    ok
+mutation DeleteUserQuery($user: String!, $confirm: String) {
+  deleteUser(userId: $user, confirmUserId: $confirm) {
+    removed
+    retired
+    warnings
   }
 }

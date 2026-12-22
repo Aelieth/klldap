@@ -1,287 +1,172 @@
-use crate::schema::{AttributeList, AttributeSchema, AttributeType, PosixSettings, Schema};
+//! The mutation path checks `is_readonly` before `is_editable`, so `readonly` freezes a value
+//! for everyone while `generated` blocks only regular users.
+use crate::schema::{
+    AttributeList, AttributeSchema, AttributeType, MatchingRule, PosixSettings, Schema,
+};
 use serde::{Deserialize, Serialize};
+use std::sync::LazyLock;
+
+/// Per-user switch for KDC principal sync; the schema attribute name behind `kerberosSync`.
+pub const KERBEROS_SYNC: &str = "kerberossync";
+
+pub const BUILTIN_USER_OBJECT_CLASSES: &[&str] = &[
+    "top",
+    "person",
+    "inetOrgPerson",
+    "posixAccount",
+    "ldapPublicKey",
+];
+
+pub const BUILTIN_GROUP_OBJECT_CLASSES: &[&str] =
+    &["groupOfUniqueNames", "groupOfNames", "posixGroup"];
+
+pub const BUILTIN_EXTRA_USER_OBJECT_CLASSES: &[&str] =
+    &["inetOrgPerson", "posixAccount", "ldapPublicKey"];
+
+pub const BUILTIN_EXTRA_GROUP_OBJECT_CLASSES: &[&str] = &["posixGroup"];
 
 #[derive(PartialEq, Eq, Debug, Serialize, Deserialize, Clone)]
 pub struct PublicSchema(pub Schema);
 
 impl PublicSchema {
     pub fn get() -> Self {
+        Self::shared().clone()
+    }
+
+    pub fn shared() -> &'static Self {
+        static SCHEMA: LazyLock<PublicSchema> = LazyLock::new(PublicSchema::build);
+        &SCHEMA
+    }
+
+    fn build() -> Self {
+        use AttributeSchema as A;
+        use AttributeType::{Avatar, DateTime, Integer, String};
+
+        let user_attributes = vec![
+            AttributeSchema {
+                aliases: vec!["jpegphoto".into(), "jpegPhoto".into(), "jpeg_photo".into()],
+                ..A::editable("avatar", Avatar)
+            },
+            AttributeSchema {
+                aliases: vec!["creation_date".into(), "createTimestamp".into()],
+                ..A::readonly("creationdate", DateTime)
+            },
+            AttributeSchema {
+                aliases: vec!["display_name".into(), "cn".into(), "commonname".into()],
+                ..A::editable("displayname", String)
+            },
+            AttributeSchema {
+                aliases: vec!["first_name".into(), "givenName".into(), "given_name".into()],
+                ..A::editable("firstname", String)
+            },
+            AttributeSchema {
+                aliases: vec!["last_name".into(), "sn".into(), "surname".into()],
+                ..A::editable("lastname", String)
+            },
+            AttributeSchema {
+                aliases: vec!["email".into()],
+                ..A::editable("mail", String)
+            },
+            AttributeSchema {
+                aliases: vec!["modified_date".into(), "modifyTimestamp".into()],
+                ..A::readonly("modifieddate", DateTime)
+            },
+            AttributeSchema {
+                aliases: vec!["password_modified_date".into(), "pwdChangedTime".into()],
+                ..A::readonly("passwordmodifieddate", DateTime)
+            },
+            AttributeSchema {
+                aliases: vec!["user_id".into(), "uid".into(), "id".into()],
+                ..A::readonly("userid", String)
+            },
+            AttributeSchema {
+                aliases: vec!["entryUUID".into(), "entryuuid".into()],
+                ..A::readonly("uuid", String)
+            },
+            AttributeSchema {
+                aliases: vec!["uid_number".into(), "uidNumber".into()],
+                ..A::generated("uidnumber", Integer)
+            },
+            AttributeSchema {
+                aliases: vec!["gid_number".into(), "gidNumber".into()],
+                ..A::generated("gidnumber", Integer)
+            },
+            AttributeSchema {
+                aliases: vec!["home_directory".into(), "homeDirectory".into()],
+                ..A::generated("homedirectory", String)
+            },
+            AttributeSchema {
+                aliases: vec!["login_shell".into(), "loginShell".into()],
+                ..A::generated("loginshell", String)
+            },
+            AttributeSchema {
+                aliases: vec!["kerberos_sync".into(), "kerberosSync".into()],
+                ..A::generated(KERBEROS_SYNC, Integer)
+            },
+            AttributeSchema {
+                aliases: vec!["krb_principal_name".into(), "krbPrincipalName".into()],
+                ..A::hidden("krbprincipalname", String)
+            },
+            AttributeSchema {
+                aliases: vec![
+                    "sshPublicKey".into(),
+                    "ssHPublicKey".into(),
+                    "ssh_public_key".into(),
+                ],
+                ..A::editable("sshpublickey", String).list()
+            },
+            AttributeSchema {
+                aliases: vec!["organizationalunit".into(), "organizationalUnit".into()],
+                ..A::readonly("ou", String)
+            },
+        ];
+
+        let group_attributes = vec![
+            AttributeSchema {
+                aliases: vec!["group_id".into()],
+                ..A::readonly("groupid", Integer)
+            },
+            AttributeSchema {
+                aliases: vec!["creation_date".into(), "createTimestamp".into()],
+                ..A::readonly("creationdate", DateTime)
+            },
+            AttributeSchema {
+                aliases: vec!["modified_date".into(), "modifyTimestamp".into()],
+                ..A::readonly("modifieddate", DateTime)
+            },
+            AttributeSchema {
+                aliases: vec!["entryUUID".into(), "entryuuid".into()],
+                ..A::readonly("uuid", String)
+            },
+            AttributeSchema {
+                aliases: vec!["display_name".into(), "cn".into(), "commonname".into()],
+                ..A::editable("displayname", String)
+            },
+            AttributeSchema {
+                aliases: vec!["organizationalunit".into(), "organizationalUnit".into()],
+                ..A::readonly("ou", String)
+            },
+            AttributeSchema {
+                aliases: vec!["gid_number".into(), "gidNumber".into()],
+                ..A::generated("gidnumber", Integer)
+            },
+        ];
+
+        let system_attributes = vec![AttributeSchema {
+            aliases: vec!["allowedOUs".into(), "AllowedOUs".into()],
+            ..A::hidden("allowedous", String).list()
+        }];
+
         PublicSchema(Schema {
             user_attributes: AttributeList {
-                attributes: vec![
-                    // ==================== CORE LLDAP ATTRIBUTES ====================
-                    AttributeSchema {
-                        name: "avatar".into(),
-                        aliases: vec!["jpegphoto".into(), "jpegPhoto".into()],
-                        attribute_type: AttributeType::Avatar,
-                        is_list: false,
-                        is_visible: true,
-                        is_editable: true,
-                        is_hardcoded: true,
-                        is_readonly: false,
-                    },
-                    AttributeSchema {
-                        name: "creationdate".into(),
-                        aliases: vec!["creation_date".into(), "createTimestamp".into()],
-                        attribute_type: AttributeType::DateTime,
-                        is_list: false,
-                        is_visible: true,
-                        is_editable: false,
-                        is_hardcoded: true,
-                        is_readonly: true,
-                    },
-                    AttributeSchema {
-                        name: "displayname".into(),
-                        aliases: vec!["display_name".into(), "cn".into()],
-                        attribute_type: AttributeType::String,
-                        is_list: false,
-                        is_visible: true,
-                        is_editable: true,
-                        is_hardcoded: true,
-                        is_readonly: false,
-                    },
-                    AttributeSchema {
-                        name: "firstname".into(),
-                        aliases: vec!["first_name".into(), "givenName".into()],
-                        attribute_type: AttributeType::String,
-                        is_list: false,
-                        is_visible: true,
-                        is_editable: true,
-                        is_hardcoded: true,
-                        is_readonly: false,
-                    },
-                    AttributeSchema {
-                        name: "lastname".into(),
-                        aliases: vec!["last_name".into(), "sn".into()],
-                        attribute_type: AttributeType::String,
-                        is_list: false,
-                        is_visible: true,
-                        is_editable: true,
-                        is_hardcoded: true,
-                        is_readonly: false,
-                    },
-                    AttributeSchema {
-                        name: "mail".into(),
-                        aliases: vec!["email".into()],
-                        attribute_type: AttributeType::String,
-                        is_list: false,
-                        is_visible: true,
-                        is_editable: true,
-                        is_hardcoded: true,
-                        is_readonly: false,
-                    },
-                    AttributeSchema {
-                        name: "modifieddate".into(),
-                        aliases: vec!["modified_date".into(), "modifyTimestamp".into()],
-                        attribute_type: AttributeType::DateTime,
-                        is_list: false,
-                        is_visible: true,
-                        is_editable: false,
-                        is_hardcoded: true,
-                        is_readonly: true,
-                    },
-                    AttributeSchema {
-                        name: "passwordmodifieddate".into(),
-                        aliases: vec!["password_modified_date".into(), "pwdChangedTime".into()],
-                        attribute_type: AttributeType::DateTime,
-                        is_list: false,
-                        is_visible: true,
-                        is_editable: false,
-                        is_hardcoded: true,
-                        is_readonly: true,
-                    },
-                    AttributeSchema {
-                        name: "userid".into(),
-                        aliases: vec!["user_id".into(), "uid".into(), "id".into()],
-                        attribute_type: AttributeType::String,
-                        is_list: false,
-                        is_visible: true,
-                        is_editable: false,
-                        is_hardcoded: true,
-                        is_readonly: true,
-                    },
-                    AttributeSchema {
-                        name: "uuid".into(),
-                        aliases: vec!["entryuuid".into(), "entryUUID".into()],
-                        attribute_type: AttributeType::String,
-                        is_list: false,
-                        is_visible: true,
-                        is_editable: false,
-                        is_hardcoded: true,
-                        is_readonly: true,
-                    },
-                    // POSIX, Kerberos, SSH, ou (still visible on users/groups)
-                    AttributeSchema {
-                        name: "uidnumber".into(),
-                        aliases: vec!["uid_number".into(), "uidNumber".into()],
-                        attribute_type: AttributeType::Integer,
-                        is_list: false,
-                        is_visible: true,
-                        is_editable: false,
-                        is_hardcoded: true,
-                        is_readonly: false,
-                    },
-                    AttributeSchema {
-                        name: "gidnumber".into(),
-                        aliases: vec!["gid_number".into(), "gidNumber".into()],
-                        attribute_type: AttributeType::Integer,
-                        is_list: false,
-                        is_visible: true,
-                        is_editable: false,
-                        is_hardcoded: true,
-                        is_readonly: false,
-                    },
-                    AttributeSchema {
-                        name: "homedirectory".into(),
-                        aliases: vec!["home_directory".into(), "homeDirectory".into()],
-                        attribute_type: AttributeType::String,
-                        is_list: false,
-                        is_visible: true,
-                        is_editable: false,
-                        is_hardcoded: true,
-                        is_readonly: false,
-                    },
-                    AttributeSchema {
-                        name: "loginshell".into(),
-                        aliases: vec!["login_shell".into(), "loginShell".into()],
-                        attribute_type: AttributeType::String,
-                        is_list: false,
-                        is_visible: true,
-                        is_editable: false,
-                        is_hardcoded: true,
-                        is_readonly: false,
-                    },
-                    AttributeSchema {
-                        name: "kerberossync".into(),
-                        aliases: vec!["kerberos_sync".into(), "kerberosSync".into()],
-                        attribute_type: AttributeType::Integer,
-                        is_list: false,
-                        is_visible: true,
-                        is_editable: false,
-                        is_hardcoded: true,
-                        is_readonly: false,
-                    },
-                    AttributeSchema {
-                        name: "krbprincipalname".into(),
-                        aliases: vec!["krb_principal_name".into(), "krbPrincipalName".into()],
-                        attribute_type: AttributeType::String,
-                        is_list: false,
-                        is_visible: false,
-                        is_editable: false,
-                        is_hardcoded: true,
-                        is_readonly: true,
-                    },
-                    AttributeSchema {
-                        name: "sshpublickey".into(),
-                        aliases: vec!["sshPublicKey".into(), "ssHPublicKey".into()],
-                        attribute_type: AttributeType::String,
-                        is_list: true,
-                        is_visible: true,
-                        is_editable: true,
-                        is_hardcoded: true,
-                        is_readonly: false,
-                    },
-                    AttributeSchema {
-                        name: "ou".into(),
-                        aliases: vec!["organizationalunit".into(), "organizationalUnit".into()],
-                        attribute_type: AttributeType::String,
-                        is_list: false,
-                        is_visible: true,
-                        is_editable: false,
-                        is_hardcoded: true,
-                        is_readonly: true,
-                    },
-                ],
+                attributes: user_attributes,
             },
             group_attributes: AttributeList {
-                attributes: vec![
-                    AttributeSchema {
-                        name: "groupid".into(),
-                        aliases: vec!["group_id".into()],
-                        attribute_type: AttributeType::Integer,
-                        is_list: false,
-                        is_visible: true,
-                        is_editable: false,
-                        is_hardcoded: true,
-                        is_readonly: true,
-                    },
-                    AttributeSchema {
-                        name: "creationdate".into(),
-                        aliases: vec!["creation_date".into(), "createTimestamp".into()],
-                        attribute_type: AttributeType::DateTime,
-                        is_list: false,
-                        is_visible: true,
-                        is_editable: false,
-                        is_hardcoded: true,
-                        is_readonly: true,
-                    },
-                    AttributeSchema {
-                        name: "modifieddate".into(),
-                        aliases: vec!["modified_date".into(), "modifyTimestamp".into()],
-                        attribute_type: AttributeType::DateTime,
-                        is_list: false,
-                        is_visible: true,
-                        is_editable: false,
-                        is_hardcoded: true,
-                        is_readonly: true,
-                    },
-                    AttributeSchema {
-                        name: "uuid".into(),
-                        aliases: vec!["entryuuid".into(), "entryUUID".into()],
-                        attribute_type: AttributeType::String,
-                        is_list: false,
-                        is_visible: true,
-                        is_editable: false,
-                        is_hardcoded: true,
-                        is_readonly: true,
-                    },
-                    AttributeSchema {
-                        name: "displayname".into(),
-                        aliases: vec!["display_name".into(), "cn".into()],
-                        attribute_type: AttributeType::String,
-                        is_list: false,
-                        is_visible: true,
-                        is_editable: true,
-                        is_hardcoded: true,
-                        is_readonly: false,
-                    },
-                    AttributeSchema {
-                        name: "ou".into(),
-                        aliases: vec!["organizationalunit".into(), "organizationalUnit".into()],
-                        attribute_type: AttributeType::String,
-                        is_list: false,
-                        is_visible: true,
-                        is_editable: false,
-                        is_hardcoded: true,
-                        is_readonly: true,
-                    },
-                    // POSIX
-                    AttributeSchema {
-                        name: "gidnumber".into(),
-                        aliases: vec!["gid_number".into(), "gidNumber".into()],
-                        attribute_type: AttributeType::Integer,
-                        is_list: false,
-                        is_visible: true,
-                        is_editable: false,
-                        is_hardcoded: true,
-                        is_readonly: false,
-                    },
-                ],
+                attributes: group_attributes,
             },
-            // ==================== NEW SYSTEM SECTION ====================
             system_attributes: AttributeList {
-                attributes: vec![AttributeSchema {
-                    name: "allowedous".into(),
-                    aliases: vec!["allowedOUs".into(), "AllowedOUs".into()],
-                    attribute_type: AttributeType::String,
-                    is_list: true,
-                    is_visible: false,
-                    is_editable: false,
-                    is_hardcoded: true,
-                    is_readonly: true,
-                }],
+                attributes: system_attributes,
             },
-            // === Full POSIX settings  ===
             posix_settings: PosixSettings {
                 user_uidnumber_assign: false,
                 user_uidnumber_start: 3001,
@@ -296,14 +181,33 @@ impl PublicSchema {
                 group_gidnumber_start: 3001,
                 group_gidnumber_max: 3999,
             },
-
-            extra_user_object_classes: vec![
-                "inetOrgPerson".into(),
-                "posixAccount".into(),
-                "ldapPublicKey".into(),
-            ],
-            extra_group_object_classes: vec!["posixGroup".into()],
+            extra_user_object_classes: BUILTIN_EXTRA_USER_OBJECT_CLASSES
+                .iter()
+                .map(|c| (*c).into())
+                .collect(),
+            extra_group_object_classes: BUILTIN_EXTRA_GROUP_OBJECT_CLASSES
+                .iter()
+                .map(|c| (*c).into())
+                .collect(),
         })
+    }
+
+    pub fn is_builtin_user_object_class(name: &str) -> bool {
+        BUILTIN_USER_OBJECT_CLASSES
+            .iter()
+            .any(|c| c.eq_ignore_ascii_case(name))
+    }
+
+    pub fn is_builtin_group_object_class(name: &str) -> bool {
+        BUILTIN_GROUP_OBJECT_CLASSES
+            .iter()
+            .any(|c| c.eq_ignore_ascii_case(name))
+    }
+
+    pub fn matching_rule_for_user_attribute(&self, name: &str) -> Option<MatchingRule> {
+        self.user_attributes()
+            .get_by_name_or_alias(name)
+            .map(AttributeSchema::matching_rule)
     }
 
     pub fn get_schema(&self) -> &Schema {
@@ -324,10 +228,6 @@ impl PublicSchema {
 
     pub fn posix_settings(&self) -> &PosixSettings {
         &self.0.posix_settings
-    }
-
-    pub fn posix_settings_mut(&mut self) -> &mut PosixSettings {
-        &mut self.0.posix_settings
     }
 
     pub fn resolve_user_canonical_name(&self, name_or_alias: &str) -> Option<&str> {

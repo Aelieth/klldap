@@ -1,12 +1,13 @@
 use anyhow::Context as AnyhowContext;
 use juniper::{FieldResult, GraphQLInputObject};
-use lldap_domain::deserialize::deserialize_attribute_value;
-use lldap_domain::public_schema::PublicSchema;
-use lldap_domain::types::GroupId;
-use lldap_domain::types::UserId;
+use lldap_domain::{
+    deserialize::deserialize_attribute_value,
+    types::{AttributeName, GroupId, UserId},
+};
 use lldap_domain_handlers::handler::UserRequestFilter as DomainRequestFilter;
 use lldap_domain_model::model::UserColumn;
 use lldap_ldap::{UserFieldType, map_user_field};
+use lldap_schema::PublicSchema;
 
 #[derive(PartialEq, Eq, Debug, GraphQLInputObject)]
 /// A filter for requests, specifying a boolean expression based on field constraints. Only one of
@@ -35,7 +36,7 @@ impl RequestFilter {
                     .resolve_user_canonical_name(&eq.field)
                     .unwrap_or(&eq.field);
 
-                let attr_name = lldap_domain::types::AttributeName::from(canonical_field);
+                let attr_name = AttributeName::from(canonical_field);
 
                 match map_user_field(&attr_name, schema) {
                     UserFieldType::NoMatch => {
@@ -95,4 +96,54 @@ impl RequestFilter {
 pub struct EqualityConstraint {
     field: String,
     value: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn eq_filter(field: &str, value: &str) -> RequestFilter {
+        RequestFilter {
+            any: None,
+            all: None,
+            not: None,
+            eq: Some(EqualityConstraint {
+                field: field.to_string(),
+                value: value.to_string(),
+            }),
+            member_of: None,
+            member_of_id: None,
+        }
+    }
+
+    // Canonical names and their aliases must both land on the primary column, never on an
+    // AttributeEquality against a custom attribute of that name.
+    #[test]
+    fn test_canonical_and_aliases_resolve_to_primary() {
+        let schema = PublicSchema::get();
+        for field in ["userid", "uid", "user_id", "id"] {
+            let f = eq_filter(field, "bob")
+                .try_into_domain_filter(&schema)
+                .unwrap();
+            assert!(matches!(f, DomainRequestFilter::UserId(_)), "{field}");
+        }
+        for field in ["displayname", "display_name", "cn", "commonname"] {
+            let f = eq_filter(field, "Bob")
+                .try_into_domain_filter(&schema)
+                .unwrap();
+            assert!(
+                matches!(f, DomainRequestFilter::Equality(UserColumn::DisplayName, _)),
+                "{field}"
+            );
+        }
+        for field in ["mail", "email"] {
+            let f = eq_filter(field, "a@b.co")
+                .try_into_domain_filter(&schema)
+                .unwrap();
+            assert!(
+                matches!(f, DomainRequestFilter::Equality(UserColumn::Email, _)),
+                "{field}"
+            );
+        }
+    }
 }

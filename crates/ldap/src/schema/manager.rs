@@ -1,29 +1,28 @@
-//! SchemaManager - For all attribute handling.
-
-use super::definitions::{ExpandedAttributes, LogicalAttr};
-use crate::attributes::get_preferred_ldap_name;
-use crate::core::utils::{GroupFieldType, UserFieldType};
-use lldap_domain::public_schema::PublicSchema;
+use super::definitions::{ExpandedAttributes, GroupFieldType, LogicalAttr, UserFieldType};
+use super::operational;
 use lldap_domain::types::AttributeName;
+use lldap_schema::PublicSchema;
 use std::collections::{BTreeMap, HashSet};
 
 #[derive(Clone)]
 pub struct SchemaManager {
-    /// name (lowercased) → (LogicalAttr, canonical LDAP name)
-    /// Built dynamically from PublicSchema at construction time.
     attribute_map: std::collections::HashMap<String, (LogicalAttr, String)>,
 }
 
 impl SchemaManager {
-    /// Creates a fully dynamic SchemaManager from the given PublicSchema.
     pub fn new(schema: &PublicSchema) -> Self {
         let mut attribute_map = std::collections::HashMap::new();
 
-        // Helper to register an attribute + all its aliases
         let mut register =
-            |_internal_name: &str, logical: LogicalAttr, canonical: &str, aliases: &[String]| {
+            |internal_name: &str, logical: LogicalAttr, canonical: &str, aliases: &[String]| {
                 let lower_canonical = canonical.to_ascii_lowercase();
                 attribute_map.insert(lower_canonical.clone(), (logical, canonical.to_string()));
+
+                // Keyed on the canonical name too, so filters on it resolve like the aliases.
+                let lower_internal = internal_name.to_ascii_lowercase();
+                if lower_internal != lower_canonical {
+                    attribute_map.insert(lower_internal, (logical, canonical.to_string()));
+                }
 
                 for alias in aliases {
                     let lower_alias = alias.to_ascii_lowercase();
@@ -33,132 +32,43 @@ impl SchemaManager {
                 }
             };
 
-        // Register core operational / structural attributes (these are not in PublicSchema)
-        let core_attrs: Vec<(&str, LogicalAttr, &str, Vec<String>)> = vec![
-            (
-                "objectclass",
-                LogicalAttr::ObjectClass,
-                "objectClass",
-                vec![],
-            ),
-            (
-                "memberof",
-                LogicalAttr::MemberOf,
-                "memberOf",
-                vec!["ismemberof".into()],
-            ),
-            (
-                "dn",
-                LogicalAttr::Dn,
-                "dn",
-                vec!["distinguishedname".into()],
-            ),
-            ("entrydn", LogicalAttr::EntryDn, "entryDN", vec![]),
-            (
-                "hassubordinates",
-                LogicalAttr::Operational,
-                "hasSubordinates",
-                vec![],
-            ),
-            (
-                "structuralobjectclass",
-                LogicalAttr::Operational,
-                "structuralObjectClass",
-                vec![],
-            ),
-            (
-                "subschemasubentry",
-                LogicalAttr::Operational,
-                "subschemaSubentry",
-                vec![],
-            ),
-            (
-                "createtimestamp",
-                LogicalAttr::Operational,
-                "createTimestamp",
-                vec![
-                    "creationdate".into(),
-                    "creation_date".into(),
-                    "creationtimestamp".into(),
-                ],
-            ),
-            (
-                "modifytimestamp",
-                LogicalAttr::Operational,
-                "modifyTimestamp",
-                vec![
-                    "modifieddate".into(),
-                    "modified_date".into(),
-                    "modifydate".into(),
-                ],
-            ),
-            (
-                "pwdchangedtime",
-                LogicalAttr::Operational,
-                "pwdChangedTime",
-                vec![
-                    "passwordmodifieddate".into(),
-                    "password_modified_date".into(),
-                ],
-            ),
-            (
-                "creatorsname",
-                LogicalAttr::Operational,
-                "creatorsName",
-                vec![],
-            ),
-            (
-                "modifiersname",
-                LogicalAttr::Operational,
-                "modifiersName",
-                vec![],
-            ),
-            (
-                "entryuuid",
-                LogicalAttr::Operational,
-                "entryUUID",
-                vec!["uuid".into()],
-            ),
-            (
-                "logindisabled",
-                LogicalAttr::Operational,
-                "loginDisabled",
-                vec!["loginDisabled".into()],
-            ),
-            (
-                "sudohost",
-                LogicalAttr::Operational,
-                "sudoHost",
-                vec!["sudoHost".into()],
-            ),
-        ];
-
-        for (name, logical, canonical, aliases) in core_attrs {
-            register(name, logical, canonical, &aliases);
+        for op in operational::all() {
+            let logical = match op.logical {
+                operational::OpLogical::ObjectClass => LogicalAttr::ObjectClass,
+                operational::OpLogical::Dn => LogicalAttr::Dn,
+                operational::OpLogical::EntryDn => LogicalAttr::EntryDn,
+                operational::OpLogical::MemberOf => LogicalAttr::MemberOf,
+                operational::OpLogical::Operational => LogicalAttr::Operational,
+            };
+            let aliases: Vec<String> = op
+                .aliases
+                .iter()
+                .chain(op.resolver_aliases.iter())
+                .map(|s| s.to_string())
+                .collect();
+            register(&op.key(), logical, op.wire_name, &aliases);
         }
 
-        // Register all user attributes from PublicSchema
         for attr in schema.user_attributes().attributes.iter() {
-            let preferred = get_preferred_ldap_name(attr);
-            let logical = Self::determine_logical_attr(attr, &preferred);
+            let preferred = attr.preferred_ldap_name();
+            let logical = Self::determine_logical_attr(attr, attr.name.as_str());
 
             register(
                 &attr.name.as_str().to_lowercase(),
                 logical,
-                &preferred,
+                preferred,
                 &attr.aliases,
             );
         }
 
-        // Register all group attributes from PublicSchema
         for attr in schema.group_attributes().attributes.iter() {
-            let preferred = get_preferred_ldap_name(attr);
-            let logical = Self::determine_logical_attr(attr, &preferred);
+            let preferred = attr.preferred_ldap_name();
+            let logical = Self::determine_logical_attr(attr, attr.name.as_str());
 
             register(
                 &attr.name.as_str().to_lowercase(),
                 logical,
-                &preferred,
+                preferred,
                 &attr.aliases,
             );
         }
@@ -166,47 +76,24 @@ impl SchemaManager {
         Self { attribute_map }
     }
 
-    /// Determines whether an attribute is a known Primary column, Operational, or a Custom attribute.
-    fn determine_logical_attr(
-        attr: &lldap_schema::AttributeSchema,
-        preferred: &str,
-    ) -> LogicalAttr {
-        let lower = preferred.to_ascii_lowercase();
+    fn determine_logical_attr(attr: &lldap_schema::AttributeSchema, name: &str) -> LogicalAttr {
+        use lldap_domain_model::model::UserColumn;
+        let lower = name.to_ascii_lowercase();
 
-        // Operational attributes — must be hidden in "*" and only shown in "+"
-        if matches!(
-            lower.as_str(),
-            "hassubordinates"
-                | "structuralobjectclass"
-                | "subschemasubentry"
-                | "entryuuid"
-                | "uuid"
-                | "memberof"
-                | "ismemberof"
-        ) {
+        // uuid is operational: hidden in "*", shown only in "+".
+        if lower == "uuid" {
             return LogicalAttr::Operational;
         }
 
+        // Keyed on the schema canonical name; aliases are folded in by `register`.
         match lower.as_str() {
-            "uid" | "user_id" | "id" | "userid" => {
-                LogicalAttr::Primary(lldap_domain_model::model::UserColumn::UserId)
-            }
-            "mail" | "email" => LogicalAttr::Primary(lldap_domain_model::model::UserColumn::Email),
-            "cn" | "displayname" | "display_name" => {
-                LogicalAttr::Primary(lldap_domain_model::model::UserColumn::DisplayName)
-            }
-            "krbprincipalname" | "krb_principal_name" => {
-                LogicalAttr::Primary(lldap_domain_model::model::UserColumn::KrbPrincipalName)
-            }
-            "createtimestamp" | "creationdate" | "creation_date" | "creationtimestamp" => {
-                LogicalAttr::Primary(lldap_domain_model::model::UserColumn::CreationDate)
-            }
-            "modifytimestamp" | "modifieddate" | "modified_date" | "modifydate" => {
-                LogicalAttr::Primary(lldap_domain_model::model::UserColumn::ModifiedDate)
-            }
-            "pwdchangedtime" | "passwordmodifieddate" | "password_modified_date" => {
-                LogicalAttr::Primary(lldap_domain_model::model::UserColumn::PasswordModifiedDate)
-            }
+            "userid" => LogicalAttr::Primary(UserColumn::UserId),
+            "mail" => LogicalAttr::Primary(UserColumn::Email),
+            "displayname" => LogicalAttr::Primary(UserColumn::DisplayName),
+            "krbprincipalname" => LogicalAttr::Primary(UserColumn::KrbPrincipalName),
+            "creationdate" => LogicalAttr::Primary(UserColumn::CreationDate),
+            "modifieddate" => LogicalAttr::Primary(UserColumn::ModifiedDate),
+            "passwordmodifieddate" => LogicalAttr::Primary(UserColumn::PasswordModifiedDate),
             _ => LogicalAttr::Custom(
                 Box::leak(attr.name.as_str().to_string().into_boxed_str()),
                 attr.attribute_type,
@@ -215,12 +102,6 @@ impl SchemaManager {
         }
     }
 
-    // ========================================================================
-    // RESOLVE & CANONICAL NAME
-    // ========================================================================
-
-    /// Resolves an attribute name (case-insensitive) to its LogicalAttr and canonical LDAP name.
-    /// Now fully dynamic — powered by the maps built from PublicSchema.
     pub fn resolve_attribute(&self, name: &str) -> Option<(LogicalAttr, String)> {
         let lower = name.to_ascii_lowercase();
         self.attribute_map.get(&lower).cloned()
@@ -233,35 +114,37 @@ impl SchemaManager {
     }
 
     pub fn is_operational(&self, name: &str) -> bool {
-        matches!(
-            self.resolve_attribute(name),
-            Some((LogicalAttr::Operational, _))
-        )
+        // Single operational-gating predicate for the whole crate (RFC 4512: `+`/explicit, not `*`).
+        operational::is_operational(name)
     }
 
-    // ========================================================================
-    // FIELD MAPPING
-    // ========================================================================
-
     pub fn map_user_field(&self, field: &AttributeName, schema: &PublicSchema) -> UserFieldType {
-        if let Some((logical, _)) = self.resolve_attribute(field.as_str()) {
+        if let Some((logical, canon)) = self.resolve_attribute(field.as_str()) {
             return match logical {
                 LogicalAttr::ObjectClass => UserFieldType::ObjectClass,
                 LogicalAttr::MemberOf => UserFieldType::MemberOf,
                 LogicalAttr::Dn => UserFieldType::Dn,
                 LogicalAttr::EntryDn => UserFieldType::EntryDn,
-                LogicalAttr::Operational
-                    if field.as_str().eq_ignore_ascii_case("entryuuid")
-                        || field.as_str().eq_ignore_ascii_case("uuid") =>
-                {
-                    UserFieldType::EntryUuid
-                }
+                LogicalAttr::Operational => match canon.as_str() {
+                    "entryUUID" => UserFieldType::EntryUuid,
+                    "createTimestamp" => UserFieldType::PrimaryField(
+                        lldap_domain_model::model::UserColumn::CreationDate,
+                    ),
+                    "modifyTimestamp" => UserFieldType::PrimaryField(
+                        lldap_domain_model::model::UserColumn::ModifiedDate,
+                    ),
+                    _ => UserFieldType::NoMatch,
+                },
                 LogicalAttr::Primary(col) => UserFieldType::PrimaryField(col),
                 LogicalAttr::Custom(internal, t, is_list) => {
                     UserFieldType::Attribute(AttributeName::from(internal), t, is_list)
                 }
-                LogicalAttr::Operational => UserFieldType::NoMatch,
             };
+        }
+
+        // gecos (RFC 2307 posixAccount MAY) is backed by display_name.
+        if field.as_str().eq_ignore_ascii_case("gecos") {
+            return UserFieldType::PrimaryField(lldap_domain_model::model::UserColumn::DisplayName);
         }
 
         schema
@@ -273,18 +156,22 @@ impl SchemaManager {
     }
 
     pub fn map_group_field(&self, field: &AttributeName, schema: &PublicSchema) -> GroupFieldType {
-        if let Some((logical, _)) = self.resolve_attribute(field.as_str()) {
+        // The primary key, not an EAV attribute: filter and emit it as the group id.
+        if schema.resolve_group_canonical_name(field.as_str()) == Some("groupid") {
+            return GroupFieldType::GroupId;
+        }
+        if let Some((logical, canon)) = self.resolve_attribute(field.as_str()) {
             return match logical {
                 LogicalAttr::ObjectClass => GroupFieldType::ObjectClass,
                 LogicalAttr::MemberOf => GroupFieldType::MemberOf,
                 LogicalAttr::Dn => GroupFieldType::Dn,
                 LogicalAttr::EntryDn => GroupFieldType::EntryDn,
-                LogicalAttr::Operational
-                    if field.as_str().eq_ignore_ascii_case("entryuuid")
-                        || field.as_str().eq_ignore_ascii_case("uuid") =>
-                {
-                    GroupFieldType::EntryUuid
-                }
+                LogicalAttr::Operational => match canon.as_str() {
+                    "entryUUID" => GroupFieldType::EntryUuid,
+                    "createTimestamp" => GroupFieldType::CreationDate,
+                    "modifyTimestamp" => GroupFieldType::ModifiedDate,
+                    _ => GroupFieldType::NoMatch,
+                },
                 LogicalAttr::Primary(col) => match col {
                     lldap_domain_model::model::UserColumn::CreationDate => {
                         GroupFieldType::CreationDate
@@ -301,18 +188,19 @@ impl SchemaManager {
                 LogicalAttr::Custom(internal, t, is_list) => {
                     GroupFieldType::Attribute(AttributeName::from(internal), t, is_list)
                 }
-                LogicalAttr::Operational => GroupFieldType::NoMatch,
             };
         }
 
-        // Explicit handling for member (standard for groupOfNames) and uniqueMember
-        // (standard for groupOfUniqueNames). "memberof"/"ismemberof" are handled via
-        // LogicalAttr::MemberOf above (pointed to Member semantics for group *filters*).
+        // memberof/ismemberof resolve to Member semantics for group filters above.
         if field.as_str().eq_ignore_ascii_case("member") {
             return GroupFieldType::Member;
         }
         if field.as_str().eq_ignore_ascii_case("uniquemember") {
             return GroupFieldType::UniqueMember;
+        }
+        // memberUid: RFC 2307 posixGroup, SSSD's default rfc2307 member attribute.
+        if field.as_str().eq_ignore_ascii_case("memberuid") {
+            return GroupFieldType::MemberUid;
         }
 
         schema
@@ -323,158 +211,124 @@ impl SchemaManager {
             .unwrap_or(GroupFieldType::NoMatch)
     }
 
-    // ========================================================================
-    // EXPAND ATTRIBUTE WILDCARDS (FULL LOGIC - COMPLETED)
-    // ========================================================================
-
     pub fn expand_attribute_wildcards(
         &self,
         ldap_attributes: &[String],
         schema: &PublicSchema,
     ) -> ExpandedAttributes {
-        let mut include_custom_attributes = false;
-
-        let mut standard_keys: Vec<String> = Vec::new();
-        let mut operational_keys: Vec<String> = Vec::new();
-
-        let always_operational: HashSet<&str> = [
-            "hassubordinates",
-            "structuralobjectclass",
-            "subschemasubentry",
-            "createtimestamp",
-            "modifytimestamp",
-            "pwdchangedtime",
-            "entryuuid",
-            "entrydn",
-            "memberof",
-            "creatorsname",
-            "modifiersname",
-        ]
-        .iter()
-        .cloned()
-        .collect();
-
-        let _ignore_on_plus: HashSet<&str> = [
-            "attributetypes",
-            "objectclasses",
-            "matchingrules",
-            "ldapsyntaxes",
-            "matchingruleuse",
-            "creatorsname",
-            "modifiersname",
-            "namingcontexts",
-            "supportedcontrol",
-            "supportedextension",
-            "supportedfeatures",
-            "supportedldapversion",
-            "supportedsaslmechanisms",
-            "vendorname",
-            "vendorversion",
-            "altserver",
-            "ref",
-            "queryid",
-        ]
-        .iter()
-        .cloned()
-        .collect();
-
-        for attr in schema
-            .user_attributes()
-            .attributes
-            .iter()
-            .chain(schema.group_attributes().attributes.iter())
-        {
-            let preferred_name = get_preferred_ldap_name(attr);
-
-            if let Some((logical, _)) = self.resolve_attribute(&preferred_name) {
-                let is_always_op =
-                    always_operational.contains(preferred_name.to_ascii_lowercase().as_str());
-                let target = if matches!(logical, LogicalAttr::Operational) || is_always_op {
-                    &mut operational_keys
-                } else {
-                    &mut standard_keys
-                };
-                if !target
-                    .iter()
-                    .any(|k| k.eq_ignore_ascii_case(&preferred_name))
-                {
-                    target.push(preferred_name);
-                }
-            } else {
-                if !standard_keys
-                    .iter()
-                    .any(|k| k.eq_ignore_ascii_case(&preferred_name))
-                {
-                    standard_keys.push(preferred_name);
-                }
-            }
-        }
-
-        for name in &always_operational {
-            if !operational_keys
-                .iter()
-                .any(|k| k.eq_ignore_ascii_case(name))
-            {
-                operational_keys.push(name.to_string());
-            }
-        }
-
-        let always_operational_set: HashSet<&str> = always_operational.iter().cloned().collect();
-        standard_keys.retain(|k| !always_operational_set.contains(k.to_ascii_lowercase().as_str()));
-
-        // objectClass is always included for standard searches
-        if !standard_keys
-            .iter()
-            .any(|k| k.eq_ignore_ascii_case("objectClass"))
-        {
-            standard_keys.push("objectClass".to_string());
-        }
-
-        let mut seen = HashSet::new();
-        standard_keys.retain(|k| seen.insert(k.to_ascii_lowercase()));
-        seen.clear();
-        operational_keys.retain(|k| seen.insert(k.to_ascii_lowercase()));
-
-        let ignore_set: HashSet<String> = _ignore_on_plus
-            .iter()
-            .map(|s| s.to_ascii_lowercase())
-            .collect();
-
-        let mut attributes_out: BTreeMap<AttributeName, String> = BTreeMap::new();
-
-        for s in ldap_attributes.iter().filter(|&s| {
-            let lower = s.to_ascii_lowercase();
-            lower != "*" && lower != "+" && lower != "1.1" && !ignore_set.contains(&lower)
-        }) {
-            let canonical = self.get_canonical_name(s);
-            attributes_out.insert(AttributeName::from(&canonical), canonical);
-        }
-
-        operational_keys.retain(|k| !_ignore_on_plus.contains(k.as_str()));
+        // displayName is emitted apart from cn.
+        const DISPLAY_NAME_WIRE: &str = "displayName";
 
         let has_star = ldap_attributes.iter().any(|x| x == "*") || ldap_attributes.is_empty();
         let has_plus = ldap_attributes.iter().any(|x| x == "+");
+        let mut attributes_out: BTreeMap<AttributeName, String> = BTreeMap::new();
 
-        // Standard LDAP behavior: "+" returns both standard + operational attributes
+        for s in ldap_attributes.iter().filter(|&s| {
+            s != "*"
+                && s != "+"
+                && s != "1.1"
+                && !operational::SUBSCHEMA_PUBLISHED_NAMES
+                    .iter()
+                    .any(|n| n.eq_ignore_ascii_case(s))
+        }) {
+            let wire = if s.eq_ignore_ascii_case(DISPLAY_NAME_WIRE) {
+                DISPLAY_NAME_WIRE.to_string()
+            } else {
+                let canonical = self.get_canonical_name(s);
+                if s.eq_ignore_ascii_case(&canonical) {
+                    canonical
+                } else {
+                    s.clone()
+                }
+            };
+            attributes_out.insert(AttributeName::from(&wire), wire);
+        }
+
+        let include_custom_attributes = has_star;
         if has_star || has_plus {
-            include_custom_attributes = true;
-            for s in &standard_keys {
-                attributes_out.insert(AttributeName::from(s), s.clone());
+            let mut standard_keys: Vec<String> = Vec::new();
+            let mut operational_keys: Vec<String> = Vec::new();
+
+            let always_operational: HashSet<String> = operational::all()
+                .iter()
+                .filter(|o| o.always_operational)
+                .map(|o| o.key())
+                .collect();
+
+            for attr in schema
+                .user_attributes()
+                .attributes
+                .iter()
+                .chain(schema.group_attributes().attributes.iter())
+            {
+                let preferred_name = attr.preferred_ldap_name();
+
+                if self.resolve_attribute(preferred_name).is_some() {
+                    let target = if operational::is_operational(preferred_name) {
+                        &mut operational_keys
+                    } else {
+                        &mut standard_keys
+                    };
+                    if !target
+                        .iter()
+                        .any(|k| k.eq_ignore_ascii_case(preferred_name))
+                    {
+                        target.push(preferred_name.to_string());
+                    }
+                } else if !standard_keys
+                    .iter()
+                    .any(|k| k.eq_ignore_ascii_case(preferred_name))
+                {
+                    standard_keys.push(preferred_name.to_string());
+                }
+            }
+
+            for name in &always_operational {
+                if !operational_keys
+                    .iter()
+                    .any(|k| k.eq_ignore_ascii_case(name))
+                {
+                    operational_keys.push(name.to_string());
+                }
+            }
+
+            standard_keys.retain(|k| !always_operational.contains(k.to_ascii_lowercase().as_str()));
+
+            if !standard_keys
+                .iter()
+                .any(|k| k.eq_ignore_ascii_case("objectClass"))
+            {
+                standard_keys.push("objectClass".to_string());
+            }
+
+            let mut seen = HashSet::new();
+            standard_keys.retain(|k| seen.insert(k.to_ascii_lowercase()));
+            seen.clear();
+            operational_keys.retain(|k| seen.insert(k.to_ascii_lowercase()));
+
+            if has_star {
+                for s in &standard_keys {
+                    attributes_out.insert(AttributeName::from(s), s.clone());
+                }
+                // Wildcards also emit displayName alongside cn (AD compatibility).
+                if standard_keys.iter().any(|k| k.eq_ignore_ascii_case("cn")) {
+                    attributes_out.insert(
+                        AttributeName::from(DISPLAY_NAME_WIRE),
+                        DISPLAY_NAME_WIRE.to_string(),
+                    );
+                }
+            }
+            if has_plus {
+                for s in &operational_keys {
+                    attributes_out.insert(AttributeName::from(s), s.clone());
+                }
             }
         }
 
-        if has_plus {
-            for s in &operational_keys {
-                attributes_out.insert(AttributeName::from(s), s.clone());
-            }
-        }
-
-        // If any explicitly requested attribute is operational, include operational attrs
-        // (per LDAP spec: explicitly requested operational attrs must be returned)
-        let has_explicit_operational = attributes_out.keys().any(|k| {
-            self.is_operational(k.as_str())
-                || always_operational.contains(k.as_str().to_ascii_lowercase().as_str())
-        });
+        // Explicitly requested operational attributes must be returned (RFC 4512).
+        let has_explicit_operational = attributes_out
+            .keys()
+            .any(|k| self.is_operational(k.as_str()));
 
         ExpandedAttributes {
             attribute_keys: attributes_out,
@@ -482,22 +336,143 @@ impl SchemaManager {
             include_operational_attributes: has_plus || has_explicit_operational,
         }
     }
-
-    // ========================================================================
-    // SCHEMA ACCESS FOR SUBSCHEMA GENERATION
-    // ========================================================================
-
-    pub fn get_all_user_attributes(&self) -> Vec<lldap_schema::AttributeSchema> {
-        PublicSchema::get().user_attributes().attributes.clone()
-    }
-
-    pub fn get_all_group_attributes(&self) -> Vec<lldap_schema::AttributeSchema> {
-        PublicSchema::get().group_attributes().attributes.clone()
-    }
 }
 
 impl Default for SchemaManager {
     fn default() -> Self {
-        Self::new(&PublicSchema::get())
+        Self::new(PublicSchema::shared())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use lldap_domain_model::model::UserColumn as C;
+    use pretty_assertions::assert_eq;
+    use std::collections::HashSet;
+
+    fn expand(attrs: &[&str]) -> ExpandedAttributes {
+        let v: Vec<String> = attrs.iter().map(|s| (*s).to_string()).collect();
+        SchemaManager::default().expand_attribute_wildcards(&v, PublicSchema::shared())
+    }
+
+    #[test]
+    fn test_expand_attribute_wildcards_is_pinned() {
+        const OP: &str = "createtimestamp modifytimestamp pwdchangedtime entryuuid hassubordinates entrydn memberof creatorsname modifiersname";
+        const ALL_OP: &str = "createtimestamp modifytimestamp pwdchangedtime entryuuid hassubordinates structuralobjectclass subschemasubentry entrydn memberof creatorsname modifiersname";
+        const STAR_P: &str = "uid mail objectclass cn displayname";
+        const STAR_A: &str = "createtimestamp modifytimestamp pwdchangedtime entryuuid hassubordinates entrydn memberof creatorsname modifiersname member uniquemember memberuid gecos";
+        let (t, f) = (Some(true), Some(false));
+        let cases = [
+            (&["*"][..], t, f, STAR_P, STAR_A),
+            (&[], t, f, "uid mail objectclass", OP),
+            (&["+"], f, t, ALL_OP, STAR_P),
+            (&["*", "+"], t, t, ALL_OP, "logindisabled sudohost"),
+            (&["1.1"], f, f, "", "uid objectclass"),
+            (&["displayName"], None, None, "displayname", "cn"),
+            (&["cn"], None, None, "cn", "displayname"),
+            (&["memberUid"], None, None, "memberuid", ""),
+            (&["uid"], None, None, "uid", "memberuid"),
+            (&["gecos"], None, None, "gecos", ""),
+            (&["createTimestamp"], f, t, "createtimestamp", ""),
+            (&["entryUUID"], None, t, "entryuuid", ""),
+            (&["entryDN"], None, t, "entrydn", ""),
+            (&["creatorsName"], None, t, "creatorsname", ""),
+            (&["loginDisabled"], None, f, "logindisabled", ""),
+            (&["sudoHost"], None, f, "sudohost", ""),
+            (&["user_id", "uuid"], f, t, "user_id uuid", "uid entryuuid"),
+        ];
+        for (attrs, custom, op, present, absent) in cases {
+            let exp = expand(attrs);
+            if let Some(c) = custom {
+                assert_eq!(exp.include_custom_attributes, c, "{attrs:?}");
+            }
+            if let Some(o) = op {
+                assert_eq!(exp.include_operational_attributes, o, "{attrs:?}");
+            }
+            let k: HashSet<String> = exp
+                .attribute_keys
+                .values()
+                .map(|s| s.to_ascii_lowercase())
+                .collect();
+            for n in present.split_whitespace() {
+                assert!(k.contains(n), "{attrs:?} missing {n}");
+            }
+            for n in absent.split_whitespace() {
+                assert!(!k.contains(n), "{attrs:?} unexpected {n}");
+            }
+        }
+        assert!(expand(&["1.1"]).attribute_keys.is_empty());
+        let wire = |a: &[&str]| -> Vec<String> { expand(a).attribute_keys.into_values().collect() };
+        assert!(wire(&["displayName"]).iter().any(|s| s == "displayName"));
+        assert_eq!(wire(&["user_id"]), ["user_id"]);
+        let star = wire(&["*"]);
+        assert!(star.iter().any(|s| s == "cn") && star.iter().any(|s| s == "displayName"));
+    }
+
+    #[test]
+    fn test_resolve_and_is_operational_normalized() {
+        use LogicalAttr as L;
+        let sm = SchemaManager::default();
+        let (op, pri) = (Some(L::Operational), |c| Some(L::Primary(c)));
+        let cases: &[(&str, bool, &str, Option<L>)] = &[
+            ("objectclass", false, "objectClass", Some(L::ObjectClass)),
+            ("memberof", true, "memberOf", Some(L::MemberOf)),
+            ("ismemberof", true, "memberOf", Some(L::MemberOf)),
+            ("dn", false, "dn", Some(L::Dn)),
+            ("distinguishedname", false, "dn", Some(L::Dn)),
+            ("entrydn", true, "entryDN", Some(L::EntryDn)),
+            ("hassubordinates", true, "hasSubordinates", op),
+            (
+                "createtimestamp",
+                true,
+                "createTimestamp",
+                pri(C::CreationDate),
+            ),
+            (
+                "creationdate",
+                true,
+                "createTimestamp",
+                pri(C::CreationDate),
+            ),
+            ("creationtimestamp", true, "createTimestamp", op),
+            (
+                "modifytimestamp",
+                true,
+                "modifyTimestamp",
+                pri(C::ModifiedDate),
+            ),
+            ("modifydate", true, "modifyTimestamp", op),
+            (
+                "pwdchangedtime",
+                true,
+                "pwdChangedTime",
+                pri(C::PasswordModifiedDate),
+            ),
+            ("creatorsname", true, "creatorsName", op),
+            ("entryuuid", true, "entryUUID", op),
+            ("uuid", true, "entryUUID", op),
+            ("logindisabled", false, "loginDisabled", op),
+            ("sudohost", false, "sudoHost", op),
+            ("userid", false, "uid", pri(C::UserId)),
+            ("nope", false, "nope", None),
+        ];
+        for &(name, is_op, canon, ref logical) in cases {
+            assert_eq!(sm.is_operational(name), is_op, "{name}");
+            assert_eq!(sm.get_canonical_name(name), canon, "{name}");
+            assert_eq!(
+                sm.resolve_attribute(name).map(|(l, _)| l),
+                *logical,
+                "{name}"
+            );
+        }
+        assert_eq!(
+            sm.map_user_field(&AttributeName::from("gecos"), PublicSchema::shared()),
+            UserFieldType::PrimaryField(C::DisplayName)
+        );
+        assert_eq!(
+            sm.map_user_field(&"creationTimestamp".into(), PublicSchema::shared()),
+            UserFieldType::PrimaryField(C::CreationDate)
+        );
     }
 }

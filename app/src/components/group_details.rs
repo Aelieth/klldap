@@ -1,13 +1,15 @@
 use crate::{
     components::{
-        add_group_member::{self, AddGroupMemberComponent},
         group_details_form::GroupDetailsForm,
-        remove_user_from_group::RemoveUserFromGroupComponent,
-        router::{AppRoute, Link},
+        memberships::{Holder, Memberships},
+        row_list::Change,
+        toolbar::{page_title, tab_button, tab_row, toolbar},
+        user_list::{Cells, Columns},
     },
     infra::{
         common_component::{CommonComponent, CommonComponentParts},
         form_utils::GraphQlAttributeSchema,
+        queries::{ListOusQuery, ListUsersQuery, list_ous_query, list_users_query},
         schema::AttributeType,
     },
 };
@@ -26,8 +28,6 @@ use yew::prelude::*;
 pub struct GetGroupDetails;
 
 pub type Group = get_group_details::GetGroupDetailsGroup;
-pub type User = get_group_details::GetGroupDetailsGroupUsers;
-pub type AddGroupMemberUser = add_group_member::User;
 pub type Attribute = get_group_details::GetGroupDetailsGroupAttributes;
 pub type AttributeSchema = get_group_details::GetGroupDetailsSchemaGroupSchemaAttributes;
 
@@ -42,22 +42,33 @@ impl From<&AttributeSchema> for GraphQlAttributeSchema {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Tab {
+    Details,
+    Members,
+}
+
 pub struct GroupDetails {
     common: CommonComponentParts<Self>,
     /// The group info. If none, the error is in `error`. If `error` is None, then we haven't
     /// received the server response yet.
     group_and_schema: Option<(Group, Vec<AttributeSchema>)>,
-    success_message: Option<String>,
+    tab: Tab,
+    /// The Members tab.
+    memberships: Memberships<Cells>,
 }
 
 /// State machine describing the possible transitions of the component state.
-/// It starts out by fetching the user's details from the backend when loading.
+/// It starts out by fetching the group's details from the backend when loading.
 pub enum Msg {
     /// Received the group details response, either the group data or an error.
     GroupDetailsResponse(Result<get_group_details::ResponseData>),
-    OnError(Error),
-    OnUserAddedToGroup(AddGroupMemberUser),
-    OnUserRemovedFromGroup((String, i64)),
+    ListUsersResponse(Result<list_users_query::ResponseData>),
+    ListOusResponse(Result<list_ous_query::ResponseData>),
+    Show(Tab),
+    List(Change<Cells>),
+    /// Members were added or removed, whole or with what failed.
+    MembershipsChanged(std::result::Result<(), String>),
     DisplayNameUpdated,
 }
 
@@ -65,6 +76,9 @@ pub enum Msg {
 pub struct Props {
     pub group_id: i64,
     pub is_admin: bool,
+    pub mfa_enabled: bool,
+    #[prop_or_default]
+    pub domain: Option<String>,
 }
 
 impl GroupDetails {
@@ -79,10 +93,21 @@ impl GroupDetails {
         );
     }
 
+    fn get_users(&mut self, ctx: &Context<Self>) {
+        if ctx.props().is_admin {
+            self.common.call_graphql::<ListUsersQuery, _>(
+                ctx,
+                list_users_query::Variables { where_: None },
+                Msg::ListUsersResponse,
+                "Error trying to fetch user list",
+            );
+        }
+    }
+
     fn view_messages(&self, error: &Option<Error>) -> Html {
         if let Some(e) = error {
             html! {
-              <div class="alert alert-danger">
+              <div class="alert alert-danger mt-3">
                 <span>{"Error: "}{e.to_string()}</span>
               </div>
             }
@@ -91,90 +116,58 @@ impl GroupDetails {
         }
     }
 
-    fn view_details(&self, ctx: &Context<Self>, g: &Group, schema: Vec<AttributeSchema>) -> Html {
-        html! {
-          <>
-            <h3>{g.display_name.to_string()}</h3>
-            <GroupDetailsForm
-              group={g.clone()}
-              group_attributes_schema={schema}
-              is_admin={ctx.props().is_admin}
-              on_display_name_updated={ctx.link().callback(|_| Msg::DisplayNameUpdated)}
-            />
-          </>
-        }
+    /// Hides what belongs to another tab, and keeps it mounted.
+    fn only_on(&self, tab: Tab) -> Option<&'static str> {
+        (self.tab != tab).then_some("d-none")
     }
 
-    fn view_user_list(&self, ctx: &Context<Self>, g: &Group) -> Html {
+    /// The tabs, and beside them the controls of the tab on show.
+    fn view_toolbar(&self, ctx: &Context<Self>, g: &Group) -> Html {
         let link = ctx.link();
-        let make_user_row = |user: &User| {
-            let user_id = user.id.clone();
-            let display_name = user.display_name.clone();
-            html! {
-              <tr>
-                <td>
-                  <Link to={AppRoute::UserDetails{user_id: user_id.clone()}}>
-                    {user_id.clone()}
-                  </Link>
-                </td>
-                <td>{display_name}</td>
-                <td>
-                  <RemoveUserFromGroupComponent
-                    username={user_id}
-                    group_id={g.id}
-                    on_user_removed_from_group={link.callback(Msg::OnUserRemovedFromGroup)}
-                    on_error={link.callback(Msg::OnError)}/>
-                </td>
-              </tr>
-            }
+        let tab = |tab: Tab, label: &str| {
+            tab_button(
+                label,
+                self.tab == tab,
+                link.callback(move |_| Msg::Show(tab)),
+            )
         };
-        html! {
+        let tabs = tab_row(html! {
           <>
-            <h5 class="fw-bold">{"Members"}</h5>
-            <div class="table-responsive">
-              <table class="table table-hover">
-                <thead>
-                  <tr key="headerRow">
-                    <th>{"User Id"}</th>
-                    <th>{"Display name"}</th>
-                    <th></th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {if g.users.is_empty() {
-                    html! {
-                      <tr key="EmptyRow">
-                        <td>{"There are no users in this group."}</td>
-                        <td/>
-                      </tr>
-                    }
-                  } else {
-                    html! {<>{g.users.iter().map(make_user_row).collect::<Vec<_>>()}</>}
-                  }}
-                </tbody>
-              </table>
-            </div>
+            {tab(Tab::Details, "Group details")}
+            {tab(Tab::Members, "Members")}
           </>
-        }
+        });
+        let controls = self.memberships.controls(
+            &holder(ctx, g),
+            self.tab == Tab::Members,
+            &link.callback(Msg::List),
+            &link.callback(Msg::MembershipsChanged),
+        );
+        toolbar(tabs, controls)
     }
+}
 
-    fn view_add_user_button(&self, ctx: &Context<Self>, g: &Group) -> Html {
-        let link = ctx.link();
-        let users: Vec<_> = g
-            .users
-            .iter()
-            .map(|u| AddGroupMemberUser {
-                id: u.id.clone(),
-                display_name: u.display_name.clone(),
-            })
-            .collect();
-        html! {
-            <AddGroupMemberComponent
-                group_id={g.id}
-                users={users}
-                on_error={link.callback(Msg::OnError)}
-                on_user_added_to_group={link.callback(Msg::OnUserAddedToGroup)}/>
-        }
+/// The group's members, of whom the page is told the names.
+fn names(g: &Group) -> Vec<Cells> {
+    let users = g.users.iter().map(|u| Cells {
+        id: u.id.clone(),
+        display_name: u.display_name.clone(),
+        ..Cells::default()
+    });
+    users.collect()
+}
+
+fn holder(ctx: &Context<GroupDetails>, g: &Group) -> Holder<Cells> {
+    let props = ctx.props();
+    Holder {
+        id: g.id,
+        name: g.display_name.clone(),
+        held: names(g),
+        domain: props.domain.clone(),
+        is_admin: props.is_admin,
+        columns: Columns::All {
+            mfa: props.mfa_enabled,
+        },
     }
 }
 
@@ -187,42 +180,35 @@ impl CommonComponent<GroupDetails> for GroupDetails {
         match msg {
             Msg::GroupDetailsResponse(response) => match response {
                 Ok(group) => {
+                    self.memberships.keep_ticked(&names(&group.group));
                     self.group_and_schema =
                         Some((group.group, group.schema.group_schema.attributes))
                 }
-                Err(e) => {
+                Err(_) => {
                     self.group_and_schema = None;
-                    bail!("Error getting group details: {}", e);
+                    bail!("Could not read the group.");
                 }
             },
-            Msg::OnError(e) => return Err(e),
-            Msg::OnUserAddedToGroup(user) => {
-                let group_name = self
-                    .group_and_schema
-                    .as_ref()
-                    .map(|(g, _)| g.display_name.clone())
-                    .unwrap_or_default();
-                self.success_message =
-                    Some(format!("{} has been added to {}.", user.id, group_name));
-                self.group_and_schema.as_mut().unwrap().0.users.push(User {
-                    id: user.id,
-                    display_name: user.display_name,
-                });
+            Msg::ListUsersResponse(response) => {
+                // Without the list the tab shows the names alone; the page says why.
+                let users = response.inspect_err(|_| self.memberships.all = Some(vec![]))?;
+                self.memberships.all = Some(users.users.iter().map(Cells::from).collect());
             }
-            Msg::OnUserRemovedFromGroup((user_id, _)) => {
-                let group_name = self
+            Msg::ListOusResponse(ous) => self.memberships.ous = ous?.list_ous,
+            Msg::Show(tab) => {
+                self.tab = tab;
+                self.memberships.error = None;
+            }
+            Msg::List(change) => {
+                return Ok(self
                     .group_and_schema
                     .as_ref()
-                    .map(|(g, _)| g.display_name.clone())
-                    .unwrap_or_default();
-                self.success_message =
-                    Some(format!("{} has been removed from {}.", user_id, group_name));
-                self.group_and_schema
-                    .as_mut()
-                    .unwrap()
-                    .0
-                    .users
-                    .retain(|u| u.id != user_id);
+                    .is_some_and(|(g, _)| self.memberships.change(change, &holder(ctx, g))));
+            }
+            Msg::MembershipsChanged(outcome) => {
+                self.memberships.error = outcome.err();
+                self.get_group_details(ctx);
+                self.get_users(ctx);
             }
             Msg::DisplayNameUpdated => self.get_group_details(ctx),
         }
@@ -242,14 +228,23 @@ impl Component for GroupDetails {
         let mut table = Self {
             common: CommonComponentParts::<Self>::create(),
             group_and_schema: None,
-            success_message: None,
+            tab: Tab::Details,
+            memberships: Memberships::default(),
         };
         table.get_group_details(ctx);
+        table.get_users(ctx);
+        if ctx.props().is_admin {
+            table.common.call_graphql::<ListOusQuery, _>(
+                ctx,
+                list_ous_query::Variables {},
+                Msg::ListOusResponse,
+                "Error trying to fetch OUs",
+            );
+        }
         table
     }
 
     fn update(&mut self, ctx: &Context<Self>, msg: Self::Message) -> bool {
-        self.success_message = None;
         CommonComponentParts::<Self>::update(self, ctx, msg)
     }
 
@@ -258,22 +253,32 @@ impl Component for GroupDetails {
             (None, None) => html! {{"Loading..."}},
             (None, Some(e)) => html! {<div>{"Error: "}{e.to_string()}</div>},
             (Some((group, schema)), error) => {
+                let link = ctx.link();
+                let count = match group.users.len() {
+                    1 => "1 member".to_owned(),
+                    n => format!("{n} members"),
+                };
                 html! {
-                    <div>
-                      {self.view_details(ctx, group, schema.clone())}
-                      {self.view_user_list(ctx, group)}
-                      {self.view_add_user_button(ctx, group)}
-                      {self.view_messages(error)}
-                      {
-                          if let Some(msg) = &self.success_message {
-                              html! {
-                                  <div class="alert alert-success mt-4">{msg}</div>
-                              }
-                          } else {
-                              html! {}
-                          }
-                      }
+                  <>
+                    {page_title(&group.display_name, html! { <span class="text-muted">{count}</span> })}
+                    {self.view_toolbar(ctx, group)}
+                    // Both tabs stay mounted, so an unsaved edit survives a look at the other.
+                    <div class={self.only_on(Tab::Details)}>
+                      <GroupDetailsForm
+                        group={group.clone()}
+                        group_attributes_schema={schema.clone()}
+                        is_admin={ctx.props().is_admin}
+                        on_display_name_updated={link.callback(|_| Msg::DisplayNameUpdated)} />
                     </div>
+                    <div class={self.only_on(Tab::Members)}>
+                      {self.memberships.view(
+                        &holder(ctx, group),
+                        &link.callback(Msg::List),
+                        &link.callback(Msg::MembershipsChanged),
+                      )}
+                    </div>
+                    {self.view_messages(error)}
+                  </>
                 }
             }
         }

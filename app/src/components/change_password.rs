@@ -1,47 +1,33 @@
+use crate::infra::encrypt::SealTo;
+use crate::infra::opaque::{
+    FinishFor, LoginState, begin_login, begin_registration, finish_login, finish_registration,
+    new_password_at_the_floor, registration_started, signed_in_key,
+};
 use crate::{
     components::{
         form::{field::Field, submit::Submit},
+        register_mfa::forget_session,
         router::AppRoute,
     },
     infra::{
-        api::HostService,
+        api::{HostService, LoginOutcome},
         common_component::{CommonComponent, CommonComponentParts},
-        encrypt::encrypt_password,
     },
 };
-use anyhow::{Result, bail};
-use graphql_client::GraphQLQuery;
-use lldap_auth::{login, opaque, registration};
+use anyhow::{Result, anyhow, bail};
+use lldap_auth::{login, opaque, registration, zeroize::Zeroizing};
 use validator_derive::Validate;
 use yew::prelude::*;
 use yew_form::Form;
 use yew_form_derive::Model;
 use yew_router::{prelude::History, scope_ext::RouterScopeExt};
 
-#[derive(GraphQLQuery)]
-#[graphql(
-    schema_path = "../schema.graphql",
-    query_path = "queries/get_kerberos_info.graphql",
-    response_derives = "Debug,Clone,PartialEq,Eq",
-    custom_scalars_module = "crate::infra::graphql"
-)]
-pub struct GetKerberosInfo;
-
-#[derive(GraphQLQuery)]
-#[graphql(
-    schema_path = "../schema.graphql",
-    query_path = "queries/sync_kerberos.graphql",
-    response_derives = "Debug,Clone",
-    custom_scalars_module = "crate::infra::graphql"
-)]
-pub struct SyncKerberosPassword;
-
 #[derive(PartialEq, Eq, Default)]
 enum OpaqueData {
     #[default]
     None,
-    Login(opaque::client::login::ClientLogin),
-    Registration(opaque::client::registration::ClientRegistration),
+    Login(Box<LoginState>, Zeroizing<String>),
+    Registration(Box<opaque::client::registration::ClientRegistration>),
 }
 
 impl OpaqueData {
@@ -52,50 +38,45 @@ impl OpaqueData {
 
 #[derive(Model, Validate, PartialEq, Eq, Clone, Default)]
 pub struct FormModel {
-    #[validate(custom(
-        function = "empty_or_long",
-        message = "Password should be longer than 8 characters"
-    ))]
     old_password: String,
-    #[validate(length(min = 8, message = "Invalid password. Min length: 8"))]
+    #[validate(custom(function = "new_password_at_the_floor"))]
     password: String,
     #[validate(must_match(other = "password", message = "Passwords must match"))]
     confirm_password: String,
-}
-
-fn empty_or_long(value: &str) -> Result<(), validator::ValidationError> {
-    if value.is_empty() || value.len() >= 8 {
-        Ok(())
-    } else {
-        Err(validator::ValidationError::new(""))
-    }
 }
 
 pub struct ChangePasswordForm {
     common: CommonComponentParts<Self>,
     form: Form<FormModel>,
     opaque_data: OpaqueData,
-    kerberos_info: Option<get_kerberos_info::GetKerberosInfoKerberosInfo>,
-    fetched_kerberos: bool,
-    encrypted_password: Option<String>,
+    checked_key: Option<String>,
+    ended: bool,
 }
 
-#[derive(Clone, PartialEq, Eq, Properties)]
+/// The two callbacks are given on the user's own page: the change ends their sessions (#1541).
+#[derive(Clone, PartialEq, Properties)]
 pub struct Props {
     pub username: String,
     pub is_admin: bool,
+    #[prop_or_default]
+    pub on_session_ended: Option<Callback<()>>,
+    #[prop_or_default]
+    pub on_logged_out: Option<Callback<()>>,
 }
+
+const SESSION_ENDED: &str = "Your password was changed, and every session of yours has ended. \
+                             Sign in again with your new password.";
 
 pub enum Msg {
     FormUpdate,
     Submit,
-    LoginStartResponse(Result<Box<login::ServerLoginStartResponse>>),
-    LoginFinishResponse(Result<(String, bool)>),
-    RegistrationStartResponse(Result<Box<registration::ServerRegistrationStartResponse>>),
+    LoginStartResponse(Result<Box<login::ServerLoginStart>>),
+    LoginFinishResponse(Result<LoginOutcome>),
+    RegistrationStartResponse(Result<Box<registration::ServerRegistrationStart>>),
     RegistrationFinishResponse(Result<()>),
-    KerberosInfoResponse(Result<get_kerberos_info::ResponseData>),
-    SyncKerberosResponse(Result<sync_kerberos_password::ResponseData>),
     SubmitNewPassword,
+    OwnChangeLoggedOut(Result<()>),
+    SignInAgain,
 }
 
 impl CommonComponent<ChangePasswordForm> for ChangePasswordForm {
@@ -107,119 +88,83 @@ impl CommonComponent<ChangePasswordForm> for ChangePasswordForm {
         use anyhow::Context;
         match msg {
             Msg::FormUpdate => Ok(true),
-            Msg::KerberosInfoResponse(res) => {
-                self.kerberos_info = Some(res?.kerberos_info);
-                Ok(true)
-            }
             Msg::Submit => {
+                if self.common.is_task_running() || self.opaque_data != OpaqueData::None {
+                    return Ok(false);
+                }
                 if !self.form.validate() {
                     bail!("Check the form for errors");
                 }
                 if ctx.props().is_admin {
                     self.handle_msg(ctx, Msg::SubmitNewPassword)
                 } else {
-                    let old_password = self.form.model().old_password.clone();
+                    let old_password = Zeroizing::new(self.form.model().old_password);
                     if old_password.is_empty() {
                         bail!("Current password is required for non-admin users");
                     }
-                    let mut rng = rand::rngs::OsRng;
-                    let login_start = opaque::client::login::start_login(&old_password, &mut rng)?;
-                    let req = login::ClientLoginStartRequest {
-                        username: ctx.props().username.clone().into(),
-                        login_start_request: login_start.message,
-                    };
-                    self.opaque_data = OpaqueData::Login(login_start.state);
+                    let (state, request) = begin_login(&ctx.props().username, &old_password)?;
+                    self.opaque_data = OpaqueData::Login(Box::new(state), old_password);
                     self.common.call_backend(
                         ctx,
-                        HostService::login_start(req),
+                        HostService::login_start(request),
                         Msg::LoginStartResponse,
                     );
-                    Ok(false)
+                    Ok(true)
                 }
             }
             Msg::LoginStartResponse(res) => {
-                let res = res.context("Old password verification failed")?;
-                let login_state = match self.opaque_data.take() {
-                    OpaqueData::Login(s) => s,
-                    _ => bail!("Invalid state"),
+                let held = self.opaque_data.take();
+                let res = res.context("The current password could not be checked. Try again.")?;
+                let OpaqueData::Login(state, password) = held else {
+                    bail!("Something went wrong. Reload the page and try again.");
                 };
-                let login_finish = opaque::client::login::finish_login(
-                    login_state,
-                    self.form.model().old_password.as_bytes(),
-                    res.credential_response,
-                    &mut rand::rngs::OsRng,
-                )?;
-                let req = login::ClientLoginFinishRequest {
-                    server_data: res.server_data,
-                    credential_finalization: login_finish.message,
-                };
+                let (request, checked_key) =
+                    finish_login(*state, &password, *res, FinishFor::PasswordCheck)
+                        .context("The current password could not be checked. Try again.")?;
+                self.checked_key = checked_key;
                 self.common.call_backend(
                     ctx,
-                    HostService::login_finish(req),
+                    HostService::login_finish(request),
                     Msg::LoginFinishResponse,
                 );
                 Ok(false)
             }
             Msg::LoginFinishResponse(res) => {
-                let _ = res.context("Old password incorrect")?;
+                // Verified, or verified with a code asked for: no session is made either way.
+                let _ = res.context("The current password is wrong.")?;
                 self.handle_msg(ctx, Msg::SubmitNewPassword)
             }
             Msg::SubmitNewPassword => {
-                let new_password = self.form.model().password.clone();
-
-                // Kerberos encryption (strict, same pattern as create_user.rs)
-                self.encrypted_password = None;
-                if let Some(info) = &self.kerberos_info {
-                    if let Some(ref pub_key_der_base64) = info.public_key_der_base64 {
-                        match encrypt_password(pub_key_der_base64, &new_password) {
-                            Ok(encrypted) => self.encrypted_password = Some(encrypted),
-                            Err(e) => bail!("Failed to encrypt password for Kerberos sync: {}", e),
-                        }
-                    } else {
-                        bail!(
-                            "Kerberos enabled but no public key available—check backend startup/logs"
-                        );
-                    }
-                }
-
-                if self.encrypted_password.is_none() {
-                    bail!("Kerberos password encryption failed");
-                }
-
-                // OPAQUE registration for new password
-                let mut rng = rand::rngs::OsRng;
-                let registration_start_request = opaque::client::registration::start_registration(
-                    new_password.as_bytes(),
-                    &mut rng,
-                )?;
-                let req = registration::ClientRegistrationStartRequest {
-                    username: ctx.props().username.clone().into(),
-                    registration_start_request: registration_start_request.message,
-                };
-                self.opaque_data = OpaqueData::Registration(registration_start_request.state);
+                let new_password = Zeroizing::new(self.form.model().password);
+                let (state, req) = begin_registration(&ctx.props().username, &new_password)?;
+                self.opaque_data = OpaqueData::Registration(Box::new(state));
                 self.common.call_backend(
                     ctx,
                     HostService::register_start(req),
                     Msg::RegistrationStartResponse,
                 );
-                Ok(false)
+                Ok(true)
             }
             Msg::RegistrationStartResponse(res) => {
-                let res = res.context("Could not initiate registration")?;
-                let registration = match self.opaque_data.take() {
-                    OpaqueData::Registration(r) => r,
-                    _ => bail!("Invalid state"),
+                let held = self.opaque_data.take();
+                let res = registration_started(res)?;
+                let registration = match held {
+                    OpaqueData::Registration(r) => *r,
+                    _ => bail!("Something went wrong. Reload the page and try again."),
                 };
-                let registration_finish = opaque::client::registration::finish_registration(
+                // An admin's page has no check of its own: the key its sign-in bound, if any.
+                let bound = match ctx.props().is_admin {
+                    true => signed_in_key(),
+                    false => self.checked_key.take(),
+                };
+                let new_password = Zeroizing::new(self.form.model().password);
+                let req = finish_registration(
                     registration,
-                    self.form.model().password.as_bytes(),
-                    res.registration_response,
-                    &mut rand::rngs::OsRng,
+                    &ctx.props().username,
+                    &new_password,
+                    *res,
+                    SealTo::Bound(bound.as_deref()),
                 )?;
-                let req = registration::ClientRegistrationFinishRequest {
-                    server_data: res.server_data,
-                    registration_upload: registration_finish.message,
-                };
                 self.common.call_backend(
                     ctx,
                     HostService::register_finish(req),
@@ -228,28 +173,30 @@ impl CommonComponent<ChangePasswordForm> for ChangePasswordForm {
                 Ok(false)
             }
             Msg::RegistrationFinishResponse(response) => {
-                response.context("Failed to set new password")?;
-                if let Some(enc_pw) = &self.encrypted_password {
-                    let variables = sync_kerberos_password::Variables {
-                        user_id: ctx.props().username.clone(),
-                        encrypted_password: enc_pw.clone(),
-                    };
-                    self.common.call_graphql::<SyncKerberosPassword, _>(
-                        ctx,
-                        variables,
-                        Msg::SyncKerberosResponse,
-                        "Error syncing Kerberos password",
-                    );
-                    Ok(false)
+                response.map_err(|e| anyhow!("Failed to set new password: {e:#}"))?;
+                if ctx.props().on_session_ended.is_some() {
+                    let logout = HostService::logout();
+                    self.common
+                        .call_backend(ctx, logout, Msg::OwnChangeLoggedOut);
                 } else {
                     self.navigate_to_user_details(ctx);
-                    Ok(true)
                 }
-            }
-            Msg::SyncKerberosResponse(response) => {
-                response?;
-                self.navigate_to_user_details(ctx);
                 Ok(true)
+            }
+            Msg::OwnChangeLoggedOut(res) => {
+                res?;
+                forget_session()?;
+                self.ended = true;
+                if let Some(ended) = &ctx.props().on_session_ended {
+                    ended.emit(());
+                }
+                Ok(true)
+            }
+            Msg::SignInAgain => {
+                if let Some(logged_out) = &ctx.props().on_logged_out {
+                    logged_out.emit(());
+                }
+                Ok(false)
             }
         }
     }
@@ -276,9 +223,8 @@ impl Component for ChangePasswordForm {
             common: CommonComponentParts::<Self>::create(),
             form: Form::<FormModel>::new(FormModel::default()),
             opaque_data: OpaqueData::None,
-            kerberos_info: None,
-            fetched_kerberos: false,
-            encrypted_password: None,
+            checked_key: None,
+            ended: false,
         }
     }
 
@@ -289,11 +235,22 @@ impl Component for ChangePasswordForm {
     fn view(&self, ctx: &Context<Self>) -> Html {
         let link = ctx.link();
         let is_admin = ctx.props().is_admin;
-
-        if self.kerberos_info.is_none() {
-            return html! { <div>{"Loading Kerberos configuration..."}</div> };
+        if self.ended {
+            return html! {
+              <>
+                <div class="alert alert-success mt-4">
+                  <p class="mb-0">{SESSION_ENDED}</p>
+                </div>
+                <button
+                  type="button"
+                  class="btn btn-primary"
+                  onclick={link.callback(|_| Msg::SignInAgain)}>
+                  <i class="bi-box-arrow-in-right me-2"></i>
+                  {"Sign in"}
+                </button>
+              </>
+            };
         }
-
         html! {
             <>
             <div class="mb-2 mt-2">
@@ -345,16 +302,22 @@ impl Component for ChangePasswordForm {
             </>
         }
     }
+}
 
-    fn rendered(&mut self, ctx: &Context<Self>, first_render: bool) {
-        if first_render && !self.fetched_kerberos {
-            self.common.call_graphql::<GetKerberosInfo, _>(
-                ctx,
-                get_kerberos_info::Variables {},
-                Msg::KerberosInfoResponse,
-                "Failed to load Kerberos info",
-            );
-            self.fetched_kerberos = true;
-        }
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use lldap_auth::PASSWORD_MIN_LENGTH;
+    use validator::Validate;
+
+    #[test]
+    fn test_a_short_current_password_is_not_refused_on_the_page() {
+        let new_password = "x".repeat(PASSWORD_MIN_LENGTH);
+        let model = FormModel {
+            old_password: "x".repeat(PASSWORD_MIN_LENGTH - 1),
+            password: new_password.clone(),
+            confirm_password: new_password,
+        };
+        assert!(model.validate().is_ok());
     }
 }

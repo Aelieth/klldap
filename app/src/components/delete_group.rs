@@ -1,6 +1,9 @@
+use crate::components::{
+    delete_ou::outcome_lines, modal_dialog::ModalDialog, status_modal::StatusModal,
+};
 use crate::infra::{
     common_component::{CommonComponent, CommonComponentParts},
-    modal::Modal,
+    modal::ModalHandle,
 };
 use anyhow::{Error, Result};
 use graphql_client::GraphQLQuery;
@@ -17,8 +20,8 @@ pub struct DeleteGroupQuery;
 
 pub struct DeleteGroup {
     common: CommonComponentParts<Self>,
-    node_ref: NodeRef,
-    modal: Option<Modal>,
+    modal: ModalHandle,
+    done: Vec<String>,
 }
 
 #[derive(yew::Properties, Clone, PartialEq, Debug)]
@@ -33,6 +36,7 @@ pub enum Msg {
     ConfirmDeleteGroup,
     DismissModal,
     DeleteGroupResponse(Result<delete_group_query::ResponseData>, i64),
+    DismissOutcome,
 }
 
 impl CommonComponent<DeleteGroup> for DeleteGroup {
@@ -46,7 +50,7 @@ impl CommonComponent<DeleteGroup> for DeleteGroup {
                 if ctx.props().selected_groups.is_empty() {
                     return Ok(true);
                 }
-                self.modal.as_ref().expect("modal not initialized").show();
+                self.modal.show();
                 Ok(true)
             }
             Msg::ConfirmDeleteGroup => {
@@ -58,22 +62,33 @@ impl CommonComponent<DeleteGroup> for DeleteGroup {
                         "Error trying to delete group",
                     );
                 }
-                self.modal.as_ref().expect("modal not initialized").hide();
+                self.modal.hide();
                 Ok(true)
             }
             Msg::DismissModal => {
-                self.modal.as_ref().expect("modal not initialized").hide();
+                self.modal.hide();
                 Ok(true)
             }
             Msg::DeleteGroupResponse(response, group_id) => {
                 match response {
-                    Ok(_) => {
+                    Ok(data) => {
+                        let o = data.delete_group;
+                        let lines = outcome_lines([
+                            ("Removed", &o.removed),
+                            ("Retired", &o.retired),
+                            ("Warnings", &o.warnings),
+                        ]);
+                        self.done.push(lines.join(". "));
                         ctx.props().on_group_deleted.emit(group_id);
                     }
                     Err(e) => {
                         ctx.props().on_error.emit(e);
                     }
                 }
+                Ok(true)
+            }
+            Msg::DismissOutcome => {
+                self.done.clear();
                 Ok(true)
             }
         }
@@ -91,19 +106,13 @@ impl Component for DeleteGroup {
     fn create(_: &Context<Self>) -> Self {
         Self {
             common: CommonComponentParts::<Self>::create(),
-            node_ref: NodeRef::default(),
-            modal: None,
+            modal: ModalHandle::new(),
+            done: Vec::new(),
         }
     }
 
     fn rendered(&mut self, _: &Context<Self>, first_render: bool) {
-        if first_render {
-            self.modal = Some(Modal::new(
-                self.node_ref
-                    .cast::<web_sys::Element>()
-                    .expect("Modal node is not an element"),
-            ));
-        }
+        self.modal.init_on_first_render(first_render);
     }
 
     fn update(&mut self, ctx: &Context<Self>, msg: Self::Message) -> bool {
@@ -135,6 +144,12 @@ impl Component for DeleteGroup {
             {button_text}
           </button>
           {self.show_modal(ctx)}
+          { if self.done.is_empty() { html! {} } else { html! {
+            <StatusModal
+              message={self.done.join("; ")}
+              is_success={true}
+              on_dismiss={link.callback(|_| Msg::DismissOutcome)} />
+          } } }
           </>
         }
     }
@@ -144,51 +159,22 @@ impl DeleteGroup {
     fn show_modal(&self, ctx: &Context<Self>) -> Html {
         let link = &ctx.link();
         let count = ctx.props().selected_groups.len();
+        let noun = if count == 1 { "group" } else { "groups" };
 
         html! {
-          <div
-            class="modal fade"
+          <ModalDialog
             id="deleteGroupsModal"
-            tabindex="-1"
-            aria-labelledby="deleteGroupsModalLabel"
-            aria-hidden="true"
-            ref={self.node_ref.clone()}>
-            <div class="modal-dialog">
-              <div class="modal-content">
-                <div class="modal-header">
-                  <h5 class="modal-title" id="deleteGroupsModalLabel">{format!("Delete {} groups?", count)}</h5>
-                  <button
-                    type="button"
-                    class="btn-close"
-                    aria-label="Close"
-                    onclick={link.callback(|_| Msg::DismissModal)} />
-                </div>
-                <div class="modal-body">
-                  <span>
-                    {"Are you sure you want to permanently delete "}
-                    <b>{count}</b>{" selected groups? This action cannot be undone."}
-                  </span>
-                </div>
-                <div class="modal-footer">
-                  <button
-                    type="button"
-                    class="btn btn-secondary"
-                    onclick={link.callback(|_| Msg::DismissModal)}>
-                    <i class="bi-x-circle me-2"></i>
-                    {"Cancel"}
-                  </button>
-                  <button
-                    type="button"
-                    onclick={link.callback(|_| Msg::ConfirmDeleteGroup)}
-                    class="btn btn-danger"
-                    disabled={self.common.is_task_running()}>
-                    <i class="bi-check-circle me-2"></i>
-                    {"Yes, delete them"}
-                  </button>
-                </div>
-              </div>
-            </div>
-          </div>
+            node_ref={self.modal.node_ref()}
+            title={format!("Delete {count} {noun}?")}
+            on_close={link.callback(|_| Msg::DismissModal)}
+            confirm_label="Yes, delete them"
+            confirm_disabled={self.common.is_task_running()}
+            on_confirm={link.callback(|_| Msg::ConfirmDeleteGroup)}>
+            <span>
+              {"Are you sure you want to permanently delete "}
+              <b>{count}</b>{format!(" selected {noun}? This action cannot be undone.")}
+            </span>
+          </ModalDialog>
         }
     }
 }

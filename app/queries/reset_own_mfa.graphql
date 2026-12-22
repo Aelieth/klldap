@@ -1,0 +1,5 @@
+mutation ResetOwnMfa($code: String!, $passwordProof: String!) {
+  resetOwnMfa(code: $code, passwordProof: $passwordProof) {
+    ok
+  }
+}

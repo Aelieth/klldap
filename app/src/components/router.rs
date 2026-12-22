@@ -14,6 +14,10 @@ pub enum AppRoute {
     ListUsers,
     #[at("/user/:user_id/password")]
     ChangePassword { user_id: String },
+    #[at("/user/:user_id/mfa/reset")]
+    ResetOwnMfa { user_id: String },
+    #[at("/user/:user_id/mfa")]
+    RegisterMfa { user_id: String },
     #[at("/user/:user_id")]
     UserDetails { user_id: String },
     #[at("/groups/create")]
@@ -22,6 +26,8 @@ pub enum AppRoute {
     ListGroups,
     #[at("/group/:group_id")]
     GroupDetails { group_id: i64 },
+    #[at("/policies")]
+    ListPolicies,
     #[at("/user-attributes")]
     ListUserSchema,
     #[at("/user-attributes/create")]
@@ -30,6 +36,16 @@ pub enum AppRoute {
     ListGroupSchema,
     #[at("/group-attributes/create")]
     CreateGroupAttribute,
+    #[at("/kerberos")]
+    Kerberos,
+    #[at("/kerberos/devices")]
+    KerberosDevices,
+    #[at("/kerberos/devices/create")]
+    CreateKerberosDevice,
+    #[at("/kerberos/device/:service/:host")]
+    KerberosDevice { service: String, host: String },
+    #[at("/kerberos/admin-rights")]
+    KerberosAdminRights,
     #[at("/federation")]
     Federation,
     #[at("/")]

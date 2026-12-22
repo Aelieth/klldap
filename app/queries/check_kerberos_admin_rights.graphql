@@ -1,0 +1,37 @@
+query CheckKerberosAdminRights($text: String!) {
+  checkKerberosAdminRights(text: $text) {
+    errors {
+      line
+      message
+    }
+    warnings {
+      line
+      message
+    }
+    lines {
+      line
+      kind
+      client
+      letters
+      target
+      restrictions
+      grants
+    }
+    diff {
+      change
+      text
+      view {
+        client
+        target
+        restrictions
+        grants
+      }
+    }
+    builtIn {
+      client
+      target
+      restrictions
+      grants
+    }
+  }
+}

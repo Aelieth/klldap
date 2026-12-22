@@ -1,112 +1,101 @@
-use crate::sql_backend_handler::SqlBackendHandler;
+use crate::sql_backend_handler::{
+    SqlBackendHandler, attribute_value_to_db_bytes, bool_to_expr, describe_changes,
+    get_repeated_filter, is_backend_writable_readonly_attribute, like, lower_value_text,
+};
+use crate::sql_user_backend_handler::{
+    allowed_ous_in, require_allowed_ou, validate_ou_attributes_in, validate_ou_attrs,
+};
 use async_trait::async_trait;
 use lldap_domain::{
-    is_builtin_group,
     requests::{CreateGroupRequest, UpdateGroupRequest},
     types::{
         Attribute, AttributeName, AttributeValue, Cardinality, Group, GroupDetails, GroupId,
-        Serialized, UserId, Uuid,
+        Serialized, UserId, Uuid, is_builtin_group,
     },
 };
+use lldap_domain_handlers::enforcement::{self, mfa_can_be_on};
 use lldap_domain_handlers::handler::{
-    GroupBackendHandler, GroupListerBackendHandler, GroupRequestFilter, ReadSchemaBackendHandler,
-    SubStringFilter, SystemConfigBackendHandler,
+    DeleteOutcome, GroupBackendHandler, GroupListerBackendHandler, GroupRequestFilter,
+    ReadSchemaBackendHandler, SubStringFilter,
+};
+use lldap_domain_handlers::kerberos::require_kdc_ready;
+use lldap_domain_handlers::logging::{self, LogKind};
+use lldap_domain_handlers::mfa::{
+    MFA_DISABLED_GROUP, MfaPolicy, allowed_rename, is_protected_group,
 };
 use lldap_domain_model::{
     error::{DomainError, Result},
-    model::{self, GroupColumn, MembershipColumn, deserialize},
+    model::{self, GroupColumn, MembershipColumn, codec},
 };
+use sea_orm::DbBackend;
 use sea_orm::{
-    ActiveModelTrait, ColumnTrait, DatabaseTransaction, EntityTrait, QueryFilter, QueryOrder,
-    QuerySelect, QueryTrait, Set, TransactionTrait,
-    sea_query::{Alias, Cond, Expr, Func, IntoCondition, OnConflict, SimpleExpr},
+    ActiveModelTrait, ColumnTrait, DatabaseTransaction, EntityTrait, PaginatorTrait, QueryFilter,
+    QueryOrder, QuerySelect, QueryTrait, Set, TransactionTrait,
+    sea_query::{Alias, Cond, Expr, ExprTrait, Func, IntoCondition, OnConflict, SimpleExpr},
 };
 use tracing::instrument;
 
-// Helper: Convert AttributeValue to raw bytes for the EAV value BLOB column
-fn attribute_value_to_db_bytes(value: &AttributeValue) -> Vec<u8> {
-    match value {
-        AttributeValue::String(Cardinality::Singleton(s)) => s.as_bytes().to_vec(),
-        AttributeValue::String(Cardinality::Unbounded(list)) => {
-            serde_json::to_vec(list).unwrap_or_else(|_| b"[]".to_vec())
-        }
-        AttributeValue::Integer(Cardinality::Singleton(i)) => i.to_string().as_bytes().to_vec(),
-        AttributeValue::Avatar(Cardinality::Singleton(p)) => p.0.clone(),
-        AttributeValue::DateTime(Cardinality::Singleton(dt)) => {
-            dt.and_utc().timestamp().to_string().as_bytes().to_vec()
-        }
-        _ => vec![],
-    }
-}
+/// User ids per `ou` lookup, well under every engine's limit on bound values (SQLite's is 32,766).
+const IDS_PER_QUERY: usize = 1_000;
 
-fn is_backend_writable_readonly_attribute(name: &str) -> bool {
-    matches!(
-        name,
-        "ou" | "kerberossync" | "allowedous" | "krb_principal_name"
-    )
-}
+pub(crate) const POSIX_GROUP_ATTR_PREDICATE: &str = "group_attribute_name = 'gidnumber'";
 
 fn attribute_condition(name: AttributeName, value: Option<&AttributeValue>) -> Cond {
+    let posix_predicate = (value.is_some() && name.as_str() == "gidnumber")
+        .then(|| Expr::cust(POSIX_GROUP_ATTR_PREDICATE));
+    let mut query = model::GroupAttributes::find()
+        .select_only()
+        .column(model::GroupAttributesColumn::GroupId)
+        .filter(model::GroupAttributesColumn::AttributeName.eq(name))
+        .filter(
+            value
+                .map(|v| model::GroupAttributesColumn::Value.eq(attribute_value_to_db_bytes(v)))
+                .unwrap_or_else(|| SimpleExpr::Constant(true.into())),
+        );
+    if let Some(predicate) = posix_predicate {
+        query = query.filter(predicate);
+    }
     Expr::in_subquery(
         Expr::col(GroupColumn::GroupId.as_column_ref()),
-        model::GroupAttributes::find()
-            .select_only()
-            .column(model::GroupAttributesColumn::GroupId)
-            .filter(model::GroupAttributesColumn::AttributeName.eq(name))
-            .filter(
-                value
-                    .map(|v| model::GroupAttributesColumn::Value.eq(attribute_value_to_db_bytes(v)))
-                    .unwrap_or_else(|| SimpleExpr::Constant(true.into())),
-            )
-            .into_query(),
+        query.into_query(),
     )
     .into_condition()
 }
 
-fn attribute_substring_condition(name: AttributeName, filter: &SubStringFilter) -> Cond {
-    let like_pattern = filter.to_sql_filter();
+fn attribute_substring_condition(
+    name: AttributeName,
+    filter: &SubStringFilter,
+    backend: DbBackend,
+) -> Cond {
     Expr::in_subquery(
         Expr::col(GroupColumn::GroupId.as_column_ref()),
         model::GroupAttributes::find()
             .select_only()
             .column(model::GroupAttributesColumn::GroupId)
             .filter(model::GroupAttributesColumn::AttributeName.eq(name.clone()))
-            .filter(
-                SimpleExpr::FunctionCall(Func::lower(Expr::col(
-                    model::GroupAttributesColumn::Value,
-                )))
-                .like(like_pattern),
-            )
+            .filter(like(
+                lower_value_text(model::GroupAttributesColumn::Value, backend),
+                filter,
+                backend,
+            ))
             .into_query(),
     )
     .into_condition()
 }
 
-fn get_group_filter_expr(filter: GroupRequestFilter) -> Cond {
+fn get_group_filter_expr(filter: GroupRequestFilter, backend: DbBackend) -> Cond {
     use GroupRequestFilter::*;
     let group_table = Alias::new("groups");
-    fn bool_to_expr(b: bool) -> Cond {
-        SimpleExpr::Value(b.into()).into_condition()
-    }
-    fn get_repeated_filter(
-        fs: Vec<GroupRequestFilter>,
-        condition: Cond,
-        default_value: bool,
-    ) -> Cond {
-        if fs.is_empty() {
-            bool_to_expr(default_value)
-        } else {
-            fs.into_iter()
-                .map(get_group_filter_expr)
-                .fold(condition, Cond::add)
-        }
-    }
     match filter {
         True => bool_to_expr(true),
         False => bool_to_expr(false),
-        And(fs) => get_repeated_filter(fs, Cond::all(), true),
-        Or(fs) => get_repeated_filter(fs, Cond::any(), false),
-        Not(f) => get_group_filter_expr(*f).not(),
+        And(fs) => {
+            get_repeated_filter(fs, Cond::all(), true, |f| get_group_filter_expr(f, backend))
+        }
+        Or(fs) => get_repeated_filter(fs, Cond::any(), false, |f| {
+            get_group_filter_expr(f, backend)
+        }),
+        Not(f) => get_group_filter_expr(*f, backend).not(),
         DisplayName(name) => GroupColumn::LowercaseDisplayName
             .eq(name.as_str().to_lowercase())
             .into_condition(),
@@ -121,22 +110,19 @@ fn get_group_filter_expr(filter: GroupRequestFilter) -> Cond {
                     .into_query(),
             )
             .into_condition(),
-        DisplayNameSubString(filter) => SimpleExpr::FunctionCall(Func::lower(Expr::col((
-            group_table,
-            GroupColumn::LowercaseDisplayName,
-        ))))
-        .like(filter.to_sql_filter())
-        .into_condition(),
+        DisplayNameSubString(filter) => like(
+            Func::lower(Expr::col((group_table, GroupColumn::LowercaseDisplayName))).into(),
+            &filter,
+            backend,
+        ),
         AttributeEquality(name, value) => attribute_condition(name, Some(&value)),
         CustomAttributePresent(name) => attribute_condition(name, None),
 
-        // NEW: GreaterOrEqual / LessOrEqual for timestamps (group side) — closes #1308
         GreaterOrEqual(column, value) => {
             let col = column.to_ascii_lowercase();
             match col.as_str() {
                 "creationdate" => {
-                    // Use table alias to avoid ambiguous column error when the filter
-                    // expression is evaluated inside a joined subquery (find_also_linked).
+                    // A table alias, or the filter is ambiguous inside find_also_linked's join.
                     Expr::col((group_table.clone(), GroupColumn::CreationDate))
                         .gte(value)
                         .into_condition()
@@ -172,27 +158,7 @@ fn get_group_filter_expr(filter: GroupRequestFilter) -> Cond {
                 }
             }
         }
-        AttributeGreaterOrEqual(name, value) => Expr::in_subquery(
-            Expr::col(GroupColumn::GroupId.as_column_ref()),
-            model::GroupAttributes::find()
-                .select_only()
-                .column(model::GroupAttributesColumn::GroupId)
-                .filter(model::GroupAttributesColumn::AttributeName.eq(name))
-                .filter(model::GroupAttributesColumn::Value.gte(value))
-                .into_query(),
-        )
-        .into_condition(),
-        AttributeLessOrEqual(name, value) => Expr::in_subquery(
-            Expr::col(GroupColumn::GroupId.as_column_ref()),
-            model::GroupAttributes::find()
-                .select_only()
-                .column(model::GroupAttributesColumn::GroupId)
-                .filter(model::GroupAttributesColumn::AttributeName.eq(name))
-                .filter(model::GroupAttributesColumn::Value.lte(value))
-                .into_query(),
-        )
-        .into_condition(),
-        AttributeSubString(name, filter) => attribute_substring_condition(name, &filter),
+        AttributeSubString(name, filter) => attribute_substring_condition(name, &filter, backend),
     }
 }
 
@@ -200,89 +166,96 @@ fn get_group_filter_expr(filter: GroupRequestFilter) -> Cond {
 impl GroupListerBackendHandler for SqlBackendHandler {
     #[instrument(skip(self), level = "debug", ret, err)]
     async fn list_groups(&self, filters: Option<GroupRequestFilter>) -> Result<Vec<Group>> {
-        let filters = filters
-            .map(|f| {
-                GroupColumn::GroupId
-                    .in_subquery(
-                        model::Group::find()
-                            .find_also_linked(model::memberships::GroupToUser)
-                            .select_only()
-                            .column(GroupColumn::GroupId)
-                            .filter(get_group_filter_expr(f))
-                            .into_query(),
-                    )
-                    .into_condition()
-            })
-            .unwrap_or_else(|| SimpleExpr::Value(true.into()).into_condition());
-        let results = model::Group::find()
-            .order_by_asc(GroupColumn::GroupId)
-            .find_with_related(model::Membership)
-            .filter(filters.clone())
-            .all(&self.sql_pool)
-            .await?;
-        // Step 1: Collect all user IDs across all groups first
-        let all_user_ids: Vec<UserId> = results
-            .iter()
-            .flat_map(|(_, memberships)| memberships.iter().map(|m| m.user_id.clone()))
-            .collect();
+        self.list_groups_with_members(filters, true).await
+    }
 
-        // Step 2: Fetch OU for all users in one query (efficient)
-        let member_ous: std::collections::HashMap<UserId, String> = if all_user_ids.is_empty() {
-            std::collections::HashMap::new()
-        } else {
-            let ou_attrs = model::UserAttributes::find()
-                .filter(model::UserAttributesColumn::UserId.is_in(all_user_ids.clone()))
-                .filter(model::UserAttributesColumn::AttributeName.eq("ou"))
-                .all(&self.sql_pool)
-                .await?;
-
-            ou_attrs
-                .into_iter()
-                .filter_map(|attr| {
-                    String::from_utf8(attr.value.0.clone())
-                        .ok()
-                        .map(|ou| (attr.user_id, ou))
-                })
-                .collect()
+    #[instrument(skip(self), level = "debug", ret, err)]
+    async fn list_groups_with_members(
+        &self,
+        filters: Option<GroupRequestFilter>,
+        include_members: bool,
+    ) -> Result<Vec<Group>> {
+        let backend = self.sql_pool.get_database_backend();
+        let filter_expr = filters.map(|f| get_group_filter_expr(f, backend));
+        let query = model::Group::find().order_by_asc(GroupColumn::GroupId);
+        let group_rows = match &filter_expr {
+            Some(expr) => query.filter(expr.clone()).all(&self.sql_pool).await?,
+            None => query.all(&self.sql_pool).await?,
         };
-
-        // Step 3: Build groups with real GroupMember data
-        let mut groups: Vec<_> = results
+        if group_rows.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut groups: Vec<_> = group_rows
             .into_iter()
-            .map(|(group, memberships)| {
-                use std::collections::BTreeSet;
-
-                // Deduplicate by user_id (sufficient for uniquemember)
-                let mut seen = BTreeSet::new();
-                let mut unique_users = Vec::new();
-
-                for m in memberships {
-                    if seen.insert(m.user_id.clone()) {
-                        let ou = member_ous
-                            .get(&m.user_id)
-                            .cloned()
-                            .unwrap_or_else(|| "people".to_string());
-
-                        unique_users.push(lldap_domain::types::GroupMember {
-                            user_id: m.user_id,
-                            ou,
-                        });
-                    }
-                }
-
-                Group {
-                    users: unique_users,
-                    ..group.into()
-                }
+            .map(|group| Group {
+                users: Vec::new(),
+                ..group.into()
             })
             .collect();
-
+        if include_members {
+            let group_ids: Vec<GroupId> = groups.iter().map(|g| g.id).collect();
+            let mut memberships = Vec::new();
+            for ids in group_ids.chunks(IDS_PER_QUERY) {
+                memberships.extend(
+                    model::Membership::find()
+                        .select_only()
+                        .columns([MembershipColumn::GroupId, MembershipColumn::UserId])
+                        .filter(MembershipColumn::GroupId.is_in(ids.iter().copied()))
+                        .order_by_asc(MembershipColumn::GroupId)
+                        .order_by_asc(MembershipColumn::UserId)
+                        .into_tuple::<(GroupId, UserId)>()
+                        .all(&self.sql_pool)
+                        .await?,
+                );
+            }
+            let distinct_users: Vec<&UserId> = memberships
+                .iter()
+                .map(|(_, user_id)| user_id)
+                .collect::<std::collections::BTreeSet<_>>()
+                .into_iter()
+                .collect();
+            let mut member_ous = std::collections::HashMap::new();
+            for user_ids in distinct_users.chunks(IDS_PER_QUERY) {
+                let ou_attrs = model::UserAttributes::find()
+                    .select_only()
+                    .columns([
+                        model::UserAttributesColumn::UserId,
+                        model::UserAttributesColumn::Value,
+                    ])
+                    .filter(
+                        model::UserAttributesColumn::UserId
+                            .is_in(user_ids.iter().copied().cloned()),
+                    )
+                    .filter(model::UserAttributesColumn::AttributeName.eq("ou"))
+                    .into_tuple::<(UserId, Serialized)>()
+                    .all(&self.sql_pool)
+                    .await?;
+                member_ous.extend(ou_attrs.into_iter().filter_map(|(user_id, value)| {
+                    String::from_utf8(value.0).ok().map(|ou| (user_id, ou))
+                }));
+            }
+            let mut members_iter = memberships.into_iter().peekable();
+            for group in groups.iter_mut() {
+                while let Some((_, user_id)) = members_iter.next_if(|(gid, _)| *gid == group.id) {
+                    let ou = member_ous
+                        .get(&user_id)
+                        .cloned()
+                        .unwrap_or_else(|| "people".to_string());
+                    group
+                        .users
+                        .push(lldap_domain::types::GroupMember { user_id, ou });
+                }
+            }
+        }
+        // TODO: should be wrapped in a transaction
         let schema = self.get_schema().await?;
+        let attr_filter =
+            filter_expr.unwrap_or_else(|| SimpleExpr::Value(true.into()).into_condition());
         let attributes = model::GroupAttributes::find()
             .filter(
                 model::GroupAttributesColumn::GroupId.in_subquery(
                     model::Group::find()
-                        .filter(filters)
+                        .filter(attr_filter)
                         .select_only()
                         .column(model::groups::Column::GroupId)
                         .into_query(),
@@ -293,23 +266,14 @@ impl GroupListerBackendHandler for SqlBackendHandler {
             .all(&self.sql_pool)
             .await?;
         let mut attributes_iter = attributes.into_iter().peekable();
-        use itertools::Itertools;
         for group in groups.iter_mut() {
-            let mut attrs: Vec<_> = attributes_iter
-                .take_while_ref(|u| u.group_id == group.id)
-                .map(|a| {
-                    deserialize::deserialize_attribute(
-                        a.attribute_name,
-                        &a.value,
-                        schema.group_attributes(),
-                    )
-                })
-                .collect::<Result<Vec<_>>>()?;
-
-            // Defensive canonical remap on group read path (symmetry with user side)
-            for attr in &mut attrs {
+            let mut attrs = Vec::new();
+            while let Some(a) = attributes_iter.next_if(|u| u.group_id == group.id) {
+                let mut attr =
+                    codec::decode_attribute(a.attribute_name, &a.value, schema.group_attributes())?;
                 attr.name =
                     SqlBackendHandler::canonical_group_attribute_name(&schema, attr.name.as_str());
+                attrs.push(attr);
             }
             group.attributes = attrs;
         }
@@ -336,13 +300,9 @@ impl GroupBackendHandler for SqlBackendHandler {
         group_details.attributes = attributes
             .into_iter()
             .map(|a| {
-                let mut attr = deserialize::deserialize_attribute(
-                    a.attribute_name,
-                    &a.value,
-                    schema.group_attributes(),
-                )?;
+                let mut attr =
+                    codec::decode_attribute(a.attribute_name, &a.value, schema.group_attributes())?;
 
-                // Defensive canonical remap (consistent with user side)
                 attr.name =
                     SqlBackendHandler::canonical_group_attribute_name(&schema, attr.name.as_str());
                 Ok(attr)
@@ -353,32 +313,121 @@ impl GroupBackendHandler for SqlBackendHandler {
 
     #[instrument(skip(self), level = "debug", err, fields(group_id = ?request.group_id))]
     async fn update_group(&self, request: UpdateGroupRequest) -> Result<()> {
-        // === Protect built-in groups from rename (defense in depth) ===
-        if request.display_name.is_some() {
-            let current = self.get_group_details(request.group_id).await?;
-            if is_builtin_group(current.display_name.as_str()) {
-                return Err(DomainError::InternalError(format!(
-                    "Cannot rename built-in group '{}'",
-                    current.display_name
-                )));
-            }
+        require_kdc_ready()?;
+        let current_name = model::Group::find_by_id(request.group_id)
+            .select_only()
+            .column(GroupColumn::DisplayName)
+            .into_tuple::<(String,)>()
+            .one(&self.sql_pool)
+            .await?
+            .map(|(name,)| name)
+            .ok_or_else(|| {
+                DomainError::Refused(format!("Group {} does not exist.", request.group_id.0))
+            })?;
+        let mfa = mfa_can_be_on(self.mfa_policy, self.policy_cache);
+        let new_name = request.display_name.as_ref().map(|name| name.as_str());
+        let allowed = new_name.is_some_and(|new| allowed_rename(&current_name, new));
+        if new_name.is_some() && is_protected_group(&current_name, mfa) && !allowed {
+            return Err(DomainError::InternalError(format!(
+                "Cannot rename built-in group '{current_name}'"
+            )));
         }
-
-        Ok(self
+        let exempting = new_name == Some(MFA_DISABLED_GROUP);
+        let changes = describe_changes(
+            &request.insert_attributes,
+            &request.delete_attributes,
+            &[("display_name", request.display_name.is_some())],
+        );
+        let group_id = request.group_id;
+        let members = self
             .sql_pool
-            .transaction::<_, (), DomainError>(|transaction| {
-                Box::pin(
-                    async move { Self::update_group_with_transaction(request, transaction).await },
-                )
+            .transaction::<_, u64, DomainError>(|transaction| {
+                Box::pin(async move {
+                    Self::update_group_with_transaction(request, transaction).await?;
+                    if !exempting {
+                        return Ok(0);
+                    }
+                    let members =
+                        model::Membership::find().filter(MembershipColumn::GroupId.eq(group_id));
+                    Ok(members.count(transaction).await?)
+                })
             })
-            .await?)
+            .await
+            .map_err(DomainError::from)
+            .map_err(|e| match e {
+                DomainError::DatabaseError(sea_orm::DbErr::RecordNotUpdated) => {
+                    DomainError::Refused(format!("Group {} does not exist.", group_id.0))
+                }
+                other => other,
+            })?;
+        let changes = match exempting {
+            true => format!("{changes}; members exempt from MFA: {members}"),
+            false => changes,
+        };
+        logging::record(LogKind::GroupUpdate, Some(&current_name), Some(&changes));
+        if exempting {
+            enforcement::policy_changed(self, self.policy_cache).await;
+        }
+        Ok(())
+    }
+
+    #[instrument(skip(self), level = "debug", err)]
+    async fn change_groups_ou(&self, group_ids: &[GroupId], new_ou: &str) -> Result<()> {
+        require_kdc_ready()?;
+        let ids = group_ids.to_vec();
+        let ou = new_ou.to_owned();
+        let moves = self
+            .sql_pool
+            .transaction::<_, Vec<(String, String)>, DomainError>(|transaction| {
+                Box::pin(async move {
+                    let allowed = allowed_ous_in(transaction).await?;
+                    require_allowed_ou(&allowed, &ou)?;
+                    let mut done = Vec::with_capacity(ids.len());
+                    for group_id in ids {
+                        let name = model::Group::find_by_id(group_id)
+                            .select_only()
+                            .column(GroupColumn::DisplayName)
+                            .into_tuple::<(String,)>()
+                            .one(transaction)
+                            .await?
+                            .map(|(n,)| n)
+                            .ok_or_else(|| {
+                                DomainError::Refused(format!(
+                                    "Group {} does not exist.",
+                                    group_id.0
+                                ))
+                            })?;
+                        let request = UpdateGroupRequest {
+                            group_id,
+                            display_name: None,
+                            delete_attributes: vec![],
+                            insert_attributes: vec![Attribute {
+                                name: "ou".into(),
+                                value: ou.clone().into(),
+                            }],
+                        };
+                        let changes = describe_changes(&request.insert_attributes, &[], &[]);
+                        Self::update_group_with_transaction(request, transaction).await?;
+                        done.push((name, changes));
+                    }
+                    Ok(done)
+                })
+            })
+            .await?;
+        for (name, changes) in moves {
+            logging::record(LogKind::GroupUpdate, Some(&name), Some(&changes));
+        }
+        Ok(())
     }
 
     #[instrument(skip(self), level = "debug", ret, err)]
     async fn create_group(&self, request: CreateGroupRequest) -> Result<GroupId> {
+        require_kdc_ready()?;
         let now = chrono::Utc::now().naive_utc();
         let uuid = Uuid::from_name_and_date(request.display_name.as_str(), &now);
-        let lower_display_name = request.display_name.as_str().to_lowercase();
+        let display_name = request.display_name.as_str().to_owned();
+        let lower_display_name = display_name.to_lowercase();
+        let numbered = !is_builtin_group(&display_name);
 
         let new_group = model::groups::ActiveModel {
             display_name: Set(request.display_name),
@@ -389,74 +438,52 @@ impl GroupBackendHandler for SqlBackendHandler {
             ..Default::default()
         };
 
-        // Get default OU from allowed OUs (or fall back to "groups")
-        let allowed_ous = self.get_allowed_ous().await?;
-        let default_ou = allowed_ous
-            .into_iter()
-            .next()
-            .unwrap_or_else(|| "groups".to_string());
-
-        Ok(self
+        let group_id = self
             .sql_pool
             .transaction::<_, GroupId, DomainError>(|transaction| {
                 Box::pin(async move {
                     let schema = Self::get_schema_with_transaction(transaction).await?;
+                    let allowed = allowed_ous_in(transaction).await?;
 
-                    // === POSIX RANGE + DUPLICATE CHECKS (for group uidnumber/gidnumber) ===
                     let settings = Self::get_posix_settings_with_transaction(transaction).await?;
-
-                    for attr in &request.attributes {
-                        let name = attr.name.as_str();
-                        let value = match &attr.value {
-                            AttributeValue::Integer(Cardinality::Singleton(v)) => *v,
-                            _ => continue,
-                        };
-
-                        if name == "uidnumber" || name == "gidnumber" {
-                            if value != 0 && !(3000..=60000).contains(&value) {
-                                return Err(DomainError::InternalError(format!(
-                                    "{} must be between 3000 and 60000",
-                                    name
-                                )));
+                    let posix_numbers: Vec<(String, i64)> = request
+                        .attributes
+                        .iter()
+                        .filter_map(|attr| match &attr.value {
+                            AttributeValue::Integer(Cardinality::Singleton(value)) => {
+                                Some((attr.name.as_str().to_owned(), *value))
                             }
-
-                            let taken = if name == "uidnumber" {
-                                Self::is_uidnumber_taken(transaction, value).await?
-                            } else {
-                                Self::is_gidnumber_taken(transaction, value).await?
-                            };
-
-                            if taken {
-                                return Err(DomainError::InternalError(format!(
-                                    "Number {} is already assigned to another user/group",
-                                    value
-                                )));
-                            }
-                        }
-                    }
+                            _ => None,
+                        })
+                        .collect();
+                    Self::validate_group_posix_numbers(transaction, &posix_numbers, None).await?;
 
                     let mut final_attributes = request.attributes;
-
-                    // === GUARANTEE OU ATTRIBUTE (central enforcement) ===
-                    if !final_attributes.iter().any(|a| a.name.as_str() == "ou") {
+                    let is_ou = |name: &str| {
+                        schema
+                            .group_attributes()
+                            .get_by_name_or_alias(name)
+                            .map_or(name, |s| s.name.as_str())
+                            == "ou"
+                    };
+                    if !validate_ou_attrs(&allowed, &final_attributes, is_ou)? {
+                        let default_ou = allowed
+                            .into_iter()
+                            .next()
+                            .unwrap_or_else(|| "groups".to_string());
                         final_attributes.push(Attribute {
                             name: "ou".into(),
                             value: AttributeValue::String(Cardinality::Singleton(default_ou)),
                         });
                     }
 
-                    // === POSIX GID AUTO-ASSIGNMENT (restored exactly as original) ===
-                    if settings.group_gidnumber_assign {
+                    if settings.group_gidnumber_assign && numbered {
                         let already_has_gid = final_attributes
                             .iter()
                             .any(|a| a.name.as_str() == "gidnumber");
                         if !already_has_gid {
-                            let next_gid = Self::next_available_gid_number(
-                                transaction,
-                                settings.group_gidnumber_start,
-                                settings.group_gidnumber_max,
-                            )
-                            .await?;
+                            let next_gid =
+                                Self::next_available_gid_number(transaction, &settings).await?;
                             final_attributes.push(Attribute {
                                 name: "gidnumber".into(),
                                 value: AttributeValue::Integer(Cardinality::Singleton(next_gid)),
@@ -503,20 +530,49 @@ impl GroupBackendHandler for SqlBackendHandler {
                     Ok(group_id)
                 })
             })
-            .await?)
+            .await?;
+        logging::record(LogKind::GroupCreate, Some(&display_name), None);
+        Ok(group_id)
     }
 
     #[instrument(skip(self), level = "debug", err)]
     async fn delete_group(&self, group_id: GroupId) -> Result<()> {
+        self.delete_group_outcome(group_id, true).await.map(drop)
+    }
+
+    async fn delete_group_outcome(&self, group_id: GroupId, act: bool) -> Result<DeleteOutcome> {
+        if act {
+            require_kdc_ready()?;
+        }
         let group_details = self.get_group_details(group_id).await?;
 
-        if is_builtin_group(group_details.display_name.as_str()) {
+        let mfa = mfa_can_be_on(self.mfa_policy, self.policy_cache);
+        if is_protected_group(group_details.display_name.as_str(), mfa) {
             return Err(DomainError::InternalError(format!(
                 "Cannot delete built-in group '{}'",
                 group_details.display_name
             )));
         }
 
+        let members = model::Membership::find()
+            .filter(MembershipColumn::GroupId.eq(group_id))
+            .order_by_asc(MembershipColumn::UserId)
+            .all(&self.sql_pool)
+            .await?;
+        let name = group_details.display_name.as_str();
+        let mut removed = vec![format!("group {name}")];
+        removed.extend(members.iter().map(|m| format!("{} from {name}", m.user_id)));
+        let outcome = DeleteOutcome {
+            removed,
+            retired: crate::sql_posix_backend_handler::retired(
+                &group_details.attributes,
+                "gidNumber",
+            ),
+            ..DeleteOutcome::default()
+        };
+        if !act {
+            return Ok(outcome);
+        }
         let res = model::Group::delete_by_id(group_id)
             .exec(&self.sql_pool)
             .await?;
@@ -525,12 +581,28 @@ impl GroupBackendHandler for SqlBackendHandler {
                 "No such group: '{group_id:?}'"
             )));
         }
-        Ok(())
+        logging::record(
+            LogKind::GroupDelete,
+            Some(group_details.display_name.as_str()),
+            None,
+        );
+        Ok(outcome)
     }
 }
 
 impl SqlBackendHandler {
-    async fn update_group_with_transaction(
+    /// At start, for an explicit server-wide `enabled` or `always`; the OUs' item is the follow's.
+    pub async fn exempt_group_at_start(&self) -> Result<()> {
+        let on = self
+            .mfa_policy
+            .is_some_and(|policy| policy != MfaPolicy::Disabled);
+        match on {
+            true => enforcement::ensure_exempt_group(self).await,
+            false => Ok(()),
+        }
+    }
+
+    pub(crate) async fn update_group_with_transaction(
         request: UpdateGroupRequest,
         transaction: &DatabaseTransaction,
     ) -> Result<()> {
@@ -549,9 +621,28 @@ impl SqlBackendHandler {
         update_group.update(transaction).await?;
 
         let schema = Self::get_schema_with_transaction(transaction).await?;
+        validate_ou_attributes_in(transaction, &request.insert_attributes, |name| {
+            schema
+                .group_attributes()
+                .get_by_name_or_alias(name)
+                .map(|s| s.name.as_str())
+                .unwrap_or(name)
+                == "ou"
+        })
+        .await?;
 
-        // === POSIX RANGE + DUPLICATE CHECKS (on any inserted uidnumber/gidnumber for groups) ===
-        let _settings = Self::get_posix_settings_with_transaction(transaction).await?;
+        let posix_numbers: Vec<(String, i64)> = request
+            .insert_attributes
+            .iter()
+            .filter_map(|attr| match &attr.value {
+                AttributeValue::Integer(Cardinality::Singleton(value)) => {
+                    Some((attr.name.as_str().to_owned(), *value))
+                }
+                _ => None,
+            })
+            .collect();
+        Self::validate_group_posix_numbers(transaction, &posix_numbers, Some(request.group_id))
+            .await?;
 
         let mut update_group_attributes = Vec::new();
         let mut remove_group_attributes = Vec::new();
@@ -562,47 +653,10 @@ impl SqlBackendHandler {
                 .get_by_name_or_alias(attribute.name.as_str())
                 .map(|s| s.name.clone().into())
                 .unwrap_or_else(|| attribute.name.clone());
-            let name = attribute.name.as_str();
-            let value = match &attribute.value {
-                AttributeValue::Integer(Cardinality::Singleton(v)) => *v,
-                _ => {
-                    let db_value = attribute_value_to_db_bytes(&attribute.value);
-                    update_group_attributes.push(model::group_attributes::ActiveModel {
-                        group_id: Set(request.group_id),
-                        attribute_name: Set(canonical_name.clone()),
-                        value: Set(Serialized(db_value)),
-                    });
-                    continue;
-                }
-            };
-
-            if name == "uidnumber" || name == "gidnumber" {
-                if value != 0 && !(3000..=20000).contains(&value) {
-                    return Err(DomainError::InternalError(format!(
-                        "{} must be between 3000 and 20000 (or 0 for no limit)",
-                        name
-                    )));
-                }
-
-                let taken = if name == "uidnumber" {
-                    Self::is_uidnumber_taken(transaction, value).await?
-                } else {
-                    Self::is_gidnumber_taken(transaction, value).await?
-                };
-
-                if taken {
-                    return Err(DomainError::InternalError(format!(
-                        "Number {} is already assigned to another user/group",
-                        value
-                    )));
-                }
-            }
-
-            let db_value = attribute_value_to_db_bytes(&attribute.value);
             update_group_attributes.push(model::group_attributes::ActiveModel {
                 group_id: Set(request.group_id),
                 attribute_name: Set(canonical_name),
-                value: Set(Serialized(db_value)),
+                value: Set(Serialized(attribute_value_to_db_bytes(&attribute.value))),
             });
         }
 
@@ -658,10 +712,12 @@ mod tests {
     use super::*;
     use crate::sql_backend_handler::tests::*;
     use lldap_domain::{
-        requests::CreateAttributeRequest,
+        requests::{CreateAttributeRequest, CreateUserRequest},
         types::{Attribute, AttributeType, GroupName, UserId},
     };
-    use lldap_domain_handlers::handler::{SchemaBackendHandler, SubStringFilter};
+    use lldap_domain_handlers::handler::{
+        SchemaBackendHandler, SubStringFilter, UserBackendHandler,
+    };
     use pretty_assertions::assert_eq;
 
     async fn get_group_ids(
@@ -701,6 +757,19 @@ mod tests {
                 "Worst Group".into()
             ]
         );
+        let bare = fixture
+            .handler
+            .list_groups_with_members(None, false)
+            .await
+            .unwrap();
+        assert!(bare.len() == 3 && bare.iter().all(|g| g.users.is_empty()));
+        let bob_groups = fixture
+            .handler
+            .list_groups_with_members(Some(GroupRequestFilter::Member(UserId::new("bob"))), false)
+            .await
+            .unwrap();
+        assert_eq!(bob_groups.len(), 1);
+        assert!(bob_groups[0].users.is_empty());
     }
 
     #[tokio::test]
@@ -748,6 +817,40 @@ mod tests {
             .await,
             vec![fixture.groups[0]]
         );
+    }
+
+    #[tokio::test]
+    async fn test_list_groups_false_filter() {
+        let fixture = TestFixture::new().await;
+        let groups = get_group_ids(&fixture.handler, Some(GroupRequestFilter::False)).await;
+        assert_eq!(groups, Vec::<GroupId>::new());
+    }
+
+    #[tokio::test]
+    async fn test_list_groups_reads_the_ou_of_more_members_than_one_lookup_takes() {
+        let fixture = TestFixture::new().await;
+        let handler = &fixture.handler;
+        let group = insert_group(handler, "Big Group").await;
+        handler.ensure_ou("people\\labs").await;
+        let labs = Attribute {
+            name: "ou".into(),
+            value: "people\\labs".to_owned().into(),
+        };
+        for i in 0..=IDS_PER_QUERY {
+            let name = format!("member{i}");
+            let request = CreateUserRequest {
+                user_id: UserId::new(&name),
+                email: format!("{name}@bob.bob").into(),
+                attributes: vec![labs.clone()],
+                ..Default::default()
+            };
+            handler.create_user(request).await.unwrap();
+            insert_membership(handler, group, &name).await;
+        }
+        let groups = handler.list_groups(None).await.unwrap();
+        let big = groups.into_iter().find(|g| g.id == group).unwrap();
+        assert_eq!(big.users.len(), IDS_PER_QUERY + 1);
+        assert!(big.users.iter().all(|member| member.ou == "people\\labs"));
     }
 
     #[tokio::test]
@@ -902,7 +1005,6 @@ mod tests {
 
         assert_eq!(group_details.display_name, "New Group".into());
 
-        // NEW BEHAVIOR: "ou" is now automatically injected (central enforcement)
         assert_eq!(
             group_details.attributes,
             vec![
@@ -936,7 +1038,6 @@ mod tests {
 
         let group_id = fixture.groups[0];
 
-        // Insert custom attribute
         let attributes = vec![Attribute {
             name: "new_attribute".into(),
             value: 42i64.into(),
@@ -955,7 +1056,6 @@ mod tests {
 
         let details = fixture.handler.get_group_details(group_id).await.unwrap();
 
-        // Should contain both the custom attribute + the mandatory "ou"
         assert!(
             details
                 .attributes
@@ -964,7 +1064,6 @@ mod tests {
         );
         assert!(details.attributes.iter().any(|a| a.name.as_str() == "ou"));
 
-        // Delete the custom attribute (ou should remain)
         fixture
             .handler
             .update_group(UpdateGroupRequest {
@@ -1008,85 +1107,42 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_cannot_delete_builtin_group_by_name() {
+    async fn test_builtin_group_protection() {
         let fixture = TestFixture::new().await;
-        // Create a group that uses one of the protected names
-        let gid = fixture
-            .handler
-            .create_group(CreateGroupRequest {
-                display_name: "lldap_sudohost".into(),
+        let create = |name: &str| {
+            fixture.handler.create_group(CreateGroupRequest {
+                display_name: name.into(),
                 ..Default::default()
             })
-            .await
-            .unwrap();
+        };
+        let rename = |group_id, name: &str| {
+            fixture.handler.update_group(UpdateGroupRequest {
+                group_id,
+                display_name: Some(name.into()),
+                delete_attributes: vec![],
+                insert_attributes: vec![],
+            })
+        };
 
-        let err = fixture.handler.delete_group(gid).await.unwrap_err();
+        let sudohost = create("lldap_sudohost").await.unwrap();
+        let err = fixture.handler.delete_group(sudohost).await.unwrap_err();
         let msg = err.to_string();
         assert!(
             msg.contains("built-in group") || msg.contains("Cannot delete"),
-            "expected built-in delete protection, got: {}",
-            msg
+            "expected built-in delete protection, got: {msg}"
         );
-    }
-
-    #[tokio::test]
-    async fn test_cannot_rename_builtin_group() {
-        let fixture = TestFixture::new().await;
-        let gid = fixture
-            .handler
-            .create_group(CreateGroupRequest {
-                display_name: "lldap_password_manager".into(),
-                ..Default::default()
-            })
-            .await
-            .unwrap();
-
-        let err = fixture
-            .handler
-            .update_group(UpdateGroupRequest {
-                group_id: gid,
-                display_name: Some("renamed-pm".into()),
-                delete_attributes: vec![],
-                insert_attributes: vec![],
-            })
-            .await
-            .unwrap_err();
+        let password_manager = create("lldap_password_manager").await.unwrap();
+        let err = rename(password_manager, "renamed-pm").await.unwrap_err();
         let msg = err.to_string();
         assert!(
             msg.contains("built-in group") || msg.contains("Cannot rename"),
-            "expected built-in rename protection, got: {}",
-            msg
+            "expected built-in rename protection, got: {msg}"
         );
-    }
 
-    #[tokio::test]
-    async fn test_builtin_protection_does_not_affect_normal_groups() {
-        let fixture = TestFixture::new().await;
-        let gid = fixture
-            .handler
-            .create_group(CreateGroupRequest {
-                display_name: "my-custom-group".into(),
-                ..Default::default()
-            })
-            .await
-            .unwrap();
-
-        // Rename should succeed
-        fixture
-            .handler
-            .update_group(UpdateGroupRequest {
-                group_id: gid,
-                display_name: Some("my-custom-renamed".into()),
-                delete_attributes: vec![],
-                insert_attributes: vec![],
-            })
-            .await
-            .unwrap();
-
-        let details = fixture.handler.get_group_details(gid).await.unwrap();
+        let custom = create("my-custom-group").await.unwrap();
+        rename(custom, "my-custom-renamed").await.unwrap();
+        let details = fixture.handler.get_group_details(custom).await.unwrap();
         assert_eq!(details.display_name.as_str(), "my-custom-renamed");
-
-        // Delete should succeed
-        fixture.handler.delete_group(gid).await.unwrap();
+        fixture.handler.delete_group(custom).await.unwrap();
     }
 }

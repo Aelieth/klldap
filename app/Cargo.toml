@@ -1,6 +1,6 @@
 [package]
 name = "lldap_app"
-version = "0.7.2"
+version.workspace = true
 description = "Front-end for KLLDAP"
 edition.workspace = true
 include = ["src/**/*", "queries/**/*", "Cargo.toml", "../schema.graphql"]
@@ -11,24 +11,22 @@ repository.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+percent-encoding = "2"
 anyhow = { workspace = true }
 base64 = { workspace = true }
 chrono = { workspace = true }
 derive_more = { workspace = true }
+getrandom = { version = "0.4", features = ["sys_rng"] }
 gloo-console = "0.4"
 gloo-file = "0.4"
 gloo-net = "0.7"
 gloo-timers = "0.3"
 graphql_client = { workspace = true }
-http = "0.2"
-image = { workspace = true }
-indexmap = "=1.6.2"
 jwt = { workspace = true }
+qrcode = { version = "0.14", default-features = false, features = ["svg"] }
 rand = { workspace = true }
-rsa = "0.9.6"
 serde = { workspace = true }
 serde_json = { workspace = true }
-sha2 = "0.10"
 strum = { workspace = true }
 url-escape = "0.1.1"
 validator = "0.14"
@@ -38,9 +36,13 @@ wasm-bindgen-futures = "0"
 yew = "0.19.3"
 yew-router = "0.16"
 
-# Needed because of https://github.com/tkaitchuck/aHash/issues/95
-# indexmap = "=1.6.2"
+# rsa 0.10 draws randomness from getrandom 0.4, which needs wasm_js in the browser.
+[target.'cfg(target_arch = "wasm32")'.dependencies.getrandom]
+version = "0.4"
+features = ["wasm_js"]
 
+# opaque_server stays enabled (default): the shared login/registration wire types
+# in lldap_auth reference opaque::server types even on the client side.
 [dependencies.lldap_auth]
 path = "../crates/auth"
 features = [ "opaque_client" ]
@@ -48,8 +50,9 @@ features = [ "opaque_client" ]
 [dependencies.lldap_frontend_options]
 path = "../crates/frontend-options"
 
-[dependencies.lldap_schema]
-path = "../crates/schema"
+[dependencies.lldap_mfa]
+path = "../crates/mfa"
+default-features = false
 
 [dependencies.lldap_validation]
 path = "../crates/validation"
@@ -60,16 +63,19 @@ features = [
   "Document",
   "Element",
   "Event",
-  "FileReader",
+  "FileList",
+  "FocusEvent",
   "FormData",
   "HtmlDocument",
   "HtmlFormElement",
   "HtmlInputElement",
-  "HtmlOptionElement",
-  "HtmlOptionsCollection",
   "HtmlSelectElement",
-  "SubmitEvent",
-  "console",
+  "HtmlTextAreaElement",
+  "InputEvent",
+  "MouseEvent",
+  "RequestCredentials",
+  "Storage",
+  "Window",
 ]
 
 [dependencies.yew_form]
@@ -93,4 +99,5 @@ wasm-opt = ['--enable-bulk-memory']
 [package.metadata.wasm-pack.profile.profiling]
 wasm-opt = ['--enable-bulk-memory']
 [package.metadata.wasm-pack.profile.release]
-wasm-opt = ['--enable-bulk-memory']
+wasm-opt = ['-Oz', '--enable-bulk-memory']
+

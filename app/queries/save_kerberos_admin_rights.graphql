@@ -1,0 +1,5 @@
+mutation SaveKerberosAdminRights($text: String!, $expectedVersion: Int!) {
+  saveKerberosAdminRights(text: $text, expectedVersion: $expectedVersion) {
+    version
+  }
+}

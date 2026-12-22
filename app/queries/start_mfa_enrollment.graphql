@@ -1,0 +1,7 @@
+mutation StartMfaEnrollment($currentCode: String, $enrollmentProof: String) {
+  startMfaEnrollment(currentCode: $currentCode, enrollmentProof: $enrollmentProof) {
+    otpauthUri
+    secretBase32
+    state
+  }
+}

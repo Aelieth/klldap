@@ -1,5 +1,11 @@
 # Getting Started with UNIX PAM using SSSD
 
+> This is upstream LLDAP's guide, kept for the nslcd path and its custom-attribute
+> walkthrough. With KLLDAP, users and groups already carry the POSIX attributes and
+> object classes, and the KDC does authentication: the
+> [SSSD + Kerberos guide](../../docs/SSSD_LDAP_Kerberos_Setup_Guide.md) is the canonical
+> setup.
+
 This guide was tested with LDAPS on debian 12 with SSSD 2.8.2 and certificates signed by a registered CA.
 
 ## Configuring LLDAP
@@ -103,7 +109,7 @@ The following domain configuration is set up for the LLDAP `RFC2307bis` schema a
 beginning of the guide. It allows all configured LDAP users to log in by default while filtering out users and groups
 which don't have their posix IDs set.
 
-Because caching is enabled make sure to check the [Debugging](#Debugging) section on how to
+Because caching is enabled make sure to check the [Debugging](#debugging) section on how to
 flush the cache if you are having problems.
 
 Create a separate configuration file for your domain.
@@ -125,6 +131,8 @@ cache_credentials = True
 # ldap provider
 ldap_uri = ldaps://ldap.example.com/
 ldap_schema = rfc2307bis
+# rfc2307 (SSSD default) also works: KLLDAP emits memberUid (login names)
+# and gecos (= displayName). rfc2307bis uses member/uniqueMember DNs.
 ldap_search_base = dc=example,dc=com
 
 ldap_default_bind_dn = uid=binduser,ou=people,dc=example,dc=com
@@ -140,7 +148,7 @@ ldap_tls_reqcert = demand
 ldap_user_search_base = ou=people,dc=example,dc=com?subtree?(uidNumber=*)
 ldap_user_object_class = posixAccount
 ldap_user_name = uid
-ldap_user_gecos = cn
+ldap_user_gecos = gecos
 ldap_user_uid_number = uidNumber
 ldap_user_gid_number = gidNumber
 ldap_user_home_directory = homeDirectory

@@ -1,3 +1,7 @@
+use crate::infra::queries::{
+    GetGroupAttributesSchema, GetPosixConfig, ListOusQuery, get_group_attributes_schema,
+    get_posix_config, list_ous_query,
+};
 use crate::{
     components::{
         form::{
@@ -5,7 +9,8 @@ use crate::{
             field::Field,
             submit::Submit,
         },
-        ou_selector::OuSelector,
+        ou_dropdown::OuPicker,
+        ou_tree::disabled_ous_for_groups,
         router::AppRoute,
     },
     infra::{
@@ -14,45 +19,15 @@ use crate::{
             AttributeValue, EmailIsRequired, GraphQlAttributeSchema, IsAdmin,
             read_all_form_attributes,
         },
-        schema::AttributeType,
     },
 };
 use anyhow::{Result, ensure};
-use gloo_console::log;
 use graphql_client::GraphQLQuery;
 use list_ous_query::ResponseData as OusResponseData;
 use validator_derive::Validate;
 use yew::prelude::*;
 use yew_form_derive::Model;
 use yew_router::{prelude::History, scope_ext::RouterScopeExt};
-
-#[derive(GraphQLQuery)]
-#[graphql(
-    schema_path = "../schema.graphql",
-    query_path = "queries/get_group_attributes_schema.graphql",
-    response_derives = "Debug,Clone,PartialEq,Eq",
-    custom_scalars_module = "crate::infra::graphql",
-    extern_enums("AttributeType")
-)]
-pub struct GetGroupAttributesSchema;
-
-#[derive(GraphQLQuery)]
-#[graphql(
-    schema_path = "../schema.graphql",
-    query_path = "queries/list_ous.graphql",
-    response_derives = "Debug, Clone",
-    custom_scalars_module = "crate::infra::graphql"
-)]
-pub struct ListOusQuery;
-
-#[derive(GraphQLQuery)]
-#[graphql(
-    schema_path = "../schema.graphql",
-    query_path = "queries/get_posix_config.graphql",
-    response_derives = "Debug",
-    custom_scalars_module = "crate::infra::graphql"
-)]
-pub struct GetPosixConfig;
 
 pub type Attribute =
     get_group_attributes_schema::GetGroupAttributesSchemaSchemaGroupSchemaAttributes;
@@ -98,7 +73,7 @@ pub struct CreateGroupModel {
 pub enum Msg {
     Update,
     ListAttributesResponse(Result<get_group_attributes_schema::ResponseData>),
-    ListUserOusResponse(Result<OusResponseData>),
+    ListOusResponse(Result<OusResponseData>),
     PosixConfigResponse(Result<get_posix_config::ResponseData>),
     SubmitForm,
     CreateGroupResponse(Result<create_group::ResponseData>),
@@ -123,7 +98,7 @@ impl CommonComponent<CreateGroupForm> for CreateGroupForm {
                 );
                 Ok(true)
             }
-            Msg::ListUserOusResponse(ous) => {
+            Msg::ListOusResponse(ous) => {
                 self.ous = ous?.list_ous;
                 Ok(true)
             }
@@ -180,11 +155,7 @@ impl CommonComponent<CreateGroupForm> for CreateGroupForm {
                 Ok(true)
             }
             Msg::CreateGroupResponse(response) => {
-                let data = response?;
-                log!(format!(
-                    "Created group '{}'",
-                    data.create_group.display_name
-                ));
+                response?;
                 ctx.link().history().unwrap().push(AppRoute::ListGroups);
                 Ok(true)
             }
@@ -200,9 +171,15 @@ impl CommonComponent<CreateGroupForm> for CreateGroupForm {
     }
 }
 
+#[derive(Properties, PartialEq, Clone, Default)]
+pub struct CreateGroupProps {
+    #[prop_or_default]
+    pub domain: Option<String>,
+}
+
 impl Component for CreateGroupForm {
     type Message = Msg;
-    type Properties = ();
+    type Properties = CreateGroupProps;
 
     fn create(ctx: &Context<Self>) -> Self {
         let mut component = Self {
@@ -210,7 +187,7 @@ impl Component for CreateGroupForm {
             form: yew_form::Form::<CreateGroupModel>::new(CreateGroupModel::default()),
             attributes_schema: None,
             form_ref: NodeRef::default(),
-            ous: vec![],
+            ous: vec!["groups".to_string()],
             selected_ou: "groups".to_string(),
             posix_config_loaded: false,
             group_gidnumber_assign: false,
@@ -228,7 +205,7 @@ impl Component for CreateGroupForm {
         component.common.call_graphql::<ListOusQuery, _>(
             ctx,
             list_ous_query::Variables {},
-            Msg::ListUserOusResponse,
+            Msg::ListOusResponse,
             "Error trying to fetch OUs",
         );
 
@@ -244,11 +221,20 @@ impl Component for CreateGroupForm {
         if self.attributes_schema.is_none() || !self.posix_config_loaded {
             html! { <div>{"Loading schema and POSIX config..."}</div> }
         } else {
+            let group_name_hint = "For example: games, audio, video, users, wheel";
             html! {
                 <div class="row justify-content-center">
                 <form class="form py-3" style="max-width: 636px" ref={self.form_ref.clone()}>
                 <div class="row mb-3">
                 <h5 class="fw-bold">{"Create a group"}</h5>
+                </div>
+                <div class="row mb-3">
+                <div class="col-12" title={group_name_hint}>
+                {"It is recommended not to name groups the same as local system groups."}
+                <button data-bs-placement="right" title={group_name_hint} type="button" class="btn btn-sm btn-link" aria-label="Group name info">
+                <i aria-label="Info" class="bi bi-info-circle"></i>
+                </button>
+                </div>
                 </div>
 
                 <Field<CreateGroupModel>
@@ -261,11 +247,13 @@ impl Component for CreateGroupForm {
                 <div class="mb-3 row">
                 <label class="form-label col-4 col-form-label">{"Organizational Unit :"}</label>
                 <div class="col-8">
-                <OuSelector
+                <OuPicker
                 ous={self.ous.clone()}
-                current_ou={self.selected_ou.clone()}
-                on_ou_changed={link.callback(Msg::OuChanged)}
-                show_all={false} />
+                domain={ctx.props().domain.clone()}
+                current={self.selected_ou.clone()}
+                off={disabled_ous_for_groups(&self.ous)}
+                full_width=true
+                on_pick={link.callback(Msg::OuChanged)} />
                 </div>
                 </div>
 
@@ -285,7 +273,7 @@ impl Component for CreateGroupForm {
 
                 { if let Some(e) = &self.common.error {
                     html! {
-                        <div class="alert alert-danger">
+                        <div class="alert alert-danger mt-3">
                         {e.to_string() }
                         </div>
                     }
@@ -298,18 +286,14 @@ impl Component for CreateGroupForm {
 
 fn get_custom_attribute_input(attribute_schema: &Attribute, group_gidnumber_assign: bool) -> Html {
     let name_lower = attribute_schema.name.to_lowercase();
-    let auto_assign = if name_lower == "gidnumber" || name_lower == "gid_number" {
-        group_gidnumber_assign
-    } else {
-        false
-    };
+    let auto_assign =
+        (name_lower == "gidnumber" || name_lower == "gid_number").then_some(group_gidnumber_assign);
 
     if attribute_schema.is_list {
         html! {
             <ListAttributeInput
             name={attribute_schema.name.clone()}
             attribute_type={attribute_schema.attribute_type}
-            auto_assign={auto_assign}
             />
         }
     } else {

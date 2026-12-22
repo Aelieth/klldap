@@ -1,3 +1,9 @@
+/* Reserve the vertical scrollbar gutter so centered containers and tabs never shift horizontally
+   when switching between tall and short pages or tabs. */
+html {
+  scrollbar-gutter: stable;
+}
+
 header h2 {
   font-family: 'Bebas Neue', cursive;
 }
@@ -23,10 +29,539 @@ a {
   color: #212529
 }
 
+.table>tbody a.ext-link,
+a.ext-link {
+  color: #0d6efd;
+  font-weight: 700;
+  text-decoration: underline;
+}
+
+.table>tbody a.ext-link:hover,
+a.ext-link:hover {
+  color: #0a58ca;
+}
+
+html.dark .table>tbody a.ext-link,
+html.dark a.ext-link {
+  color: #6ea8fe;
+}
+
+html.dark .table>tbody a.ext-link:hover,
+html.dark a.ext-link:hover {
+  color: #9ec5fe;
+}
+
 html.dark .nav-link {
   color: #e1e1e1
 }
 
 .nav-link {
   color: #212529
+}
+
+html.dark .btn-outline-secondary {
+  color: #b1b1b1;
+  border-color: #7e7e7e;
+}
+
+html.dark .btn-outline-secondary:hover {
+  color: #fafafa;
+  background-color: #626262;
+}
+
+.app-content {
+  padding-bottom: 80px;
+}
+
+/* Policies (per-policy colors stay inline; shape lives here) */
+/* The box at the left of both tabs: the directory tree, or the list of policies. It stands as
+   an open drop-down, and keeps one height: that of the rules pane with the realm selected. */
+.pt-box {
+  position: static;
+  float: none;
+  flex: none;
+  width: 320px;
+  max-width: 100%;
+  height: var(--pt-box-height, 34.5rem);
+  margin: 0.125rem 0 0;
+  z-index: auto;
+}
+
+.pt-box-list {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+}
+
+/* The pane at the right of the box; it drops under the box on a narrow page */
+.pt-main {
+  flex: 999 1 460px;
+  min-width: 0;
+}
+
+.pt-value {
+  overflow-wrap: anywhere;
+}
+
+/* A long ID or name wraps where it is the subject, and never widens the page */
+.wrap-anywhere {
+  overflow-wrap: anywhere;
+  min-width: 0;
+}
+
+.modal-body,
+.alert {
+  overflow-wrap: anywhere;
+}
+
+.pt-dialog {
+  background-color: rgba(0, 0, 0, 0.5);
+}
+
+/* Policy Editor: one card for each group of rules */
+.pe-cards {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));
+  gap: 1rem;
+  align-items: start;
+}
+
+.pe-name {
+  font-size: 1.25rem;
+  font-weight: 700;
+  line-height: 1.2;
+}
+
+.wb-rule {
+  min-height: 2.4rem;
+}
+
+.pe-number {
+  width: 70px;
+  flex: none;
+}
+
+.pe-unit {
+  width: 105px;
+}
+
+.pe-text {
+  flex: 1 1 170px;
+  min-width: 0;
+}
+
+.pe-note {
+  font-size: 0.75rem;
+}
+
+.pol-chip {
+  display: inline-block;
+  max-width: 150px;
+  border: 1.5px solid;
+  border-radius: 99px;
+  padding: 0 0.6em;
+  font-size: 0.8rem;
+  line-height: 1.6;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  vertical-align: middle;
+}
+
+.pol-chip-inherited {
+  border-style: dashed;
+}
+
+.pol-dot {
+  display: inline-block;
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  flex: none;
+}
+
+.wb-dashed-box {
+  border: 2px dashed #ced4da;
+  border-radius: 10px;
+}
+
+html.dark .wb-dashed-box {
+  border-color: #495057;
+}
+
+.wb-block-switch:checked {
+  background-color: #dc3545;
+  border-color: #dc3545;
+}
+
+/* Page toolbar: the row under a page title, led by the page's tabs or its directory drop-down */
+/* Tabs as tall as a toolbar button, so the tab strip stands where a button would */
+.nav-tabs.tab-row .nav-link {
+  padding: 0.375rem 0.75rem;
+  white-space: nowrap;
+}
+
+/* A gap after the leading control, and a search box narrower by the same amount. From 1200px,
+   where the toolbar is one line (flex-xl-nowrap): below that its controls wrap under the tabs. */
+@media (min-width: 1200px) {
+  .tb-lead {
+    margin-right: 5.75rem;
+  }
+
+  .tb-search {
+    width: calc(33.333333% - 5.75rem);
+    flex-shrink: 1;
+    min-width: 10rem;
+  }
+}
+
+/* Sortable table headers */
+.tbl-sort {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.25rem;
+  padding: 0;
+  border: 0;
+  background-color: transparent;
+  color: inherit;
+  font: inherit;
+  white-space: nowrap;
+}
+
+.tbl-sort .bi {
+  font-size: 0.75em;
+  opacity: 0.35;
+  flex: none;
+}
+
+.tbl-sort-label {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.tbl-sort:hover .bi,
+.tbl-sort:focus-visible .bi,
+.tbl-sort.tbl-sorted .bi {
+  opacity: 1;
+}
+
+/* Resizable fixed-layout tables (shared across list pages and pick-list dialogs) */
+.tbl-cols {
+  table-layout: fixed;
+  width: auto;
+}
+
+/* Bootstrap 5 puts a 2px top border on :not(:first-child); <colgroup> precedes <thead>. */
+.table.tbl-cols > thead {
+  border-top-width: 0;
+}
+
+.tbl-cols thead th {
+  position: relative;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.tbl-cols thead th.tbl-col-resizable {
+  padding-right: 0.6rem;
+}
+
+.tbl-cols td {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.tbl-cols td > label.d-block {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.tbl-cols th.select-col,
+.tbl-cols td.select-col,
+.tbl-cols th.status-col,
+.tbl-cols td.status-col,
+.tbl-cols th.tbl-col-unclipped,
+.tbl-cols td.tbl-col-unclipped {
+  overflow: visible;
+  text-overflow: clip;
+}
+
+.tbl-cols td.tbl-col-multiline {
+  white-space: normal;
+}
+
+.tbl-cols td[colspan]:not(.tbl-col-clip) {
+  white-space: normal;
+  overflow: visible;
+  text-overflow: clip;
+}
+
+.tbl-cols .tbl-sort {
+  max-width: 100%;
+  overflow: hidden;
+  gap: 0.15rem;
+}
+
+.tbl-col-resizer {
+  position: absolute;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  width: 9px;
+  cursor: col-resize;
+  user-select: none;
+  touch-action: none;
+  z-index: 2;
+}
+
+.tbl-col-resizer::after {
+  content: "";
+  position: absolute;
+  top: 22%;
+  bottom: 22%;
+  right: 3px;
+  width: 2px;
+  border-radius: 1px;
+  background-color: rgba(128, 128, 128, 0.28);
+  transition: background-color 0.12s ease;
+}
+
+.tbl-col-resizer:hover::after,
+.tbl-col-resizer[data-dragging]::after {
+  top: 8%;
+  bottom: 8%;
+  background-color: #0d6efd;
+}
+
+html.dark .tbl-col-resizer::after {
+  background-color: rgba(200, 200, 200, 0.25);
+}
+
+html.dark .tbl-col-resizer:hover::after,
+html.dark .tbl-col-resizer[data-dragging]::after {
+  background-color: #6ea8fe;
+}
+
+html[data-col-resizing],
+html[data-col-resizing] * {
+  cursor: col-resize !important;
+  user-select: none !important;
+}
+
+/* The info icon that carries a field's help in a tooltip */
+.info-tip {
+  cursor: help;
+}
+
+/* A soft panel under a table, for the row being edited */
+.soft-panel {
+  background-color: rgba(128, 128, 128, 0.12);
+  border-radius: 0.375rem;
+}
+
+/* Kerberos access rules: one square toggle for each right */
+.right-toggle {
+  width: 26px;
+  height: 26px;
+  line-height: 1;
+}
+
+/* Kerberos overview: cards beside the change log, 2 x 2 above it on a narrow page */
+.card-stack {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(250px, 1fr));
+  gap: 1rem;
+  align-content: start;
+  align-items: start;
+}
+
+.big-figure {
+  font-size: 1.25rem;
+  font-weight: 700;
+  line-height: 1.2;
+}
+
+.count-tiles {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(88px, 1fr));
+  gap: 0.5rem;
+}
+
+.count-tile {
+  display: block;
+  min-width: 0;
+  padding: 0.35rem 0.4rem;
+  border: 1px solid rgba(128, 128, 128, 0.35);
+  border-radius: 0.375rem;
+  text-decoration: none;
+}
+
+.count-tile:hover {
+  background-color: rgba(128, 128, 128, 0.12);
+}
+
+.count-tile-label {
+  font-size: 0.75rem;
+  line-height: 1.2;
+  overflow-wrap: anywhere;
+}
+
+/* Federation: a label column wide enough for the longest label and its info icon */
+.fed-label {
+  min-width: 165px;
+}
+
+/* Federation: the divider that keeps the push apart from the harmless actions */
+.push-divider {
+  border-left: 1px solid rgba(128, 128, 128, 0.4);
+}
+
+/* Federation: the note that stands over the locked New realm card */
+.lock-overlay {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 1.5rem;
+}
+
+/* Directory tree: one row for each organizational unit, the same in the drop-down on Users and
+   Groups, in the Change OU and Delete OU dialogs and on Policies */
+.ou-row {
+  position: relative;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 0.5rem;
+  padding: 0.2rem 0.75rem 0.2rem 0.5rem;
+  border-left: 3px solid transparent;
+  cursor: pointer;
+}
+
+.ou-row:hover {
+  background-color: rgba(128, 128, 128, 0.12);
+}
+
+.ou-row.ou-on {
+  border-left-color: #0d6efd;
+  background-color: rgba(13, 110, 253, 0.12);
+}
+
+.ou-row.ou-off {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+/* The fold button of a row, and the gap that stands for it on a row with nothing under it */
+.ou-twist {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 1.25rem;
+  height: 1.25rem;
+  margin-right: 0.15rem;
+  padding: 0;
+  border: 0;
+  border-radius: 0.25rem;
+  background-color: transparent;
+  color: inherit;
+  font-size: 0.75rem;
+  line-height: 1;
+  position: relative;
+  z-index: 2;
+}
+
+button.ou-twist:hover {
+  background-color: rgba(128, 128, 128, 0.3);
+}
+
+.ou-pick {
+  min-width: 0;
+  padding: 0;
+  border: 0;
+  background-color: transparent;
+  color: inherit;
+  text-align: left;
+}
+
+/* The tree inside a dialog */
+.ou-box {
+  max-height: 240px;
+  overflow-y: auto;
+}
+
+/* The tree as a drop-down under its toolbar button, and the click-away layer behind it */
+.ou-path {
+  max-width: 260px;
+}
+
+.ou-menu {
+  position: absolute;
+  top: 100%;
+  left: 0;
+  z-index: 1001;
+  width: 320px;
+  max-height: min(var(--pt-box-height, 34.5rem), calc(100vh - 14rem));
+}
+
+.ou-menu-wide {
+  width: 100%;
+  min-width: 260px;
+}
+
+.ou-menu-backdrop {
+  position: fixed;
+  inset: 0;
+  width: 100%;
+  border: 0;
+  background-color: transparent;
+  z-index: 1000;
+  cursor: default;
+}
+
+/* The narrow columns for row selection and row status icons */
+.select-col,
+.status-col {
+  width: 2rem;
+}
+
+/* A list to tick inside a dialog: it scrolls under its own header, and keeps its height while a
+   search shortens it, so that nothing below it moves. */
+.pick-list {
+  height: min(46vh, 380px);
+  overflow: auto;
+}
+
+/* The field's name in full: a column of a dialog is narrower than one of a toolbar. */
+@media (min-width: 768px) {
+  .pick-tools .col-md-2 {
+    width: auto;
+  }
+}
+
+/* Outranks .tbl-cols thead th so dialog headers stay sticky (and still anchor resizers). */
+.pick-list .tbl-cols thead th,
+.pick-list thead th {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  background-color: #fff;
+}
+
+html.dark .pick-list .tbl-cols thead th,
+html.dark .pick-list thead th {
+  background-color: #2f2f2f;
+}
+
+.picked {
+  margin-top: 1rem;
+  min-height: 2rem;
+  max-height: 5rem;
+  overflow-y: auto;
 }

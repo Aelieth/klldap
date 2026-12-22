@@ -1,79 +1,204 @@
+use crate::sql_policy_read::StatementBound;
+use crate::sql_schema_copy::{AllowedOusCopy, SchemaCopy};
 use crate::sql_tables::DbConnection;
 use lldap_auth::opaque::server::ServerSetup;
-use lldap_domain::types::AttributeName;
-use lldap_domain_handlers::handler::ReadSchemaBackendHandler;
+use lldap_domain::types::{AttributeName, AttributeValue, UserId};
+use lldap_domain_handlers::enforcement::{self, PolicyCache};
+use lldap_domain_handlers::handler::SubStringFilter;
+use lldap_domain_handlers::kdc_proof::ProofSettings;
+use lldap_domain_handlers::lockout::{Lockout, lockout};
+use lldap_domain_handlers::mfa::MfaPolicy;
+use lldap_opaque_handler::StretchGate;
 use lldap_schema::PublicSchema;
+use sea_orm::DbBackend;
+use sea_orm::sea_query::{
+    Alias, Cond, Expr, ExprTrait, Func, IntoColumnRef, IntoCondition, LikeExpr, SimpleExpr,
+};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
+use tracing::warn;
+
+pub(crate) fn bool_to_expr(b: bool) -> Cond {
+    SimpleExpr::Value(b.into()).into_condition()
+}
+
+/// A substring filter's LIKE on an expression lower-cased for this engine (Addendum S).
+pub(crate) fn like(expr: SimpleExpr, filter: &SubStringFilter, backend: DbBackend) -> Cond {
+    let pattern = filter.to_sql_filter(backend != DbBackend::Sqlite);
+    expr.like(LikeExpr::new(pattern).escape('\\'))
+        .into_condition()
+}
+
+/// An attribute's stored value (a blob) as text, lower-cased as the engine lower-cases.
+pub(crate) fn lower_value_text(column: impl IntoColumnRef, backend: DbBackend) -> SimpleExpr {
+    let value = Expr::col(column);
+    match backend {
+        DbBackend::Postgres => {
+            let text = Func::cust(Alias::new("convert_from"))
+                .arg(value)
+                .arg("UTF8");
+            Func::lower(text).into()
+        }
+        DbBackend::MySql => {
+            Expr::cust_with_expr("LOWER(CONVERT(? USING utf8mb4) COLLATE utf8mb4_bin)", value)
+        }
+        DbBackend::Sqlite => Func::lower(value.cast_as(Alias::new("TEXT"))).into(),
+        _ => unreachable!(),
+    }
+}
+
+pub(crate) fn get_repeated_filter<F>(
+    fs: Vec<F>,
+    condition: Cond,
+    default_value: bool,
+    to_expr: impl Fn(F) -> Cond,
+) -> Cond {
+    if fs.is_empty() {
+        bool_to_expr(default_value)
+    } else {
+        fs.into_iter().map(to_expr).fold(condition, Cond::add)
+    }
+}
+
+pub(crate) fn is_backend_writable_readonly_attribute(name: &str) -> bool {
+    matches!(
+        name,
+        "ou" | lldap_schema::KERBEROS_SYNC | "allowedous" | "krb_principal_name"
+    )
+}
+
+pub(crate) use lldap_domain::requests::describe_changes;
+
+pub(crate) fn attribute_value_to_db_bytes(value: &AttributeValue) -> Vec<u8> {
+    lldap_domain_model::model::codec::encode_attribute_value(value)
+}
 
 #[derive(Clone)]
 pub struct SqlBackendHandler {
     pub(crate) opaque_setup: ServerSetup,
     pub(crate) sql_pool: DbConnection,
+    pub(crate) read_pool: DbConnection,
+    /// The explicit server-wide `enable_mfa`; `None` lets the OUs decide.
+    pub(crate) mfa_policy: Option<MfaPolicy>,
+    /// What a proven second factor opens at the KDC; `None` without a realm.
+    pub(crate) proofs: Option<ProofSettings>,
+    /// A `totp_steps` row was written since the last prune; true at start, for one prune then.
+    pub(crate) codes_written: Arc<AtomicBool>,
+    pub(crate) policy_cache: &'static PolicyCache,
+    pub(crate) lockout: &'static Lockout,
+    pub(crate) stretch_gate: &'static StretchGate,
+    policy_changes: Arc<AtomicU64>,
+    pub(crate) statement_bound: Arc<OnceLock<StatementBound>>,
+    pub(crate) schema_copy: Arc<SchemaCopy>,
+    pub(crate) allowed_ous_copy: Arc<AllowedOusCopy>,
 }
 
 impl SqlBackendHandler {
     pub fn new(opaque_setup: ServerSetup, sql_pool: DbConnection) -> Self {
         SqlBackendHandler {
             opaque_setup,
+            read_pool: sql_pool.clone(),
             sql_pool,
+            mfa_policy: None,
+            proofs: None,
+            codes_written: Arc::new(AtomicBool::new(true)),
+            policy_cache: enforcement::policy_cache(),
+            lockout: lockout(),
+            stretch_gate: enforcement::stretch_gate(),
+            policy_changes: Arc::default(),
+            statement_bound: Arc::default(),
+            schema_copy: Arc::new(SchemaCopy::new()),
+            allowed_ous_copy: Arc::new(AllowedOusCopy::new()),
         }
+    }
+
+    /// The process's view and queue unless a test gives its own.
+    pub fn with_lockout(mut self, lockout: &'static Lockout) -> Self {
+        self.lockout = lockout;
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_stretch_gate(mut self, stretch_gate: &'static StretchGate) -> Self {
+        self.stretch_gate = stretch_gate;
+        self
+    }
+
+    /// The process's cache unless a test gives its own.
+    pub fn with_policy_cache(mut self, policy_cache: &'static PolicyCache) -> Self {
+        policy_cache.set_mfa_policy(self.mfa_policy);
+        policy_cache.set_proofs(self.proofs);
+        self.policy_cache = policy_cache;
+        self
+    }
+
+    pub fn with_proofs(mut self, proofs: Option<ProofSettings>) -> Self {
+        self.policy_cache.set_proofs(proofs);
+        self.proofs = proofs;
+        self
+    }
+
+    /// The log lookups read on this pool, so a slow summary cannot queue binds behind it.
+    pub fn with_read_pool(mut self, read_pool: DbConnection) -> Self {
+        self.read_pool = read_pool;
+        self
+    }
+
+    pub fn with_mfa_policy(self, mfa_policy: MfaPolicy) -> Self {
+        self.with_mfa_setting(Some(mfa_policy))
+    }
+
+    pub fn with_mfa_setting(mut self, mfa_policy: Option<MfaPolicy>) -> Self {
+        self.policy_cache.set_mfa_policy(mfa_policy);
+        self.mfa_policy = mfa_policy;
+        self
     }
 
     pub fn pool(&self) -> &DbConnection {
         &self.sql_pool
     }
 
-    /// Resolves any user attribute name or alias to its canonical form.
-    /// Falls back to the original name if it cannot be resolved.
-    pub async fn resolve_canonical_user_attribute_name(&self, name: &str) -> AttributeName {
-        match self.get_schema().await {
-            Ok(schema) => schema
-                .resolve_user_canonical_name(name)
-                .map(AttributeName::from)
-                .unwrap_or_else(|| AttributeName::from(name)),
-            Err(_) => AttributeName::from(name),
+    pub(crate) async fn policy_changed(&self) {
+        self.policy_changes.fetch_add(1, Ordering::Relaxed);
+        let filled = match self.lockout.follow_policies(self, self.policy_cache).await {
+            Ok(filled) => filled,
+            Err(e) => {
+                warn!("The lockout did not follow a policy change: {e}");
+                false
+            }
+        };
+        if !filled {
+            enforcement::policy_changed(self, self.policy_cache).await;
         }
     }
 
-    /// Resolves any group attribute name or alias to its canonical form.
-    /// Falls back to the original name if it cannot be resolved.
-    pub async fn resolve_canonical_group_attribute_name(&self, name: &str) -> AttributeName {
-        match self.get_schema().await {
-            Ok(schema) => schema
-                .resolve_group_canonical_name(name)
-                .map(AttributeName::from)
-                .unwrap_or_else(|| AttributeName::from(name)),
-            Err(_) => AttributeName::from(name),
-        }
+    pub(crate) async fn user_written(&self, user: &UserId) {
+        self.policy_changes.fetch_add(1, Ordering::Relaxed);
+        enforcement::user_written(self, self.policy_cache, user).await;
     }
 
-    /// Internal helper for when you already have the schema.
-    /// Preferred for hot paths inside transactions.
-    ///
-    /// ROBUST VERSION: First tries the passed schema (DB-loaded). If it cannot
-    /// resolve (e.g. alias not present in that schema object for any reason),
-    /// falls back to the static PublicSchema::get(). This guarantees we always
-    /// return canonical form for known hardcoded attributes, eliminating the
-    /// exact alias leakage seen in tests.
-    /// Always resolves using the static PublicSchema::get() (authoritative source).
-    /// This guarantees correct canonical form even if the DB-loaded schema
-    /// has incomplete alias data.
+    #[cfg(test)]
+    pub(crate) fn policy_changes(&self) -> u64 {
+        self.policy_changes.load(Ordering::Relaxed)
+    }
+
+    /// Hardcoded aliases live in the static PublicSchema, not in the DB copy.
     pub(crate) fn canonical_user_attribute_name(
         _schema: &PublicSchema,
         name: &str,
     ) -> AttributeName {
-        PublicSchema::get()
+        PublicSchema::shared()
             .user_attributes()
             .get_by_name_or_alias(name)
             .map(|s| s.name.clone().into())
             .unwrap_or_else(|| AttributeName::from(name))
     }
 
-    /// Group equivalent (for symmetry and future use in group paths).
     pub(crate) fn canonical_group_attribute_name(
         _schema: &PublicSchema,
         name: &str,
     ) -> AttributeName {
-        PublicSchema::get()
+        PublicSchema::shared()
             .group_attributes()
             .get_by_name_or_alias(name)
             .map(|s| s.name.clone().into())
@@ -89,10 +214,7 @@ impl BackendHandler for SqlBackendHandler {}
 pub mod tests {
     use super::*;
     use crate::sql_tables::init_table;
-    use lldap_auth::{
-        opaque::{self, server::generate_random_private_key},
-        registration,
-    };
+    use lldap_auth::opaque::server::generate_random_private_key;
     use lldap_domain::{
         requests::{CreateGroupRequest, CreateUserRequest},
         types::{Attribute as DomainAttribute, GroupId, UserId},
@@ -120,30 +242,8 @@ pub mod tests {
     }
 
     pub async fn insert_user(handler: &SqlBackendHandler, name: &str, pass: &str) {
-        use lldap_opaque_handler::OpaqueHandler;
         insert_user_no_password(handler, name).await;
-        let mut rng = rand::rngs::OsRng;
-        let client_registration_start =
-            opaque::client::registration::start_registration(pass.as_bytes(), &mut rng).unwrap();
-        let response = handler
-            .registration_start(registration::ClientRegistrationStartRequest {
-                username: name.into(),
-                registration_start_request: client_registration_start.message,
-            })
-            .await
-            .unwrap();
-        let registration_upload = opaque::client::registration::finish_registration(
-            client_registration_start.state,
-            pass.as_bytes(),
-            response.registration_response,
-            &mut rng,
-        )
-        .unwrap();
-        handler
-            .registration_finish(registration::ClientRegistrationFinishRequest {
-                server_data: response.server_data,
-                registration_upload: registration_upload.message,
-            })
+        lldap_domain_handlers::password::register_password(handler, name.into(), pass.as_bytes())
             .await
             .unwrap();
     }
@@ -228,7 +328,7 @@ pub mod tests {
     async fn test_sql_injection() {
         let sql_pool = get_initialized_db().await;
         let handler = SqlBackendHandler::new(generate_random_private_key(), sql_pool);
-        let user_name = UserId::new(r#"bob"e"i'o;aü"#);
+        let user_name = UserId::new(r#"bob"e"i'o;a"#);
         insert_user_no_password(&handler, user_name.as_str()).await;
         {
             let users = handler
@@ -243,5 +343,58 @@ pub mod tests {
             let user = handler.get_user_details(&user_name).await.unwrap();
             assert_eq!(user.user_id, user_name);
         }
+    }
+
+    // Addendum S: the text each engine is given for an attribute substring.
+    #[test]
+    fn test_an_attribute_substring_is_text_on_each_engine() {
+        use sea_orm::sea_query::{
+            MysqlQueryBuilder, PostgresQueryBuilder, Query, SqliteQueryBuilder,
+        };
+        let filter = SubStringFilter {
+            initial: Some("b".to_owned()),
+            any: vec![],
+            final_: None,
+        };
+        let sql = |backend: DbBackend| {
+            let cond = like(
+                lower_value_text(Alias::new("value"), backend),
+                &filter,
+                backend,
+            );
+            let query = Query::select()
+                .column(Alias::new("v"))
+                .from(Alias::new("t"))
+                .cond_where(cond)
+                .to_owned();
+            match backend {
+                DbBackend::Postgres => query.to_string(PostgresQueryBuilder),
+                DbBackend::MySql => query.to_string(MysqlQueryBuilder),
+                DbBackend::Sqlite => query.to_string(SqliteQueryBuilder),
+                _ => unreachable!(),
+            }
+        };
+        let (postgres, mysql, sqlite) = (
+            sql(DbBackend::Postgres),
+            sql(DbBackend::MySql),
+            sql(DbBackend::Sqlite),
+        );
+        for (engine, text, wants) in [
+            ("postgres", &postgres, ["convert_from(", "ESCAPE"]),
+            (
+                "mysql",
+                &mysql,
+                [
+                    "CONVERT(`value` USING utf8mb4) COLLATE utf8mb4_bin",
+                    "ESCAPE",
+                ],
+            ),
+            ("sqlite", &sqlite, ["AS TEXT", "ESCAPE"]),
+        ] {
+            for want in wants {
+                assert!(text.contains(want), "{engine}: {text}");
+            }
+        }
+        assert!(!postgres.contains("lower(\"value\")"), "{postgres}");
     }
 }

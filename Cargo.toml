@@ -6,20 +6,27 @@ members = [
     "set-password",
     "crates/*",
 ]
+exclude = ["fuzz"]
 default-members = ["server"]
 resolver = "2"
 
 [workspace.package]
-authors = ["Paul Tomlin <shaiaelieth@gmail.com> Valentin Tolmer <valentin@tolmer.fr>"]
-documentation = "https://github.com/lldap-with-kerberos/klldap"
+version = "0.8.6"
+authors = [
+    "Paul Tomlin <shaiaelieth@gmail.com>",
+    "Valentin Tolmer <valentin@tolmer.fr>",
+]
+documentation = "https://github.com/Aelieth/klldap"
 edition = "2024"
-homepage = "https://github.com/lldap-with-kerberos/klldap"
+homepage = "https://github.com/Aelieth/klldap"
 license = "GPL-3.0-only"
-repository = "https://github.com/lldap-with-kerberos/klldap"
+repository = "https://github.com/Aelieth/klldap"
 rust-version = "1.95.0"
 
 [profile.release]
 lto = true
+strip = "symbols"
+codegen-units = 1
 
 [profile.release.package.lldap_app]
 opt-level = 's'
@@ -67,6 +74,49 @@ version = "0.17"
 default-features = false
 features = ["chrono", "schema-language", "url", "uuid"]
 
+[workspace.dependencies.krb5-admin]
+git = "https://github.com/Aelieth/kerber-rust"
+tag = "v1.3.1"
+default-features = false
+
+[workspace.dependencies.krb5-asn1]
+git = "https://github.com/Aelieth/kerber-rust"
+tag = "v1.3.1"
+
+[workspace.dependencies.krb5-config]
+git = "https://github.com/Aelieth/kerber-rust"
+tag = "v1.3.1"
+
+[workspace.dependencies.krb5-crypto]
+git = "https://github.com/Aelieth/kerber-rust"
+tag = "v1.3.1"
+
+[workspace.dependencies.krb5-gss]
+git = "https://github.com/Aelieth/kerber-rust"
+tag = "v1.3.1"
+
+[workspace.dependencies.krb5-kdc]
+git = "https://github.com/Aelieth/kerber-rust"
+tag = "v1.3.1"
+default-features = false
+
+[workspace.dependencies.krb5-log]
+git = "https://github.com/Aelieth/kerber-rust"
+tag = "v1.3.1"
+
+[workspace.dependencies.krb5-protocol]
+git = "https://github.com/Aelieth/kerber-rust"
+tag = "v1.3.1"
+
+[workspace.dependencies.jiff]
+version = "1.0.1"
+default-features = false
+features = ["std"]
+
+[workspace.dependencies.krb5-types]
+git = "https://github.com/Aelieth/kerber-rust"
+tag = "v1.3.1"
+
 [workspace.dependencies.ldap3]
 version = "0"
 default-features = false
@@ -86,7 +136,7 @@ version = "0.14"
 
 [workspace.dependencies.opaque-ke]
 version = "4"
-features = ["ristretto255", "argon2"]
+features = ["ristretto255"]
 
 [workspace.dependencies.orion]
 version = "0.17"
@@ -103,9 +153,13 @@ version = "0.12"
 default-features = false
 
 [workspace.dependencies.sea-orm]
-version = "1.1.20"
+version = "2.0.4"
 default-features = false
-features = ["macros", "with-chrono", "with-uuid"]
+features = ["macros", "with-chrono", "with-uuid", "postgres-use-serial-pk"]
+
+[workspace.dependencies.sea-query-sqlx]
+version = "0.9.1"
+default-features = false
 
 [workspace.dependencies.secstr]
 version = "0"
@@ -120,9 +174,13 @@ version = "0.11"
 [workspace.dependencies.serde_json]
 version = "1"
 
+[workspace.dependencies.serial_test]
+version = "2.0.0"
+default-features = false
+
 [workspace.dependencies.strum]
-version = "0.26.3"
-features = ["derive", "std"]
+version = "0.28"
+features = ["derive"]
 
 [workspace.dependencies.thiserror]
 version = "2"
@@ -132,9 +190,6 @@ version = "1.25"
 features = ["full"]
 
 [workspace.dependencies.tracing]
-version = "0"
-
-[workspace.dependencies.tracing-log]
 version = "0"
 
 [workspace.dependencies.tracing-subscriber]
@@ -148,8 +203,14 @@ version = "2"
 version = "1.18.1"
 features = ["js", "serde", "v1", "v3", "v4", "v5"]
 
+[workspace.dependencies.zeroize]
+version = "1"
+
 [workspace.dependencies.lldap-kerberos]
 path = "crates/kerberos"
 
 [workspace.dependencies.lldap_schema]
 path = "crates/schema"
+
+[patch.crates-io]
+rasn = { git = "https://github.com/Aelieth/kerber-rust", tag = "v1.3.1" }

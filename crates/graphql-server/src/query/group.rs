@@ -1,13 +1,14 @@
 use super::attribute::AttributeValue;
 use crate::api::{Context, field_error_callback};
-use crate::query::user::User; // ← absolute crate-root path (breaks cycle 100%)
+use crate::query::said_unlisted;
+use crate::query::user::User;
 use chrono::TimeZone;
 use juniper::{FieldResult, graphql_object};
 use lldap_access_control::ReadonlyBackendHandler;
-use lldap_domain::public_schema::PublicSchema;
 use lldap_domain::types::{Group as DomainGroup, GroupDetails, GroupId};
 use lldap_domain_handlers::handler::{BackendHandler, UserRequestFilter as DomainRequestFilter};
 use lldap_opaque_handler::OpaqueHandler;
+use lldap_schema::PublicSchema;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use tracing::{Instrument, debug, debug_span};
@@ -20,7 +21,7 @@ pub struct Group<Handler: BackendHandler> {
     creation_date: chrono::NaiveDateTime,
     uuid: String,
     attributes: Vec<AttributeValue<Handler>>,
-    pub member_count: i32, // ← NEW: real member count for group_table.rs
+    pub member_count: i32,
     pub schema: Arc<PublicSchema>,
     _phantom: std::marker::PhantomData<Box<Handler>>,
 }
@@ -38,7 +39,7 @@ impl<Handler: BackendHandler> Group<Handler> {
             creation_date: group.creation_date,
             uuid: group.uuid.into_string(),
             attributes,
-            member_count: group.users.len() as i32, // ← computed from existing users vector
+            member_count: group.users.len() as i32,
             schema,
             _phantom: std::marker::PhantomData,
         })
@@ -80,7 +81,7 @@ impl<Handler: BackendHandler + OpaqueHandler> Group<Handler> {
         self.uuid.clone()
     }
 
-    /// Single-layer OU (defaults to "groups" — editable by admin only)
+    /// The OU of the group, "groups" by default. Admin-editable.
     fn ou(&self) -> String {
         let canonical = self
             .schema
@@ -94,12 +95,12 @@ impl<Handler: BackendHandler + OpaqueHandler> Group<Handler> {
             .to_string()
     }
 
-    /// Real member count (used by group_table.rs)
+    /// The number of members.
     fn member_count(&self) -> i32 {
         self.member_count
     }
 
-    /// User-defined attributes (includes ou for legacy clients).
+    /// User-defined attributes, including ou for legacy clients.
     fn attributes(&self) -> &[AttributeValue<Handler>] {
         &self.attributes
     }
@@ -119,10 +120,11 @@ impl<Handler: BackendHandler + OpaqueHandler> Group<Handler> {
         let domain_users = handler
             .list_users(
                 Some(DomainRequestFilter::MemberOfId(GroupId(self.group_id))),
-                false,
+                true,
             )
             .instrument(span)
-            .await?;
+            .await
+            .map_err(said_unlisted)?;
         domain_users
             .into_iter()
             .map(|u| User::<Handler>::from_user_and_groups(u, self.schema.clone()))

@@ -1,17 +1,21 @@
 use crate::sql_tables::{DbConnection, LAST_SCHEMA_VERSION, SchemaVersion};
+use base64::{Engine as _, engine::general_purpose};
 use itertools::Itertools;
 use lldap_domain::types::{AttributeType, Avatar, GroupId, Serialized, UserId, Uuid};
+use lldap_domain_handlers::inactivity::{RECORDING_KEY, RECORDING_OFF};
+use lldap_domain_handlers::policies::rename_items;
 use lldap_schema::PublicSchema;
 use sea_orm::{
     ConnectionTrait, DatabaseTransaction, DbErr, DeriveIden, FromQueryResult, Iden, Order,
-    Statement, TransactionTrait,
+    RuntimeErr, Statement, TransactionTrait,
     sea_query::{
-        Alias, BinOper, ColumnDef, Expr, ForeignKey, ForeignKeyAction, Func, Index, Query,
-        SimpleExpr, Table, Value, all,
+        Alias, BinOper, ColumnDef, DynIden, Expr, ExprTrait, ForeignKey, ForeignKeyAction, Func,
+        Index, IntoIden, OnConflict, Query, SimpleExpr, Table, Value, all,
     },
 };
 use serde::{Deserialize, Serialize};
-use tracing::{error, info, instrument, warn};
+use std::collections::BTreeMap;
+use tracing::{debug, error, info, instrument, warn};
 
 #[derive(DeriveIden, PartialEq, Eq, Debug, Serialize, Deserialize, Clone, Copy)]
 pub enum Users {
@@ -30,6 +34,8 @@ pub enum Users {
     Uuid,
     ModifiedDate,
     PasswordModifiedDate,
+    CodeAtKinit,
+    MfaChangedAt,
 }
 
 #[derive(DeriveIden, PartialEq, Eq, Debug, Serialize, Deserialize, Clone, Copy)]
@@ -108,6 +114,210 @@ pub(crate) enum GroupObjectClasses {
     ObjectClass,
 }
 
+#[derive(DeriveIden, Clone, Copy)]
+pub(crate) enum Policies {
+    Table,
+    Id,
+    Name,
+    LowercaseName,
+    Description,
+    Items,
+}
+
+#[derive(DeriveIden, Clone, Copy)]
+pub(crate) enum OuPolicies {
+    Table,
+    OuKey,
+    PolicyId,
+    BlockInheritance,
+}
+
+#[derive(DeriveIden, Clone, Copy)]
+pub(crate) enum Logs {
+    Table,
+    Id,
+    Timestamp,
+    Kind,
+    Success,
+    Protocol,
+    Actor,
+    Target,
+    Peer,
+    ForwardedFor,
+    Detail,
+}
+
+#[derive(DeriveIden, Clone, Copy)]
+pub(crate) enum KerberosPrincipals {
+    Table,
+    Name,
+    UserId,
+    Record,
+    HasKeys,
+    Disabled,
+    Kvno,
+    Expiration,
+    PasswordExpiration,
+    Policy,
+    ModifiedDate,
+    AliasTarget,
+}
+
+#[derive(DeriveIden, Clone, Copy)]
+pub(crate) enum KerberosPolicies {
+    Table,
+    Name,
+    Record,
+}
+
+#[derive(DeriveIden, Clone, Copy)]
+pub(crate) enum KerberosRealm {
+    Table,
+    Id,
+    Realm,
+    Generation,
+    Open,
+    State,
+}
+
+#[derive(DeriveIden, Clone, Copy)]
+pub(crate) enum LoginLockouts {
+    Table,
+    UserId,
+    FailCount,
+    LastFailed,
+    LastSuccess,
+    LastAdminUnlock,
+    LockLogged,
+    SplitStart,
+}
+
+#[derive(DeriveIden, Clone, Copy)]
+pub(crate) enum UserActivity {
+    Table,
+    UserId,
+    LastSuccess,
+    ReenabledAt,
+}
+
+#[derive(DeriveIden, Clone, Copy)]
+pub(crate) enum TotpSteps {
+    Table,
+    UserId,
+    Step,
+    Failures,
+    Used,
+}
+
+#[derive(DeriveIden, Clone, Copy)]
+pub(crate) enum MfaUsedProofs {
+    Table,
+    ProofId,
+    ExpiresAt,
+}
+
+#[derive(DeriveIden, Clone, Copy)]
+pub(crate) enum UsedRegistrationStarts {
+    Table,
+    StartId,
+    ExpiresAt,
+}
+
+#[derive(DeriveIden, Clone, Copy)]
+pub(crate) enum UsedLoginStarts {
+    Table,
+    StartId,
+    ExpiresAt,
+}
+
+#[derive(DeriveIden, Clone, Copy)]
+pub(crate) enum MfaWindows {
+    Table,
+    UserId,
+    Peer,
+    OpenedAt,
+    UntilAt,
+}
+
+#[derive(DeriveIden, Clone, Copy)]
+pub(crate) enum PasswordResetRequests {
+    Table,
+    UserId,
+    RequestedAt,
+    LimitedAt,
+    FailedAt,
+}
+
+#[derive(DeriveIden, Clone, Copy)]
+pub(crate) enum KerberosDeleteMarks {
+    Table,
+    PrincipalName,
+    DeletedAt,
+}
+
+#[derive(DeriveIden, Clone, Copy)]
+pub(crate) enum PosixNumberMarks {
+    Table,
+    Name,
+    High,
+}
+
+#[derive(DeriveIden, Clone, Copy)]
+pub(crate) enum KerberosAdminRights {
+    Table,
+    Version,
+    Text,
+    SavedBy,
+    SavedAt,
+}
+
+#[derive(DeriveIden, Clone, Copy)]
+pub(crate) enum KerberosSettings {
+    Table,
+    Id,
+    Version,
+    TicketLifetime,
+    RenewLifetime,
+    Forwardable,
+    KeyTypes,
+    KdcHost,
+    KdcPort,
+    KadminHost,
+    KadminPort,
+    KpasswdEnabled,
+    KpasswdHost,
+    KpasswdPort,
+    SavedBy,
+    SavedAt,
+}
+
+#[derive(DeriveIden, Clone, Copy)]
+pub(crate) enum KeycloakConfig {
+    Table,
+    Id,
+    Version,
+    Url,
+    Realm,
+    AdminUser,
+    Hosts,
+    SavedBy,
+    SavedAt,
+}
+
+#[derive(DeriveIden, Clone, Copy)]
+pub(crate) enum KerberosDevices {
+    Table,
+    Name,
+    Note,
+    CreatedBy,
+    CreatedAt,
+    IssuedKvno,
+    IssuedAt,
+    IssuedBy,
+    Purpose,
+    Device,
+}
+
 // Metadata about the SQL DB.
 #[derive(DeriveIden)]
 pub(crate) enum Metadata {
@@ -124,7 +334,7 @@ pub(crate) struct JustSchemaVersion {
 }
 
 #[instrument(skip_all, level = "debug", ret)]
-pub(crate) async fn get_schema_version(pool: &DbConnection) -> Option<SchemaVersion> {
+pub async fn get_schema_version(pool: &DbConnection) -> Option<SchemaVersion> {
     JustSchemaVersion::find_by_statement(
         pool.get_database_backend().build(
             Query::select()
@@ -144,13 +354,13 @@ pub(crate) async fn upgrade_to_v1(pool: &DbConnection) -> std::result::Result<()
     // SQLite needs this pragma to be turned on. Other DB might not understand this, so ignore the
     // error.
     let _ = pool
-        .execute(Statement::from_string(
+        .execute_raw(Statement::from_string(
             builder,
             "PRAGMA foreign_keys = ON".to_owned(),
         ))
         .await;
 
-    pool.execute(
+    pool.execute_raw(
         builder.build(
             Table::create()
                 .table(Users::Table)
@@ -179,7 +389,7 @@ pub(crate) async fn upgrade_to_v1(pool: &DbConnection) -> std::result::Result<()
     )
     .await?;
 
-    pool.execute(
+    pool.execute_raw(
         builder.build(
             Table::create()
                 .table(Groups::Table)
@@ -205,7 +415,7 @@ pub(crate) async fn upgrade_to_v1(pool: &DbConnection) -> std::result::Result<()
 
     // If the creation_date column doesn't exist, add it.
     if pool
-        .execute(
+        .execute_raw(
             builder.build(
                 Table::alter().table(Groups::Table).add_column(
                     ColumnDef::new(Groups::CreationDate)
@@ -223,7 +433,7 @@ pub(crate) async fn upgrade_to_v1(pool: &DbConnection) -> std::result::Result<()
 
     // If the uuid column doesn't exist, add it.
     if pool
-        .execute(
+        .execute_raw(
             builder.build(
                 Table::alter().table(Groups::Table).add_column(
                     ColumnDef::new(Groups::Uuid)
@@ -255,7 +465,7 @@ pub(crate) async fn upgrade_to_v1(pool: &DbConnection) -> std::result::Result<()
         .all(pool)
         .await?
         {
-            pool.execute(
+            pool.execute_raw(
                 builder.build(
                     Query::update()
                         .table(Groups::Table)
@@ -274,7 +484,7 @@ pub(crate) async fn upgrade_to_v1(pool: &DbConnection) -> std::result::Result<()
     }
 
     if pool
-        .execute(
+        .execute_raw(
             builder.build(
                 Table::alter().table(Users::Table).add_column(
                     ColumnDef::new(Users::Uuid)
@@ -304,7 +514,7 @@ pub(crate) async fn upgrade_to_v1(pool: &DbConnection) -> std::result::Result<()
         .all(pool)
         .await?
         {
-            pool.execute(
+            pool.execute_raw(
                 builder.build(
                     Query::update()
                         .table(Users::Table)
@@ -322,7 +532,7 @@ pub(crate) async fn upgrade_to_v1(pool: &DbConnection) -> std::result::Result<()
         }
     }
 
-    pool.execute(
+    pool.execute_raw(
         builder.build(
             Table::create()
                 .table(Memberships::Table)
@@ -348,13 +558,18 @@ pub(crate) async fn upgrade_to_v1(pool: &DbConnection) -> std::result::Result<()
                         .to(Groups::Table, Groups::GroupId)
                         .on_delete(ForeignKeyAction::Cascade)
                         .on_update(ForeignKeyAction::Cascade),
+                )
+                .primary_key(
+                    Index::create()
+                        .col(Memberships::UserId)
+                        .col(Memberships::GroupId),
                 ),
         ),
     )
     .await?;
 
     if pool
-        .query_one(
+        .query_one_raw(
             builder.build(
                 Query::select()
                     .from(Groups::Table)
@@ -365,7 +580,7 @@ pub(crate) async fn upgrade_to_v1(pool: &DbConnection) -> std::result::Result<()
         .await
         .is_ok()
     {
-        pool.execute(
+        pool.execute_raw(
             builder.build(
                 Query::update()
                     .table(Groups::Table)
@@ -376,17 +591,18 @@ pub(crate) async fn upgrade_to_v1(pool: &DbConnection) -> std::result::Result<()
         .await?;
     }
 
-    pool.execute(
+    pool.execute_raw(
         builder.build(
-            Table::create()
-                .table(Metadata::Table)
-                .if_not_exists()
-                .col(ColumnDef::new(Metadata::Version).small_integer()),
+            Table::create().table(Metadata::Table).if_not_exists().col(
+                ColumnDef::new(Metadata::Version)
+                    .small_integer()
+                    .primary_key(),
+            ),
         ),
     )
     .await?;
 
-    pool.execute(
+    pool.execute_raw(
         builder.build(
             Query::insert()
                 .into_table(Metadata::Table)
@@ -420,7 +636,7 @@ async fn replace_column<I: Iden + Copy + 'static, const N: usize>(
         TempName,
     }
     transaction
-        .execute(
+        .execute_raw(
             builder.build(
                 Table::alter()
                     .table(table_name)
@@ -429,10 +645,10 @@ async fn replace_column<I: Iden + Copy + 'static, const N: usize>(
         )
         .await?;
     transaction
-        .execute(builder.build(Table::alter().table(table_name).add_column(&mut new_column)))
+        .execute_raw(builder.build(Table::alter().table(table_name).add_column(&mut new_column)))
         .await?;
     transaction
-        .execute(
+        .execute_raw(
             builder.build(
                 Query::update()
                     .table(table_name)
@@ -441,10 +657,10 @@ async fn replace_column<I: Iden + Copy + 'static, const N: usize>(
         )
         .await?;
     for statement in update_values {
-        transaction.execute(statement).await?;
+        transaction.execute_raw(statement).await?;
     }
     transaction
-        .execute(
+        .execute_raw(
             builder.build(
                 Table::alter()
                     .table(table_name)
@@ -521,7 +737,7 @@ async fn migrate_to_v4(transaction: DatabaseTransaction) -> Result<DatabaseTrans
     let builder = transaction.get_database_backend();
     // Make emails and UUIDs unique.
     if let Err(e) = transaction
-        .execute(
+        .execute_raw(
             builder.build(
                 Index::create()
                     .if_not_exists()
@@ -542,7 +758,7 @@ Conflicting emails:
 "#,
         );
         let duplicate_users = transaction
-            .query_all(
+            .query_all_raw(
                 builder.build(
                     Query::select()
                         .from(Users::Table)
@@ -583,7 +799,7 @@ Conflicting emails:
         return Err(e);
     }
     transaction
-        .execute(
+        .execute_raw(
             builder.build(
                 Index::create()
                     .if_not_exists()
@@ -595,7 +811,7 @@ Conflicting emails:
         )
         .await?;
     transaction
-        .execute(
+        .execute_raw(
             builder.build(
                 Index::create()
                     .if_not_exists()
@@ -612,7 +828,7 @@ Conflicting emails:
 async fn migrate_to_v5(transaction: DatabaseTransaction) -> Result<DatabaseTransaction, DbErr> {
     let builder = transaction.get_database_backend();
     transaction
-        .execute(
+        .execute_raw(
             builder.build(
                 Table::create()
                     .table(UserAttributeSchema::Table)
@@ -652,7 +868,7 @@ async fn migrate_to_v5(transaction: DatabaseTransaction) -> Result<DatabaseTrans
         .await?;
 
     transaction
-        .execute(
+        .execute_raw(
             builder.build(
                 Table::create()
                     .table(GroupAttributeSchema::Table)
@@ -692,7 +908,7 @@ async fn migrate_to_v5(transaction: DatabaseTransaction) -> Result<DatabaseTrans
         .await?;
 
     transaction
-        .execute(
+        .execute_raw(
             builder.build(
                 Table::create()
                     .table(UserAttributes::Table)
@@ -740,7 +956,7 @@ async fn migrate_to_v5(transaction: DatabaseTransaction) -> Result<DatabaseTrans
         .await?;
 
     transaction
-        .execute(
+        .execute_raw(
             builder.build(
                 Table::create()
                     .table(GroupAttributes::Table)
@@ -791,7 +1007,7 @@ async fn migrate_to_v5(transaction: DatabaseTransaction) -> Result<DatabaseTrans
         .await?;
 
     transaction
-        .execute(
+        .execute_raw(
             builder.build(
                 Query::insert()
                     .into_table(UserAttributeSchema::Table)
@@ -861,8 +1077,7 @@ async fn migrate_to_v5(transaction: DatabaseTransaction) -> Result<DatabaseTrans
         {
             if let Some(name) = &user.first_name {
                 any_user = true;
-                // Use alias name + raw bytes for v5 migration test compatibility
-                // (test expects exact b"first bob" bytes).
+                // Alias name and raw bytes, as a v5-era database holds them.
                 user_statement.values_panic([
                     user.user_id.clone().into(),
                     "first_name".into(),
@@ -879,8 +1094,7 @@ async fn migrate_to_v5(transaction: DatabaseTransaction) -> Result<DatabaseTrans
             }
             if let Some(avatar) = &user.avatar {
                 any_user = true;
-                // Store raw JPEG bytes during v5 historical migration so tests expecting
-                // make_test_jpeg_bytes() continue to pass.
+                // Raw JPEG bytes, as a v5-era database holds them.
                 let raw_bytes: Vec<u8> = avatar.0.clone();
                 user_statement.values_panic([
                     user.user_id.clone().into(),
@@ -891,13 +1105,15 @@ async fn migrate_to_v5(transaction: DatabaseTransaction) -> Result<DatabaseTrans
         }
 
         if any_user {
-            transaction.execute(builder.build(&user_statement)).await?;
+            transaction
+                .execute_raw(builder.build(&user_statement))
+                .await?;
         }
     }
 
     for column in [Users::FirstName, Users::LastName, Users::Avatar] {
         transaction
-            .execute(builder.build(Table::alter().table(Users::Table).drop_column(column)))
+            .execute_raw(builder.build(Table::alter().table(Users::Table).drop_column(column)))
             .await?;
     }
 
@@ -907,7 +1123,7 @@ async fn migrate_to_v5(transaction: DatabaseTransaction) -> Result<DatabaseTrans
 async fn migrate_to_v6(transaction: DatabaseTransaction) -> Result<DatabaseTransaction, DbErr> {
     let builder = transaction.get_database_backend();
     transaction
-        .execute(
+        .execute_raw(
             builder.build(
                 Table::alter().table(Groups::Table).add_column(
                     ColumnDef::new(Groups::LowercaseDisplayName)
@@ -919,7 +1135,7 @@ async fn migrate_to_v6(transaction: DatabaseTransaction) -> Result<DatabaseTrans
         )
         .await?;
     transaction
-        .execute(
+        .execute_raw(
             builder.build(
                 Table::alter().table(Users::Table).add_column(
                     ColumnDef::new(Users::LowercaseEmail)
@@ -932,14 +1148,14 @@ async fn migrate_to_v6(transaction: DatabaseTransaction) -> Result<DatabaseTrans
         .await?;
 
     transaction
-        .execute(builder.build(Query::update().table(Groups::Table).value(
+        .execute_raw(builder.build(Query::update().table(Groups::Table).value(
             Groups::LowercaseDisplayName,
             Func::lower(Expr::col(Groups::DisplayName)),
         )))
         .await?;
 
     transaction
-        .execute(
+        .execute_raw(
             builder.build(
                 Query::update()
                     .table(Users::Table)
@@ -954,7 +1170,7 @@ async fn migrate_to_v6(transaction: DatabaseTransaction) -> Result<DatabaseTrans
 async fn migrate_to_v7(transaction: DatabaseTransaction) -> Result<DatabaseTransaction, DbErr> {
     let builder = transaction.get_database_backend();
     transaction
-        .execute(
+        .execute_raw(
             builder.build(
                 Table::alter()
                     .table(Metadata::Table)
@@ -963,7 +1179,7 @@ async fn migrate_to_v7(transaction: DatabaseTransaction) -> Result<DatabaseTrans
         )
         .await?;
     transaction
-        .execute(
+        .execute_raw(
             builder.build(
                 Table::alter()
                     .table(Metadata::Table)
@@ -1000,7 +1216,7 @@ async fn migrate_to_v8(transaction: DatabaseTransaction) -> Result<DatabaseTrans
     .into_iter()
     {
         transaction
-            .execute(
+            .execute_raw(
                 builder.build(
                     Query::delete()
                         .from_table(Memberships::Table)
@@ -1012,7 +1228,7 @@ async fn migrate_to_v8(transaction: DatabaseTransaction) -> Result<DatabaseTrans
             )
             .await?;
         transaction
-            .execute(
+            .execute_raw(
                 builder.build(
                     Query::insert()
                         .into_table(Memberships::Table)
@@ -1023,7 +1239,7 @@ async fn migrate_to_v8(transaction: DatabaseTransaction) -> Result<DatabaseTrans
             .await?;
     }
     transaction
-        .execute(
+        .execute_raw(
             builder.build(
                 Index::create()
                     .if_not_exists()
@@ -1041,7 +1257,7 @@ async fn migrate_to_v8(transaction: DatabaseTransaction) -> Result<DatabaseTrans
 async fn migrate_to_v9(transaction: DatabaseTransaction) -> Result<DatabaseTransaction, DbErr> {
     let builder = transaction.get_database_backend();
     transaction
-        .execute(
+        .execute_raw(
             builder.build(
                 Table::create()
                     .table(UserObjectClasses::Table)
@@ -1061,7 +1277,7 @@ async fn migrate_to_v9(transaction: DatabaseTransaction) -> Result<DatabaseTrans
         )
         .await?;
     transaction
-        .execute(
+        .execute_raw(
             builder.build(
                 Table::create()
                     .table(GroupObjectClasses::Table)
@@ -1086,7 +1302,7 @@ async fn migrate_to_v9(transaction: DatabaseTransaction) -> Result<DatabaseTrans
 async fn migrate_to_v10(transaction: DatabaseTransaction) -> Result<DatabaseTransaction, DbErr> {
     let builder = transaction.get_database_backend();
     if let Err(e) = transaction
-        .execute(
+        .execute_raw(
             builder.build(
                 Index::create()
                     .if_not_exists()
@@ -1104,7 +1320,7 @@ async fn migrate_to_v10(transaction: DatabaseTransaction) -> Result<DatabaseTran
         return Err(e);
     }
     if let Err(e) = transaction
-        .execute(
+        .execute_raw(
             builder.build(
                 Index::create()
                     .if_not_exists()
@@ -1128,7 +1344,7 @@ async fn migrate_to_v11(transaction: DatabaseTransaction) -> Result<DatabaseTran
     let builder = transaction.get_database_backend();
     // Add modified_date to users table
     transaction
-        .execute(
+        .execute_raw(
             builder.build(
                 Table::alter().table(Users::Table).add_column(
                     ColumnDef::new(Users::ModifiedDate)
@@ -1142,7 +1358,7 @@ async fn migrate_to_v11(transaction: DatabaseTransaction) -> Result<DatabaseTran
 
     // Add password_modified_date to users table
     transaction
-        .execute(
+        .execute_raw(
             builder.build(
                 Table::alter().table(Users::Table).add_column(
                     ColumnDef::new(Users::PasswordModifiedDate)
@@ -1156,7 +1372,7 @@ async fn migrate_to_v11(transaction: DatabaseTransaction) -> Result<DatabaseTran
 
     // Add modified_date to groups table
     transaction
-        .execute(
+        .execute_raw(
             builder.build(
                 Table::alter().table(Groups::Table).add_column(
                     ColumnDef::new(Groups::ModifiedDate)
@@ -1171,73 +1387,127 @@ async fn migrate_to_v11(transaction: DatabaseTransaction) -> Result<DatabaseTran
     Ok(transaction)
 }
 
-async fn migrate_to_v12(transaction: DatabaseTransaction) -> Result<DatabaseTransaction, DbErr> {
-    let backend = transaction.get_database_backend();
+struct AttributeTables {
+    attr_table: DynIden,
+    attr_id_col: DynIden,
+    attr_name_col: DynIden,
+    attr_value_col: DynIden,
+    entity_table: DynIden,
+    entity_id_col: DynIden,
+}
 
-    info!(
-        "KLLDAP v12 migration starting – safe additive upgrade (preserves custom attributes + stock LLDAP compatibility)"
-    );
+fn user_attribute_tables() -> AttributeTables {
+    AttributeTables {
+        attr_table: UserAttributes::Table.into_iden(),
+        attr_id_col: UserAttributes::UserAttributeUserId.into_iden(),
+        attr_name_col: UserAttributes::UserAttributeName.into_iden(),
+        attr_value_col: UserAttributes::UserAttributeValue.into_iden(),
+        entity_table: Users::Table.into_iden(),
+        entity_id_col: Users::UserId.into_iden(),
+    }
+}
 
-    // === 1. Safely add KLLDAP extension columns (idempotent) ===
-    let _ = transaction
-        .execute(
-            backend.build(
-                Table::alter()
-                    .table(UserAttributeSchema::Table)
-                    .add_column_if_not_exists(
-                        ColumnDef::new(UserAttributeSchema::Aliases)
-                            .string_len(1024)
-                            .default("[]"),
-                    ),
-            ),
-        )
-        .await;
-    let _ = transaction
-        .execute(
-            backend.build(
-                Table::alter()
-                    .table(UserAttributeSchema::Table)
-                    .add_column_if_not_exists(
-                        ColumnDef::new(UserAttributeSchema::UserAttributeSchemaIsReadonly)
-                            .boolean()
-                            .not_null()
-                            .default(false),
-                    ),
-            ),
-        )
-        .await;
+fn group_attribute_tables() -> AttributeTables {
+    AttributeTables {
+        attr_table: GroupAttributes::Table.into_iden(),
+        attr_id_col: GroupAttributes::GroupAttributeGroupId.into_iden(),
+        attr_name_col: GroupAttributes::GroupAttributeName.into_iden(),
+        attr_value_col: GroupAttributes::GroupAttributeValue.into_iden(),
+        entity_table: Groups::Table.into_iden(),
+        entity_id_col: Groups::GroupId.into_iden(),
+    }
+}
 
-    let _ = transaction
-        .execute(
-            backend.build(
-                Table::alter()
-                    .table(GroupAttributeSchema::Table)
-                    .add_column_if_not_exists(
-                        ColumnDef::new(GroupAttributeSchema::Aliases)
-                            .string_len(1024)
-                            .default("[]"),
-                    ),
-            ),
+fn attribute_default_insert(
+    t: &AttributeTables,
+    attr_name: &str,
+    value: Vec<u8>,
+) -> Result<sea_orm::sea_query::InsertStatement, DbErr> {
+    let attr_table = t.attr_table.clone();
+    let attr_id_col = t.attr_id_col.clone();
+    let attr_name_col = t.attr_name_col.clone();
+    let attr_value_col = t.attr_value_col.clone();
+    let entity_table = t.entity_table.clone();
+    let entity_id_col = t.entity_id_col.clone();
+    let missing = Query::select()
+        .column((entity_table.clone(), entity_id_col.clone()))
+        .expr(Expr::val(attr_name))
+        .expr(Expr::val(value))
+        .from(entity_table.clone())
+        .and_where(
+            Expr::exists(
+                Query::select()
+                    .expr(Expr::val(1))
+                    .from(attr_table.clone())
+                    .and_where(
+                        Expr::col((attr_table.clone(), attr_id_col.clone()))
+                            .equals((entity_table, entity_id_col)),
+                    )
+                    .and_where(Expr::col((attr_table.clone(), attr_name_col.clone())).eq(attr_name))
+                    .take(),
+            )
+            .not(),
         )
-        .await;
-    let _ = transaction
-        .execute(
-            backend.build(
-                Table::alter()
-                    .table(GroupAttributeSchema::Table)
-                    .add_column_if_not_exists(
-                        ColumnDef::new(GroupAttributeSchema::GroupAttributeSchemaIsReadonly)
-                            .boolean()
-                            .not_null()
-                            .default(false),
-                    ),
-            ),
-        )
-        .await;
+        .take();
+    let mut insert = Query::insert();
+    insert
+        .into_table(attr_table)
+        .columns([attr_id_col, attr_name_col, attr_value_col])
+        .select_from(missing)
+        .map_err(|e| DbErr::Custom(format!("v12 attribute default seed: {e}")))?;
+    Ok(insert)
+}
 
-    // === 2. system_config table for allowedous + future system settings ===
-    let _ = transaction
-        .execute(
+// Alias data rows are folded into their canonical name: rows whose canonical twin already
+// exists for the same entity are deleted (canonical wins), the rest are renamed. The
+// duplicate scan goes through a derived table so MySQL accepts a subquery on the
+// delete target.
+fn alias_duplicate_delete(
+    t: &AttributeTables,
+    canonical: &str,
+    alias: &str,
+) -> sea_orm::sea_query::DeleteStatement {
+    let attr_table = t.attr_table.clone();
+    let attr_id_col = t.attr_id_col.clone();
+    let attr_name_col = t.attr_name_col.clone();
+    let canonical_ids = Query::select()
+        .column((attr_table.clone(), attr_id_col.clone()))
+        .from(attr_table.clone())
+        .and_where(Expr::col((attr_table.clone(), attr_name_col.clone())).eq(canonical))
+        .take();
+    let wrapped = Query::select()
+        .column((Alias::new("dup"), attr_id_col.clone()))
+        .from_subquery(canonical_ids, Alias::new("dup"))
+        .take();
+    let mut delete = Query::delete();
+    delete
+        .from_table(attr_table)
+        .and_where(Expr::col(attr_name_col).eq(alias))
+        .and_where(Expr::col(attr_id_col).in_subquery(wrapped));
+    delete
+}
+
+fn alias_rename_update(
+    t: &AttributeTables,
+    canonical: &str,
+    alias: &str,
+) -> sea_orm::sea_query::UpdateStatement {
+    let attr_table = t.attr_table.clone();
+    let attr_name_col = t.attr_name_col.clone();
+    let mut update = Query::update();
+    update
+        .table(attr_table)
+        .value(attr_name_col.clone(), canonical)
+        .and_where(Expr::col(attr_name_col).eq(alias));
+    update
+}
+
+async fn ensure_system_config(
+    transaction: &DatabaseTransaction,
+    backend: sea_orm::DbBackend,
+) -> Result<(), DbErr> {
+    transaction
+        .execute_raw(
             backend.build(
                 Table::create()
                     .table(Alias::new("system_config"))
@@ -1251,11 +1521,11 @@ async fn migrate_to_v12(transaction: DatabaseTransaction) -> Result<DatabaseTran
                     .col(ColumnDef::new(Alias::new("value")).text().not_null()),
             ),
         )
-        .await;
+        .await?;
 
-    // Seed default allowedous (idempotent)
-    let _ = transaction
-        .execute(
+    // Config data: seed the default only where no row exists, never overwrite user edits.
+    transaction
+        .execute_raw(
             backend.build(
                 Query::insert()
                     .into_table(Alias::new("system_config"))
@@ -1265,40 +1535,1761 @@ async fn migrate_to_v12(transaction: DatabaseTransaction) -> Result<DatabaseTran
                         serde_json::to_string(&serde_json::json!(["people", "groups"]))
                             .unwrap()
                             .into(),
-                    ]),
+                    ])
+                    .on_conflict(
+                        OnConflict::column(Alias::new("key"))
+                            .do_nothing_on([Alias::new("key")])
+                            .to_owned(),
+                    ),
             ),
         )
-        .await
-        .ok();
+        .await?;
+    Ok(())
+}
 
-    // === 3. krb_principal_name column on users (for Kerberos principal exposure) ===
-    let _ = transaction
-        .execute(
+// MySQL equates these spellings, so the duplicate delete matches the canonical row.
+// PostgreSQL and SQLite still send that delete: the spellings are different keys there.
+fn mysql_case_alias(backend: sea_orm::DbBackend, canonical: &str, alias: &str) -> bool {
+    backend == sea_orm::DbBackend::MySql && alias.eq_ignore_ascii_case(canonical)
+}
+
+async fn ghost_and_alias_cleanup(
+    transaction: &DatabaseTransaction,
+    backend: sea_orm::DbBackend,
+    schema: &lldap_schema::Schema,
+) -> Result<(), DbErr> {
+    for attr in &schema.user_attributes.attributes {
+        let canonical = attr.name.as_str();
+        for alias in &attr.aliases {
+            if !mysql_case_alias(backend, canonical, alias) {
+                transaction
+                    .execute_raw(backend.build(&alias_duplicate_delete(
+                        &user_attribute_tables(),
+                        canonical,
+                        alias,
+                    )))
+                    .await?;
+            }
+            transaction
+                .execute_raw(backend.build(&alias_rename_update(
+                    &user_attribute_tables(),
+                    canonical,
+                    alias,
+                )))
+                .await?;
+        }
+    }
+
+    for attr in &schema.group_attributes.attributes {
+        let canonical = attr.name.as_str();
+        for alias in &attr.aliases {
+            if !mysql_case_alias(backend, canonical, alias) {
+                transaction
+                    .execute_raw(backend.build(&alias_duplicate_delete(
+                        &group_attribute_tables(),
+                        canonical,
+                        alias,
+                    )))
+                    .await?;
+            }
+            transaction
+                .execute_raw(backend.build(&alias_rename_update(
+                    &group_attribute_tables(),
+                    canonical,
+                    alias,
+                )))
+                .await?;
+        }
+    }
+
+    // v5 hardcoded schema rows under alias spellings (first_name, last_name). Custom
+    // attributes may legally reuse an alias name (email, cn); only drop hardcoded ghosts
+    // or CASCADE would wipe those rows and their EAV values.
+    let user_alias_names: Vec<String> = schema
+        .user_attributes
+        .attributes
+        .iter()
+        .filter(|a| a.is_hardcoded)
+        .flat_map(|a| {
+            a.aliases
+                .iter()
+                .filter(|alias| !mysql_case_alias(backend, a.name.as_str(), alias))
+                .cloned()
+        })
+        .collect();
+    if !user_alias_names.is_empty() {
+        transaction
+            .execute_raw(
+                backend.build(
+                    Query::delete()
+                        .from_table(UserAttributeSchema::Table)
+                        .and_where(
+                            Expr::col(UserAttributeSchema::UserAttributeSchemaName)
+                                .is_in(user_alias_names),
+                        )
+                        .and_where(
+                            Expr::col(UserAttributeSchema::UserAttributeSchemaIsHardcoded).eq(true),
+                        ),
+                ),
+            )
+            .await?;
+    }
+    let group_alias_names: Vec<String> = schema
+        .group_attributes
+        .attributes
+        .iter()
+        .filter(|a| a.is_hardcoded)
+        .flat_map(|a| {
+            a.aliases
+                .iter()
+                .filter(|alias| !mysql_case_alias(backend, a.name.as_str(), alias))
+                .cloned()
+        })
+        .collect();
+    if !group_alias_names.is_empty() {
+        transaction
+            .execute_raw(
+                backend.build(
+                    Query::delete()
+                        .from_table(GroupAttributeSchema::Table)
+                        .and_where(
+                            Expr::col(GroupAttributeSchema::GroupAttributeSchemaName)
+                                .is_in(group_alias_names),
+                        )
+                        .and_where(
+                            Expr::col(GroupAttributeSchema::GroupAttributeSchemaIsHardcoded)
+                                .eq(true),
+                        ),
+                ),
+            )
+            .await?;
+    }
+    Ok(())
+}
+
+// Postgres and SQLite probe inside a savepoint, so a missing column cannot abort the
+// migration. MySQL (and MariaDB, the same backend) has committed at the previous DDL,
+// and a savepoint there is rejected, so the probe stays on the outer transaction.
+enum Probe<'a> {
+    Outer(&'a DatabaseTransaction),
+    Savepoint(DatabaseTransaction),
+}
+
+impl Probe<'_> {
+    fn transaction(&self) -> &DatabaseTransaction {
+        match self {
+            Probe::Outer(transaction) => transaction,
+            Probe::Savepoint(transaction) => transaction,
+        }
+    }
+
+    async fn close(self, release: bool) -> Result<(), DbErr> {
+        match self {
+            Probe::Outer(_) => Ok(()),
+            Probe::Savepoint(savepoint) => {
+                if release {
+                    savepoint.commit().await
+                } else {
+                    savepoint.rollback().await
+                }
+            }
+        }
+    }
+}
+
+async fn open_probe(
+    transaction: &DatabaseTransaction,
+    backend: sea_orm::DbBackend,
+) -> Result<Probe<'_>, DbErr> {
+    match backend {
+        sea_orm::DbBackend::MySql => Ok(Probe::Outer(transaction)),
+        _ => Ok(Probe::Savepoint(transaction.begin().await?)),
+    }
+}
+
+fn mysql_errno(err: &DbErr) -> Option<u16> {
+    let (DbErr::Exec(RuntimeErr::SqlxError(sqlx_err))
+    | DbErr::Query(RuntimeErr::SqlxError(sqlx_err))) = err
+    else {
+        return None;
+    };
+    sqlx_err
+        .as_database_error()?
+        .try_downcast_ref::<sea_orm::sqlx::mysql::MySqlDatabaseError>()
+        .map(|mysql| mysql.number())
+}
+
+// 1054 is an unknown column and 1146 is an unknown table. Any other MySQL error is real.
+fn probe_absent<T>(backend: sea_orm::DbBackend, probed: Result<T, DbErr>) -> Result<bool, DbErr> {
+    match probed {
+        Ok(_) => Ok(false),
+        Err(err) => match backend {
+            sea_orm::DbBackend::MySql => match mysql_errno(&err) {
+                Some(1054 | 1146) => Ok(true),
+                _ => Err(err),
+            },
+            _ => Ok(true),
+        },
+    }
+}
+
+// Adds a missing column: a gap an interrupted or MySQL-skipped v12 left, or `alias_target`.
+async fn ensure_column(
+    transaction: &DatabaseTransaction,
+    backend: sea_orm::DbBackend,
+    table: DynIden,
+    column: DynIden,
+    definition: ColumnDef,
+) -> Result<(), DbErr> {
+    let scope = open_probe(transaction, backend).await?;
+    // Qualified: SQLite reads an unknown bare "name" as a string, so that probe always succeeds.
+    let probed = scope
+        .transaction()
+        .execute_raw(
             backend.build(
-                Table::alter().table(Users::Table).add_column_if_not_exists(
+                Query::select()
+                    .column((table.clone(), column))
+                    .from(table.clone())
+                    .limit(1),
+            ),
+        )
+        .await;
+    scope.close(false).await?;
+    if probe_absent(backend, probed)? {
+        transaction
+            .execute_raw(backend.build(Table::alter().table(table).add_column(definition)))
+            .await?;
+    }
+    Ok(())
+}
+
+/// A column a table made outside these migrations lacks, added in its own transaction.
+pub async fn add_column_if_missing(
+    pool: &DbConnection,
+    table: DynIden,
+    column: DynIden,
+    definition: ColumnDef,
+) -> Result<(), DbErr> {
+    let transaction = pool.begin().await?;
+    let backend = transaction.get_database_backend();
+    ensure_column(&transaction, backend, table, column, definition).await?;
+    transaction.commit().await
+}
+
+// Table via the same probe as ensure_column. Indexes are try-created: MySQL's builder
+// drops IF NOT EXISTS, so a duplicate name is success and a later start can still add one.
+async fn ensure_logs(
+    transaction: &DatabaseTransaction,
+    backend: sea_orm::DbBackend,
+) -> Result<(), DbErr> {
+    let scope = open_probe(transaction, backend).await?;
+    let probed = scope
+        .transaction()
+        .execute_raw(backend.build(Query::select().expr(1).from(Logs::Table).limit(1)))
+        .await;
+    scope.close(false).await?;
+    if probe_absent(backend, probed)? {
+        transaction
+            .execute_raw(
+                backend.build(
+                    Table::create()
+                        .table(Logs::Table)
+                        .if_not_exists()
+                        .col(
+                            ColumnDef::new(Logs::Id)
+                                .big_integer()
+                                .auto_increment()
+                                .not_null()
+                                .primary_key(),
+                        )
+                        .col(fractional_time(ColumnDef::new(Logs::Timestamp), backend).not_null())
+                        .col(ColumnDef::new(Logs::Kind).string_len(32).not_null())
+                        .col(ColumnDef::new(Logs::Success).boolean().not_null())
+                        .col(ColumnDef::new(Logs::Protocol).string_len(8).not_null())
+                        .col(ColumnDef::new(Logs::Actor).string_len(255).null())
+                        .col(ColumnDef::new(Logs::Target).string_len(255).null())
+                        .col(ColumnDef::new(Logs::Peer).string_len(64).null())
+                        .col(ColumnDef::new(Logs::ForwardedFor).string_len(255).null())
+                        .col(ColumnDef::new(Logs::Detail).text().null()),
+                ),
+            )
+            .await?;
+    }
+    ensure_index(
+        transaction,
+        backend,
+        Index::create()
+            .name("logs-timestamp")
+            .table(Logs::Table)
+            .col(Logs::Timestamp)
+            .to_owned(),
+    )
+    .await?;
+    // Each lookup column pairs with the timestamp: actor activity, kind boards, target
+    // history and per-address counts all become one range seek.
+    for (name, column) in [
+        ("logs-actor", Logs::Actor),
+        ("logs-kind", Logs::Kind),
+        ("logs-target", Logs::Target),
+        ("logs-peer", Logs::Peer),
+    ] {
+        ensure_index(
+            transaction,
+            backend,
+            Index::create()
+                .name(name)
+                .table(Logs::Table)
+                .col(column)
+                .col(Logs::Timestamp)
+                .to_owned(),
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+async fn ensure_policies(
+    transaction: &DatabaseTransaction,
+    backend: sea_orm::DbBackend,
+) -> Result<(), DbErr> {
+    let scope = open_probe(transaction, backend).await?;
+    let probed = scope
+        .transaction()
+        .execute_raw(backend.build(Query::select().expr(1).from(Policies::Table).limit(1)))
+        .await;
+    scope.close(false).await?;
+    if probe_absent(backend, probed)? {
+        transaction
+            .execute_raw(
+                backend.build(
+                    Table::create()
+                        .table(Policies::Table)
+                        .if_not_exists()
+                        .col(
+                            ColumnDef::new(Policies::Id)
+                                .integer()
+                                .auto_increment()
+                                .not_null()
+                                .primary_key(),
+                        )
+                        .col(ColumnDef::new(Policies::Name).string_len(255).not_null())
+                        .col(
+                            ColumnDef::new(Policies::LowercaseName)
+                                .string_len(255)
+                                .not_null(),
+                        )
+                        .col(ColumnDef::new(Policies::Description).text().not_null())
+                        .col(ColumnDef::new(Policies::Items).text().not_null()),
+                ),
+            )
+            .await?;
+    }
+    let scope = open_probe(transaction, backend).await?;
+    let probed = scope
+        .transaction()
+        .execute_raw(backend.build(Query::select().expr(1).from(OuPolicies::Table).limit(1)))
+        .await;
+    scope.close(false).await?;
+    if probe_absent(backend, probed)? {
+        transaction
+            .execute_raw(
+                backend.build(
+                    Table::create()
+                        .table(OuPolicies::Table)
+                        .if_not_exists()
+                        .col(
+                            ColumnDef::new(OuPolicies::OuKey)
+                                .string_len(255)
+                                .not_null()
+                                .primary_key(),
+                        )
+                        .col(ColumnDef::new(OuPolicies::PolicyId).integer().null())
+                        .col(
+                            ColumnDef::new(OuPolicies::BlockInheritance)
+                                .boolean()
+                                .not_null()
+                                .default(false),
+                        ),
+                ),
+            )
+            .await?;
+    }
+    ensure_index(
+        transaction,
+        backend,
+        Index::create()
+            .name("unique-policy-lower-name")
+            .table(Policies::Table)
+            .col(Policies::LowercaseName)
+            .unique()
+            .to_owned(),
+    )
+    .await?;
+    ensure_index(
+        transaction,
+        backend,
+        Index::create()
+            .name("ou-policies-policy-id")
+            .table(OuPolicies::Table)
+            .col(OuPolicies::PolicyId)
+            .to_owned(),
+    )
+    .await?;
+    Ok(())
+}
+
+pub async fn ensure_indexes_on(
+    pool: &DbConnection,
+    indexes: impl IntoIterator<Item = sea_orm::sea_query::IndexCreateStatement>,
+) -> Result<(), DbErr> {
+    let transaction = pool.begin().await?;
+    let backend = transaction.get_database_backend();
+    for index in indexes {
+        ensure_index(&transaction, backend, index).await?;
+    }
+    transaction.commit().await
+}
+
+async fn ensure_lookup_indexes(
+    transaction: &DatabaseTransaction,
+    backend: sea_orm::DbBackend,
+) -> Result<(), DbErr> {
+    let indexes = [
+        Index::create()
+            .name("memberships-group-id")
+            .table(Memberships::Table)
+            .col(Memberships::GroupId)
+            .col(Memberships::UserId)
+            .to_owned(),
+        Index::create()
+            .name("user-attributes-name")
+            .table(UserAttributes::Table)
+            .col(UserAttributes::UserAttributeName)
+            .col(UserAttributes::UserAttributeUserId)
+            .to_owned(),
+        Index::create()
+            .name("group-attributes-name")
+            .table(GroupAttributes::Table)
+            .col(GroupAttributes::GroupAttributeName)
+            .col(GroupAttributes::GroupAttributeGroupId)
+            .to_owned(),
+    ];
+    for index in indexes {
+        ensure_index(transaction, backend, index).await?;
+    }
+    let posix_value_indexes = match backend {
+        sea_orm::DbBackend::MySql => [
+            "CREATE INDEX `user-attributes-value-prefix` ON `user_attributes` \
+             (`user_attribute_name`, `user_attribute_value`(32), `user_attribute_user_id`)",
+            "CREATE INDEX `group-attributes-value-prefix` ON `group_attributes` \
+             (`group_attribute_name`, `group_attribute_value`(32), `group_attribute_group_id`)",
+        ],
+        _ => [
+            "CREATE INDEX IF NOT EXISTS \"user-attributes-posix-value\" ON \"user_attributes\" \
+             (\"user_attribute_name\", \"user_attribute_value\", \"user_attribute_user_id\") \
+             WHERE user_attribute_name IN ('uidnumber', 'gidnumber')",
+            "CREATE INDEX IF NOT EXISTS \"group-attributes-posix-value\" ON \"group_attributes\" \
+             (\"group_attribute_value\", \"group_attribute_group_id\") \
+             WHERE group_attribute_name = 'gidnumber'",
+        ],
+    };
+    for sql in posix_value_indexes {
+        ensure_index_stmt(transaction, backend, Statement::from_string(backend, sql)).await?;
+    }
+    Ok(())
+}
+
+async fn ensure_index(
+    transaction: &DatabaseTransaction,
+    backend: sea_orm::DbBackend,
+    index: sea_orm::sea_query::IndexCreateStatement,
+) -> Result<(), DbErr> {
+    ensure_index_stmt(transaction, backend, backend.build(&index)).await
+}
+
+async fn ensure_index_stmt(
+    transaction: &DatabaseTransaction,
+    backend: sea_orm::DbBackend,
+    stmt: Statement,
+) -> Result<(), DbErr> {
+    let scope = open_probe(transaction, backend).await?;
+    let created = scope.transaction().execute_raw(stmt).await;
+    match created {
+        Ok(_) => scope.close(true).await,
+        // 1061 is duplicate key name. Postgres and SQLite still treat any error as "left as is".
+        Err(err) if backend == sea_orm::DbBackend::MySql && mysql_errno(&err) == Some(1061) => {
+            debug!("Index left as is: {err}");
+            scope.close(false).await
+        }
+        Err(err) if backend == sea_orm::DbBackend::MySql => {
+            scope.close(false).await?;
+            Err(err)
+        }
+        Err(err) => {
+            debug!("Index left as is: {err}");
+            scope.close(false).await
+        }
+    }
+}
+
+async fn relation_missing(
+    transaction: &DatabaseTransaction,
+    backend: sea_orm::DbBackend,
+    table: DynIden,
+) -> Result<bool, DbErr> {
+    let scope = open_probe(transaction, backend).await?;
+    let probed = scope
+        .transaction()
+        .execute_raw(backend.build(Query::select().expr(1).from(table).limit(1)))
+        .await;
+    scope.close(false).await?;
+    probe_absent(backend, probed)
+}
+
+// MySQL datetime has no fractional digits unless the precision is written on the type.
+// PostgreSQL timestamp and SQLite datetime_text already keep microseconds.
+fn fractional_time(mut column: ColumnDef, backend: sea_orm::DbBackend) -> ColumnDef {
+    match backend {
+        sea_orm::DbBackend::MySql => {
+            column.custom(Alias::new("datetime(6)"));
+        }
+        _ => {
+            column.date_time();
+        }
+    }
+    column
+}
+
+fn kerberos_bytes(mut column: ColumnDef, backend: sea_orm::DbBackend) -> ColumnDef {
+    match backend {
+        sea_orm::DbBackend::MySql => {
+            column.custom(sea_orm::sea_query::extension::mysql::MySqlType::LongBlob);
+        }
+        _ => {
+            column.blob();
+        }
+    }
+    column
+}
+
+fn alias_target() -> ColumnDef {
+    ColumnDef::new(KerberosPrincipals::AliasTarget)
+        .text()
+        .null()
+        .to_owned()
+}
+
+async fn ensure_kerberos(
+    transaction: &DatabaseTransaction,
+    backend: sea_orm::DbBackend,
+) -> Result<(), DbErr> {
+    if relation_missing(transaction, backend, KerberosPrincipals::Table.into_iden()).await? {
+        transaction
+            .execute_raw(
+                backend.build(
+                    Table::create()
+                        .table(KerberosPrincipals::Table)
+                        .if_not_exists()
+                        .col(
+                            ColumnDef::new(KerberosPrincipals::Name)
+                                .string_len(255)
+                                .not_null()
+                                .primary_key(),
+                        )
+                        .col(
+                            ColumnDef::new(KerberosPrincipals::UserId)
+                                .string_len(255)
+                                .null(),
+                        )
+                        .col(
+                            kerberos_bytes(ColumnDef::new(KerberosPrincipals::Record), backend)
+                                .not_null(),
+                        )
+                        .col(
+                            ColumnDef::new(KerberosPrincipals::HasKeys)
+                                .boolean()
+                                .not_null(),
+                        )
+                        .col(
+                            ColumnDef::new(KerberosPrincipals::Disabled)
+                                .boolean()
+                                .not_null(),
+                        )
+                        .col(
+                            ColumnDef::new(KerberosPrincipals::Kvno)
+                                .integer()
+                                .not_null(),
+                        )
+                        .col(
+                            fractional_time(
+                                ColumnDef::new(KerberosPrincipals::Expiration),
+                                backend,
+                            )
+                            .null(),
+                        )
+                        .col(
+                            fractional_time(
+                                ColumnDef::new(KerberosPrincipals::PasswordExpiration),
+                                backend,
+                            )
+                            .null(),
+                        )
+                        .col(
+                            ColumnDef::new(KerberosPrincipals::Policy)
+                                .string_len(255)
+                                .null(),
+                        )
+                        .col(
+                            fractional_time(
+                                ColumnDef::new(KerberosPrincipals::ModifiedDate),
+                                backend,
+                            )
+                            .not_null(),
+                        )
+                        .col(alias_target())
+                        .foreign_key(
+                            ForeignKey::create()
+                                .name("KerberosPrincipalUserForeignKey")
+                                .from(KerberosPrincipals::Table, KerberosPrincipals::UserId)
+                                .to(Users::Table, Users::UserId)
+                                .on_delete(ForeignKeyAction::Cascade),
+                        ),
+                ),
+            )
+            .await?;
+    }
+    ensure_column(
+        transaction,
+        backend,
+        KerberosPrincipals::Table.into_iden(),
+        KerberosPrincipals::AliasTarget.into_iden(),
+        alias_target(),
+    )
+    .await?;
+    ensure_index(
+        transaction,
+        backend,
+        Index::create()
+            .name("kerberos-principals-user-id")
+            .table(KerberosPrincipals::Table)
+            .col(KerberosPrincipals::UserId)
+            .unique()
+            .to_owned(),
+    )
+    .await?;
+    if relation_missing(transaction, backend, KerberosPolicies::Table.into_iden()).await? {
+        transaction
+            .execute_raw(
+                backend.build(
+                    Table::create()
+                        .table(KerberosPolicies::Table)
+                        .if_not_exists()
+                        .col(
+                            ColumnDef::new(KerberosPolicies::Name)
+                                .string_len(255)
+                                .not_null()
+                                .primary_key(),
+                        )
+                        .col(
+                            kerberos_bytes(ColumnDef::new(KerberosPolicies::Record), backend)
+                                .not_null(),
+                        ),
+                ),
+            )
+            .await?;
+    }
+    if relation_missing(transaction, backend, KerberosRealm::Table.into_iden()).await? {
+        transaction
+            .execute_raw(
+                backend.build(
+                    Table::create()
+                        .table(KerberosRealm::Table)
+                        .if_not_exists()
+                        .col(
+                            ColumnDef::new(KerberosRealm::Id)
+                                .integer()
+                                .not_null()
+                                .primary_key(),
+                        )
+                        .col(
+                            ColumnDef::new(KerberosRealm::Realm)
+                                .string_len(255)
+                                .not_null(),
+                        )
+                        .col(
+                            ColumnDef::new(KerberosRealm::Generation)
+                                .big_integer()
+                                .not_null(),
+                        )
+                        .col(ColumnDef::new(KerberosRealm::Open).boolean().not_null())
+                        .col(
+                            kerberos_bytes(ColumnDef::new(KerberosRealm::State), backend)
+                                .not_null(),
+                        ),
+                ),
+            )
+            .await?;
+    }
+    Ok(())
+}
+
+// v13 is the pre-release schema: databases already stamped 13 pick up its later additions
+// at the next boot instead of through a new version.
+pub(crate) async fn ensure_v13_additions(pool: &DbConnection) -> Result<(), DbErr> {
+    let transaction = pool.begin().await?;
+    let backend = transaction.get_database_backend();
+    ensure_logs(&transaction, backend).await?;
+    ensure_policies(&transaction, backend).await?;
+    ensure_renamed_items(&transaction, backend).await?;
+    ensure_kerberos(&transaction, backend).await?;
+    ensure_login_lockouts(&transaction, backend).await?;
+    ensure_password_reset_requests(&transaction, backend).await?;
+    ensure_user_activity(&transaction, backend).await?;
+    ensure_totp_steps(&transaction, backend).await?;
+    ensure_mfa_used_proofs(&transaction, backend).await?;
+    ensure_used_registration_starts(&transaction, backend).await?;
+    ensure_used_login_starts(&transaction, backend).await?;
+    ensure_mfa_windows(&transaction, backend).await?;
+    ensure_lockout_period(&transaction, backend).await?;
+    ensure_inactivity_recording(&transaction, backend).await?;
+    ensure_code_at_kinit(&transaction, backend).await?;
+    ensure_mfa_changed_at(&transaction, backend).await?;
+    ensure_kerberos_delete_marks(&transaction, backend).await?;
+    ensure_kerberos_devices(&transaction, backend).await?;
+    ensure_device_first_names(&transaction, backend).await?;
+    ensure_kerberos_admin_rights(&transaction, backend).await?;
+    ensure_kerberos_settings(&transaction, backend).await?;
+    ensure_keycloak_config(&transaction, backend).await?;
+    ensure_posix_number_marks(&transaction, backend).await?;
+    ensure_login_lockout_sources(&transaction, backend).await?;
+    ensure_lookup_indexes(&transaction, backend).await?;
+    transaction.commit().await
+}
+
+#[derive(DeriveIden, Clone, Copy)]
+enum LoginLockoutSources {
+    Table,
+    UserId,
+    Source,
+    FailCount,
+    LastFailed,
+    LockLogged,
+}
+
+/// Under slow-source, each account's failures by address (an IPv6 /64; empty for none).
+async fn ensure_login_lockout_sources(
+    transaction: &DatabaseTransaction,
+    backend: sea_orm::DbBackend,
+) -> Result<(), DbErr> {
+    let table = LoginLockoutSources::Table;
+    if !relation_missing(transaction, backend, table.into_iden()).await? {
+        return Ok(());
+    }
+    let stamp = |column| {
+        fractional_time(ColumnDef::new(column), backend)
+            .null()
+            .to_owned()
+    };
+    let column = |column| ColumnDef::new(column).not_null().to_owned();
+    let create = Table::create()
+        .table(table)
+        .if_not_exists()
+        .col(column(LoginLockoutSources::UserId).string_len(255))
+        .col(column(LoginLockoutSources::Source).string_len(64))
+        .col(column(LoginLockoutSources::FailCount).integer().default(0))
+        .col(stamp(LoginLockoutSources::LastFailed))
+        .col(stamp(LoginLockoutSources::LockLogged))
+        .primary_key(
+            Index::create()
+                .col(LoginLockoutSources::UserId)
+                .col(LoginLockoutSources::Source),
+        )
+        .foreign_key(
+            ForeignKey::create()
+                .name("LoginLockoutSourcesUserForeignKey")
+                .from(table, LoginLockoutSources::UserId)
+                .to(Users::Table, Users::UserId)
+                .on_delete(ForeignKeyAction::Cascade)
+                .on_update(ForeignKeyAction::Cascade),
+        )
+        .to_owned();
+    transaction.execute_raw(backend.build(&create)).await?;
+    Ok(())
+}
+
+/// The highest automatic uidNumber and gidNumber given; a removal never lowers them.
+async fn ensure_posix_number_marks(
+    transaction: &DatabaseTransaction,
+    backend: sea_orm::DbBackend,
+) -> Result<(), DbErr> {
+    let table = PosixNumberMarks::Table;
+    if relation_missing(transaction, backend, table.into_iden()).await? {
+        let create = Table::create()
+            .table(table)
+            .if_not_exists()
+            .col(
+                ColumnDef::new(PosixNumberMarks::Name)
+                    .string_len(32)
+                    .not_null()
+                    .primary_key(),
+            )
+            .col(
+                ColumnDef::new(PosixNumberMarks::High)
+                    .big_integer()
+                    .not_null(),
+            )
+            .to_owned();
+        transaction.execute_raw(backend.build(&create)).await?;
+    }
+    crate::sql_posix_backend_handler::seed_number_marks(transaction)
+        .await
+        .map_err(|e| DbErr::Custom(e.to_string()))
+}
+
+/// The user's own choice of a code at kinit; off until the user turns it on.
+async fn ensure_code_at_kinit(
+    transaction: &DatabaseTransaction,
+    backend: sea_orm::DbBackend,
+) -> Result<(), DbErr> {
+    let column = ColumnDef::new(Users::CodeAtKinit)
+        .boolean()
+        .not_null()
+        .default(false)
+        .to_owned();
+    let (table, name) = (Users::Table.into_iden(), Users::CodeAtKinit.into_iden());
+    ensure_column(transaction, backend, table, name, column).await
+}
+
+/// When the user's factor last changed, in Unix seconds; none before its first change here.
+async fn ensure_mfa_changed_at(
+    transaction: &DatabaseTransaction,
+    backend: sea_orm::DbBackend,
+) -> Result<(), DbErr> {
+    let column = ColumnDef::new(Users::MfaChangedAt)
+        .big_integer()
+        .null()
+        .to_owned();
+    let (table, name) = (Users::Table.into_iden(), Users::MfaChangedAt.into_iden());
+    ensure_column(transaction, backend, table, name, column).await
+}
+
+/// A device's other names point to its first name; none on a device of one name.
+async fn ensure_device_first_names(
+    transaction: &DatabaseTransaction,
+    backend: sea_orm::DbBackend,
+) -> Result<(), DbErr> {
+    let column = ColumnDef::new(KerberosDevices::Device)
+        .string_len(255)
+        .null()
+        .to_owned();
+    let (table, name) = (
+        KerberosDevices::Table.into_iden(),
+        KerberosDevices::Device.into_iden(),
+    );
+    ensure_column(transaction, backend, table, name, column).await
+}
+
+/// A policy item stored under an older name is carried over; a second run finds none.
+async fn ensure_renamed_items(
+    transaction: &DatabaseTransaction,
+    backend: sea_orm::DbBackend,
+) -> Result<(), DbErr> {
+    let select = Query::select()
+        .columns([Policies::Id, Policies::Items])
+        .from(Policies::Table)
+        .to_owned();
+    for row in transaction.query_all_raw(backend.build(&select)).await? {
+        let id: i32 = row.try_get("", &Policies::Id.to_string())?;
+        let raw: String = row.try_get("", &Policies::Items.to_string())?;
+        let Ok(mut items) = serde_json::from_str::<BTreeMap<String, String>>(&raw) else {
+            continue;
+        };
+        if !rename_items(&mut items) {
+            continue;
+        }
+        let encoded = serde_json::to_string(&items).map_err(|e| DbErr::Custom(e.to_string()))?;
+        info!("Policy {id}: an item carried over to its new name");
+        let update = Query::update()
+            .table(Policies::Table)
+            .value(Policies::Items, encoded)
+            .and_where(Expr::col(Policies::Id).eq(id))
+            .to_owned();
+        transaction.execute_raw(backend.build(&update)).await?;
+    }
+    Ok(())
+}
+
+/// The lockout's counting period: a row always there for a count write to lock.
+async fn ensure_lockout_period(
+    transaction: &DatabaseTransaction,
+    backend: sea_orm::DbBackend,
+) -> Result<(), DbErr> {
+    transaction
+        .execute_raw(
+            backend.build(
+                Query::insert()
+                    .into_table(Alias::new("system_config"))
+                    .columns([Alias::new("key"), Alias::new("value")])
+                    .values_panic(["lockout_period".into(), "0".into()])
+                    .on_conflict(
+                        OnConflict::column(Alias::new("key"))
+                            .do_nothing_on([Alias::new("key")])
+                            .to_owned(),
+                    ),
+            ),
+        )
+        .await?;
+    Ok(())
+}
+
+/// inactivity-days: off until a follow sees the item live.
+async fn ensure_inactivity_recording(
+    transaction: &DatabaseTransaction,
+    backend: sea_orm::DbBackend,
+) -> Result<(), DbErr> {
+    transaction
+        .execute_raw(
+            backend.build(
+                Query::insert()
+                    .into_table(Alias::new("system_config"))
+                    .columns([Alias::new("key"), Alias::new("value")])
+                    .values_panic([RECORDING_KEY.into(), RECORDING_OFF.into()])
+                    .on_conflict(
+                        OnConflict::column(Alias::new("key"))
+                            .do_nothing_on([Alias::new("key")])
+                            .to_owned(),
+                    ),
+            ),
+        )
+        .await?;
+    Ok(())
+}
+
+/// inactivity-days: each user's last recorded success and last re-enable.
+async fn ensure_user_activity(
+    transaction: &DatabaseTransaction,
+    backend: sea_orm::DbBackend,
+) -> Result<(), DbErr> {
+    if !relation_missing(transaction, backend, UserActivity::Table.into_iden()).await? {
+        return Ok(());
+    }
+    let stamp = |column| {
+        fractional_time(ColumnDef::new(column), backend)
+            .null()
+            .to_owned()
+    };
+    transaction
+        .execute_raw(
+            backend.build(
+                Table::create()
+                    .table(UserActivity::Table)
+                    .if_not_exists()
+                    .col(
+                        ColumnDef::new(UserActivity::UserId)
+                            .string_len(255)
+                            .not_null()
+                            .primary_key(),
+                    )
+                    .col(stamp(UserActivity::LastSuccess))
+                    .col(stamp(UserActivity::ReenabledAt))
+                    .foreign_key(
+                        ForeignKey::create()
+                            .name("UserActivityUserForeignKey")
+                            .from(UserActivity::Table, UserActivity::UserId)
+                            .to(Users::Table, Users::UserId)
+                            .on_delete(ForeignKeyAction::Cascade)
+                            .on_update(ForeignKeyAction::Cascade),
+                    ),
+            ),
+        )
+        .await?;
+    Ok(())
+}
+
+async fn ensure_login_lockouts(
+    transaction: &DatabaseTransaction,
+    backend: sea_orm::DbBackend,
+) -> Result<(), DbErr> {
+    if !relation_missing(transaction, backend, LoginLockouts::Table.into_iden()).await? {
+        return Ok(());
+    }
+    let stamp = |column| {
+        fractional_time(ColumnDef::new(column), backend)
+            .null()
+            .to_owned()
+    };
+    transaction
+        .execute_raw(
+            backend.build(
+                Table::create()
+                    .table(LoginLockouts::Table)
+                    .if_not_exists()
+                    .col(
+                        ColumnDef::new(LoginLockouts::UserId)
+                            .string_len(255)
+                            .not_null()
+                            .primary_key(),
+                    )
+                    .col(
+                        ColumnDef::new(LoginLockouts::FailCount)
+                            .integer()
+                            .not_null()
+                            .default(0),
+                    )
+                    .col(stamp(LoginLockouts::LastFailed))
+                    .col(stamp(LoginLockouts::LastSuccess))
+                    .col(stamp(LoginLockouts::LastAdminUnlock))
+                    .col(stamp(LoginLockouts::LockLogged))
+                    .col(
+                        ColumnDef::new(LoginLockouts::SplitStart)
+                            .big_integer()
+                            .null(),
+                    )
+                    .foreign_key(
+                        ForeignKey::create()
+                            .name("LoginLockoutsUserForeignKey")
+                            .from(LoginLockouts::Table, LoginLockouts::UserId)
+                            .to(Users::Table, Users::UserId)
+                            .on_delete(ForeignKeyAction::Cascade)
+                            .on_update(ForeignKeyAction::Cascade),
+                    ),
+            ),
+        )
+        .await?;
+    Ok(())
+}
+
+/// The e-mail reset's interval, per user, in Unix seconds: the last request that stored a
+/// token, and the last limited and failed-send ones written to the log.
+async fn ensure_password_reset_requests(
+    transaction: &DatabaseTransaction,
+    backend: sea_orm::DbBackend,
+) -> Result<(), DbErr> {
+    let table = PasswordResetRequests::Table;
+    if !relation_missing(transaction, backend, table.into_iden()).await? {
+        return Ok(());
+    }
+    let create = Table::create()
+        .table(table)
+        .if_not_exists()
+        .col(
+            ColumnDef::new(PasswordResetRequests::UserId)
+                .string_len(255)
+                .not_null()
+                .primary_key(),
+        )
+        .col(
+            ColumnDef::new(PasswordResetRequests::RequestedAt)
+                .big_integer()
+                .not_null(),
+        )
+        .col(
+            ColumnDef::new(PasswordResetRequests::LimitedAt)
+                .big_integer()
+                .null(),
+        )
+        .col(
+            ColumnDef::new(PasswordResetRequests::FailedAt)
+                .big_integer()
+                .null(),
+        )
+        .foreign_key(
+            ForeignKey::create()
+                .name("PasswordResetRequestsUserForeignKey")
+                .from(table, PasswordResetRequests::UserId)
+                .to(Users::Table, Users::UserId)
+                .on_delete(ForeignKeyAction::Cascade)
+                .on_update(ForeignKeyAction::Cascade),
+        )
+        .to_owned();
+    transaction.execute_raw(backend.build(&create)).await?;
+    Ok(())
+}
+
+/// The second factor's per-step state: the attempts made and whether its code was taken.
+async fn ensure_totp_steps(
+    transaction: &DatabaseTransaction,
+    backend: sea_orm::DbBackend,
+) -> Result<(), DbErr> {
+    if !relation_missing(transaction, backend, TotpSteps::Table.into_iden()).await? {
+        return Ok(());
+    }
+    transaction
+        .execute_raw(
+            backend.build(
+                Table::create()
+                    .table(TotpSteps::Table)
+                    .if_not_exists()
+                    .col(ColumnDef::new(TotpSteps::UserId).string_len(255).not_null())
+                    .col(ColumnDef::new(TotpSteps::Step).big_integer().not_null())
+                    .col(
+                        ColumnDef::new(TotpSteps::Failures)
+                            .small_integer()
+                            .not_null()
+                            .default(0),
+                    )
+                    .col(
+                        ColumnDef::new(TotpSteps::Used)
+                            .boolean()
+                            .not_null()
+                            .default(false),
+                    )
+                    .primary_key(Index::create().col(TotpSteps::UserId).col(TotpSteps::Step))
+                    .foreign_key(
+                        ForeignKey::create()
+                            .name("TotpStepsUserForeignKey")
+                            .from(TotpSteps::Table, TotpSteps::UserId)
+                            .to(Users::Table, Users::UserId)
+                            .on_delete(ForeignKeyAction::Cascade)
+                            .on_update(ForeignKeyAction::Cascade),
+                    ),
+            ),
+        )
+        .await?;
+    Ok(())
+}
+
+/// The used enrollment proofs: a random id and its expiry, for no user in particular.
+async fn ensure_mfa_used_proofs(
+    transaction: &DatabaseTransaction,
+    backend: sea_orm::DbBackend,
+) -> Result<(), DbErr> {
+    if !relation_missing(transaction, backend, MfaUsedProofs::Table.into_iden()).await? {
+        return Ok(());
+    }
+    transaction
+        .execute_raw(
+            backend.build(
+                Table::create()
+                    .table(MfaUsedProofs::Table)
+                    .if_not_exists()
+                    .col(
+                        ColumnDef::new(MfaUsedProofs::ProofId)
+                            .string_len(32)
+                            .not_null()
+                            .primary_key(),
+                    )
+                    .col(
+                        ColumnDef::new(MfaUsedProofs::ExpiresAt)
+                            .big_integer()
+                            .not_null(),
+                    ),
+            ),
+        )
+        .await?;
+    Ok(())
+}
+
+/// The web and tool registration starts already finished: a random id and its expiry.
+async fn ensure_used_registration_starts(
+    transaction: &DatabaseTransaction,
+    backend: sea_orm::DbBackend,
+) -> Result<(), DbErr> {
+    let table = UsedRegistrationStarts::Table;
+    if !relation_missing(transaction, backend, table.into_iden()).await? {
+        return Ok(());
+    }
+    transaction
+        .execute_raw(
+            backend.build(
+                Table::create()
+                    .table(table)
+                    .if_not_exists()
+                    .col(
+                        ColumnDef::new(UsedRegistrationStarts::StartId)
+                            .string_len(32)
+                            .not_null()
+                            .primary_key(),
+                    )
+                    .col(
+                        ColumnDef::new(UsedRegistrationStarts::ExpiresAt)
+                            .big_integer()
+                            .not_null(),
+                    ),
+            ),
+        )
+        .await?;
+    Ok(())
+}
+
+/// The web login starts already finished: a random id and its expiry.
+async fn ensure_used_login_starts(
+    transaction: &DatabaseTransaction,
+    backend: sea_orm::DbBackend,
+) -> Result<(), DbErr> {
+    let table = UsedLoginStarts::Table;
+    if !relation_missing(transaction, backend, table.into_iden()).await? {
+        return Ok(());
+    }
+    transaction
+        .execute_raw(
+            backend.build(
+                Table::create()
+                    .table(table)
+                    .if_not_exists()
+                    .col(
+                        ColumnDef::new(UsedLoginStarts::StartId)
+                            .string_len(32)
+                            .not_null()
+                            .primary_key(),
+                    )
+                    .col(
+                        ColumnDef::new(UsedLoginStarts::ExpiresAt)
+                            .big_integer()
+                            .not_null(),
+                    ),
+            ),
+        )
+        .await?;
+    Ok(())
+}
+
+/// Kerberos's windows opened by a second factor proven at a directory door.
+async fn ensure_mfa_windows(
+    transaction: &DatabaseTransaction,
+    backend: sea_orm::DbBackend,
+) -> Result<(), DbErr> {
+    if !relation_missing(transaction, backend, MfaWindows::Table.into_iden()).await? {
+        return Ok(());
+    }
+    transaction
+        .execute_raw(
+            backend.build(
+                Table::create()
+                    .table(MfaWindows::Table)
+                    .if_not_exists()
+                    .col(
+                        ColumnDef::new(MfaWindows::UserId)
+                            .string_len(255)
+                            .not_null(),
+                    )
+                    .col(
+                        ColumnDef::new(MfaWindows::Peer)
+                            .string_len(64)
+                            .not_null()
+                            .default(""),
+                    )
+                    .col(
+                        ColumnDef::new(MfaWindows::OpenedAt)
+                            .big_integer()
+                            .not_null(),
+                    )
+                    .col(ColumnDef::new(MfaWindows::UntilAt).big_integer().not_null())
+                    .primary_key(
+                        Index::create()
+                            .col(MfaWindows::UserId)
+                            .col(MfaWindows::Peer)
+                            .col(MfaWindows::OpenedAt),
+                    )
+                    .foreign_key(
+                        ForeignKey::create()
+                            .name("MfaWindowsUserForeignKey")
+                            .from(MfaWindows::Table, MfaWindows::UserId)
+                            .to(Users::Table, Users::UserId)
+                            .on_delete(ForeignKeyAction::Cascade)
+                            .on_update(ForeignKeyAction::Cascade),
+                    ),
+            ),
+        )
+        .await?;
+    Ok(())
+}
+
+/// The principals deleted users left while the realm was closed; no key to the user, who is gone.
+async fn ensure_kerberos_delete_marks(
+    transaction: &DatabaseTransaction,
+    backend: sea_orm::DbBackend,
+) -> Result<(), DbErr> {
+    let table = KerberosDeleteMarks::Table;
+    if !relation_missing(transaction, backend, table.into_iden()).await? {
+        return Ok(());
+    }
+    transaction
+        .execute_raw(
+            backend.build(
+                Table::create()
+                    .table(table)
+                    .if_not_exists()
+                    .col(
+                        ColumnDef::new(KerberosDeleteMarks::PrincipalName)
+                            .string_len(255)
+                            .not_null()
+                            .primary_key(),
+                    )
+                    .col(
+                        ColumnDef::new(KerberosDeleteMarks::DeletedAt)
+                            .big_integer()
+                            .not_null(),
+                    ),
+            ),
+        )
+        .await?;
+    Ok(())
+}
+
+/// Each version of the kadmin rights saved from the Kerberos page; the newest serves.
+async fn ensure_kerberos_admin_rights(
+    transaction: &DatabaseTransaction,
+    backend: sea_orm::DbBackend,
+) -> Result<(), DbErr> {
+    let table = KerberosAdminRights::Table;
+    if !relation_missing(transaction, backend, table.into_iden()).await? {
+        return Ok(());
+    }
+    transaction
+        .execute_raw(
+            backend.build(
+                Table::create()
+                    .table(table)
+                    .if_not_exists()
+                    .col(
+                        ColumnDef::new(KerberosAdminRights::Version)
+                            .big_integer()
+                            .not_null()
+                            .primary_key(),
+                    )
+                    .col(ColumnDef::new(KerberosAdminRights::Text).text().not_null())
+                    .col(
+                        ColumnDef::new(KerberosAdminRights::SavedBy)
+                            .string_len(255)
+                            .not_null(),
+                    )
+                    .col(
+                        fractional_time(ColumnDef::new(KerberosAdminRights::SavedAt), backend)
+                            .not_null(),
+                    ),
+            ),
+        )
+        .await?;
+    Ok(())
+}
+
+/// The krb5.conf values saved from the Kerberos page, in one row (id = 1); the realm opens on them.
+async fn ensure_kerberos_settings(
+    transaction: &DatabaseTransaction,
+    backend: sea_orm::DbBackend,
+) -> Result<(), DbErr> {
+    use KerberosSettings as S;
+    if !relation_missing(transaction, backend, S::Table.into_iden()).await? {
+        return Ok(());
+    }
+    let column = |name: S| ColumnDef::new(name).not_null().to_owned();
+    transaction
+        .execute_raw(
+            backend.build(
+                Table::create()
+                    .table(S::Table)
+                    .if_not_exists()
+                    .col(column(S::Id).integer().primary_key())
+                    .col(column(S::Version).big_integer())
+                    .col(column(S::TicketLifetime).big_integer())
+                    .col(column(S::RenewLifetime).big_integer())
+                    .col(column(S::Forwardable).boolean())
+                    .col(column(S::KeyTypes).string_len(255))
+                    .col(column(S::KdcHost).string_len(255))
+                    .col(column(S::KdcPort).integer())
+                    .col(column(S::KadminHost).string_len(255))
+                    .col(column(S::KadminPort).integer())
+                    .col(column(S::KpasswdEnabled).boolean())
+                    .col(column(S::KpasswdHost).string_len(255))
+                    .col(column(S::KpasswdPort).integer())
+                    .col(column(S::SavedBy).string_len(255))
+                    .col(fractional_time(ColumnDef::new(S::SavedAt), backend).not_null()),
+            ),
+        )
+        .await?;
+    Ok(())
+}
+
+/// Keycloak federation settings saved from the Federation tab, in one row (id = 1).
+async fn ensure_keycloak_config(
+    transaction: &DatabaseTransaction,
+    backend: sea_orm::DbBackend,
+) -> Result<(), DbErr> {
+    use KeycloakConfig as K;
+    if !relation_missing(transaction, backend, K::Table.into_iden()).await? {
+        return Ok(());
+    }
+    let column = |name: K| ColumnDef::new(name).not_null().to_owned();
+    transaction
+        .execute_raw(
+            backend.build(
+                Table::create()
+                    .table(K::Table)
+                    .if_not_exists()
+                    .col(column(K::Id).integer().primary_key())
+                    .col(column(K::Version).big_integer())
+                    .col(column(K::Url).string_len(2048))
+                    .col(column(K::Realm).string_len(255))
+                    .col(column(K::AdminUser).string_len(255))
+                    .col(column(K::Hosts).text())
+                    .col(column(K::SavedBy).string_len(255))
+                    .col(fractional_time(ColumnDef::new(K::SavedAt), backend).not_null()),
+            ),
+        )
+        .await?;
+    Ok(())
+}
+
+/// What the Kerberos page knows of a device: its note, who made it, the last keytab it issued.
+async fn ensure_kerberos_devices(
+    transaction: &DatabaseTransaction,
+    backend: sea_orm::DbBackend,
+) -> Result<(), DbErr> {
+    let table = KerberosDevices::Table;
+    if !relation_missing(transaction, backend, table.into_iden()).await? {
+        return Ok(());
+    }
+    let text = |column| ColumnDef::new(column).string_len(255).null().to_owned();
+    let time = |column| {
+        fractional_time(ColumnDef::new(column), backend)
+            .null()
+            .to_owned()
+    };
+    transaction
+        .execute_raw(
+            backend.build(
+                Table::create()
+                    .table(table)
+                    .if_not_exists()
+                    .col(
+                        ColumnDef::new(KerberosDevices::Name)
+                            .string_len(255)
+                            .not_null()
+                            .primary_key(),
+                    )
+                    .col(ColumnDef::new(KerberosDevices::Note).text().null())
+                    .col(text(KerberosDevices::CreatedBy))
+                    .col(time(KerberosDevices::CreatedAt))
+                    .col(
+                        ColumnDef::new(KerberosDevices::IssuedKvno)
+                            .big_integer()
+                            .null(),
+                    )
+                    .col(time(KerberosDevices::IssuedAt))
+                    .col(text(KerberosDevices::IssuedBy))
+                    .col(text(KerberosDevices::Purpose)),
+            ),
+        )
+        .await?;
+    Ok(())
+}
+
+async fn attribute_type_map(
+    transaction: &DatabaseTransaction,
+    backend: sea_orm::DbBackend,
+    table: DynIden,
+    name_col: DynIden,
+    type_col: DynIden,
+    is_list_col: DynIden,
+) -> Result<std::collections::HashMap<String, (AttributeType, bool)>, DbErr> {
+    let rows = transaction
+        .query_all_raw(
+            backend.build(
+                Query::select()
+                    .expr_as(Expr::col(name_col), Alias::new("name"))
+                    .expr_as(Expr::col(type_col), Alias::new("attr_type"))
+                    .expr_as(Expr::col(is_list_col), Alias::new("is_list"))
+                    .from(table),
+            ),
+        )
+        .await?;
+    let mut map = std::collections::HashMap::new();
+    for row in rows {
+        let name: String = row.try_get("", "name")?;
+        let attr_type: String = row.try_get("", "attr_type")?;
+        let is_list: bool = row.try_get("", "is_list")?;
+        if let Ok(typ) = <AttributeType as sea_orm::ActiveEnum>::try_from_value(&attr_type) {
+            map.insert(name, (typ, is_list));
+        }
+    }
+    Ok(map)
+}
+
+fn bincode_prefixed(bytes: &[u8]) -> Option<&[u8]> {
+    let len = u64::from_le_bytes(bytes.get(..8)?.try_into().ok()?) as usize;
+    (len == bytes.len() - 8).then(|| &bytes[8..])
+}
+
+fn is_ascii_integer(bytes: &[u8]) -> bool {
+    let digits = bytes.strip_prefix(b"-").unwrap_or(bytes);
+    !digits.is_empty() && digits.iter().all(u8::is_ascii_digit)
+}
+
+fn parse_iso_datetime(s: &str) -> Option<chrono::NaiveDateTime> {
+    chrono::DateTime::parse_from_rfc3339(s)
+        .map(|dt| dt.naive_utc())
+        .ok()
+        .or_else(|| s.parse().ok())
+}
+
+// Some(new_bytes) when the value is a recognized LLDAP bincode form; None leaves the row
+// untouched (native raw values, and anything unrecognized, which is only warned about).
+fn reencode_value(
+    bytes: &[u8],
+    typ: AttributeType,
+    is_list: bool,
+    entity: &str,
+    name: &str,
+) -> Option<Vec<u8>> {
+    if bytes.is_empty() {
+        return None;
+    }
+    let suspicious = || {
+        warn!("v13: unrecognized legacy encoding left untouched for {entity} attribute '{name}'")
+    };
+    match (typ, is_list) {
+        (AttributeType::String, false) => match bincode_prefixed(bytes) {
+            Some(payload) if std::str::from_utf8(payload).is_ok() => Some(payload.to_vec()),
+            Some(_) => {
+                suspicious();
+                None
+            }
+            None => None,
+        },
+        (AttributeType::String, true) => {
+            if serde_json::from_slice::<Vec<String>>(bytes).is_ok() {
+                None
+            } else if let Ok(list) = bincode::deserialize::<Vec<String>>(bytes) {
+                Some(serde_json::to_vec(&list).unwrap_or_else(|_| b"[]".to_vec()))
+            } else {
+                suspicious();
+                None
+            }
+        }
+        (AttributeType::Integer, false) => {
+            (bytes.len() == 8 && !is_ascii_integer(bytes)).then(|| {
+                i64::from_le_bytes(bytes.try_into().unwrap())
+                    .to_string()
+                    .into_bytes()
+            })
+        }
+        (AttributeType::Integer, true) => {
+            if serde_json::from_slice::<Vec<i64>>(bytes).is_ok() {
+                None
+            } else if let Ok(list) = bincode::deserialize::<Vec<i64>>(bytes) {
+                Some(serde_json::to_vec(&list).unwrap_or_else(|_| b"[]".to_vec()))
+            } else {
+                suspicious();
+                None
+            }
+        }
+        (AttributeType::DateTime, false) => {
+            if is_ascii_integer(bytes) {
+                None
+            } else if let Some(dt) = bincode::deserialize::<String>(bytes)
+                .ok()
+                .as_deref()
+                .and_then(parse_iso_datetime)
+            {
+                Some(dt.and_utc().timestamp().to_string().into_bytes())
+            } else {
+                suspicious();
+                None
+            }
+        }
+        (AttributeType::DateTime, true) => {
+            if serde_json::from_slice::<Vec<i64>>(bytes).is_ok() {
+                None
+            } else if let Ok(list) = bincode::deserialize::<Vec<String>>(bytes) {
+                let mut epochs = Vec::with_capacity(list.len());
+                for s in &list {
+                    let Some(dt) = parse_iso_datetime(s) else {
+                        suspicious();
+                        return None;
+                    };
+                    epochs.push(dt.and_utc().timestamp());
+                }
+                Some(serde_json::to_vec(&epochs).unwrap_or_else(|_| b"[]".to_vec()))
+            } else {
+                suspicious();
+                None
+            }
+        }
+        (AttributeType::Avatar, false) => {
+            if bytes.starts_with(&[0xFF, 0xD8]) {
+                None
+            } else {
+                match bincode_prefixed(bytes) {
+                    Some(payload) if payload.starts_with(&[0xFF, 0xD8]) => Some(payload.to_vec()),
+                    _ => {
+                        suspicious();
+                        None
+                    }
+                }
+            }
+        }
+        (AttributeType::Avatar, true) => {
+            if serde_json::from_slice::<Vec<String>>(bytes).is_ok() {
+                None
+            } else if let Ok(list) = bincode::deserialize::<Vec<Vec<u8>>>(bytes) {
+                let encoded: Vec<String> = list
+                    .iter()
+                    .map(|b| general_purpose::STANDARD.encode(b))
+                    .collect();
+                Some(serde_json::to_vec(&encoded).unwrap_or_else(|_| b"[]".to_vec()))
+            } else {
+                suspicious();
+                None
+            }
+        }
+    }
+}
+
+async fn reencode_attribute_rows(
+    transaction: &DatabaseTransaction,
+    backend: sea_orm::DbBackend,
+    t: &AttributeTables,
+    entity: &str,
+    types: &std::collections::HashMap<String, (AttributeType, bool)>,
+) -> Result<usize, DbErr> {
+    const CHUNK: u64 = 500;
+    let mut rewritten = 0usize;
+    let mut offset = 0u64;
+    loop {
+        let rows = transaction
+            .query_all_raw(
+                backend.build(
+                    Query::select()
+                        .expr_as(
+                            Expr::col((t.attr_table.clone(), t.attr_id_col.clone())),
+                            Alias::new("id"),
+                        )
+                        .expr_as(
+                            Expr::col((t.attr_table.clone(), t.attr_name_col.clone())),
+                            Alias::new("name"),
+                        )
+                        .expr_as(
+                            Expr::col((t.attr_table.clone(), t.attr_value_col.clone())),
+                            Alias::new("value"),
+                        )
+                        .from(t.attr_table.clone())
+                        .order_by((t.attr_table.clone(), t.attr_id_col.clone()), Order::Asc)
+                        .order_by((t.attr_table.clone(), t.attr_name_col.clone()), Order::Asc)
+                        .limit(CHUNK)
+                        .offset(offset),
+                ),
+            )
+            .await?;
+        let fetched = rows.len() as u64;
+        for row in rows {
+            let id: Value = match row.try_get::<String>("", "id") {
+                Ok(s) => s.into(),
+                Err(_) => row.try_get::<i32>("", "id")?.into(),
+            };
+            let name: String = row.try_get("", "name")?;
+            let bytes: Vec<u8> = row.try_get("", "value")?;
+            let Some((typ, is_list)) = types.get(&name).copied() else {
+                continue;
+            };
+            if let Some(new_bytes) = reencode_value(&bytes, typ, is_list, entity, &name) {
+                transaction
+                    .execute_raw(
+                        backend.build(
+                            Query::update()
+                                .table(t.attr_table.clone())
+                                .value(t.attr_value_col.clone(), new_bytes)
+                                .cond_where(Expr::col(t.attr_id_col.clone()).eq(id.clone()))
+                                .cond_where(Expr::col(t.attr_name_col.clone()).eq(name.clone())),
+                        ),
+                    )
+                    .await?;
+                rewritten += 1;
+            }
+        }
+        if fetched < CHUNK {
+            break;
+        }
+        offset += CHUNK;
+    }
+    Ok(rewritten)
+}
+
+async fn migrate_to_v12(transaction: DatabaseTransaction) -> Result<DatabaseTransaction, DbErr> {
+    let backend = transaction.get_database_backend();
+
+    info!("KLLDAP v12 migration starting");
+
+    // Plain add_column: the version gate guarantees these never pre-exist, and MySQL
+    // rejects ADD COLUMN IF NOT EXISTS.
+    transaction
+        .execute_raw(
+            backend.build(
+                Table::alter().table(UserAttributeSchema::Table).add_column(
+                    ColumnDef::new(UserAttributeSchema::Aliases)
+                        .string_len(1024)
+                        .default("[]"),
+                ),
+            ),
+        )
+        .await?;
+    transaction
+        .execute_raw(
+            backend.build(
+                Table::alter().table(UserAttributeSchema::Table).add_column(
+                    ColumnDef::new(UserAttributeSchema::UserAttributeSchemaIsReadonly)
+                        .boolean()
+                        .not_null()
+                        .default(false),
+                ),
+            ),
+        )
+        .await?;
+    transaction
+        .execute_raw(
+            backend.build(
+                Table::alter()
+                    .table(GroupAttributeSchema::Table)
+                    .add_column(
+                        ColumnDef::new(GroupAttributeSchema::Aliases)
+                            .string_len(1024)
+                            .default("[]"),
+                    ),
+            ),
+        )
+        .await?;
+    transaction
+        .execute_raw(
+            backend.build(
+                Table::alter()
+                    .table(GroupAttributeSchema::Table)
+                    .add_column(
+                        ColumnDef::new(GroupAttributeSchema::GroupAttributeSchemaIsReadonly)
+                            .boolean()
+                            .not_null()
+                            .default(false),
+                    ),
+            ),
+        )
+        .await?;
+
+    ensure_system_config(&transaction, backend).await?;
+
+    transaction
+        .execute_raw(
+            backend.build(
+                Table::alter().table(Users::Table).add_column(
                     ColumnDef::new(Alias::new("krb_principal_name"))
                         .string_len(255)
                         .null(),
                 ),
             ),
         )
-        .await;
+        .await?;
 
-    // === 4. Upsert hardcoded attributes from PublicSchema (NEVER delete custom ones) ===
+    // Hardcoded attributes are source-of-truthed by PublicSchema: insert or update in
+    // place so pre-existing rows (e.g. v5's avatar) gain aliases/flags/type.
     let public_schema = PublicSchema::get();
     let schema = public_schema.get_schema();
 
-    let mut seeded_user = 0usize;
     for attr in &schema.user_attributes.attributes {
         if !attr.is_hardcoded {
             continue;
         }
-        let name = attr.name.as_str();
         let aliases_json =
             serde_json::to_string(&attr.aliases).unwrap_or_else(|_| "[]".to_string());
-
-        let res = transaction
-            .execute(
+        transaction
+            .execute_raw(
                 backend.build(
                     Query::insert()
                         .into_table(UserAttributeSchema::Table)
@@ -1313,7 +3304,7 @@ async fn migrate_to_v12(transaction: DatabaseTransaction) -> Result<DatabaseTran
                             UserAttributeSchema::Aliases,
                         ])
                         .values_panic([
-                            name.into(),
+                            attr.name.as_str().into(),
                             attr.attribute_type.into(),
                             attr.is_list.into(),
                             attr.is_visible.into(),
@@ -1321,27 +3312,33 @@ async fn migrate_to_v12(transaction: DatabaseTransaction) -> Result<DatabaseTran
                             true.into(),
                             attr.is_readonly.into(),
                             aliases_json.into(),
-                        ]),
+                        ])
+                        .on_conflict(
+                            OnConflict::column(UserAttributeSchema::UserAttributeSchemaName)
+                                .update_columns([
+                                    UserAttributeSchema::UserAttributeSchemaType,
+                                    UserAttributeSchema::UserAttributeSchemaIsList,
+                                    UserAttributeSchema::UserAttributeSchemaIsUserVisible,
+                                    UserAttributeSchema::UserAttributeSchemaIsUserEditable,
+                                    UserAttributeSchema::UserAttributeSchemaIsHardcoded,
+                                    UserAttributeSchema::UserAttributeSchemaIsReadonly,
+                                    UserAttributeSchema::Aliases,
+                                ])
+                                .to_owned(),
+                        ),
                 ),
             )
-            .await;
-
-        if res.is_ok() {
-            seeded_user += 1;
-        }
+            .await?;
     }
 
-    let mut seeded_group = 0usize;
     for attr in &schema.group_attributes.attributes {
         if !attr.is_hardcoded {
             continue;
         }
-        let name = attr.name.as_str();
         let aliases_json =
             serde_json::to_string(&attr.aliases).unwrap_or_else(|_| "[]".to_string());
-
-        let res = transaction
-            .execute(
+        transaction
+            .execute_raw(
                 backend.build(
                     Query::insert()
                         .into_table(GroupAttributeSchema::Table)
@@ -1356,7 +3353,7 @@ async fn migrate_to_v12(transaction: DatabaseTransaction) -> Result<DatabaseTran
                             GroupAttributeSchema::Aliases,
                         ])
                         .values_panic([
-                            name.into(),
+                            attr.name.as_str().into(),
                             attr.attribute_type.into(),
                             attr.is_list.into(),
                             attr.is_visible.into(),
@@ -1364,25 +3361,45 @@ async fn migrate_to_v12(transaction: DatabaseTransaction) -> Result<DatabaseTran
                             true.into(),
                             attr.is_readonly.into(),
                             aliases_json.into(),
-                        ]),
+                        ])
+                        .on_conflict(
+                            OnConflict::column(GroupAttributeSchema::GroupAttributeSchemaName)
+                                .update_columns([
+                                    GroupAttributeSchema::GroupAttributeSchemaType,
+                                    GroupAttributeSchema::GroupAttributeSchemaIsList,
+                                    GroupAttributeSchema::GroupAttributeSchemaIsGroupVisible,
+                                    GroupAttributeSchema::GroupAttributeSchemaIsGroupEditable,
+                                    GroupAttributeSchema::GroupAttributeSchemaIsHardcoded,
+                                    GroupAttributeSchema::GroupAttributeSchemaIsReadonly,
+                                    GroupAttributeSchema::Aliases,
+                                ])
+                                .to_owned(),
+                        ),
                 ),
             )
-            .await;
-
-        if res.is_ok() {
-            seeded_group += 1;
-        }
+            .await?;
     }
 
+    let user_hardcoded = schema
+        .user_attributes
+        .attributes
+        .iter()
+        .filter(|a| a.is_hardcoded)
+        .count();
+    let group_hardcoded = schema
+        .group_attributes
+        .attributes
+        .iter()
+        .filter(|a| a.is_hardcoded)
+        .count();
     info!(
         "v12: Ensured {} user + {} group hardcoded attributes (custom attributes preserved)",
-        seeded_user, seeded_group
+        user_hardcoded, group_hardcoded
     );
 
-    // === Legacy repair: migrate old JpegPhoto schema type → Avatar (data integrity for upgrades) ===
-    // The actual JPEG bytes in user_attributes are left untouched.
-    let _ = transaction
-        .execute(
+    // Legacy repair: any remaining JpegPhoto-typed avatar row from upstream v5.
+    transaction
+        .execute_raw(
             backend.build(
                 Query::update()
                     .table(UserAttributeSchema::Table)
@@ -1398,200 +3415,210 @@ async fn migrate_to_v12(transaction: DatabaseTransaction) -> Result<DatabaseTran
                     ),
             ),
         )
-        .await;
+        .await?;
 
-    // === 5. kerberossync defaults + legacy string → Integer normalization ===
-    // Insert default Integer 0 only for users missing the attribute
-    let insert_kerb_default = format!(
-        "INSERT INTO {} ({}, {}, {})
-         SELECT u.{}, 'kerberossync', ?
-         FROM {} u
-         WHERE NOT EXISTS (
-             SELECT 1 FROM {} ua WHERE ua.{} = u.{} AND ua.{} = 'kerberossync'
-         )",
-        UserAttributes::Table.to_string(),
-        UserAttributes::UserAttributeUserId.to_string(),
-        UserAttributes::UserAttributeName.to_string(),
-        UserAttributes::UserAttributeValue.to_string(),
-        Users::UserId.to_string(),
-        Users::Table.to_string(),
-        UserAttributes::Table.to_string(),
-        UserAttributes::UserAttributeUserId.to_string(),
-        Users::UserId.to_string(),
-        UserAttributes::UserAttributeName.to_string()
-    );
+    // kerberossync: Integer 0 default for users missing it, stored as "0" bytes.
+    transaction
+        .execute_raw(backend.build(&attribute_default_insert(
+            &user_attribute_tables(),
+            "kerberossync",
+            b"0".to_vec(),
+        )?))
+        .await?;
 
-    // Insert as BLOB (the column type). We store "0" as bytes for compatibility.
-    // The extraction logic tolerates both string and integer forms.
-    let kerb_zero: sea_orm::Value = sea_orm::Value::from(b"0".to_vec());
-    let _ = transaction
-        .execute(sea_orm::Statement::from_sql_and_values(
-            backend,
-            insert_kerb_default,
-            vec![kerb_zero.clone()],
-        ))
-        .await;
+    // Preserve true/false as 1/0. Compare as bytes: lower() on a blob is invalid on Postgres.
+    for (target, variants) in [
+        (b"1".to_vec(), ["true", "True", "TRUE"]),
+        (b"0".to_vec(), ["false", "False", "FALSE"]),
+    ] {
+        let byte_variants: Vec<Value> = variants
+            .iter()
+            .map(|v| Value::from(v.as_bytes().to_vec()))
+            .collect();
+        transaction
+            .execute_raw(
+                backend.build(
+                    Query::update()
+                        .table(UserAttributes::Table)
+                        .value(UserAttributes::UserAttributeValue, target)
+                        .cond_where(Expr::col(UserAttributes::UserAttributeName).eq("kerberossync"))
+                        .cond_where(
+                            Expr::col(UserAttributes::UserAttributeValue).is_in(byte_variants),
+                        ),
+                ),
+            )
+            .await?;
+    }
 
-    // Normalize legacy string representations to the canonical "0" bytes form.
-    // This keeps everything consistent as BLOB without type conflicts.
-    let normalize_kerb = format!(
-        "UPDATE {} SET {} = ?
-         WHERE {} = 'kerberossync'
-           AND ({} = '0' OR {} = '1' OR lower({}) = 'true')",
-        UserAttributes::Table.to_string(),
-        UserAttributes::UserAttributeValue.to_string(),
-        UserAttributes::UserAttributeName.to_string(),
-        UserAttributes::UserAttributeValue.to_string(),
-        UserAttributes::UserAttributeValue.to_string(),
-        UserAttributes::UserAttributeValue.to_string()
-    );
-    let _ = transaction
-        .execute(sea_orm::Statement::from_sql_and_values(
-            backend,
-            normalize_kerb,
-            vec![kerb_zero],
-        ))
-        .await;
+    info!("v12: kerberossync defaults + normalization complete");
 
-    info!("v12: kerberossync defaults + string→Integer normalization complete");
-
-    // === 6. krb_principal_name default + ou defaults (idempotent) ===
-    let _ = transaction
-        .execute(sea_orm::Statement::from_string(
-            backend,
-            format!(
-                "UPDATE {} SET krb_principal_name = '' WHERE krb_principal_name IS NULL",
-                Users::Table.to_string()
+    transaction
+        .execute_raw(
+            backend.build(
+                Query::update()
+                    .table(Users::Table)
+                    .value(Alias::new("krb_principal_name"), "")
+                    .cond_where(Expr::col(Alias::new("krb_principal_name")).is_null()),
             ),
-        ))
-        .await;
+        )
+        .await?;
 
-    // ou defaults for users (people) and groups (groups) — only if missing
-    let ou_users_sql = format!(
-        "INSERT INTO {} ({}, {}, {})
-         SELECT u.{}, 'ou', 'people'
-         FROM {} u
-         WHERE NOT EXISTS (
-             SELECT 1 FROM {} ua WHERE ua.{} = u.{} AND ua.{} = 'ou'
-         )",
-        UserAttributes::Table.to_string(),
-        UserAttributes::UserAttributeUserId.to_string(),
-        UserAttributes::UserAttributeName.to_string(),
-        UserAttributes::UserAttributeValue.to_string(),
-        Users::UserId.to_string(),
-        Users::Table.to_string(),
-        UserAttributes::Table.to_string(),
-        UserAttributes::UserAttributeUserId.to_string(),
-        Users::UserId.to_string(),
-        UserAttributes::UserAttributeName.to_string()
-    );
-    let _ = transaction
-        .execute(sea_orm::Statement::from_string(backend, ou_users_sql))
-        .await;
+    // ou defaults, bound as bytes (the value column is a blob; text literals abort on
+    // Postgres).
+    transaction
+        .execute_raw(backend.build(&attribute_default_insert(
+            &user_attribute_tables(),
+            "ou",
+            b"people".to_vec(),
+        )?))
+        .await?;
+    transaction
+        .execute_raw(backend.build(&attribute_default_insert(
+            &group_attribute_tables(),
+            "ou",
+            b"groups".to_vec(),
+        )?))
+        .await?;
 
-    let ou_groups_sql = format!(
-        "INSERT INTO {} ({}, {}, {})
-         SELECT g.{}, 'ou', 'groups'
-         FROM {} g
-         WHERE NOT EXISTS (
-             SELECT 1 FROM {} ga WHERE ga.{} = g.{} AND ga.{} = 'ou'
-         )",
-        GroupAttributes::Table.to_string(),
-        GroupAttributes::GroupAttributeGroupId.to_string(),
-        GroupAttributes::GroupAttributeName.to_string(),
-        GroupAttributes::GroupAttributeValue.to_string(),
-        Groups::GroupId.to_string(),
-        Groups::Table.to_string(),
-        GroupAttributes::Table.to_string(),
-        GroupAttributes::GroupAttributeGroupId.to_string(),
-        Groups::GroupId.to_string(),
-        GroupAttributes::GroupAttributeName.to_string()
-    );
-    let _ = transaction
-        .execute(sea_orm::Statement::from_string(backend, ou_groups_sql))
-        .await;
+    ghost_and_alias_cleanup(&transaction, backend, schema).await?;
 
-    // === 7. Legacy attribute name normalization + deduplication (alias → canonical) ===
-    // This is the authoritative cleanup. It migrates any data stored under alias names
-    // to the canonical name, then deletes the old alias rows so they cannot exist.
-    // Combined with the robust canonical_*_attribute_name helpers (with static fallback)
-    // and resolve logic on all write paths, alias rows should never be re-introduced.
-    for attr in &schema.user_attributes.attributes {
-        if attr.aliases.is_empty() {
-            continue;
-        }
-        let canonical = attr.name.as_str();
+    info!("v12 migration completed");
 
-        for alias in &attr.aliases {
-            // Migrate data (parameterized for robustness)
-            let migrate_sql = format!(
-                "UPDATE {} SET {} = ? WHERE {} = ?",
-                UserAttributes::Table.to_string(),
-                UserAttributes::UserAttributeName.to_string(),
-                UserAttributes::UserAttributeName.to_string()
-            );
-            let _ = transaction
-                .execute(sea_orm::Statement::from_sql_and_values(
-                    backend,
-                    migrate_sql,
-                    vec![canonical.into(), alias.into()],
-                ))
-                .await;
+    Ok(transaction)
+}
+// Re-encodes bincode values and JpegPhoto schema rows arriving from an upstream database
+// into KLLDAP's raw formats; native rows are no-ops, so it is idempotent on fresh chains.
+async fn migrate_to_v13(transaction: DatabaseTransaction) -> Result<DatabaseTransaction, DbErr> {
+    let backend = transaction.get_database_backend();
 
-            // Hard delete of any remaining alias rows (parameterized)
-            let delete_sql = format!(
-                "DELETE FROM {} WHERE {} = ?",
-                UserAttributes::Table.to_string(),
-                UserAttributes::UserAttributeName.to_string()
-            );
-            let _ = transaction
-                .execute(sea_orm::Statement::from_sql_and_values(
-                    backend,
-                    delete_sql,
-                    vec![alias.into()],
-                ))
-                .await;
-        }
+    info!("KLLDAP v13 migration starting");
+
+    ensure_column(
+        &transaction,
+        backend,
+        UserAttributeSchema::Table.into_iden(),
+        UserAttributeSchema::Aliases.into_iden(),
+        ColumnDef::new(UserAttributeSchema::Aliases)
+            .string_len(1024)
+            .default("[]")
+            .to_owned(),
+    )
+    .await?;
+    ensure_column(
+        &transaction,
+        backend,
+        UserAttributeSchema::Table.into_iden(),
+        UserAttributeSchema::UserAttributeSchemaIsReadonly.into_iden(),
+        ColumnDef::new(UserAttributeSchema::UserAttributeSchemaIsReadonly)
+            .boolean()
+            .not_null()
+            .default(false)
+            .to_owned(),
+    )
+    .await?;
+    ensure_column(
+        &transaction,
+        backend,
+        GroupAttributeSchema::Table.into_iden(),
+        GroupAttributeSchema::Aliases.into_iden(),
+        ColumnDef::new(GroupAttributeSchema::Aliases)
+            .string_len(1024)
+            .default("[]")
+            .to_owned(),
+    )
+    .await?;
+    ensure_column(
+        &transaction,
+        backend,
+        GroupAttributeSchema::Table.into_iden(),
+        GroupAttributeSchema::GroupAttributeSchemaIsReadonly.into_iden(),
+        ColumnDef::new(GroupAttributeSchema::GroupAttributeSchemaIsReadonly)
+            .boolean()
+            .not_null()
+            .default(false)
+            .to_owned(),
+    )
+    .await?;
+    ensure_column(
+        &transaction,
+        backend,
+        Users::Table.into_iden(),
+        Alias::new("krb_principal_name").into_iden(),
+        ColumnDef::new(Alias::new("krb_principal_name"))
+            .string_len(255)
+            .null()
+            .to_owned(),
+    )
+    .await?;
+    ensure_system_config(&transaction, backend).await?;
+    ensure_logs(&transaction, backend).await?;
+    ensure_policies(&transaction, backend).await?;
+
+    // v12 only repaired the row named 'avatar'; custom upstream JpegPhoto attrs hard-fail
+    // the shared enum until their type is normalized too.
+    for (table, type_col) in [
+        (
+            UserAttributeSchema::Table.into_iden(),
+            UserAttributeSchema::UserAttributeSchemaType.into_iden(),
+        ),
+        (
+            GroupAttributeSchema::Table.into_iden(),
+            GroupAttributeSchema::GroupAttributeSchemaType.into_iden(),
+        ),
+    ] {
+        transaction
+            .execute_raw(
+                backend.build(
+                    Query::update()
+                        .table(table)
+                        .value(type_col.clone(), AttributeType::Avatar)
+                        .cond_where(Expr::col(type_col).eq("JpegPhoto")),
+                ),
+            )
+            .await?;
     }
 
-    for attr in &schema.group_attributes.attributes {
-        if attr.aliases.is_empty() {
-            continue;
-        }
-        let canonical = attr.name.as_str();
+    let public_schema = PublicSchema::get();
+    ghost_and_alias_cleanup(&transaction, backend, public_schema.get_schema()).await?;
 
-        for alias in &attr.aliases {
-            let migrate_sql = format!(
-                "UPDATE {} SET {} = ? WHERE {} = ?",
-                GroupAttributes::Table.to_string(),
-                GroupAttributes::GroupAttributeName.to_string(),
-                GroupAttributes::GroupAttributeName.to_string()
-            );
-            let _ = transaction
-                .execute(sea_orm::Statement::from_sql_and_values(
-                    backend,
-                    migrate_sql,
-                    vec![canonical.into(), alias.into()],
-                ))
-                .await;
-
-            let delete_sql = format!(
-                "DELETE FROM {} WHERE {} = ?",
-                GroupAttributes::Table.to_string(),
-                GroupAttributes::GroupAttributeName.to_string()
-            );
-            let _ = transaction
-                .execute(sea_orm::Statement::from_sql_and_values(
-                    backend,
-                    delete_sql,
-                    vec![alias.into()],
-                ))
-                .await;
-        }
-    }
+    let user_types = attribute_type_map(
+        &transaction,
+        backend,
+        UserAttributeSchema::Table.into_iden(),
+        UserAttributeSchema::UserAttributeSchemaName.into_iden(),
+        UserAttributeSchema::UserAttributeSchemaType.into_iden(),
+        UserAttributeSchema::UserAttributeSchemaIsList.into_iden(),
+    )
+    .await?;
+    let group_types = attribute_type_map(
+        &transaction,
+        backend,
+        GroupAttributeSchema::Table.into_iden(),
+        GroupAttributeSchema::GroupAttributeSchemaName.into_iden(),
+        GroupAttributeSchema::GroupAttributeSchemaType.into_iden(),
+        GroupAttributeSchema::GroupAttributeSchemaIsList.into_iden(),
+    )
+    .await?;
+    let user_rewrites = reencode_attribute_rows(
+        &transaction,
+        backend,
+        &user_attribute_tables(),
+        "user",
+        &user_types,
+    )
+    .await?;
+    let group_rewrites = reencode_attribute_rows(
+        &transaction,
+        backend,
+        &group_attribute_tables(),
+        "group",
+        &group_types,
+    )
+    .await?;
 
     info!(
-        "v12 migration completed successfully – safe for stock LLDAP upgrades and custom attributes"
+        "v13 migration completed – re-encoded {} user + {} group attribute values",
+        user_rewrites, group_rewrites
     );
 
     Ok(transaction)
@@ -1629,6 +3656,7 @@ pub(crate) async fn migrate_from_version(
         to_sync!(migrate_to_v10),
         to_sync!(migrate_to_v11),
         to_sync!(migrate_to_v12), // KLLDAP extension
+        to_sync!(migrate_to_v13), // KLLDAP extension
     ];
     assert_eq!(migrations.len(), (LAST_SCHEMA_VERSION.0 - 1) as usize);
     for migration in 2..=last_version.0 {
@@ -1638,7 +3666,7 @@ pub(crate) async fn migrate_from_version(
             let transaction = migrations[(migration - 2) as usize](transaction).await?;
             let builder = transaction.get_database_backend();
             transaction
-                .execute(
+                .execute_raw(
                     builder.build(
                         Query::update()
                             .table(Metadata::Table)
@@ -1653,1300 +3681,4 @@ pub(crate) async fn migrate_from_version(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::sql_backend_handler::SqlBackendHandler;
-    use crate::sql_tables::{init_table, LAST_SCHEMA_VERSION, SchemaVersion};
-    use chrono::prelude::*;
-    use lldap_auth::opaque::server::generate_random_private_key;
-    use lldap_domain::requests::UpdateUserRequest;
-    use lldap_domain::types::{Attribute, AttributeValue, Cardinality, Serialized, UserId};
-    use lldap_domain_handlers::handler::{
-        GroupListerBackendHandler, UserBackendHandler, UserListerBackendHandler,
-    };
-    use pretty_assertions::assert_eq;
-    use sea_orm::{ConnectionTrait, Database, DatabaseConnection, DbBackend, FromQueryResult};
-
-    async fn create_test_db() -> DatabaseConnection {
-        let db = Database::connect("sqlite::memory:").await.unwrap();
-        // We don't run full migrations here; this is a smoke test for v12 logic
-        db
-    }
-
-    fn raw_statement(sql: &str) -> sea_orm::Statement {
-        sea_orm::Statement::from_string(DbBackend::Sqlite, sql.to_owned())
-    }
-
-    async fn get_in_memory_db() -> DbConnection {
-        let mut sql_opt = sea_orm::ConnectOptions::new("sqlite::memory:".to_owned());
-        sql_opt.max_connections(1).sqlx_logging(false);
-        Database::connect(sql_opt).await.unwrap()
-    }
-
-    // ============================================================
-    // FULL MIGRATION TEST SUITE - RICH DATA GENERATOR + VERIFIER
-    // ============================================================
-    //
-    // This suite creates a richly populated test database exercising
-    // EVERY major attribute category (String/Integer/Avatar/DateTime,
-    // scalar + lists), stock hardcoded attrs, custom attrs, legacy
-    // shapes (pre-v5 columns, old attr names), object classes, memberships,
-    // and special v12 paths (alias normalization, default injection).
-    //
-    // HOW TO ADD / MODIFY TEST DATA (straightforward extension):
-    //   - Edit populate_rich_data_for_version(...) for the appropriate era.
-    //   - For pre-v5: add INSERTs into the legacy `users` columns (first_name etc).
-    //   - For v5+: add schema rows + INSERTs into user_attributes/group_attributes
-    //     using legacy names (e.g. "first_name") or canonical. Use raw bytes
-    //     or json for lists. See examples below for "tags" (string list) and avatar.
-    //   - For v12 normalization test: deliberately INSERT under an alias
-    //     (e.g. name="jpegPhoto") before the v12 step; the assert will check
-    //     it gets migrated to canonical and alias row removed.
-    //   - Update assert_full_rich_data_integrity(...) to add new spot-checks
-    //     (counts, byte equality, presence of new seeded attrs).
-    //   - The stepwise runner + main test will automatically exercise it.
-    //   - Keep test data small but representative (4 users, 3+ groups, 1+ of
-    //     each attr kind).
-    //
-    // Run with LLDAP_TEST_DUMP_MIGRATION_DB=1 to write a temp .db for inspection.
-    // ============================================================
-
-    /// Populate a rich test database state appropriate for the given schema version.
-    /// Call this *after* reaching `up_to_version` via upgrade + partial migrate.
-    /// The data inserted matches what an LLDAP of that era would have produced
-    /// (legacy columns pre-v5, EAV with old names in v5-v11, etc.).
-    async fn populate_rich_data_for_version(
-        pool: &DbConnection,
-        up_to_version: SchemaVersion,
-    ) -> anyhow::Result<()> {
-        let builder = pool.get_database_backend();
-        let now = Utc::now().naive_utc();
-
-        // Common users (utf8 + special chars to stress encoding)
-        // We insert directly; handler not always available in old schema shapes.
-        if up_to_version.0 < 5 {
-            // === PRE-v5: legacy columns on users table ===
-            // Use parameterized insert for the real test JPEG so v5 migration + later asserts see exact make_test_jpeg_bytes()
-            pool.execute(sea_orm::Statement::from_sql_and_values(
-                DbBackend::Sqlite,
-                r#"INSERT INTO users (user_id, email, display_name, first_name, last_name, avatar, creation_date, uuid)
-                   VALUES ("bob", "bob@bob.com", "Bob Display", "first bob", "last bob", $1, "1970-01-01 00:00:00", "a02eaf13-48a7-30f6-a3d4-040ff7c52b04")"#,
-                [lldap_domain::images::make_test_jpeg_bytes().into()],
-            ))
-            .await?;
-
-            pool.execute(raw_statement(
-                r#"INSERT INTO users (user_id, email, display_name, first_name, last_name, creation_date, uuid)
-                   VALUES ("pat", "pat@pat.com", "Patrícia", "first pat", NULL, "1971-01-01 00:00:00", "986765a5-3f03-389e-b47b-536b2d6e1bec")"#,
-            ))
-            .await?;
-
-            pool.execute(raw_statement(
-                r#"INSERT INTO users (user_id, email, display_name, creation_date, uuid)
-                   VALUES ("unicode-ü", "u@u.com", "Üsér", "1972-01-01 00:00:00", "11111111-1111-1111-1111-111111111111")"#,
-            ))
-            .await?;
-
-            // groups (legacy shape - some without all cols)
-            pool.execute(raw_statement(
-                r#"INSERT INTO groups (display_name, creation_date, uuid)
-                   VALUES ("lldap_admin", "1970-01-01 00:00:00", "g1")"#,
-            ))
-            .await?;
-            pool.execute(raw_statement(
-                r#"INSERT INTO groups (display_name, creation_date, uuid)
-                   VALUES ("lldap_password_manager", "1970-01-01 00:00:00", "g2")"#,
-            ))
-            .await?;
-            pool.execute(raw_statement(
-                r#"INSERT INTO groups (display_name, creation_date, uuid)
-                   VALUES ("testgroup", "1970-01-01 00:00:00", "g3")"#,
-            ))
-            .await?;
-        } else {
-            // === v5+ EAV era (and later) ===
-            // First ensure the 3 legacy attrs exist in schema (v5 seeds them; later v12 normalizes names)
-            // For pre-v12 DBs we may be simulating, insert with legacy names to test migration paths.
-            let legacy_first = if up_to_version.0 < 12 {
-                "first_name"
-            } else {
-                "firstname"
-            };
-            let legacy_last = if up_to_version.0 < 12 {
-                "last_name"
-            } else {
-                "lastname"
-            };
-            let legacy_avatar = "avatar"; // always canonicalized early
-
-            // Seed minimal schema rows if they don't exist (idempotent for test)
-            let _ = pool
-                .execute(
-                    builder.build(
-                        Query::insert()
-                            .into_table(UserAttributeSchema::Table)
-                            .columns([
-                                UserAttributeSchema::UserAttributeSchemaName,
-                                UserAttributeSchema::UserAttributeSchemaType,
-                                UserAttributeSchema::UserAttributeSchemaIsList,
-                                UserAttributeSchema::UserAttributeSchemaIsUserVisible,
-                                UserAttributeSchema::UserAttributeSchemaIsUserEditable,
-                                UserAttributeSchema::UserAttributeSchemaIsHardcoded,
-                            ])
-                            .values_panic([
-                                legacy_first.into(),
-                                AttributeType::String.into(),
-                                false.into(),
-                                true.into(),
-                                true.into(),
-                                true.into(),
-                            ])
-                            .values_panic([
-                                legacy_last.into(),
-                                AttributeType::String.into(),
-                                false.into(),
-                                true.into(),
-                                true.into(),
-                                true.into(),
-                            ])
-                            .values_panic([
-                                legacy_avatar.into(),
-                                AttributeType::Avatar.into(),
-                                false.into(),
-                                true.into(),
-                                true.into(),
-                                true.into(),
-                            ]),
-                    ),
-                )
-                .await;
-
-            // Insert users (modern columns required for v6+)
-            pool.execute(raw_statement(&format!(
-                r#"INSERT INTO users (user_id, email, lowercase_email, display_name, creation_date, uuid, modified_date, password_modified_date)
-                   VALUES ("bob", "bob@bob.com", "bob@bob.com", "Bob Display", "1970-01-01 00:00:00", "a02eaf13-48a7-30f6-a3d4-040ff7c52b04", "1970-01-01 00:00:00", "1970-01-01 00:00:00")"#
-            ))).await?;
-            pool.execute(raw_statement(&format!(
-                r#"INSERT INTO users (user_id, email, lowercase_email, display_name, creation_date, uuid, modified_date, password_modified_date)
-                   VALUES ("pat", "pat@pat.com", "pat@pat.com", "Patrícia", "1971-01-01 00:00:00", "986765a5-3f03-389e-b47b-536b2d6e1bec", "1971-01-01 00:00:00", "1971-01-01 00:00:00")"#
-            ))).await?;
-            pool.execute(raw_statement(&format!(
-                r#"INSERT INTO users (user_id, email, lowercase_email, display_name, creation_date, uuid, modified_date, password_modified_date)
-                   VALUES ("unicode-ü", "u@u.com", "u@u.com", "Üsér", "1972-01-01 00:00:00", "11111111-1111-1111-1111-111111111111", "1972-01-01 00:00:00", "1972-01-01 00:00:00")"#
-            ))).await?;
-            pool.execute(raw_statement(&format!(
-                r#"INSERT INTO users (user_id, email, lowercase_email, display_name, creation_date, uuid, modified_date, password_modified_date)
-                   VALUES ("emptyattrs", "e@e.com", "e@e.com", NULL, "1973-01-01 00:00:00", "22222222-2222-2222-2222-222222222222", "1973-01-01 00:00:00", "1973-01-01 00:00:00")"#
-            ))).await?;
-
-            // Groups (v6+ requires lowercase)
-            pool.execute(raw_statement(
-                r#"INSERT INTO groups (group_id, display_name, lowercase_display_name, creation_date, uuid, modified_date)
-                   VALUES (1, "lldap_admin", "lldap_admin", "1970-01-01 00:00:00", "g1", "1970-01-01 00:00:00")"#,
-            ))
-            .await?;
-            pool.execute(raw_statement(
-                r#"INSERT INTO groups (group_id, display_name, lowercase_display_name, creation_date, uuid, modified_date)
-                   VALUES (2, "lldap_password_manager", "lldap_password_manager", "1970-01-01 00:00:00", "g2", "1970-01-01 00:00:00")"#,
-            ))
-            .await?;
-            pool.execute(raw_statement(
-                r#"INSERT INTO groups (group_id, display_name, lowercase_display_name, creation_date, uuid, modified_date)
-                   VALUES (3, "testgroup", "testgroup", "1970-01-01 00:00:00", "g3", "1970-01-01 00:00:00")"#,
-            ))
-            .await?;
-
-            // Memberships (include a duplicate pair to exercise v8 cleanup path when we step through it *from before v8*)
-            pool.execute(raw_statement(
-                r#"INSERT INTO memberships (user_id, group_id) VALUES ("bob", 1), ("bob", 3), ("pat", 1), ("pat", 2), ("unicode-ü", 3)"#,
-            ))
-            .await?;
-            if up_to_version.0 < 8 {
-                // duplicate to be cleaned by v8
-                pool.execute(raw_statement(
-                    r#"INSERT INTO memberships (user_id, group_id) VALUES ("bob", 1)"#,
-                ))
-                .await?;
-            }
-
-            // === EAV rows ===
-            // Legacy "first_name"/"last_name" (to test v5 move + v12 rename)
-            let bob_first_val = Serialized(b"first bob".to_vec());
-            let bob_last_val = Serialized(b"last bob".to_vec());
-            pool.execute(
-                builder.build(
-                    Query::insert()
-                        .into_table(UserAttributes::Table)
-                        .columns([
-                            UserAttributes::UserAttributeUserId,
-                            UserAttributes::UserAttributeName,
-                            UserAttributes::UserAttributeValue,
-                        ])
-                        .values_panic([
-                            "bob".into(),
-                            legacy_first.into(),
-                            bob_first_val.into(),
-                        ])
-                        .values_panic(["bob".into(), legacy_last.into(), bob_last_val.into()]),
-                ),
-            )
-            .await?;
-
-            // Avatar using the canonical test bytes (v5 migration test contract)
-            let jpeg = lldap_domain::images::make_test_jpeg_bytes();
-            pool.execute(
-                builder.build(
-                    Query::insert()
-                        .into_table(UserAttributes::Table)
-                        .columns([
-                            UserAttributes::UserAttributeUserId,
-                            UserAttributes::UserAttributeName,
-                            UserAttributes::UserAttributeValue,
-                        ])
-                        .values_panic([
-                            "bob".into(),
-                            legacy_avatar.into(),
-                            Serialized(jpeg.clone()).into(),
-                        ]),
-                ),
-            )
-            .await?;
-
-            // A custom string list (sshpublickey is the stock example, but we also add a custom "tags")
-            // Use json encoding for list (current storage contract post-v5)
-            let ssh_list: Vec<String> =
-                vec!["ssh-rsa AAAAB3... bob@laptop".into(), "ssh-ed25519 AAAAC3... bob@phone".into()];
-            let ssh_json = serde_json::to_vec(&ssh_list).unwrap();
-            pool.execute(
-                builder.build(
-                    Query::insert()
-                        .into_table(UserAttributes::Table)
-                        .columns([
-                            UserAttributes::UserAttributeUserId,
-                            UserAttributes::UserAttributeName,
-                            UserAttributes::UserAttributeValue,
-                        ])
-                        .values_panic([
-                            "bob".into(),
-                            "sshpublickey".into(),
-                            Serialized(ssh_json).into(),
-                        ]),
-                ),
-            )
-            .await?;
-
-            // Custom string list "tags" (tests list handling for a non-hardcoded attr)
-            let tags: Vec<String> = vec!["admin".into(), "dev".into()];
-            let tags_json = serde_json::to_vec(&tags).unwrap();
-            let _ = pool
-                .execute(
-                    builder.build(
-                        Query::insert()
-                            .into_table(UserAttributeSchema::Table)
-                            .columns([
-                                UserAttributeSchema::UserAttributeSchemaName,
-                                UserAttributeSchema::UserAttributeSchemaType,
-                                UserAttributeSchema::UserAttributeSchemaIsList,
-                                UserAttributeSchema::UserAttributeSchemaIsUserVisible,
-                                UserAttributeSchema::UserAttributeSchemaIsUserEditable,
-                                UserAttributeSchema::UserAttributeSchemaIsHardcoded,
-                            ])
-                            .values_panic([
-                                "tags".into(),
-                                AttributeType::String.into(),
-                                true.into(),
-                                true.into(),
-                                true.into(),
-                                false.into(),
-                            ]),
-                    ),
-                )
-                .await;
-            pool.execute(
-                builder.build(
-                    Query::insert()
-                        .into_table(UserAttributes::Table)
-                        .columns([
-                            UserAttributes::UserAttributeUserId,
-                            UserAttributes::UserAttributeName,
-                            UserAttributes::UserAttributeValue,
-                        ])
-                        .values_panic([
-                            "bob".into(),
-                            "tags".into(),
-                            Serialized(tags_json).into(),
-                        ]),
-                ),
-            )
-            .await?;
-
-            // Integer (posix uid) + custom int scalar "score"
-            let _ = pool
-                .execute(
-                    builder.build(
-                        Query::insert()
-                            .into_table(UserAttributeSchema::Table)
-                            .columns([
-                                UserAttributeSchema::UserAttributeSchemaName,
-                                UserAttributeSchema::UserAttributeSchemaType,
-                                UserAttributeSchema::UserAttributeSchemaIsList,
-                                UserAttributeSchema::UserAttributeSchemaIsUserVisible,
-                                UserAttributeSchema::UserAttributeSchemaIsUserEditable,
-                                UserAttributeSchema::UserAttributeSchemaIsHardcoded,
-                            ])
-                            .values_panic([
-                                "score".into(),
-                                AttributeType::Integer.into(),
-                                false.into(),
-                                true.into(),
-                                true.into(),
-                                false.into(),
-                            ]),
-                    ),
-                )
-                .await;
-            pool.execute(
-                builder.build(
-                    Query::insert()
-                        .into_table(UserAttributes::Table)
-                        .columns([
-                            UserAttributes::UserAttributeUserId,
-                            UserAttributes::UserAttributeName,
-                            UserAttributes::UserAttributeValue,
-                        ])
-                        .values_panic([
-                            "pat".into(),
-                            "uidnumber".into(),
-                            Serialized(b"10042".to_vec()).into(),
-                        ])
-                        .values_panic([
-                            "pat".into(),
-                            "score".into(),
-                            Serialized(b"42".to_vec()).into(),
-                        ]),
-                ),
-            )
-            .await?;
-
-            // Datetime custom "lastlogin" (store as timestamp string bytes, matching current write path)
-            let _ = pool
-                .execute(
-                    builder.build(
-                        Query::insert()
-                            .into_table(UserAttributeSchema::Table)
-                            .columns([
-                                UserAttributeSchema::UserAttributeSchemaName,
-                                UserAttributeSchema::UserAttributeSchemaType,
-                                UserAttributeSchema::UserAttributeSchemaIsList,
-                                UserAttributeSchema::UserAttributeSchemaIsUserVisible,
-                                UserAttributeSchema::UserAttributeSchemaIsUserEditable,
-                                UserAttributeSchema::UserAttributeSchemaIsHardcoded,
-                            ])
-                            .values_panic([
-                                "lastlogin".into(),
-                                AttributeType::DateTime.into(),
-                                false.into(),
-                                true.into(),
-                                true.into(),
-                                false.into(),
-                            ]),
-                    ),
-                )
-                .await;
-            let dt_bytes = Serialized(format!("{}", now.and_utc().timestamp()).into_bytes());
-            pool.execute(
-                builder.build(
-                    Query::insert()
-                        .into_table(UserAttributes::Table)
-                        .columns([
-                            UserAttributes::UserAttributeUserId,
-                            UserAttributes::UserAttributeName,
-                            UserAttributes::UserAttributeValue,
-                        ])
-                        .values_panic(["unicode-ü".into(), "lastlogin".into(), dt_bytes.into()]),
-                ),
-            )
-            .await?;
-
-            // Custom avatar on another user
-            let _ = pool
-                .execute(
-                    builder.build(
-                        Query::insert()
-                            .into_table(UserAttributeSchema::Table)
-                            .columns([
-                                UserAttributeSchema::UserAttributeSchemaName,
-                                UserAttributeSchema::UserAttributeSchemaType,
-                                UserAttributeSchema::UserAttributeSchemaIsList,
-                                UserAttributeSchema::UserAttributeSchemaIsUserVisible,
-                                UserAttributeSchema::UserAttributeSchemaIsUserEditable,
-                                UserAttributeSchema::UserAttributeSchemaIsHardcoded,
-                            ])
-                            .values_panic([
-                                "profilepic".into(),
-                                AttributeType::Avatar.into(),
-                                false.into(),
-                                true.into(),
-                                true.into(),
-                                false.into(),
-                            ]),
-                    ),
-                )
-                .await;
-            pool.execute(
-                builder.build(
-                    Query::insert()
-                        .into_table(UserAttributes::Table)
-                        .columns([
-                            UserAttributes::UserAttributeUserId,
-                            UserAttributes::UserAttributeName,
-                            UserAttributes::UserAttributeValue,
-                        ])
-                        .values_panic([
-                            "pat".into(),
-                            "profilepic".into(),
-                            Serialized(jpeg.clone()).into(),
-                        ]),
-                ),
-            )
-            .await?;
-
-            // Group attributes (gidnumber etc)
-            let _ = pool
-                .execute(
-                    builder.build(
-                        Query::insert()
-                            .into_table(GroupAttributeSchema::Table)
-                            .columns([
-                                GroupAttributeSchema::GroupAttributeSchemaName,
-                                GroupAttributeSchema::GroupAttributeSchemaType,
-                                GroupAttributeSchema::GroupAttributeSchemaIsList,
-                                GroupAttributeSchema::GroupAttributeSchemaIsGroupVisible,
-                                GroupAttributeSchema::GroupAttributeSchemaIsGroupEditable,
-                                GroupAttributeSchema::GroupAttributeSchemaIsHardcoded,
-                            ])
-                            .values_panic([
-                                "gidnumber".into(),
-                                AttributeType::Integer.into(),
-                                false.into(),
-                                true.into(),
-                                false.into(),
-                                true.into(),
-                            ]),
-                    ),
-                )
-                .await;
-            pool.execute(
-                builder.build(
-                    Query::insert()
-                        .into_table(GroupAttributes::Table)
-                        .columns([
-                            GroupAttributes::GroupAttributeGroupId,
-                            GroupAttributes::GroupAttributeName,
-                            GroupAttributes::GroupAttributeValue,
-                        ])
-                        .values_panic([
-                            3i64.into(),
-                            "gidnumber".into(),
-                            Serialized(b"3001".to_vec()).into(),
-                        ]),
-                ),
-            )
-            .await?;
-
-            // Object classes (v9+)
-            if up_to_version.0 >= 9 {
-                pool.execute(raw_statement(
-                    r#"INSERT INTO user_object_classes (lower_object_class, object_class)
-                       VALUES ("inetorgperson", "inetOrgPerson"), ("posixaccount", "posixAccount")"#,
-                ))
-                .await?;
-                pool.execute(raw_statement(
-                    r#"INSERT INTO group_object_classes (lower_object_class, object_class)
-                       VALUES ("posixgroup", "posixGroup")"#,
-                ))
-                .await?;
-            }
-
-            // For v12 normalization test: if we are at a pre-v12 state, insert a row under an old alias
-            // so that the v12 step will migrate the *data* and delete the alias row.
-            if up_to_version.0 < 12 {
-                // "jpegPhoto" was a common alias; the v12 repair + normalization will clean it.
-                // (The main avatar is already under "avatar".)
-                let _ = pool
-                    .execute(
-                        builder.build(
-                            Query::insert()
-                                .into_table(UserAttributeSchema::Table)
-                                .columns([
-                                    UserAttributeSchema::UserAttributeSchemaName,
-                                    UserAttributeSchema::UserAttributeSchemaType,
-                                    UserAttributeSchema::UserAttributeSchemaIsList,
-                                    UserAttributeSchema::UserAttributeSchemaIsUserVisible,
-                                    UserAttributeSchema::UserAttributeSchemaIsUserEditable,
-                                    UserAttributeSchema::UserAttributeSchemaIsHardcoded,
-                                ])
-                                .values_panic([
-                                    "jpegPhoto".into(),
-                                    AttributeType::Avatar.into(),
-                                    false.into(),
-                                    true.into(),
-                                    true.into(),
-                                    true.into(),
-                                ]),
-                        ),
-                    )
-                    .await;
-
-                pool.execute(
-                    builder.build(
-                        Query::insert()
-                            .into_table(UserAttributes::Table)
-                            .columns([
-                                UserAttributes::UserAttributeUserId,
-                                UserAttributes::UserAttributeName,
-                                UserAttributes::UserAttributeValue,
-                            ])
-                            .values_panic([
-                                "bob".into(),
-                                "jpegPhoto".into(),
-                                Serialized(jpeg.clone()).into(),
-                            ]),
-                    ),
-                )
-                .await?;
-            }
-
-            // Memberships + object classes already handled above
-            add_full_eav_richness(pool).await?;
-        }
-
-        // For pre-v5 start the basic memberships were inserted in the <5 branch
-        if up_to_version.0 < 5 {
-            // For pre-v5 start we still want basic memberships (v8 will clean dups later)
-            pool.execute(raw_statement(
-                r#"INSERT INTO memberships (user_id, group_id) VALUES ("bob", 1), ("bob", 3), ("pat", 1), ("pat", 2), ("unicode-ü", 3)"#,
-            ))
-            .await?;
-            if up_to_version.0 < 8 {
-                pool.execute(raw_statement(
-                    r#"INSERT INTO memberships (user_id, group_id) VALUES ("bob", 1)"#,
-                ))
-                .await?;
-            }
-        }
-
-        if std::env::var("LLDAP_TEST_DUMP_MIGRATION_DB").is_ok() {
-            eprintln!(
-                "[migration-test] LLDAP_TEST_DUMP_MIGRATION_DB set - consider using a file-based connection in local debugging runs"
-            );
-        }
-
-        Ok(())
-    }
-
-    /// Add the full modern EAV richness (ssh list, custom list "tags", custom int/datetime/avatar, group gid, deliberate pre-v12 alias, object classes).
-    /// Safe to call multiple times (inserts are best-effort / may ignore dups via the test nature).
-    /// Used both from the >=5 populate branch and from the stepwise runner when crossing v5 from an older start.
-    async fn add_full_eav_richness(pool: &DbConnection) -> anyhow::Result<()> {
-        let builder = pool.get_database_backend();
-        let now = Utc::now().naive_utc();
-        let expected_jpeg = lldap_domain::images::make_test_jpeg_bytes();
-
-        // Insert schema rows using the v5-era columns (no readonly/aliases columns yet).
-        // This is required for FK when adding attr rows at exactly v5..v11 time.
-        // (v12 will later upsert the full PublicSchema versions with extra cols.)
-        let _ = pool
-            .execute(
-                builder.build(
-                    Query::insert()
-                        .into_table(UserAttributeSchema::Table)
-                        .columns([
-                            UserAttributeSchema::UserAttributeSchemaName,
-                            UserAttributeSchema::UserAttributeSchemaType,
-                            UserAttributeSchema::UserAttributeSchemaIsList,
-                            UserAttributeSchema::UserAttributeSchemaIsUserVisible,
-                            UserAttributeSchema::UserAttributeSchemaIsUserEditable,
-                            UserAttributeSchema::UserAttributeSchemaIsHardcoded,
-                        ])
-                        .values_panic([
-                            "sshpublickey".into(),
-                            AttributeType::String.into(),
-                            true.into(),
-                            true.into(),
-                            true.into(),
-                            true.into(),
-                        ])
-                        .values_panic([
-                            "uidnumber".into(),
-                            AttributeType::Integer.into(),
-                            false.into(),
-                            true.into(),
-                            false.into(),
-                            true.into(),
-                        ]),
-                ),
-            )
-            .await;
-
-        // Group schema for gid (v5 shape)
-        let _ = pool
-            .execute(
-                builder.build(
-                    Query::insert()
-                        .into_table(GroupAttributeSchema::Table)
-                        .columns([
-                            GroupAttributeSchema::GroupAttributeSchemaName,
-                            GroupAttributeSchema::GroupAttributeSchemaType,
-                            GroupAttributeSchema::GroupAttributeSchemaIsList,
-                            GroupAttributeSchema::GroupAttributeSchemaIsGroupVisible,
-                            GroupAttributeSchema::GroupAttributeSchemaIsGroupEditable,
-                            GroupAttributeSchema::GroupAttributeSchemaIsHardcoded,
-                        ])
-                        .values_panic([
-                            "gidnumber".into(),
-                            AttributeType::Integer.into(),
-                            false.into(),
-                            true.into(),
-                            false.into(),
-                            true.into(),
-                        ]),
-                ),
-            )
-            .await;
-
-        // Ensure schema for the customs we will use (idempotent-ish) - v5 shape
-        for (name, typ, is_list) in [
-            ("tags", AttributeType::String, true),
-            ("score", AttributeType::Integer, false),
-            ("lastlogin", AttributeType::DateTime, false),
-            ("profilepic", AttributeType::Avatar, false),
-            // Note: we do *not* re-insert "jpegPhoto" alias here (would pollute post-v12).
-            // The v12 alias cleanup for avatar aliases + first_name (from v5 move) is still
-            // exercised by populate at low start versions + the count assert + "firstname" presence check.
-        ] {
-            let _ = pool
-                .execute(
-                    builder.build(
-                        Query::insert()
-                            .into_table(UserAttributeSchema::Table)
-                            .columns([
-                                UserAttributeSchema::UserAttributeSchemaName,
-                                UserAttributeSchema::UserAttributeSchemaType,
-                                UserAttributeSchema::UserAttributeSchemaIsList,
-                                UserAttributeSchema::UserAttributeSchemaIsUserVisible,
-                                UserAttributeSchema::UserAttributeSchemaIsUserEditable,
-                                UserAttributeSchema::UserAttributeSchemaIsHardcoded,
-                            ])
-                            .values_panic([
-                                name.into(),
-                                typ.into(),
-                                is_list.into(),
-                                true.into(),
-                                true.into(),
-                                false.into(),
-                            ]),
-                    ),
-                )
-                .await;
-        }
-
-        // ssh list (stock list attr)
-        let ssh_list: Vec<String> = vec![
-            "ssh-rsa AAAAB3... bob@laptop".into(),
-            "ssh-ed25519 AAAAC3... bob@phone".into(),
-        ];
-        let _ = pool
-            .execute(
-                builder.build(
-                    Query::insert()
-                        .into_table(UserAttributes::Table)
-                        .columns([
-                            UserAttributes::UserAttributeUserId,
-                            UserAttributes::UserAttributeName,
-                            UserAttributes::UserAttributeValue,
-                        ])
-                        .values_panic([
-                            "bob".into(),
-                            "sshpublickey".into(),
-                            Serialized(serde_json::to_vec(&ssh_list).unwrap()).into(),
-                        ]),
-                ),
-            )
-            .await;
-
-        // custom string list
-        let tags_json = serde_json::to_vec(&vec!["admin".to_string(), "dev".to_string()]).unwrap();
-        let _ = pool
-            .execute(
-                builder.build(
-                    Query::insert()
-                        .into_table(UserAttributes::Table)
-                        .columns([
-                            UserAttributes::UserAttributeUserId,
-                            UserAttributes::UserAttributeName,
-                            UserAttributes::UserAttributeValue,
-                        ])
-                        .values_panic([
-                            "bob".into(),
-                            "tags".into(),
-                            Serialized(tags_json).into(),
-                        ]),
-                ),
-            )
-            .await;
-
-        // uid + custom score (int)
-        let _ = pool
-            .execute(
-                builder.build(
-                    Query::insert()
-                        .into_table(UserAttributes::Table)
-                        .columns([
-                            UserAttributes::UserAttributeUserId,
-                            UserAttributes::UserAttributeName,
-                            UserAttributes::UserAttributeValue,
-                        ])
-                        .values_panic([
-                            "pat".into(),
-                            "uidnumber".into(),
-                            Serialized(b"10042".to_vec()).into(),
-                        ])
-                        .values_panic([
-                            "pat".into(),
-                            "score".into(),
-                            Serialized(b"42".to_vec()).into(),
-                        ]),
-                ),
-            )
-            .await;
-
-        // custom datetime
-        let dt_bytes = Serialized(format!("{}", now.and_utc().timestamp()).into_bytes());
-        let _ = pool
-            .execute(
-                builder.build(
-                    Query::insert()
-                        .into_table(UserAttributes::Table)
-                        .columns([
-                            UserAttributes::UserAttributeUserId,
-                            UserAttributes::UserAttributeName,
-                            UserAttributes::UserAttributeValue,
-                        ])
-                        .values_panic([
-                            "unicode-ü".into(),
-                            "lastlogin".into(),
-                            dt_bytes.into(),
-                        ]),
-                ),
-            )
-            .await;
-
-        // custom avatar on pat
-        let _ = pool
-            .execute(
-                builder.build(
-                    Query::insert()
-                        .into_table(UserAttributes::Table)
-                        .columns([
-                            UserAttributes::UserAttributeUserId,
-                            UserAttributes::UserAttributeName,
-                            UserAttributes::UserAttributeValue,
-                        ])
-                        .values_panic([
-                            "pat".into(),
-                            "profilepic".into(),
-                            Serialized(expected_jpeg.clone()).into(),
-                        ]),
-                ),
-            )
-            .await;
-
-        // group gid
-        let _ = pool
-            .execute(
-                builder.build(
-                    Query::insert()
-                        .into_table(GroupAttributes::Table)
-                        .columns([
-                            GroupAttributes::GroupAttributeGroupId,
-                            GroupAttributes::GroupAttributeName,
-                            GroupAttributes::GroupAttributeValue,
-                        ])
-                        .values_panic([
-                            3i64.into(),
-                            "gidnumber".into(),
-                            Serialized(b"3001".to_vec()).into(),
-                        ]),
-                ),
-            )
-            .await;
-
-        // alias row for v12 test (only if we haven't normalized yet)
-        // The caller decides; we insert here unconditionally for pre-v12 starts, v12 step will clean.
-        let _ = pool
-            .execute(
-                builder.build(
-                    Query::insert()
-                        .into_table(UserAttributes::Table)
-                        .columns([
-                            UserAttributes::UserAttributeUserId,
-                            UserAttributes::UserAttributeName,
-                            UserAttributes::UserAttributeValue,
-                        ])
-                        .values_panic([
-                            "bob".into(),
-                            "jpegPhoto".into(),
-                            Serialized(expected_jpeg).into(),
-                        ]),
-                ),
-            )
-            .await;
-
-        // object classes (harmless if already present)
-        let _ = pool
-            .execute(raw_statement(
-                r#"INSERT OR IGNORE INTO user_object_classes (lower_object_class, object_class)
-                   VALUES ("inetorgperson", "inetOrgPerson"), ("posixaccount", "posixAccount")"#,
-            ))
-            .await;
-        let _ = pool
-            .execute(raw_statement(
-                r#"INSERT OR IGNORE INTO group_object_classes (lower_object_class, object_class)
-                   VALUES ("posixgroup", "posixGroup")"#,
-            ))
-            .await;
-
-        Ok(())
-    }
-
-    /// Setup a complete legacy rich DB up to (and including) the requested version,
-    /// with data populated in the shape appropriate for that version.
-    async fn setup_legacy_rich_db(
-        up_to_version: SchemaVersion,
-    ) -> anyhow::Result<DatabaseConnection> {
-        let pool = get_in_memory_db().await;
-
-        // Reach the requested version first
-        upgrade_to_v1(&pool).await?;
-        if up_to_version.0 > 1 {
-            migrate_from_version(&pool, SchemaVersion(1), up_to_version).await?;
-        }
-
-        // Now layer rich historical data (this is the "generated test database")
-        populate_rich_data_for_version(&pool, up_to_version).await?;
-
-        Ok(pool)
-    }
-
-    #[tokio::test]
-    async fn test_v12_migration_is_idempotent_and_adds_columns() {
-        let _db = create_test_db().await;
-        // In a real test we would apply v1..v11 then v12.
-        // For now we just verify the function compiles and the PublicSchema load works.
-        let _public = PublicSchema::get();
-        assert!(true, "v12 migration module compiles and PublicSchema loads");
-    }
-
-    #[test]
-    fn test_public_schema_has_kerberossync_as_integer() {
-        let schema = PublicSchema::get();
-        let kerb = schema
-            .user_attributes()
-            .get_by_name_or_alias("kerberossync")
-            .expect("kerberossync attribute must exist");
-        assert_eq!(kerb.attribute_type, AttributeType::Integer);
-    }
-
-    // ============================================================
-    // ASSERTIONS - SANITY + DATA FIDELITY AT EACH STEP / END
-    // ============================================================
-
-    /// Core comprehensive assertion. Call after reaching a version (or at the end).
-    /// Checks structural sanity + rich data we inserted in populate_*.
-    async fn assert_full_rich_data_integrity(pool: &DbConnection, at_version: SchemaVersion) {
-        // Version
-        let ver = JustSchemaVersion::find_by_statement(raw_statement(
-            r#"SELECT version FROM metadata"#,
-        ))
-        .one(pool)
-        .await
-        .unwrap()
-        .unwrap();
-        assert_eq!(ver.version, at_version, "schema version mismatch");
-
-        // Always have users + groups from our rich set
-        #[derive(FromQueryResult, Debug)]
-        struct CountRow {
-            c: i64,
-        }
-        let user_count: CountRow = CountRow::find_by_statement(raw_statement(
-            r#"SELECT COUNT(*) as c FROM users"#,
-        ))
-        .one(pool)
-        .await
-        .unwrap()
-        .unwrap();
-        assert!(user_count.c >= 3, "expected at least 3 users, got {}", user_count.c);
-
-        let group_count: CountRow = CountRow::find_by_statement(raw_statement(
-            r#"SELECT COUNT(*) as c FROM groups"#,
-        ))
-        .one(pool)
-        .await
-        .unwrap()
-        .unwrap();
-        assert!(group_count.c >= 3, "expected at least 3 groups");
-
-        // Hoisted for use in v5+ and v12 blocks
-        #[derive(FromQueryResult, PartialEq, Eq, Debug)]
-        struct AttrRow {
-            user_attribute_user_id: String,
-            user_attribute_name: String,
-            user_attribute_value: Vec<u8>,
-        }
-
-        if at_version.0 >= 5 {
-            // EAV tables exist and have our moved + custom data
-            let attr_count: CountRow = CountRow::find_by_statement(raw_statement(
-                r#"SELECT COUNT(*) as c FROM user_attributes"#,
-            ))
-            .one(pool)
-            .await
-            .unwrap()
-            .unwrap();
-            assert!(
-                attr_count.c >= 3,
-                "expected several user_attributes after v5, got {}",
-                attr_count.c
-            );
-
-            // Spot check: avatar bytes (the make_test_jpeg_bytes contract)
-            let attrs: Vec<AttrRow> = AttrRow::find_by_statement(raw_statement(
-                r#"SELECT user_attribute_user_id, user_attribute_name, user_attribute_value
-                   FROM user_attributes
-                   WHERE user_attribute_user_id IN ('bob', 'pat')
-                   ORDER BY user_attribute_user_id, user_attribute_name"#,
-            ))
-            .all(pool)
-            .await
-            .unwrap();
-
-            let expected_jpeg = lldap_domain::images::make_test_jpeg_bytes();
-            assert!(
-                attrs.iter().any(|a| a.user_attribute_name == "avatar"
-                    && a.user_attribute_value == expected_jpeg),
-                "avatar bytes (make_test_jpeg_bytes) must be present under canonical name after v5"
-            );
-
-            // Legacy name "first_name" should only survive until v12 normalization
-            let has_legacy_first = attrs
-                .iter()
-                .any(|a| a.user_attribute_name == "first_name");
-            if at_version.0 < 12 {
-                // Before v12 step we may still have it (depending on populate point)
-            } else {
-                assert!(
-                    !has_legacy_first,
-                    "after v12, legacy 'first_name' alias rows must have been migrated/deleted"
-                );
-                // Canonical must exist
-                assert!(
-                    attrs.iter().any(|a| a.user_attribute_name == "firstname"
-                        && a.user_attribute_value == b"first bob"),
-                    "firstname (canonical) + original bytes must be present post v12 normalization"
-                );
-            }
-
-            // String list (sshpublickey) present
-            assert!(
-                attrs
-                    .iter()
-                    .any(|a| a.user_attribute_name == "sshpublickey"
-                        && a.user_attribute_value.starts_with(b"[")),
-                "sshpublickey list should be stored as json bytes"
-            );
-
-            // Custom tags list
-            assert!(
-                attrs.iter().any(|a| a.user_attribute_name == "tags"),
-                "custom list attr 'tags' should be present"
-            );
-
-            // Group attrs
-            let gattr_count: CountRow = CountRow::find_by_statement(raw_statement(
-                r#"SELECT COUNT(*) as c FROM group_attributes"#,
-            ))
-            .one(pool)
-            .await
-            .unwrap()
-            .unwrap();
-            assert!(gattr_count.c >= 1, "expected group_attributes");
-
-            // Object classes (if we reached v9)
-            if at_version.0 >= 9 {
-                let uoc: CountRow = CountRow::find_by_statement(raw_statement(
-                    r#"SELECT COUNT(*) as c FROM user_object_classes"#,
-                ))
-                .one(pool)
-                .await
-                .unwrap()
-                .unwrap();
-                assert!(uoc.c >= 1, "user_object_classes should be populated for v9+");
-            }
-        }
-
-        // v6+ columns
-        if at_version.0 >= 6 {
-            let _ = pool
-                .query_one(raw_statement(
-                    r#"SELECT lowercase_email FROM users LIMIT 1"#,
-                ))
-                .await
-                .expect("lowercase_email column must exist >=v6");
-        }
-
-        // v11 dates
-        if at_version.0 >= 11 {
-            let _ = pool
-                .query_one(raw_statement(
-                    r#"SELECT modified_date, password_modified_date FROM users LIMIT 1"#,
-                ))
-                .await
-                .expect("date columns must exist >=v11");
-            let _ = pool
-                .query_one(raw_statement(
-                    r#"SELECT modified_date FROM groups LIMIT 1"#,
-                ))
-                .await
-                .expect("group modified_date >=v11");
-        }
-
-        // v12 specific seeds + normalization + system_config
-        if at_version.0 >= 12 {
-            // system_config + allowedous
-            #[derive(FromQueryResult, Debug)]
-            struct SysRow {
-                _key: String,
-                value: String,
-            }
-            let sys = SysRow::find_by_statement(raw_statement(
-                r#"SELECT key as _key, value FROM system_config WHERE key='allowedous'"#,
-            ))
-            .one(pool)
-            .await
-            .unwrap()
-            .expect("system_config allowedous row must exist after v12");
-            assert!(sys.value.contains("people") && sys.value.contains("groups"));
-
-            // Canonical kerberossync + ou injected for users (bytes form)
-            let kerb_attrs: Vec<AttrRow> = AttrRow::find_by_statement(raw_statement(
-                r#"SELECT user_attribute_user_id, user_attribute_name, user_attribute_value
-                   FROM user_attributes WHERE user_attribute_name IN ('kerberossync','ou')"#,
-            ))
-            .all(pool)
-            .await
-            .unwrap();
-            assert!(
-                kerb_attrs
-                    .iter()
-                    .any(|a| a.user_attribute_name == "kerberossync" && a.user_attribute_value == b"0"),
-                "kerberossync default '0' (bytes) must be injected by v12 for users"
-            );
-            assert!(
-                kerb_attrs
-                    .iter()
-                    .any(|a| a.user_attribute_name == "ou" && a.user_attribute_value == b"people"),
-                "ou='people' default must be injected by v12"
-            );
-
-            // Group ou (use a dedicated query to avoid type mismatch with user-id shaped AttrRow)
-            #[derive(FromQueryResult, PartialEq, Eq, Debug)]
-            struct GroupAttrRow {
-                group_attribute_group_id: i64,
-                group_attribute_name: String,
-                group_attribute_value: Vec<u8>,
-            }
-            let gou: Vec<GroupAttrRow> = GroupAttrRow::find_by_statement(raw_statement(
-                r#"SELECT group_attribute_group_id, group_attribute_name, group_attribute_value
-                   FROM group_attributes WHERE group_attribute_name = 'ou'"#,
-            ))
-            .all(pool)
-            .await
-            .unwrap();
-            assert!(
-                gou.iter().any(|a| a.group_attribute_value == b"groups"),
-                "ou='groups' default must exist for groups after v12"
-            );
-
-            // No leftover alias names in user attr names (the authoritative cleanup)
-            let alias_names_left: CountRow = CountRow::find_by_statement(raw_statement(
-                r#"SELECT COUNT(*) as c FROM user_attributes
-                   WHERE user_attribute_name IN ('first_name','last_name','jpegPhoto','jpegphoto','email','givenName','sn')"#,
-            ))
-            .one(pool)
-            .await
-            .unwrap()
-            .unwrap();
-            assert_eq!(
-                alias_names_left.c, 0,
-                "v12 must have removed all alias-named attribute rows"
-            );
-
-            // PublicSchema seeding brought in the rest (firstname, displayname, etc. at minimum)
-            let schema_names: Vec<String> = {
-                #[derive(FromQueryResult)]
-                struct NameRow {
-                    name: String,
-                }
-                NameRow::find_by_statement(raw_statement(
-                    r#"SELECT user_attribute_schema_name as name FROM user_attribute_schema"#,
-                ))
-                .all(pool)
-                .await
-                .unwrap()
-                .into_iter()
-                .map(|r| r.name)
-                .collect()
-            };
-            assert!(
-                schema_names.iter().any(|n| n == "firstname"),
-                "PublicSchema seeding in v12 must have created firstname (among others)"
-            );
-            assert!(
-                schema_names.iter().any(|n| n == "sshpublickey"),
-                "sshpublickey (list attr) must be in schema after v12"
-            );
-        }
-    }
-
-    /// Stepwise runner: start from a legacy rich state at `start_ver`, then migrate one version
-    /// at a time up to LAST, asserting integrity after each step.
-    /// At the end also exercises the live SqlBackendHandler + roundtrips.
-    async fn run_stepwise_migration_test(start_ver: SchemaVersion) {
-        crate::logging::init_for_tests();
-
-        let pool = setup_legacy_rich_db(start_ver)
-            .await
-            .expect("failed to setup rich legacy DB");
-
-        // Sanity at start
-        assert_full_rich_data_integrity(&pool, start_ver).await;
-
-        // Step through every subsequent migration
-        for target in (start_ver.0 + 1)..=LAST_SCHEMA_VERSION.0 {
-            let target_ver = SchemaVersion(target);
-            migrate_from_version(&pool, SchemaVersion(target - 1), target_ver)
-                .await
-                .unwrap_or_else(|e| panic!("migration from {} to {} failed: {e}", target - 1, target));
-
-            // Keep modern EAV richness topped up after v5 (ssh, customs, lists, obj classes etc).
-            // Safe to call repeatedly; obj class inserts will only succeed once v9 migration has created the tables.
-            if target_ver.0 >= 5 {
-                let _ = add_full_eav_richness(&pool).await;
-            }
-
-            // Re-assert version + data
-            assert_full_rich_data_integrity(&pool, target_ver).await;
-        }
-
-        // Final: full init should be idempotent
-        init_table(&pool).await.expect("re-init after full migration must succeed");
-        assert_full_rich_data_integrity(&pool, LAST_SCHEMA_VERSION).await;
-
-        // === Live handler validation on the migrated rich DB ===
-        let private_key = generate_random_private_key();
-        let handler = SqlBackendHandler::new(private_key, pool);
-
-        // Read back via public API
-        let users = handler
-            .list_users(None, false)
-            .await
-            .expect("list_users must succeed on rich migrated DB");
-        assert!(users.len() >= 3, "handler must see the rich users");
-
-        let bob = handler
-            .get_user_details(&UserId::new("bob"))
-            .await
-            .expect("get_user_details(bob) must work");
-        // avatar roundtrip (via the attribute path)
-        let has_avatar = bob
-            .attributes
-            .iter()
-            .any(|a| a.name.as_str() == "avatar");
-        assert!(has_avatar, "bob must have avatar attribute after migration");
-
-        // ssh list preserved
-        let ssh_attr = bob
-            .attributes
-            .iter()
-            .find(|a| a.name.as_str() == "sshpublickey")
-            .expect("sshpublickey must be queryable");
-        if let AttributeValue::String(Cardinality::Unbounded(list)) = &ssh_attr.value {
-            assert!(list.len() >= 2, "sshpublickey list must have preserved 2 entries");
-        } else {
-            panic!("sshpublickey should be a string list");
-        }
-
-        // Add even more data via handler to prove write path works post-migration (covers all types)
-        handler
-            .update_user(UpdateUserRequest {
-                user_id: UserId::new("bob"),
-                insert_attributes: vec![
-                    Attribute {
-                        name: "tags".into(),
-                        value: AttributeValue::String(Cardinality::Unbounded(vec![
-                            "extra".to_string(),
-                            "tag2".to_string(),
-                        ])),
-                    },
-                    Attribute {
-                        name: "score".into(),
-                        value: AttributeValue::Integer(Cardinality::Singleton(99)),
-                    },
-                    Attribute {
-                        name: "lastlogin".into(),
-                        value: AttributeValue::DateTime(Cardinality::Singleton(
-                            Utc::now().naive_utc(),
-                        )),
-                    },
-                ],
-                ..Default::default()
-            })
-            .await
-            .expect("update_user with mixed attr types must succeed after migration");
-
-        let bob2 = handler.get_user_details(&UserId::new("bob")).await.unwrap();
-        assert!(
-            bob2.attributes.iter().any(|a| a.name.as_str() == "score"),
-            "new integer attr must be readable"
-        );
-
-        // Also exercise group side lightly
-        let groups = handler.list_groups(None).await.expect("list_groups");
-        assert!(groups.len() >= 3);
-    }
-
-    // ============================================================
-    // MAIN DRIVER TESTS FOR THE FULL SUITE
-    // ============================================================
-
-    #[tokio::test]
-    async fn test_full_migration_from_v1_with_rich_attributes() {
-        // Exercises the complete chain from the very first schema + rich legacy column data
-        // all the way through every migration, with sanity at each step + handler at the end.
-        run_stepwise_migration_test(SchemaVersion(1)).await;
-    }
-
-    #[tokio::test]
-    async fn test_migration_from_v5_eav_with_legacy_names() {
-        // Specifically stresses the v5 EAV conversion + later v12 alias canonicalization
-        // using the exact byte expectations the original v5 tests relied on ("first bob", jpeg bytes).
-        run_stepwise_migration_test(SchemaVersion(4)).await; // reach v5 state via the runner start
-    }
-
-    // (Intentionally no v9/v11 late-start driver here: the EAV INSERTs in populate_rich assume post-v11 columns for dates etc.
-    //  The v1 driver fully exercises every single migration step with rich data "along the way".
-    //  The v5 driver specifically covers the critical EAV conversion + v12 normalization/alias cleanup on a post-v5 DB.
-    //  Adding more start points is possible by making populate/version branches even finer-grained for columns.)
-}
+mod tests;

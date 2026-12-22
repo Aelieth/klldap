@@ -1,3 +1,4 @@
+use crate::components::fragments::attribute_order::attribute_priority;
 use crate::{
     components::{
         avatar::Avatar,
@@ -6,19 +7,20 @@ use crate::{
             static_value::StaticValue,
             submit::Submit,
         },
-        kerberos_switch::{KerberosSwitch, prepare_kerberos_update},
         user_details::{Attribute, AttributeSchema, User},
     },
     infra::{
         common_component::{CommonComponent, CommonComponentParts},
-        form_utils::{AttributeValue, EmailIsRequired, IsAdmin, read_all_form_attributes},
+        form_utils::{
+            AttributeValue, EmailIsRequired, IsAdmin, format_static_attribute_value,
+            read_all_form_attributes,
+        },
         schema::AttributeType,
     },
 };
 use anyhow::Result;
-use chrono::NaiveDateTime;
-use gloo_console::log;
 use graphql_client::GraphQLQuery;
+use std::collections::HashMap;
 use yew::Callback;
 use yew::prelude::*;
 use yew::virtual_dom::AttrValue;
@@ -33,44 +35,26 @@ use yew::virtual_dom::AttrValue;
 )]
 pub struct UpdateUser;
 
-fn attribute_priority(name: &str) -> (i32, String) {
-    let priorities = vec![
-        "firstname",
-        "lastname",
-        "displayname",
-        "mail",
-        "avatar",
-        "uidnumber",
-        "gidnumber",
-        "homedirectory",
-        "loginshell",
-    ];
-    let index = priorities
-        .iter()
-        .position(|&p| p == name)
-        .map(|i| i as i32)
-        .unwrap_or(100);
-    (index, name.to_lowercase())
-}
+/// The attributes the status strip shows in the form's place.
+const IN_STRIP: [&str; 3] = ["kerberossync", "krbprincipalname", "passwordmodifieddate"];
 
 pub struct UserDetailsForm {
     common: CommonComponentParts<Self>,
     just_updated: bool,
     user: User,
     form_ref: NodeRef,
-    kerberossync_enabled: bool,
-    original_kerberossync_enabled: bool,
-    show_kerberos_banner: bool,
+    /// What this page's saves have set, by lower-case name: a save compares with these first.
+    saved: HashMap<String, Vec<String>>,
+    /// What the save in flight sends.
+    sending: Vec<(String, Vec<String>)>,
 }
 
 pub enum Msg {
-    Update,
     SubmitClicked,
     UserUpdated(Result<update_user::ResponseData>),
-    ToggleKerberosSync(bool),
 }
 
-#[derive(yew::Properties, Clone, PartialEq)] // Eq removed – Callback<()> does not implement Eq
+#[derive(yew::Properties, Clone, PartialEq)]
 pub struct Props {
     pub user: User,
     pub user_attributes_schema: Vec<AttributeSchema>,
@@ -86,21 +70,18 @@ impl CommonComponent<UserDetailsForm> for UserDetailsForm {
         ctx: &Context<Self>,
         msg: <Self as Component>::Message,
     ) -> Result<bool> {
-        // All real logic is in the Component impl below.
-        // This just satisfies the trait bounds.
+        self.just_updated = false;
         match msg {
-            Msg::Update => Ok(true),
             Msg::SubmitClicked => Ok(self.submit_user_update_form(ctx)),
             Msg::UserUpdated(response) => {
-                if response.is_ok() {
-                    self.show_kerberos_banner = false;
-                    self.just_updated = true;
-                    self.original_kerberossync_enabled = self.kerberossync_enabled;
+                response?;
+                let sent = std::mem::take(&mut self.sending);
+                self.keep(&sent);
+                self.saved.extend(sent);
+                self.just_updated = true;
+                if let Some(cb) = &ctx.props().on_updated {
+                    cb.emit(());
                 }
-                Ok(true)
-            }
-            Msg::ToggleKerberosSync(value) => {
-                self.kerberossync_enabled = value;
                 Ok(true)
             }
         }
@@ -116,52 +97,29 @@ impl Component for UserDetailsForm {
     type Properties = Props;
 
     fn create(ctx: &Context<Self>) -> Self {
-        let kerberossync_enabled = ctx.props().user.attributes.iter().any(|attr| {
-            attr.schema.name.to_lowercase() == "kerberossync" && attr.value == vec!["1"]
-        });
         Self {
             common: CommonComponentParts::<Self>::create(),
             just_updated: false,
             user: ctx.props().user.clone(),
             form_ref: NodeRef::default(),
-            kerberossync_enabled,
-            original_kerberossync_enabled: kerberossync_enabled,
-            show_kerberos_banner: false,
+            saved: HashMap::new(),
+            sending: Vec::new(),
         }
     }
 
     fn update(&mut self, ctx: &Context<Self>, msg: Self::Message) -> bool {
-        self.just_updated = false;
-        match msg {
-            Msg::Update => true,
-            Msg::SubmitClicked => self.submit_user_update_form(ctx),
-            Msg::UserUpdated(response) => {
-                match response {
-                    Ok(_) => {
-                        self.just_updated = true;
-                        self.show_kerberos_banner = false;
-                        self.original_kerberossync_enabled = self.kerberossync_enabled;
+        CommonComponentParts::<Self>::update(self, ctx, msg)
+    }
 
-                        // OPTIMIZED AVATAR REFRESH:
-                        // Immediately notify parent to re-fetch fresh data
-                        // This guarantees the new avatar base64 is loaded
-                        // and displayed without stale data
-                        if let Some(cb) = &ctx.props().on_updated {
-                            cb.emit(());
-                        }
-                    }
-                    Err(e) => {
-                        self.common.error = Some(e.into());
-                    }
-                }
-                true
-            }
-            Msg::ToggleKerberosSync(value) => {
-                self.kerberossync_enabled = value;
-                self.show_kerberos_banner = value;
-                true
-            }
-        }
+    fn changed(&mut self, ctx: &Context<Self>) -> bool {
+        self.user = ctx.props().user.clone();
+        let sent: Vec<_> = self
+            .saved
+            .iter()
+            .map(|(name, values)| (name.clone(), values.clone()))
+            .collect();
+        self.keep(&sent);
+        true
     }
 
     fn view(&self, ctx: &Context<Self>) -> Html {
@@ -184,7 +142,7 @@ impl Component for UserDetailsForm {
             .props()
             .user_attributes_schema
             .iter()
-            .filter(|a| a.name != "userid" && a.name != "kerberossync")
+            .filter(|a| a.name != "userid" && !IN_STRIP.contains(&a.name.as_str()))
             .collect();
         all_attrs.sort_by_key(|a| attribute_priority(&a.name));
 
@@ -197,17 +155,6 @@ impl Component for UserDetailsForm {
 
             { all_attrs.iter().map(|&a| display_field(a)).collect::<Vec<_>>() }
 
-            { if is_admin {
-                html! {
-                    <KerberosSwitch
-                    enabled={self.kerberossync_enabled}
-                    on_toggle={link.callback(Msg::ToggleKerberosSync)}
-                    show_banner={self.show_kerberos_banner}
-                    username={Some(self.user.id.clone())}
-                    />
-                }
-            } else { html! {} }}
-
             <Submit
             text="Save changes"
             disabled={self.common.is_task_running()}
@@ -215,7 +162,7 @@ impl Component for UserDetailsForm {
             </form>
 
             { if let Some(e) = &self.common.error {
-                html! { <div class="alert alert-danger">{e.to_string()}</div> }
+                html! { <div class="alert alert-danger mt-3">{e.to_string()}</div> }
             } else { html! {} }}
 
             <div hidden={!self.just_updated}>
@@ -246,11 +193,12 @@ impl UserDetailsForm {
 
         let mut to_insert: Vec<AttributeValue> = vec![];
         let mut to_remove: Vec<String> = vec![];
+        let mut sending = vec![];
 
         for attr in form_values {
             let name_lower = attr.name.to_lowercase();
 
-            // === SKIP kerberossync — we handle it specially below ===
+            // Kerberos sync is changed in the status strip, not here.
             if name_lower == "kerberossync" {
                 continue;
             }
@@ -258,21 +206,24 @@ impl UserDetailsForm {
             let old_val = base_attributes
                 .iter()
                 .find(|b| b.schema.name.to_lowercase() == name_lower);
-            let old_values = old_val.map_or(&empty, |v| &v.value);
+            let old_values = self
+                .saved
+                .get(&name_lower)
+                .unwrap_or_else(|| old_val.map_or(&empty, |v| &v.value));
 
             let has_changed = old_values != &attr.values;
 
             if !has_changed {
                 continue;
             }
+            sending.push((name_lower.clone(), attr.values.clone()));
 
-            if name_lower == "avatar" {
-                if attr.values.is_empty()
-                    || attr.values.first().map_or(true, |s| s.trim().is_empty())
-                {
-                    to_remove.push(attr.name.clone());
-                    continue;
-                }
+            if name_lower == "avatar"
+                && (attr.values.is_empty()
+                    || attr.values.first().is_none_or(|s| s.trim().is_empty()))
+            {
+                to_remove.push(attr.name.clone());
+                continue;
             }
 
             if attr.values.is_empty() {
@@ -282,14 +233,10 @@ impl UserDetailsForm {
             }
         }
 
-        // === KERBEROS LOGIC (centralized in kerberos_switch.rs) ===
-        let (kerberos_insert, kerberos_remove) = prepare_kerberos_update(
-            self.kerberossync_enabled,
-            self.original_kerberossync_enabled,
-        );
-        to_insert.extend(kerberos_insert);
-        to_remove.extend(kerberos_remove);
-
+        if to_insert.is_empty() && to_remove.is_empty() {
+            return false;
+        }
+        self.sending = sending;
         let remove_attributes = if to_remove.is_empty() {
             None
         } else {
@@ -313,7 +260,6 @@ impl UserDetailsForm {
                 )
             };
 
-        // === Extract displayname (and other special fields) to top-level like create_user does ===
         let mut display_name = None;
         if let Some(dn_attr) = insert_attributes.as_ref().and_then(|attrs| {
             attrs
@@ -323,8 +269,6 @@ impl UserDetailsForm {
             display_name = dn_attr.value.first().cloned();
         }
 
-        // === Extract avatar to top-level (special field, like displayName) so backend persists it ===
-        // This ensures GetUserDetails returns it in response.user.avatar (for banner) and attributes (for form)
         let mut avatar = None;
         if let Some(av_attr) = insert_attributes.as_ref().and_then(|attrs| {
             attrs
@@ -333,17 +277,16 @@ impl UserDetailsForm {
         }) {
             avatar = av_attr.value.first().cloned();
         }
-        // If removing avatar, avatar stays None (clears it); removeAttributes also sent for cleanup
 
         let user_input = update_user::UpdateUserInput {
             id: self.user.id.clone(),
             email: None,
-            display_name: display_name,
+            display_name,
             first_name: None,
             last_name: None,
             avatar,
-            remove_attributes: remove_attributes,
-            insert_attributes: insert_attributes,
+            remove_attributes,
+            insert_attributes,
         };
 
         let req = update_user::Variables { user: user_input };
@@ -353,7 +296,26 @@ impl UserDetailsForm {
             Msg::UserUpdated,
             "Error trying to update user",
         );
-        false
+        // Render now: Save stays disabled until the answer moves the baseline.
+        true
+    }
+
+    fn keep(&mut self, sent: &[(String, Vec<String>)]) {
+        for (name, values) in sent {
+            if name.eq_ignore_ascii_case("displayname")
+                && let Some(value) = values.first()
+            {
+                self.user.display_name = value.clone();
+            }
+            if let Some(attr) = self
+                .user
+                .attributes
+                .iter_mut()
+                .find(|attr| attr.schema.name.eq_ignore_ascii_case(name))
+            {
+                attr.value.clone_from(values);
+            }
+        }
     }
 }
 
@@ -404,15 +366,6 @@ fn get_custom_attribute_static(
         .unwrap_or_default();
 
     if attribute_schema.attribute_type == AttributeType::Avatar {
-        let avatar_b64 = values.first().cloned().unwrap_or_default();
-        let preview = avatar_b64.chars().take(30).collect::<String>();
-        log!(format!(
-            "[FORM DEBUG] STATIC Avatar | b64_len={} | preview='{}...' | using GraphQL user={} path",
-            avatar_b64.len(),
-            preview,
-            user_id
-        ));
-
         // Use GraphQL path (same as banner) — reliable
         return html! {
             <StaticValue label={attribute_schema.name.clone()} id={attribute_schema.name.clone()}>
@@ -425,23 +378,9 @@ fn get_custom_attribute_static(
         };
     }
 
-    let value_to_str = match attribute_schema.attribute_type {
-        AttributeType::String | AttributeType::Integer => |v: String| v,
-        AttributeType::DateTime => |v: String| {
-            if let Ok(dt) = NaiveDateTime::parse_from_str(&v, "%Y-%m-%d %H:%M:%S%.f") {
-                dt.format("%Y-%m-%d %H:%M:%S").to_string()
-            } else if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(&v) {
-                dt.naive_utc().format("%Y-%m-%d %H:%M:%S").to_string()
-            } else {
-                v
-            }
-        },
-        AttributeType::Avatar => unreachable!("Avatar handled above"),
-    };
-
     html! {
         <StaticValue label={attribute_schema.name.clone()} id={attribute_schema.name.clone()}>
-        {values.into_iter().map(|x| html!{<div>{value_to_str(x)}</div>}).collect::<Vec<_>>()}
+        {values.into_iter().map(|x| html!{<div>{format_static_attribute_value(attribute_schema.attribute_type, x)}</div>}).collect::<Vec<_>>()}
         </StaticValue>
     }
 }

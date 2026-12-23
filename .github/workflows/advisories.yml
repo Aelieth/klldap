@@ -4,8 +4,8 @@ on:
   schedule:
     - cron: "0 15 * * 1"
   push:
-    # 0.8.1, 0.8.2, 0.8.3 and 0.8.4 are the development lines; drop them when this tree lands on main.
-    branches: [ 0.8.1, 0.8.2, 0.8.3, 0.8.4 ]
+    # The release line is on main. 0.8.6 stays so a push of the release branch runs this workflow.
+    branches: [ main, 0.8.6 ]
     tags:
       - "v*"
     paths:

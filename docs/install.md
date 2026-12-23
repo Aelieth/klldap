@@ -124,6 +124,15 @@ Then open `http://your-server:17170` and log in as `admin` with `LLDAP_LDAP_USER
 
 ### With Podman
 
+On an x86_64 PC, name the platform when you pull from Docker Hub. The image is
+published as `linux/amd64/v2`, and Podman finds no image without it:
+
+```sh
+podman pull --platform linux/amd64/v2 docker.io/aelieth/klldap:0.8.6
+```
+
+The rootless image is `:0.8.6-rootless`. Docker does not need the option.
+
 KLLDAP runs under rootless Podman. The [quadlets](../example_configs/podman-quadlets/)
 publish the KDC as `88:1088` (tcp and udp). Publishing the host's port 88 from a
 rootless container is Podman's own limit. Podman says "Podman can not create

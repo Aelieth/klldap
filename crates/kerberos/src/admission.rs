@@ -728,7 +728,9 @@ pub(crate) mod tests {
         Entries, INACTIVITY_DAYS, ItemFlags, UserFacts, fill_policy_cache, start_policy_cache,
         start_policy_filler,
     };
-    use lldap_domain_handlers::handler::{PolicyBackendHandler, UserBackendHandler};
+    use lldap_domain_handlers::handler::{
+        PolicyBackendHandler, SystemConfigBackendHandler, UserBackendHandler,
+    };
     use lldap_domain_handlers::inactivity::{Recorded, Recording};
     use lldap_domain_handlers::instant::{SignedDuration, Timestamp, to_naive};
     use lldap_domain_handlers::kdc_proof::ProofSettings;
@@ -1154,7 +1156,39 @@ pub(crate) mod tests {
         pool
     }
 
+    fn ou_list(ous: &[String]) -> String {
+        let mut out = String::from("[");
+        for (i, name) in ous.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            out.push('"');
+            for c in name.chars() {
+                if c == '\\' || c == '"' {
+                    out.push('\\');
+                }
+                out.push(c);
+            }
+            out.push('"');
+        }
+        out.push(']');
+        out
+    }
+
+    pub(crate) async fn allow_ou(handler: &SqlBackendHandler, ou: &str) {
+        let mut ous = handler.get_allowed_ous().await.unwrap();
+        if ous.iter().any(|name| name == ou) {
+            return;
+        }
+        ous.push(ou.to_owned());
+        handler
+            .set_system_config("allowedous", ou_list(&ous))
+            .await
+            .unwrap();
+    }
+
     async fn directory_user(handler: &SqlBackendHandler, user: &str, ou: &str) {
+        allow_ou(handler, ou).await;
         let request = CreateUserRequest {
             user_id: UserId::new(user),
             email: format!("{user}@example.com").into(),

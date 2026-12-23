@@ -3037,7 +3037,7 @@ mod tests {
     }
 
     fn cache_rows_on(connect: Reconnect) {
-        use crate::admission::tests::{kinit, with_verdict};
+        use crate::admission::tests::{allow_ou, kinit, with_verdict};
         use lldap_test_utils::enforcement::EnforcementGuard;
         const PASSWORD: &str = "E0-Ldap-Add-1";
         let (ldap_add, synced_create, plain) = ("e0ldapadd", "e0gqlsync", "e0plain");
@@ -3093,6 +3093,10 @@ mod tests {
             ),
             ("a delete: realm commit", synced_create, None),
         ];
+        runtime.block_on(async {
+            allow_ou(&handler, "people").await;
+            allow_ou(&handler, "people\\labs").await;
+        });
         for (row, user, expected) in rows {
             let done = runtime.block_on(async {
                 match row {
